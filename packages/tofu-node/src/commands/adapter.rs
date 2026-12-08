@@ -862,9 +862,13 @@ fn read_accounts(port: u16, management_secret: &str) -> Result<Value, &'static s
     }
     let response = egress::adapter_auth_files(port, management_secret, HEALTH_PROBE_TIMEOUT)
         .map_err(|_| "Adapter account inventory is unreachable")?;
-    let data = dispatch("desktop_adapter_management_parse", &json!({
-        "status_code":response["status"],"body_b64":response["body_b64"],
-    })).map_err(|_| "Adapter account inventory could not be read")?;
+    let data = dispatch(
+        "desktop_adapter_management_parse",
+        &json!({
+            "status_code":response["status"],"body_b64":response["body_b64"],
+        }),
+    )
+    .map_err(|_| "Adapter account inventory could not be read")?;
     if !data["files"].is_array() {
         return Err("Adapter account inventory is invalid");
     }
@@ -967,7 +971,10 @@ pub fn status(_params: &Value) -> Value {
         });
     }
     if snapshot["running"] == true {
-        let secret = policy.get("mgmt_secret").and_then(Value::as_str).unwrap_or("");
+        let secret = policy
+            .get("mgmt_secret")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         match read_accounts(policy_port(&policy), secret) {
             Ok(accounts) => snapshot["accounts"] = accounts,
             Err(error) => snapshot["accounts_error"] = json!(error),
@@ -1026,20 +1033,32 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let fixture = std::thread::spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(HEALTH_PROBE_TIMEOUT)).unwrap();
-            let mut reader = BufReader::new(socket);
-            let mut first = String::new();
-            reader.read_line(&mut first).unwrap();
-            assert!(first.starts_with("GET /v0/management/auth-files "));
-            let headers = reader.by_ref().lines().map(Result::unwrap)
-                .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
-            assert!(headers.iter().any(|header| header.eq_ignore_ascii_case("authorization: Bearer fixture-management")));
-            let data = json!({"files":[{"name":"fixture.json","provider":"openai",
-                "email":"fixture@example.test","access_token":"fixture-private","disabled":false}]}).to_string();
-            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
-        });
+        let fixture =
+            std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(HEALTH_PROBE_TIMEOUT)).unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                assert!(first.starts_with("GET /v0/management/auth-files "));
+                let headers = reader
+                    .by_ref()
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                assert!(headers.iter().any(|header| header
+                    .eq_ignore_ascii_case("authorization: Bearer fixture-management")));
+                let data = json!({"files":[{"name":"fixture.json","provider":"openai",
+                "email":"fixture@example.test","access_token":"fixture-private","disabled":false}]})
+                .to_string();
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                )
+                .unwrap();
+            });
         let accounts = read_accounts(port, "fixture-management").unwrap();
         fixture.join().unwrap();
         assert_eq!(accounts[0]["name"], "fixture.json");
@@ -1126,7 +1145,10 @@ mod tests {
         if std::env::var_os(ISOLATED).is_none() {
             let dir = tempfile::tempdir().unwrap();
             let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "commands::adapter::tests::stop_requires_persisting_the_inactive_policy"])
+                .args([
+                    "--exact",
+                    "commands::adapter::tests::stop_requires_persisting_the_inactive_policy",
+                ])
                 .env(ISOLATED, "1")
                 .env("TOFU_DESKTOP_CONFIG", dir.path().join("node.json"))
                 .output()
@@ -1146,7 +1168,10 @@ mod tests {
         fs::remove_file(&policy).unwrap();
         fs::create_dir(&policy).unwrap();
         let refused = stop(&json!({}));
-        assert_eq!(refused["error"], "Adapter stop policy could not be persisted");
+        assert_eq!(
+            refused["error"],
+            "Adapter stop policy could not be persisted"
+        );
         assert!(refused["active"].is_null());
     }
 

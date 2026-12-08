@@ -104,7 +104,9 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
         }
         "billing.wallet.settle" => {
             if direct_chat
-                && payload.get("actual_micro").and_then(Value::as_i64)
+                && payload
+                    .get("actual_micro")
+                    .and_then(Value::as_i64)
                     .zip(payload.get("reserved_micro").and_then(Value::as_i64))
                     .is_some_and(|(actual, reserved)| actual > reserved)
             {

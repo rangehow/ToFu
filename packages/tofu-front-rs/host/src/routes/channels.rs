@@ -28,8 +28,7 @@ use crate::routes::{
     random_hex, require_owner_id, sha256_hex, v4_bad_request, v4_conditional_read_response,
     v4_forbidden, v4_internal_error, v4_json_response, v4_native_route_unavailable,
     v4_problem_with_code, v4_problem_with_headers, v4_storage_problem, v4_unauthorized,
-    NativeRoutes, RouteStorageError,
-    RouteStore,
+    NativeRoutes, RouteStorageError, RouteStore,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -383,7 +382,10 @@ pub(crate) async fn handle(
                 return None;
             }
             if routes.task_execution().is_some() {
-                return Some(outbox_approval::approve(routes, &item_id, method, path, principal, request_id).await);
+                return Some(
+                    outbox_approval::approve(routes, &item_id, method, path, principal, request_id)
+                        .await,
+                );
             }
             handle_approve_outbox(routes, &item_id, method, path, principal, request_id).await
         }
@@ -493,7 +495,10 @@ const INVALID_THREAD_KEY_DETAIL: &str =
 fn parse_thread_key(raw: &str) -> Result<ThreadKey, &'static str> {
     let trimmed = raw.trim();
     // Fold `github:` prefix case-insensitively to lowercase (mirrors ThreadKey.parse).
-    let normalized = if trimmed.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("github:")) {
+    let normalized = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("github:"))
+    {
         trimmed.to_ascii_lowercase()
     } else {
         trimmed.to_owned()
@@ -1522,14 +1527,14 @@ fn sqlite_outbox_read_scope(
 ) -> Option<Response<BoxBody>> {
     (routes.store.bound_sqlite_owner().is_some()
         && principal.is_some_and(|actor| actor.tenant_id.is_some()))
-        .then(|| {
-            v4_forbidden(
-                method,
-                "SQLite channel outbox reads require the default tenant",
-                path,
-                request_id,
-            )
-        })
+    .then(|| {
+        v4_forbidden(
+            method,
+            "SQLite channel outbox reads require the default tenant",
+            path,
+            request_id,
+        )
+    })
 }
 
 async fn handle_outbox(
@@ -1939,25 +1944,24 @@ async fn handle_outbox_attachment(
     if let Some(raw_path) = source.get("path").and_then(Value::as_str) {
         let file = PathBuf::from(raw_path);
         let roots = vec![routes.project_root(), routes.data_dir()];
-        let bytes = match tokio::task::spawn_blocking(move || {
-            read_workspace_attachment(&file, &roots)
-        })
-        .await
-        {
-            Ok(Some(bytes)) => bytes,
-            _ => {
-                return Some(channel_error(
-                    method,
-                    "attachment_unavailable",
-                    &format!(
-                        "{} is not a readable workspace file",
-                        record.get("name").and_then(Value::as_str).unwrap_or("")
-                    ),
-                    path,
-                    request_id,
-                ))
-            }
-        };
+        let bytes =
+            match tokio::task::spawn_blocking(move || read_workspace_attachment(&file, &roots))
+                .await
+            {
+                Ok(Some(bytes)) => bytes,
+                _ => {
+                    return Some(channel_error(
+                        method,
+                        "attachment_unavailable",
+                        &format!(
+                            "{} is not a readable workspace file",
+                            record.get("name").and_then(Value::as_str).unwrap_or("")
+                        ),
+                        path,
+                        request_id,
+                    ))
+                }
+            };
         let expected_sha = record.get("sha256").and_then(Value::as_str).unwrap_or("");
         if !expected_sha.is_empty() && sha256_hex(&bytes) != expected_sha {
             return Some(channel_error(
@@ -2757,14 +2761,20 @@ async fn handle_bot_account_update(
     };
     if channel == "qq" && resolved_secret.is_some() && app_id.is_some() {
         return Some(channel_error(
-            method, unavailable, "Live QQ probing requires the native channel runtime",
-            path, request_id,
+            method,
+            unavailable,
+            "Live QQ probing requires the native channel runtime",
+            path,
+            request_id,
         ));
     }
     if !stop_only && (was_enabled || enabled_opt == Some(true)) {
         return Some(channel_error(
-            method, unavailable, "Enabling this channel requires the native channel runtime",
-            path, request_id,
+            method,
+            unavailable,
+            "Enabling this channel requires the native channel runtime",
+            path,
+            request_id,
         ));
     }
 
@@ -2780,7 +2790,10 @@ async fn handle_bot_account_update(
         .await;
         if !matches!(save_res, Ok(Ok(_))) {
             return Some(v4_internal_error(
-                method, "Failed to store the channel secret", path, request_id,
+                method,
+                "Failed to store the channel secret",
+                path,
+                request_id,
             ));
         }
     }
@@ -2790,13 +2803,12 @@ async fn handle_bot_account_update(
         .as_ref()
         .and_then(Option::as_ref)
         .map(|(name, managed)| json!({"name":name,"managed":managed}));
-    let pairing_code = if parsed.get("pair").and_then(Value::as_bool) == Some(true)
-        || resolved_secret.is_some()
-    {
-        new_pairing_code()
-    } else {
-        String::new()
-    };
+    let pairing_code =
+        if parsed.get("pair").and_then(Value::as_bool) == Some(true) || resolved_secret.is_some() {
+            new_pairing_code()
+        } else {
+            String::new()
+        };
     let mut saved_account = None;
     for _ in 0..4 {
         let (cur_opt, version) = match store_get(routes, &key).await {
@@ -2804,14 +2816,18 @@ async fn handle_bot_account_update(
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         };
         let current = cur_opt.unwrap_or_default();
-        if !stop_only && current
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+        if !stop_only
+            && current
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
         {
             return Some(channel_error(
-                method, unavailable, "The active account requires the native channel runtime",
-                path, request_id,
+                method,
+                unavailable,
+                "The active account requires the native channel runtime",
+                path,
+                request_id,
             ));
         }
         let plan = tofu_channels_router::channels::platforms::bots_apply_update(&json!({
@@ -2825,9 +2841,15 @@ async fn handle_bot_account_update(
             "pairing_code": pairing_code,
             "moment_ms": moment,
         }));
-        let Some(next) = plan.ok().and_then(|plan| plan["account"].as_object().cloned()) else {
+        let Some(next) = plan
+            .ok()
+            .and_then(|plan| plan["account"].as_object().cloned())
+        else {
             return Some(v4_internal_error(
-                method, "Invalid bot account update", path, request_id,
+                method,
+                "Invalid bot account update",
+                path,
+                request_id,
             ));
         };
         match store_put(routes, &key, next.clone(), version).await {
@@ -3324,8 +3346,10 @@ async fn commit_github_account_update(
         let active_identity = account
             .get("identity")
             .and_then(|identity| identity["uid"].as_str())
-            .filter(|_| account.get("enabled").and_then(Value::as_bool) == Some(true)
-                && enabled != Some(false))
+            .filter(|_| {
+                account.get("enabled").and_then(Value::as_bool) == Some(true)
+                    && enabled != Some(false)
+            })
             .map(str::to_owned);
         let plan = json!({
             "current": account, "update": update, "api_base": base,
@@ -3353,14 +3377,19 @@ async fn commit_github_account_update(
         let Some(next) = value["account"].as_object().cloned() else {
             return unavailable();
         };
-        let identity = next.get("identity").and_then(|identity| identity["uid"].as_str());
+        let identity = next
+            .get("identity")
+            .and_then(|identity| identity["uid"].as_str());
         if identity.is_none_or(str::is_empty) {
             return unavailable();
         }
         if active_identity.is_some() && active_identity.as_deref() != identity {
             return channel_error(
-                method, "invalid_update", "Disable the GitHub account before changing its identity",
-                path, request_id,
+                method,
+                "invalid_update",
+                "Disable the GitHub account before changing its identity",
+                path,
+                request_id,
             );
         }
         let verified = next.get("credential").unwrap_or(&Value::Null);

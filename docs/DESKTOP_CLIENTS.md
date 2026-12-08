@@ -58,8 +58,9 @@ the browser when the worker is ready, and runs `tofu-node --tray
 --local-server`. The launcher mints one process capability, passes it through
 the manager environment to the worker, and hands the same value to the local
 node; only the desktop poll boundary accepts it. Quitting the tray stops the worker
-and the manager. Linux and macOS artifacts are built by this script; Windows
-desktop authoring is not currently wired to a native build.
+and the manager. Linux and macOS artifacts plus the unsigned Windows portable
+ZIP are built by this script; Windows has no NSIS installer or code-signing
+step.
 
 ## Linux bundle integration and login startup
 

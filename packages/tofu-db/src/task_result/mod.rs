@@ -877,7 +877,16 @@ pub(crate) fn create_orchestration_role_checkpoint(
         last_turn_cache_read: None,
         cache_baseline: None,
     };
-    checkpoint_inner(database, transaction, task_id, value_json, 0, updated_at_ms, Some(&guard), false)
+    checkpoint_inner(
+        database,
+        transaction,
+        task_id,
+        value_json,
+        0,
+        updated_at_ms,
+        Some(&guard),
+        false,
+    )
 }
 
 /// The one legitimate birth path for a child invocation record. The caller
@@ -1390,25 +1399,49 @@ pub(crate) fn headless_replay_page(
 ) -> io::Result<Option<Vec<u8>>> {
     use tofu_contracts::headless_client_sqlite::owns_standalone_task;
 
-    let Some(record) = replay_get(database, transaction, &request.key, request.user_id, false, false)? else {
+    let Some(record) = replay_get(
+        database,
+        transaction,
+        &request.key,
+        request.user_id,
+        false,
+        false,
+    )?
+    else {
         return Ok(None);
     };
-    let record: Value = serde_json::from_slice(&record).map_err(|_| invalid_data("task replay record is malformed"))?;
+    let record: Value = serde_json::from_slice(&record)
+        .map_err(|_| invalid_data("task replay record is malformed"))?;
     if !owns_standalone_task(&record, &request.key, request.user_id) {
         return Ok(None);
     }
     let bounds = crate::indexed_stream::bounds(database, transaction, &request.key, false, None)?;
-    let bounds: Value = serde_json::from_slice(&bounds).map_err(|_| invalid_data("task replay bounds are malformed"))?;
+    let bounds: Value = serde_json::from_slice(&bounds)
+        .map_err(|_| invalid_data("task replay bounds are malformed"))?;
     let events = if let Some(after) = request.after_sequence(&bounds) {
-        let page = crate::indexed_stream::list(database, transaction, &crate::indexed_stream::ListRequest {
-            task_id: request.key.clone(), after_sequence: u64::try_from(after).ok(), limit: request.limit,
-            types: Vec::new(), type_prefixes: Vec::new(), payload_types: None, inspector_projection: false,
-        })?;
-        serde_json::from_slice(&page).map_err(|_| invalid_data("task replay event page is malformed"))?
+        let page = crate::indexed_stream::list(
+            database,
+            transaction,
+            &crate::indexed_stream::ListRequest {
+                task_id: request.key.clone(),
+                after_sequence: u64::try_from(after).ok(),
+                limit: request.limit,
+                types: Vec::new(),
+                type_prefixes: Vec::new(),
+                payload_types: None,
+                inspector_projection: false,
+            },
+        )?;
+        serde_json::from_slice(&page)
+            .map_err(|_| invalid_data("task replay event page is malformed"))?
     } else {
         Value::Array(Vec::new())
     };
-    encode(&json!({"record":record,"bounds":bounds,"events":events}), "task replay page cannot be encoded").map(Some)
+    encode(
+        &json!({"record":record,"bounds":bounds,"events":events}),
+        "task replay page cannot be encoded",
+    )
+    .map(Some)
 }
 
 pub(crate) fn abort(
@@ -1419,7 +1452,9 @@ pub(crate) fn abort(
     source: &str,
     requested_at_ms: u64,
 ) -> io::Result<Vec<u8>> {
-    if requested_user_id != transaction.owner_user_id() || crate::orchestration::text_role::is_task_id(task_id) {
+    if requested_user_id != transaction.owner_user_id()
+        || crate::orchestration::text_role::is_task_id(task_id)
+    {
         return encode(
             &json!({"signaled": false, "changed": false}),
             "abort response failed",

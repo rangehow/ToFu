@@ -35,7 +35,11 @@ pub(in crate::engine) struct BackgroundPollSubscription {
 
 impl BackgroundPollEvents {
     pub(in crate::engine) fn subscribe(
-        &self, owner: u64, conversation: &str, scope: BackgroundCommandScope, task: &str,
+        &self,
+        owner: u64,
+        conversation: &str,
+        scope: BackgroundCommandScope,
+        task: &str,
     ) -> BackgroundPollSubscription {
         // A single slot coalesces wakeups. The set retains the identities that
         // changed while the waiter was reading the existing authorities.
@@ -49,19 +53,30 @@ impl BackgroundPollEvents {
             swarm: Mutex::new(None),
             wake,
         });
-        let mut listeners = self.listeners.lock().unwrap_or_else(|error| error.into_inner());
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         listeners.retain(|listener| listener.strong_count() != 0);
         listeners.push(Arc::downgrade(&listener));
         BackgroundPollSubscription { listener, receiver }
     }
 
     fn notify(&self, matches: impl Fn(&Listener) -> bool, command: Option<&str>) {
-        let mut listeners = self.listeners.lock().unwrap_or_else(|error| error.into_inner());
+        let mut listeners = self
+            .listeners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         listeners.retain(|listener| {
-            let Some(listener) = listener.upgrade() else { return false };
+            let Some(listener) = listener.upgrade() else {
+                return false;
+            };
             if matches(&listener) {
                 if let Some(command) = command {
-                    listener.changed.lock().unwrap_or_else(|error| error.into_inner())
+                    listener
+                        .changed
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
                         .insert(command.to_owned());
                 }
                 let _ = listener.wake.try_send(());
@@ -71,40 +86,68 @@ impl BackgroundPollEvents {
     }
 
     pub(in crate::engine) fn command_settled(
-        &self, owner: u64, conversation: &str, scope: BackgroundCommandScope, command: &str,
+        &self,
+        owner: u64,
+        conversation: &str,
+        scope: BackgroundCommandScope,
+        command: &str,
     ) {
         self.notify(
-            |listener| listener.owner == owner && listener.conversation == conversation
-                && listener.scope == scope,
+            |listener| {
+                listener.owner == owner
+                    && listener.conversation == conversation
+                    && listener.scope == scope
+            },
             Some(command),
         );
     }
 
     pub(in crate::engine) fn swarm_changed(
-        &self, owner: u64, conversation: &str, scope: BackgroundCommandScope,
-        swarm_key: &str, run: &str,
+        &self,
+        owner: u64,
+        conversation: &str,
+        scope: BackgroundCommandScope,
+        swarm_key: &str,
+        run: &str,
     ) {
-        self.notify(|listener| {
-            listener.owner == owner && listener.conversation == conversation && listener.scope == scope
-                && listener.swarm.lock().unwrap_or_else(|error| error.into_inner()).as_ref()
-                    .is_some_and(|(key, bound)| key == swarm_key && bound == run)
-        }, None);
+        self.notify(
+            |listener| {
+                listener.owner == owner
+                    && listener.conversation == conversation
+                    && listener.scope == scope
+                    && listener
+                        .swarm
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .as_ref()
+                        .is_some_and(|(key, bound)| key == swarm_key && bound == run)
+            },
+            None,
+        );
     }
 
     pub(in crate::engine) fn steer_queued(&self, owner: u64, task: &str) {
-        self.notify(|listener| listener.owner == owner && listener.task == task, None);
+        self.notify(
+            |listener| listener.owner == owner && listener.task == task,
+            None,
+        );
     }
 }
 
 impl BackgroundPollSubscription {
     pub(super) fn bind_swarm(&self, key: &str, run: &str) {
-        *self.listener.swarm.lock().unwrap_or_else(|error| error.into_inner()) =
-            Some((key.to_owned(), run.to_owned()));
+        *self
+            .listener
+            .swarm
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((key.to_owned(), run.to_owned()));
     }
 
     pub(super) fn cancel_waker(&self) -> impl FnOnce() + Send + 'static {
         let wake = self.listener.wake.clone();
-        move || { let _ = wake.try_send(()); }
+        move || {
+            let _ = wake.try_send(());
+        }
     }
 
     pub(super) fn wait(&self, remaining: Duration) {
@@ -112,7 +155,13 @@ impl BackgroundPollSubscription {
     }
 
     pub(super) fn take_changed(&self) -> BTreeSet<String> {
-        std::mem::take(&mut *self.listener.changed.lock().unwrap_or_else(|error| error.into_inner()))
+        std::mem::take(
+            &mut *self
+                .listener
+                .changed
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
     }
 }
 
@@ -127,54 +176,94 @@ pub(super) struct DurableSwarmWatch {
 
 impl DurableSwarmWatch {
     pub(super) fn attach(
-        storage: Arc<StorageV2Client>, conversation: &str, run: &str,
-        deadline: Instant, cancel: &CancelToken, waiter: &BackgroundPollSubscription,
+        storage: Arc<StorageV2Client>,
+        conversation: &str,
+        run: &str,
+        deadline: Instant,
+        cancel: &CancelToken,
+        waiter: &BackgroundPollSubscription,
     ) -> Option<Self> {
         let token = Arc::new(Cancellation::new());
         let cancel_token = Arc::clone(&token);
         let cancel_guard = cancel.on_cancel(move || cancel_token.cancel());
-        let observe = move |token: &Cancellation, storage: &StorageV2Client,
-                            conversation: &str, run: &str, cursor: Value, budget: u64| {
-            let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
-            storage.swarm_result_watch(conversation, run, cursor,
-                now_unix_ms().saturating_add(remaining.min(budget)), token)
+        let observe = move |token: &Cancellation,
+                            storage: &StorageV2Client,
+                            conversation: &str,
+                            run: &str,
+                            cursor: Value,
+                            budget: u64| {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            storage.swarm_result_watch(
+                conversation,
+                run,
+                cursor,
+                now_unix_ms().saturating_add(remaining.min(budget)),
+                token,
+            )
         };
-        let first = observe(&token, &storage, conversation, run, Value::Null,
-            crate::engine::serve::ACTION_WAIT_MS).ok()?;
+        let first = observe(
+            &token,
+            &storage,
+            conversation,
+            run,
+            Value::Null,
+            crate::engine::serve::ACTION_WAIT_MS,
+        )
+        .ok()?;
         let (conversation, run) = (conversation.to_owned(), run.to_owned());
         let failed = Arc::new(AtomicBool::new(false));
         let watch_failed = Arc::clone(&failed);
         let watch_token = Arc::clone(&token);
         let wake = waiter.listener.wake.clone();
-        let worker = std::thread::Builder::new().name("tofu-swarm-poll-watch".into()).spawn(move || {
-            let mut cursor = first["cursor"].clone();
-            while !watch_token.is_cancelled() && Instant::now() < deadline {
-                let started_at = Instant::now();
-                let request_budget = deadline.saturating_duration_since(started_at)
-                    .min(Duration::from_millis(crate::engine::serve::HORIZON_REANCHOR_MS));
-                match observe(
-                    &watch_token, &storage, &conversation, &run, cursor.clone(),
-                    request_budget.as_millis() as u64,
-                ) {
-                    Ok(reply) => {
-                        cursor = reply["cursor"].clone();
-                        if reply["results"].as_array().is_none_or(|results| !results.is_empty()) {
-                            let _ = wake.try_send(());
+        let worker =
+            std::thread::Builder::new()
+                .name("tofu-swarm-poll-watch".into())
+                .spawn(move || {
+                    let mut cursor = first["cursor"].clone();
+                    while !watch_token.is_cancelled() && Instant::now() < deadline {
+                        let started_at = Instant::now();
+                        let request_budget = deadline.saturating_duration_since(started_at).min(
+                            Duration::from_millis(crate::engine::serve::HORIZON_REANCHOR_MS),
+                        );
+                        match observe(
+                            &watch_token,
+                            &storage,
+                            &conversation,
+                            &run,
+                            cursor.clone(),
+                            request_budget.as_millis() as u64,
+                        ) {
+                            Ok(reply) => {
+                                cursor = reply["cursor"].clone();
+                                if reply["results"]
+                                    .as_array()
+                                    .is_none_or(|results| !results.is_empty())
+                                {
+                                    let _ = wake.try_send(());
+                                }
+                            }
+                            Err(error)
+                                if error.code == "database_timeout"
+                                    && started_at.elapsed() >= request_budget => {}
+                            Err(_) => {
+                                if !watch_token.is_cancelled() {
+                                    watch_failed.store(true, Ordering::Release);
+                                    let _ = wake.try_send(());
+                                }
+                                break;
+                            }
                         }
                     }
-                    Err(error) if error.code == "database_timeout"
-                        && started_at.elapsed() >= request_budget => {}
-                    Err(_) => {
-                        if !watch_token.is_cancelled() {
-                            watch_failed.store(true, Ordering::Release);
-                            let _ = wake.try_send(());
-                        }
-                        break;
-                    }
-                }
-            }
-        }).ok()?;
-        Some(Self { token, _cancel_guard: cancel_guard, worker: Some(worker), failed })
+                })
+                .ok()?;
+        Some(Self {
+            token,
+            _cancel_guard: cancel_guard,
+            worker: Some(worker),
+            failed,
+        })
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -196,8 +285,13 @@ mod tests {
 
     fn scope(tenant: u64) -> BackgroundCommandScope {
         let client = StorageV2Client::new(ClientConfig::new(
-            "127.0.0.1", 1, &[0x42; 32], 1, Some(tenant),
-        )).unwrap();
+            "127.0.0.1",
+            1,
+            &[0x42; 32],
+            1,
+            Some(tenant),
+        ))
+        .unwrap();
         BackgroundCommandScope::from_storage(&client).unwrap()
     }
 

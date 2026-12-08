@@ -20,12 +20,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-#[path = "support/project_integration_status.rs"]
-mod project_integration_status;
 #[path = "support/assignment_publication.rs"]
 mod assignment_publication;
-#[path = "support/project_file_worker.rs"]
-mod project_file_worker;
 #[path = "support/automation_agent.rs"]
 mod automation_agent;
 #[cfg(target_os = "linux")]
@@ -33,6 +29,10 @@ mod automation_agent;
 mod automation_skills;
 #[path = "support/project_checker.rs"]
 mod project_checker;
+#[path = "support/project_file_worker.rs"]
+mod project_file_worker;
+#[path = "support/project_integration_status.rs"]
+mod project_integration_status;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
@@ -78,12 +78,12 @@ mod desktop_replacement_revoke_tests;
 #[path = "support/desktop_device_waits.rs"]
 mod desktop_device_wait_tests;
 
+#[path = "support/scheduled_agent_history.rs"]
+mod scheduled_agent_history;
 #[path = "support/timer_creation.rs"]
 mod timer_creation_tests;
 #[path = "support/working_facts.rs"]
 mod working_facts;
-#[path = "support/scheduled_agent_history.rs"]
-mod scheduled_agent_history;
 
 #[path = "support/current_task_read.rs"]
 mod current_task_read_tests;
@@ -225,7 +225,13 @@ impl ResidentChild {
         stderr_path: PathBuf,
     ) -> Self {
         Self::spawn_with_state(
-            storage_config, data_root, control_file, provider_base_url, worker_id, stderr_path, None,
+            storage_config,
+            data_root,
+            control_file,
+            provider_base_url,
+            worker_id,
+            stderr_path,
+            None,
         )
     }
 
@@ -404,7 +410,11 @@ fn read_http_post_json_with_target(socket: &mut TcpStream, expected: Option<&str
     if let Some(target) = expected {
         reader.read_line(&mut line).unwrap();
         let mut fields = line.split_whitespace();
-        assert_eq!((fields.next(), fields.next()), (Some("POST"), Some(target)), "{line:?}");
+        assert_eq!(
+            (fields.next(), fields.next()),
+            (Some("POST"), Some(target)),
+            "{line:?}"
+        );
     }
     let mut length = 0usize;
     loop {
@@ -583,8 +593,22 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
     // for those schemas while the long message still requires compaction.
     let cases = [
         ("summary-schema-floor", "SCHEMA-FLOOR", 1800, "failed", 0, 0),
-        ("summary-accepted", "COMPLETE-SOURCE", 16_000, "completed", 330, 2),
-        ("summary-declined", "INCOMPLETE-SOURCE", 16_000, "failed", 241, 1),
+        (
+            "summary-accepted",
+            "COMPLETE-SOURCE",
+            16_000,
+            "completed",
+            330,
+            2,
+        ),
+        (
+            "summary-declined",
+            "INCOMPLETE-SOURCE",
+            16_000,
+            "failed",
+            241,
+            1,
+        ),
     ];
     for (conversation, input_marker, window, expected_status, expected_tokens, expected_requests) in
         cases
@@ -641,14 +665,25 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
     }
     let requests = requests.lock().unwrap();
     assert_eq!(
-        requests.iter().map(|(summary, _)| *summary).collect::<Vec<_>>(),
+        requests
+            .iter()
+            .map(|(summary, _)| *summary)
+            .collect::<Vec<_>>(),
         [true, false, true]
     );
     assert!(requests[0].1.get("tools").is_none());
     assert!(requests[2].1.get("tools").is_none());
-    assert!(requests[1].1["tools"].as_array().is_some_and(|tools| !tools.is_empty()));
-    assert!(requests[1].1.to_string().contains("Stored fixture summary."));
-    assert!(requests[1].1.to_string().contains("Opening owner question."));
+    assert!(requests[1].1["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty()));
+    assert!(requests[1]
+        .1
+        .to_string()
+        .contains("Stored fixture summary."));
+    assert!(requests[1]
+        .1
+        .to_string()
+        .contains("Opening owner question."));
     drop(requests);
     child.terminate_and_expect_clean_exit();
     drop(provider);
@@ -2507,7 +2542,6 @@ fn resident_serve_builtin_tools_and_effect_intent_barriers() {
     let _ = fs::remove_dir_all(&root);
 }
 
-
 #[test]
 fn resident_client_tool_callback_resumes_only_the_owned_pending_call() {
     let root = unique_test_dir("client-tool");
@@ -2523,52 +2557,82 @@ fn resident_client_tool_callback_resumes_only_the_owned_pending_call() {
         let request = read_http_post_json(&mut socket);
         assert!(request["tools"][0]["execution"].is_null());
         assert_eq!(request["tools"][0]["function"]["name"], "custom__lookup");
-        let result = request["messages"].as_array().unwrap().iter()
+        let result = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
             .find(|message| message["role"] == "tool");
         let payload = match result {
             Some(result) => {
                 resumed_tx.send(result["content"].clone()).unwrap();
                 sse_text("Client lookup complete.") + &sse_finish("stop")
             }
-            None => sse_tool_call("provider-call", "custom__lookup", r#"{"query":"sample"}"#)
-                + &sse_finish("tool_calls"),
+            None => {
+                sse_tool_call("provider-call", "custom__lookup", r#"{"query":"sample"}"#)
+                    + &sse_finish("tool_calls")
+            }
         };
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
     let child = ResidentChild::spawn(
-        &storage, &data, &control, &provider.base_url(), "client-tool", root.join("engine.stderr"),
+        &storage,
+        &data,
+        &control,
+        &provider.base_url(),
+        "client-tool",
+        root.join("engine.stderr"),
     );
     let endpoint = ControlEndpoint::from_file(&control).unwrap();
     let conversation = "client-tool-conversation";
-    let (turn, _, task) = enqueue_turn(&client, conversation, "Look up the sample.", json!({
-        "model": "gpt-4.1", "protocol": "openai", "streamingToolExec": true,
-        "tools": [{
-            "type": "function",
-            "function": {"name": "custom__lookup", "description": "Look up a sample", "parameters": {
-                "type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}
-            }},
-            "execution": {"mode": "client"}
-        }]
-    }), "client-tool");
+    let (turn, _, task) = enqueue_turn(
+        &client,
+        conversation,
+        "Look up the sample.",
+        json!({
+            "model": "gpt-4.1", "protocol": "openai", "streamingToolExec": true,
+            "tools": [{
+                "type": "function",
+                "function": {"name": "custom__lookup", "description": "Look up a sample", "parameters": {
+                    "type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}
+                }},
+                "execution": {"mode": "client"}
+            }]
+        }),
+        "client-tool",
+    );
     let event = wait_until("durable client tool request", || {
-        read_all_task_events(&client, &task).ok()?.into_iter()
+        read_all_task_events(&client, &task)
+            .ok()?
+            .into_iter()
             .map(|row| row["event"].clone())
             .find(|event| event["type"] == "custom_tool_call")
     });
     assert_eq!(event["roundNum"], 1);
     assert_eq!(event["toolCallId"], "provider-call");
     assert_eq!(event["arguments"], json!({"query": "sample"}));
-    let params = json!({"call_id": event["callId"], "content": "owned client reply", "is_error": false});
+    let params =
+        json!({"call_id": event["callId"], "content": "owned client reply", "is_error": false});
     let reply = |task: &str, owner: u64| {
-        CommandControlClient::call(&endpoint, "client_tool_result", task, owner, params.clone(), None).unwrap()
+        CommandControlClient::call(
+            &endpoint,
+            "client_tool_result",
+            task,
+            owner,
+            params.clone(),
+            None,
+        )
+        .unwrap()
     };
     assert_eq!(reply(&task, OWNER_ID + 1), Value::Null);
     assert_eq!(reply("other-task", OWNER_ID), Value::Null);
     assert_eq!(reply(&task, OWNER_ID), json!({"resolved": true}));
     assert_eq!(reply(&task, OWNER_ID), Value::Null);
-    assert_eq!(resumed_rx.recv_timeout(WATCHDOG).unwrap(), "owned client reply");
+    assert_eq!(
+        resumed_rx.recv_timeout(WATCHDOG).unwrap(),
+        "owned client reply"
+    );
     wait_until("client tool Turn completion", || {
         let value = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
         (value["status"] == "completed").then_some(value)
@@ -2758,10 +2822,15 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         let messages = request["messages"].as_array().unwrap();
-        let stop = messages.last().and_then(|message| message["content"].as_str())
+        let stop = messages
+            .last()
+            .and_then(|message| message["content"].as_str())
             .and_then(|text| text.strip_prefix("Kill handoff "));
-        let wake = messages.iter().any(|message| message["content"].as_str().is_some_and(|text|
-            text.contains("The background commands for the previous task have finished")));
+        let wake = messages.iter().any(|message| {
+            message["content"].as_str().is_some_and(|text| {
+                text.contains("The background commands for the previous task have finished")
+            })
+        });
         let payload = if wake {
             sse_text("Interrupted handoff reviewed.") + &sse_finish("stop")
         } else if messages.iter().any(|message| message["role"] == "tool") {
@@ -2782,30 +2851,47 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
     });
     let control = root.join("control.json");
     let child = ResidentChild::spawn(
-        &storage, &data, &control, &provider.base_url(), "handoff-stop", root.join("engine.stderr"),
+        &storage,
+        &data,
+        &control,
+        &provider.base_url(),
+        "handoff-stop",
+        root.join("engine.stderr"),
     );
     let endpoint = ControlEndpoint::from_file(&control).unwrap();
-    let wake = || CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+    let wake =
+        || CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
     let config = || json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"});
     let conversation = "conv-handoff-owner";
     let (original_turn, _, task) = enqueue_turn(
-        &client, conversation, "Run the foreground fixture.", config(), "handoff-stop",
+        &client,
+        conversation,
+        "Run the foreground fixture.",
+        config(),
+        "handoff-stop",
     );
     wake();
-    let identity = |file| wait_until("real foreground process identity", || {
-        let pid = fs::read_to_string(data.join(file)).ok()?.parse().ok()?;
-        capture_pid(pid)
-    });
+    let identity = |file| {
+        wait_until("real foreground process identity", || {
+            let pid = fs::read_to_string(data.join(file)).ok()?.parse().ok()?;
+            capture_pid(pid)
+        })
+    };
     let leader = identity("leader");
     let resistant = identity("resistant");
     let params = json!({"round_num":1,"tool_call_id":"handoff-command"});
     let foreign_handoff = CommandControlClient::call(
-        &endpoint, "background", &task, OWNER_ID + 1, params.clone(), None,
-    ).unwrap();
+        &endpoint,
+        "background",
+        &task,
+        OWNER_ID + 1,
+        params.clone(),
+        None,
+    )
+    .unwrap();
     assert_eq!(foreign_handoff, Value::Null);
-    let actual_handoff = CommandControlClient::call(
-        &endpoint, "background", &task, OWNER_ID, params, None,
-    ).unwrap();
+    let actual_handoff =
+        CommandControlClient::call(&endpoint, "background", &task, OWNER_ID, params, None).unwrap();
     assert_eq!(actual_handoff["backgrounded"], true, "{actual_handoff}");
     let id = actual_handoff["commandId"].as_str().unwrap();
     wait_until("launching Turn ended after manual handoff", || {
@@ -2814,15 +2900,24 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
     });
     let stop_from = |conversation: &str, key: &str| {
         let (turn, _, _) = enqueue_turn(
-            &client, conversation, &format!("Kill handoff {id}"), config(), key,
+            &client,
+            conversation,
+            &format!("Kill handoff {id}"),
+            config(),
+            key,
         );
         wake();
         wait_until("stored manual stop result", || {
             let turn = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
-            if turn["status"] != "completed" { return None }
-            turn["projection"]["toolRounds"].as_array()?.iter()
+            if turn["status"] != "completed" {
+                return None;
+            }
+            turn["projection"]["toolRounds"]
+                .as_array()?
+                .iter()
                 .find(|round| round["toolCallId"] == "handoff-kill")?["toolContent"]
-                .as_str().map(str::to_owned)
+                .as_str()
+                .map(str::to_owned)
         })
     };
     assert!(!stop_from("conv-handoff-foreign", "handoff-stop-foreign").contains("kill signalled"));
@@ -2835,18 +2930,27 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
         wait_until("real group leader exited before the stop", || {
             (quiescent(&leader) == Ok(true)).then_some(())
         });
-        assert_eq!(capture_pid(leader["pid"].as_u64().unwrap() as u32), Some(leader.clone()));
+        assert_eq!(
+            capture_pid(leader["pid"].as_u64().unwrap() as u32),
+            Some(leader.clone())
+        );
         assert_eq!(quiescent(&resistant), Ok(false));
     }
     let result = stop_from(conversation, "handoff-stop-owned");
     assert!(result.contains("kill signalled"), "{result}");
-    wait_until("handed off group including its TERM-resistant child exited", || {
-        (quiescent(&leader) == Ok(true) && quiescent(&resistant) == Ok(true)).then_some(())
-    });
+    wait_until(
+        "handed off group including its TERM-resistant child exited",
+        || (quiescent(&leader) == Ok(true) && quiescent(&resistant) == Ok(true)).then_some(()),
+    );
     let completed = wait_until("stored interruption of a manual handoff", || {
         let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"mode":"background_page"});
-        let rows = client.query("queue.list", scope.as_object(), None, None).ok()?;
-        rows["items"].as_array()?.first().map(|row| row["backgroundCommand"].clone())
+        let rows = client
+            .query("queue.list", scope.as_object(), None, None)
+            .ok()?;
+        rows["items"]
+            .as_array()?
+            .first()
+            .map(|row| row["backgroundCommand"].clone())
     });
     assert_eq!(completed["commandId"], id);
     assert_eq!(completed["interrupted"], true);
@@ -2905,10 +3009,16 @@ enum BackgroundTrigger {
 }
 
 fn exercise_resident_local_background(
-    sqlite: bool, crash: bool, stop: bool, trigger: BackgroundTrigger,
+    sqlite: bool,
+    crash: bool,
+    stop: bool,
+    trigger: BackgroundTrigger,
 ) {
     #[cfg(target_os = "linux")]
-    let (manual, elapsed) = (trigger == BackgroundTrigger::Manual, trigger == BackgroundTrigger::Elapsed);
+    let (manual, elapsed) = (
+        trigger == BackgroundTrigger::Manual,
+        trigger == BackgroundTrigger::Elapsed,
+    );
     #[cfg(not(target_os = "linux"))]
     let (manual, elapsed) = (false, false);
     let handoff_enabled = manual || elapsed;
@@ -2939,37 +3049,64 @@ fn exercise_resident_local_background(
     let (wait_tx, wait_rx) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
-        let prompt = request["messages"].as_array().unwrap().last()
+        let prompt = request["messages"]
+            .as_array()
+            .unwrap()
+            .last()
             .and_then(|message| message["content"].as_str());
         let stop_id = prompt.and_then(|content| content.strip_prefix("Stop the detached command "));
-        let command_after = |prefix| prompt.and_then(|content| content.strip_prefix(prefix))
-            .and_then(|tail| tail.split_whitespace().next());
+        let command_after = |prefix| {
+            prompt
+                .and_then(|content| content.strip_prefix(prefix))
+                .and_then(|tail| tail.split_whitespace().next())
+        };
         let poll_id = command_after("Poll the detached command ");
         let wait_id = command_after("Wait the detached command ");
         let dashboard = command_after("List the detached command ").is_some();
         let legacy_id = command_after("Check the detached command ");
-        let wake = request["messages"].as_array().unwrap().iter()
-            .any(|message| message["content"].as_str().is_some_and(|content|
-                content.contains("The background commands for the previous task have finished")));
-        let result = request["messages"].as_array().unwrap().iter()
+        let wake = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["content"].as_str().is_some_and(|content| {
+                    content.contains("The background commands for the previous task have finished")
+                })
+            });
+        let result = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
             .find(|message| message["role"] == "tool");
-        let human_first = request["messages"].as_array().unwrap().last().is_some_and(|message|
-            message["content"] == "Complete the newer request first.");
+        let human_first = request["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .is_some_and(|message| message["content"] == "Complete the newer request first.");
         let stopped = result.filter(|result| result["tool_call_id"] == "stop-background");
         let polled = result.filter(|result| result["tool_call_id"] == "poll-background");
         let payload = if let Some(polled) = polled {
-            let query = request["messages"].as_array().unwrap().iter().rev()
+            let query = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
                 .filter(|message| message["role"] == "user")
                 .filter_map(|message| message["content"].as_str())
                 .find(|text| text.contains("the detached command "))
                 .expect("original user prompt for poll reply");
-            let reply = polled["content"].as_str().expect("model received text from poll");
+            let reply = polled["content"]
+                .as_str()
+                .expect("model received text from poll");
             let _ = poll_tx.send((query.to_owned(), reply.to_owned()));
             sse_text("Command state reviewed.") + &sse_finish("stop")
         } else if dashboard || poll_id.is_some() || wait_id.is_some() {
-            assert!(request["tools"].as_array().is_some_and(|specs| {
-                specs.iter().any(|spec| spec["function"]["name"] == "poll")
-            }), "the resident did not advertise poll to its model");
+            assert!(
+                request["tools"].as_array().is_some_and(|specs| {
+                    specs.iter().any(|spec| spec["function"]["name"] == "poll")
+                }),
+                "the resident did not advertise poll to its model"
+            );
             let args = if let Some(id) = wait_id {
                 let _ = wait_tx.send(prompt.unwrap().to_owned());
                 json!({"id":id,"wait_s":90})
@@ -2978,12 +3115,17 @@ fn exercise_resident_local_background(
             };
             sse_tool_call("poll-background", "poll", &args.to_string()) + &sse_finish("tool_calls")
         } else if let Some(id) = legacy_id {
-            sse_tool_call("poll-background", "check_background_command", &json!({"command_id":id}).to_string()) + &sse_finish("tool_calls")
+            sse_tool_call(
+                "poll-background",
+                "check_background_command",
+                &json!({"command_id":id}).to_string(),
+            ) + &sse_finish("tool_calls")
         } else if stopped.is_some() {
             sse_text("Stop request reviewed.") + &sse_finish("stop")
         } else if let Some(id) = stop_id {
             let arguments = json!({"id": id});
-            sse_tool_call("stop-background", "kill", &arguments.to_string()) + &sse_finish("tool_calls")
+            sse_tool_call("stop-background", "kill", &arguments.to_string())
+                + &sse_finish("tool_calls")
         } else if wake {
             let _ = wake_tx.send(request);
             sse_text("Background result reviewed.") + &sse_finish("stop")
@@ -3014,29 +3156,45 @@ fn exercise_resident_local_background(
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
     let mut child = ResidentChild::spawn(
-        &storage, &data, &control, &provider.base_url(), "explicit-background", root.join("engine.stderr"),
+        &storage,
+        &data,
+        &control,
+        &provider.base_url(),
+        "explicit-background",
+        root.join("engine.stderr"),
     );
     let gate = ReleaseGate(data.join("background-release"));
     let endpoint = ControlEndpoint::from_file(&control).unwrap();
     let conversation = "conv-explicit-background";
     let handoff_clock_started = Instant::now();
     let (turn, attempt, task) = enqueue_turn(
-        &client, conversation, "Run the detached command.",
+        &client,
+        conversation,
+        "Run the detached command.",
         json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key","temperature":0.31}),
         "explicit-background",
     );
     CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
 
     let handoff = manual.then(|| {
-        wait_until("real subprocess before handoff", || data.join("background-started").is_file().then_some(()));
+        wait_until("real subprocess before handoff", || {
+            data.join("background-started").is_file().then_some(())
+        });
         let result = CommandControlClient::call(
-            &endpoint, "background", &task, OWNER_ID,
-            json!({"round_num":1,"tool_call_id":"explicit-background"}), None,
-        ).unwrap();
+            &endpoint,
+            "background",
+            &task,
+            OWNER_ID,
+            json!({"round_num":1,"tool_call_id":"explicit-background"}),
+            None,
+        )
+        .unwrap();
         assert_eq!(result["backgrounded"], true, "{result}");
         result
     });
-    let pending = resumed_rx.recv_timeout(WATCHDOG).expect("command receipt before gate opened");
+    let pending = resumed_rx
+        .recv_timeout(WATCHDOG)
+        .expect("command receipt before gate opened");
     let pending = pending.as_str().unwrap();
     if handoff_enabled {
         assert!(pending.contains("[backgrounded: command_id="), "{pending}");
@@ -3046,12 +3204,21 @@ fn exercise_resident_local_background(
     if elapsed {
         assert!(handoff_clock_started.elapsed() >= Duration::from_secs(120));
     }
-    let command_id = pending.split_once("command_id=").unwrap().1.split_whitespace().next().unwrap();
+    let command_id = pending
+        .split_once("command_id=")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
     let start_poll = |conversation: &str, tool: &str, key: &str| {
         let prompt = format!("{tool} the detached command {command_id} ({key})");
         let (turn, _, task) = enqueue_turn(
-            &client, conversation, &prompt,
-            json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}), key,
+            &client,
+            conversation,
+            &prompt,
+            json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}),
+            key,
         );
         let endpoint = ControlEndpoint::from_file(&control).unwrap();
         CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
@@ -3060,7 +3227,10 @@ fn exercise_resident_local_background(
     let poll_from = |conversation: &str, tool: &str, key: &str| {
         let (prompt, turn, _) = start_poll(conversation, tool, key);
         let reply = wait_until("background poll result delivered to the model", || {
-            poll_rx.try_iter().find(|(query, _)| query == &prompt).map(|(_, reply)| reply)
+            poll_rx
+                .try_iter()
+                .find(|(query, _)| query == &prompt)
+                .map(|(_, reply)| reply)
         });
         wait_until("background poll Turn settled", || {
             let turn = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
@@ -3073,22 +3243,33 @@ fn exercise_resident_local_background(
     } else {
         assert!(command_id.starts_with("bg_"));
     }
-    wait_until("real subprocess reached the gate", || data.join("background-started").is_file().then_some(()));
-    wait_until("original Turn settled while the child remained gated", || {
-        let document = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
-        (document["status"] == "completed").then_some(())
+    wait_until("real subprocess reached the gate", || {
+        data.join("background-started").is_file().then_some(())
     });
+    wait_until(
+        "original Turn settled while the child remained gated",
+        || {
+            let document = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
+            (document["status"] == "completed").then_some(())
+        },
+    );
     let activity = |owner| {
-        CommandControlClient::call(&endpoint, "background_activity", "", owner, json!({}), None).unwrap()
+        CommandControlClient::call(&endpoint, "background_activity", "", owner, json!({}), None)
+            .unwrap()
     };
-    let launches = activity(OWNER_ID)["backgroundCommands"].as_array().unwrap().clone();
+    let launches = activity(OWNER_ID)["backgroundCommands"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(launches.len(), 1);
     assert_eq!(launches[0]["command_id"], command_id);
     assert_eq!(launches[0]["conv_id"], conversation);
     assert_eq!(activity(OWNER_ID + 1)["backgroundCommands"], json!([]));
     let list = |client: &StorageV2Client| {
         let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"mode":"background_page"});
-        client.query("queue.list", scope.as_object(), None, None).unwrap()
+        client
+            .query("queue.list", scope.as_object(), None, None)
+            .unwrap()
     };
     let empty = list(&client);
     assert_eq!(empty["items"], json!([]), "{empty}");
@@ -3110,7 +3291,9 @@ fn exercise_resident_local_background(
         assert_eq!(source["wake_attempt"], attempt);
         assert_eq!(source["launcher"]["pid"], child.child.id());
         assert_eq!(source["child"]["pid"], launches[0]["pid"]);
-        assert!(source["child"]["start_ticks"].as_u64().is_some_and(|ticks| ticks > 0));
+        assert!(source["child"]["start_ticks"]
+            .as_u64()
+            .is_some_and(|ticks| ticks > 0));
         eprintln!("background launch record: {} bytes", bytes.len());
         let commands = record_dir.parent().unwrap();
         for (id, field) in [
@@ -3135,14 +3318,26 @@ fn exercise_resident_local_background(
         assert_eq!(child.child.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert!(!data.join("background-exit-reached").exists());
         child = ResidentChild::spawn(
-            &storage, &data, &control, &provider.base_url(), "explicit-background-restarted",
+            &storage,
+            &data,
+            &control,
+            &provider.base_url(),
+            "explicit-background-restarted",
             root.join("replacement.stderr"),
         );
         assert_eq!(list(&client)["items"], json!([]));
         let recover_activity = |owner| {
             let recovered_endpoint = ControlEndpoint::from_file(&control).unwrap();
-            CommandControlClient::call(&recovered_endpoint, "background_activity", "", owner, json!({}), None)
-                .unwrap()["backgroundCommands"].clone()
+            CommandControlClient::call(
+                &recovered_endpoint,
+                "background_activity",
+                "",
+                owner,
+                json!({}),
+                None,
+            )
+            .unwrap()["backgroundCommands"]
+                .clone()
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         let recovered = loop {
@@ -3152,7 +3347,11 @@ fn exercise_resident_local_background(
             }
             thread::sleep(Duration::from_millis(30));
         };
-        assert_eq!(recovered.as_array().unwrap().len(), 1, "the original gated child disappeared from native activity: {recovered}");
+        assert_eq!(
+            recovered.as_array().unwrap().len(),
+            1,
+            "the original gated child disappeared from native activity: {recovered}"
+        );
         assert_eq!(recovered[0]["command_id"], command_id);
         assert_eq!(recovered[0]["conv_id"], conversation);
         assert_eq!(recovered[0]["pid"], launches[0]["pid"]);
@@ -3160,10 +3359,16 @@ fn exercise_resident_local_background(
         assert_eq!(recover_activity(OWNER_ID + 1), json!([]));
         if !stop {
             let polled = poll_from(conversation, "Poll", "poll-recovered-running");
-            assert!(polled.contains("still running") && polled.contains(command_id), "{polled}");
+            assert!(
+                polled.contains("still running") && polled.contains(command_id),
+                "{polled}"
+            );
             assert_eq!(polled.matches("still running").count(), 1, "{polled}");
             let dashboard = poll_from(conversation, "List", "poll-recovered-dashboard");
-            assert!(dashboard.contains(command_id) && dashboard.contains("running"), "{dashboard}");
+            assert!(
+                dashboard.contains(command_id) && dashboard.contains("running"),
+                "{dashboard}"
+            );
             assert!(!data.join("background-exit-reached").exists());
         }
         child.terminate_and_expect_clean_exit();
@@ -3174,17 +3379,27 @@ fn exercise_resident_local_background(
             "shutting down a replacement must leave the observed child running",
         );
         child = ResidentChild::spawn(
-            &storage, &data, &control, &provider.base_url(), "explicit-background-observe-again",
+            &storage,
+            &data,
+            &control,
+            &provider.base_url(),
+            "explicit-background-observe-again",
             root.join("second-replacement.stderr"),
         );
         wait_until("second replacement saw the same live command", || {
             let rows = recover_activity(OWNER_ID);
-            (rows.as_array()?.len() == 1 && ["command_id", "conv_id", "pid", "startedAtMs", "status"]
-                .into_iter().all(|field| rows[0][field] == recovered[0][field])).then_some(())
+            (rows.as_array()?.len() == 1
+                && ["command_id", "conv_id", "pid", "startedAtMs", "status"]
+                    .into_iter()
+                    .all(|field| rows[0][field] == recovered[0][field]))
+            .then_some(())
         });
         if stop {
             let resistant = wait_until("TERM-resistant subprocess", || {
-                let pid = fs::read_to_string(data.join("resistant-child")).ok()?.parse().ok()?;
+                let pid = fs::read_to_string(data.join("resistant-child"))
+                    .ok()?
+                    .parse()
+                    .ok()?;
                 tofu_process_identity::checkpoint_writer::capture_pid(pid)
             });
             let source_path = record_dir.join("record.json");
@@ -3192,51 +3407,87 @@ fn exercise_resident_local_background(
             let stop_from = |conversation: &str, key: &str| {
                 let prompt = format!("Stop the detached command {command_id}");
                 let (stop_turn, _, _) = enqueue_turn(
-                    &client, conversation, &prompt,
-                    json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}), key,
+                    &client,
+                    conversation,
+                    &prompt,
+                    json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}),
+                    key,
                 );
-                CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+                CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None)
+                    .unwrap();
                 wait_until("stop request Turn settled", || {
-                    let turn = read_turn_record(&client, OWNER_ID, conversation, &stop_turn).ok()?;
-                    if turn["status"] != "completed" { return None }
-                    turn["projection"]["toolRounds"].as_array()?.iter()
+                    let turn =
+                        read_turn_record(&client, OWNER_ID, conversation, &stop_turn).ok()?;
+                    if turn["status"] != "completed" {
+                        return None;
+                    }
+                    turn["projection"]["toolRounds"]
+                        .as_array()?
+                        .iter()
                         .find(|round| round["toolCallId"] == "stop-background")?["toolContent"]
-                        .as_str().map(str::to_owned)
+                        .as_str()
+                        .map(str::to_owned)
                 })
             };
-            assert!(!stop_from("conv-background-stop-unrelated", "stop-unrelated").contains("kill signalled"));
-            assert_eq!(tofu_process_identity::checkpoint_writer::quiescent(&source["child"]), Ok(false));
+            assert!(
+                !stop_from("conv-background-stop-unrelated", "stop-unrelated")
+                    .contains("kill signalled")
+            );
+            assert_eq!(
+                tofu_process_identity::checkpoint_writer::quiescent(&source["child"]),
+                Ok(false)
+            );
             for (field, changed) in [
                 ("owner_user_id", json!(OWNER_ID + 1)),
                 ("tenant_id", json!(OWNER_ID + 1)),
-                ("pid_start", json!(source["child"]["start_ticks"].as_u64().unwrap() + 1)),
+                (
+                    "pid_start",
+                    json!(source["child"]["start_ticks"].as_u64().unwrap() + 1),
+                ),
             ] {
                 let mut tampered = source.clone();
-                if field != "pid_start" { tampered[field] = changed; }
-                else { tampered["child"]["start_ticks"] = changed; }
+                if field != "pid_start" {
+                    tampered[field] = changed;
+                } else {
+                    tampered["child"]["start_ticks"] = changed;
+                }
                 fs::write(&source_path, tampered.to_string()).unwrap();
                 let denied = stop_from(conversation, field);
                 assert!(!denied.contains("kill signalled"), "{denied}");
-                assert_eq!(tofu_process_identity::checkpoint_writer::quiescent(&source["child"]), Ok(false));
+                assert_eq!(
+                    tofu_process_identity::checkpoint_writer::quiescent(&source["child"]),
+                    Ok(false)
+                );
             }
             let mut legacy = source.clone();
             legacy.as_object_mut().unwrap().remove("stop_protocol");
             fs::write(&source_path, legacy.to_string()).unwrap();
             assert!(!stop_from(conversation, "legacy-stop-record").contains("kill signalled"));
-            assert_eq!(tofu_process_identity::checkpoint_writer::quiescent(&source["child"]), Ok(false));
+            assert_eq!(
+                tofu_process_identity::checkpoint_writer::quiescent(&source["child"]),
+                Ok(false)
+            );
             fs::write(source_path, bytes).unwrap();
             let stop_ready = record_dir.join("stop_ready");
             fs::remove_file(&stop_ready).unwrap();
             assert!(!stop_from(conversation, "legacy-stop-unavailable").contains("kill signalled"));
-            assert_eq!(tofu_process_identity::checkpoint_writer::quiescent(&source["child"]), Ok(false));
+            assert_eq!(
+                tofu_process_identity::checkpoint_writer::quiescent(&source["child"]),
+                Ok(false)
+            );
             fs::write(stop_ready, []).unwrap();
             let accepted = stop_from(conversation, "stop-owned");
             assert!(accepted.contains("kill signalled"), "{accepted}");
-            wait_until("owned supervisor and TERM-resistant descendant exited", || {
-                (tofu_process_identity::checkpoint_writer::quiescent(&source["child"]) == Ok(true)
-                    && tofu_process_identity::checkpoint_writer::quiescent(&resistant) == Ok(true))
+            wait_until(
+                "owned supervisor and TERM-resistant descendant exited",
+                || {
+                    (tofu_process_identity::checkpoint_writer::quiescent(&source["child"])
+                        == Ok(true)
+                        && tofu_process_identity::checkpoint_writer::quiescent(&resistant)
+                            == Ok(true))
                     .then_some(())
-            });
+                },
+            );
             let completion = wait_until("durable interrupted command receipt", || {
                 list(&client)["items"].as_array()?.first().cloned()
             });
@@ -3247,12 +3498,20 @@ fn exercise_resident_local_background(
             assert!(preview.contains("captured-before-stop"), "{preview}");
             assert!(!preview.contains("exit code: -1"), "{preview}");
             assert_eq!(recover_activity(OWNER_ID), json!([]));
-            wake_rx.recv_timeout(WATCHDOG).expect("interrupted completion was delivered");
+            wake_rx
+                .recv_timeout(WATCHDOG)
+                .expect("interrupted completion was delivered");
             wait_until("interrupted result wake settled", || {
-                let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
-                let state = client.query("conversation.get", scope.as_object(), None, None).ok()?;
-                let health = CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None).ok()?;
-                (state.to_string().contains("Background result reviewed.") && health["activeTurns"] == 0)
+                let scope =
+                    json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
+                let state = client
+                    .query("conversation.get", scope.as_object(), None, None)
+                    .ok()?;
+                let health =
+                    CommandControlClient::call(&endpoint, "health", "", OWNER_ID, json!({}), None)
+                        .ok()?;
+                (state.to_string().contains("Background result reviewed.")
+                    && health["activeTurns"] == 0)
                     .then_some(())
             });
             assert!(!stop_from(conversation, "stop-already-finished").contains("kill signalled"));
@@ -3264,7 +3523,9 @@ fn exercise_resident_local_background(
             return;
         }
         let blocker = create_turn_pair(
-            &client, conversation, "Complete the newer request first.",
+            &client,
+            conversation,
+            "Complete the newer request first.",
             json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"}),
             "background-blocking-human",
         );
@@ -3277,25 +3538,43 @@ fn exercise_resident_local_background(
         let start_wait = |key| {
             let (prompt, turn, task) = start_poll(conversation, "Wait", key);
             wait_until("model submitted a blocking poll", || {
-                wait_rx.try_iter().any(|query| query == prompt).then_some(())
+                wait_rx
+                    .try_iter()
+                    .any(|query| query == prompt)
+                    .then_some(())
             });
             let reply = poll_rx.recv_timeout(Duration::from_secs(2));
-            assert!(reply.is_err(), "positive wait_s returned before the child exited: {reply:?}");
+            assert!(
+                reply.is_err(),
+                "positive wait_s returned before the child exited: {reply:?}"
+            );
             (prompt, turn, task)
         };
         let (_, stopped_turn, stopped_task) = start_wait("stopped-background-poll");
         let abort = CommandControlClient::call(
-            &endpoint, "abort", &stopped_task, OWNER_ID, json!({"reason":"user_abort"}), None,
-        ).unwrap();
+            &endpoint,
+            "abort",
+            &stopped_task,
+            OWNER_ID,
+            json!({"reason":"user_abort"}),
+            None,
+        )
+        .unwrap();
         assert_eq!(abort["aborting"], true);
         let deadline = Instant::now() + Duration::from_secs(15);
         wait_until("Stop settled the blocking poll", || {
-            assert!(Instant::now() < deadline, "poll ignored Stop while its command still ran");
+            assert!(
+                Instant::now() < deadline,
+                "poll ignored Stop while its command still ran"
+            );
             let state = read_turn_record(&client, OWNER_ID, conversation, &stopped_turn).ok()?;
             (state["settlement"]["cause"] == "user_abort").then_some(())
         });
         assert!(!data.join("background-exit-reached").exists());
-        assert_eq!(activity(OWNER_ID)["backgroundCommands"][0]["command_id"], command_id);
+        assert_eq!(
+            activity(OWNER_ID)["backgroundCommands"][0]["command_id"],
+            command_id
+        );
         Some(start_wait("complete-background-poll"))
     } else {
         None
@@ -3304,10 +3583,19 @@ fn exercise_resident_local_background(
     if let Some((prompt, turn, _)) = waiting {
         let deadline = Instant::now() + Duration::from_secs(15);
         let reply = wait_until("event-driven foreground poll result", || {
-            assert!(Instant::now() < deadline, "poll ignored actual completion until its wait cap");
-            poll_rx.try_iter().find(|(query, _)| query == &prompt).map(|(_, reply)| reply)
+            assert!(
+                Instant::now() < deadline,
+                "poll ignored actual completion until its wait cap"
+            );
+            poll_rx
+                .try_iter()
+                .find(|(query, _)| query == &prompt)
+                .map(|(_, reply)| reply)
         });
-        assert!(reply.contains("captured-stdoutcaptured-stderr") && reply.contains("[exit code: 7]"), "{reply}");
+        assert!(
+            reply.contains("captured-stdoutcaptured-stderr") && reply.contains("[exit code: 7]"),
+            "{reply}"
+        );
         wait_until("poll Turn settled after receiving command results", || {
             let state = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
             (state["status"] == "completed").then_some(())
@@ -3321,7 +3609,11 @@ fn exercise_resident_local_background(
         while Instant::now() < deadline && list(&client)["items"] == json!([]) {
             thread::sleep(Duration::from_millis(30));
         }
-        assert_ne!(list(&client)["items"], json!([]), "replacement lost the completed child's receipt");
+        assert_ne!(
+            list(&client)["items"],
+            json!([]),
+            "replacement lost the completed child's receipt"
+        );
     }
     let queued = wait_until("actual background command output", || {
         let result = list(&client);
@@ -3332,53 +3624,111 @@ fn exercise_resident_local_background(
     assert_eq!(completion["exitCode"], 7);
     assert_eq!(completion["timedOut"], false);
     let result = completion["resultPreview"].as_str().unwrap();
-    assert!(result.contains("captured-stdoutcaptured-stderr"), "{result}");
-    assert!(!result.contains("outside-preview"), "receipt preview included the output tail");
-    assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
+    assert!(
+        result.contains("captured-stdoutcaptured-stderr"),
+        "{result}"
+    );
+    assert!(
+        !result.contains("outside-preview"),
+        "receipt preview included the output tail"
+    );
+    assert_eq!(
+        fs::read_to_string(data.join("background-started")).unwrap(),
+        "launched\n"
+    );
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
     if handoff_enabled {
-        assert!(result.contains("before-handoffcaptured-stdoutcaptured-stderr"), "{result}");
-        let resumed = wake_rx.recv_timeout(WATCHDOG).expect("manual handoff woke the origin");
+        assert!(
+            result.contains("before-handoffcaptured-stdoutcaptured-stderr"),
+            "{result}"
+        );
+        let resumed = wake_rx
+            .recv_timeout(WATCHDOG)
+            .expect("manual handoff woke the origin");
         let messages = resumed["messages"].to_string();
-        assert!(messages.contains("captured-stdoutcaptured-stderr"), "{messages}");
+        assert!(
+            messages.contains("captured-stdoutcaptured-stderr"),
+            "{messages}"
+        );
         assert_eq!(resumed["temperature"], 0.31);
         wait_until("manual handoff wake settled", || {
-            let original = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
-            let state = client.query("conversation.get", original.as_object(), None, None).ok()?;
-            state.to_string().contains("Background result reviewed.").then_some(())
+            let original =
+                json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
+            let state = client
+                .query("conversation.get", original.as_object(), None, None)
+                .ok()?;
+            state
+                .to_string()
+                .contains("Background result reviewed.")
+                .then_some(())
         });
         CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
         assert!(wake_rx.recv_timeout(Duration::from_millis(300)).is_err());
         let other = "conv-handoff-unrelated";
         let create = json!({"user_id":OWNER_ID,"conv_id":other});
-        client.command("conversation.create", create.as_object(), Some("handoff-unrelated"), None).unwrap();
+        client
+            .command(
+                "conversation.create",
+                create.as_object(),
+                Some("handoff-unrelated"),
+                None,
+            )
+            .unwrap();
         let scope = json!({"user_id":OWNER_ID,"conv_id":other,"mode":"background_page"});
-        let unrelated = client.query("queue.list", scope.as_object(), None, None).unwrap();
+        let unrelated = client
+            .query("queue.list", scope.as_object(), None, None)
+            .unwrap();
         assert_eq!(unrelated["items"], json!([]));
     }
     if let Some((source_bytes, blocker)) = recovery_test {
         let replacement_endpoint = ControlEndpoint::from_file(&control).unwrap();
         let activity_after_exit = CommandControlClient::call(
-            &replacement_endpoint, "background_activity", "", OWNER_ID, json!({}), None,
-        ).unwrap();
+            &replacement_endpoint,
+            "background_activity",
+            "",
+            OWNER_ID,
+            json!({}),
+            None,
+        )
+        .unwrap();
         assert_eq!(activity_after_exit["backgroundCommands"], json!([]));
-        assert_eq!(read_attempt(&client, OWNER_ID, &blocker, false).unwrap()["status"], "pending");
+        assert_eq!(
+            read_attempt(&client, OWNER_ID, &blocker, false).unwrap()["status"],
+            "pending"
+        );
         assert!(wake_rx.recv_timeout(Duration::from_millis(300)).is_err());
-        dispatch_attempt_worker(&client, OWNER_ID, &blocker, now_unix_ms(), "background-unblock-human")
-            .unwrap();
+        dispatch_attempt_worker(
+            &client,
+            OWNER_ID,
+            &blocker,
+            now_unix_ms(),
+            "background-unblock-human",
+        )
+        .unwrap();
         CommandControlClient::call(&replacement_endpoint, "wake", "", OWNER_ID, json!({}), None)
             .unwrap();
-        let resumed = wake_rx.recv_timeout(Duration::from_secs(15))
+        let resumed = wake_rx
+            .recv_timeout(Duration::from_secs(15))
             .expect("replacement resident resumed the owner conversation after completion");
         let messages = resumed["messages"].to_string();
-        assert!(messages.contains("captured-stdoutcaptured-stderr"), "{messages}");
+        assert!(
+            messages.contains("captured-stdoutcaptured-stderr"),
+            "{messages}"
+        );
         assert_eq!(resumed["temperature"], 0.31);
         wait_until("collective Wake Turn settled", || {
             let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
-            let state = client.query("conversation.get", scope.as_object(), None, None).ok()?;
-            state.to_string().contains("Background result reviewed.").then_some(())
+            let state = client
+                .query("conversation.get", scope.as_object(), None, None)
+                .ok()?;
+            state
+                .to_string()
+                .contains("Background result reviewed.")
+                .then_some(())
         });
-        wait_until("committed wake retires the local journal", || (!record_dir.exists()).then_some(()));
+        wait_until("committed wake retires the local journal", || {
+            (!record_dir.exists()).then_some(())
+        });
         child.terminate_and_expect_clean_exit();
         // Recreate just the witnessed local journal to model a crash between
         // durable Turn admission and journal cleanup. The real receipt stays in storage.
@@ -3386,27 +3736,54 @@ fn exercise_resident_local_background(
         fs::write(record_dir.join("record.json"), source_bytes).unwrap();
         fs::write(record_dir.join("wake_ready.json"), b"true").unwrap();
         child = ResidentChild::spawn(
-            &storage, &data, &control, &provider.base_url(), "explicit-background-replay",
+            &storage,
+            &data,
+            &control,
+            &provider.base_url(),
+            "explicit-background-replay",
             root.join("replay.stderr"),
         );
-        wait_until("replayed admittance retires the local journal", || (!record_dir.exists()).then_some(()));
+        wait_until("replayed admittance retires the local journal", || {
+            (!record_dir.exists()).then_some(())
+        });
         assert!(wake_rx.recv_timeout(Duration::from_millis(300)).is_err());
-        assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
+        assert_eq!(
+            fs::read_to_string(data.join("background-started")).unwrap(),
+            "launched\n"
+        );
         let polled = poll_from(conversation, "Check", "poll-cold-completion");
-        assert!(polled.contains("completed") && polled.contains("[exit code: 7]"), "{polled}");
-        assert!(polled.contains("captured-stdoutcaptured-stderr") && polled.contains("outside-preview"), "{polled}");
+        assert!(
+            polled.contains("completed") && polled.contains("[exit code: 7]"),
+            "{polled}"
+        );
+        assert!(
+            polled.contains("captured-stdoutcaptured-stderr") && polled.contains("outside-preview"),
+            "{polled}"
+        );
         let other = "conv-background-unrelated";
         let denied = poll_from(other, "Poll", "poll-foreign-conversation");
-        assert!(denied.contains("unavailable in this conversation"), "{denied}");
-        assert!(!denied.contains("captured-stdoutcaptured-stderr"), "{denied}");
+        assert!(
+            denied.contains("unavailable in this conversation"),
+            "{denied}"
+        );
+        assert!(
+            !denied.contains("captured-stdoutcaptured-stderr"),
+            "{denied}"
+        );
         let scope = json!({"user_id":OWNER_ID,"conv_id":other,"mode":"background_page"});
-        let unrelated = client.query("queue.list", scope.as_object(), None, None).unwrap();
+        let unrelated = client
+            .query("queue.list", scope.as_object(), None, None)
+            .unwrap();
         assert_eq!(unrelated["items"], json!([]));
     }
     if sqlite {
-        let foreign = json!({"user_id":OWNER_ID + 1,"conv_id":conversation,"mode":"background_page"});
+        let foreign =
+            json!({"user_id":OWNER_ID + 1,"conv_id":conversation,"mode":"background_page"});
         assert_eq!(
-            client.query("queue.list", foreign.as_object(), None, None).unwrap_err().code,
+            client
+                .query("queue.list", foreign.as_object(), None, None)
+                .unwrap_err()
+                .code,
             "database_forbidden",
         );
         let mismatched = json!({
@@ -3416,7 +3793,15 @@ fn exercise_resident_local_background(
             "config":{},
         });
         assert_eq!(
-            client.command("queue.enqueue", mismatched.as_object(), mismatched["queue_id"].as_str(), None).unwrap_err().code,
+            client
+                .command(
+                    "queue.enqueue",
+                    mismatched.as_object(),
+                    mismatched["queue_id"].as_str(),
+                    None
+                )
+                .unwrap_err()
+                .code,
             "database_forbidden",
         );
     }
@@ -3535,7 +3920,6 @@ fn split_resident_stdin_reaches_the_command_and_model() {
     fs::remove_dir_all(root).unwrap();
 }
 
-
 #[test]
 fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
     let root = unique_test_dir("timer-manage-tool");
@@ -3553,7 +3937,14 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
     creation["continuation_message"] = json!("Report timer readiness");
     creation["created_at"] = json!("2026-12-04T09:00:00Z");
     creation["updated_at"] = creation["created_at"].clone();
-    client.command("timer.create", creation.as_object(), Some("managed-timer"), None).unwrap();
+    client
+        .command(
+            "timer.create",
+            creation.as_object(),
+            Some("managed-timer"),
+            None,
+        )
+        .unwrap();
 
     let advertised = Arc::new(Mutex::new(Vec::new()));
     let reported = Arc::clone(&advertised);
@@ -3567,39 +3958,61 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
         let payload = if last["role"] == "tool" {
             sse_text("Timer test completed.") + &sse_finish("stop")
         } else {
-            let advertised_count = body["tools"].as_array().into_iter().flatten()
+            let advertised_count = body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
                 .filter(|tool| tool["function"]["name"] == "timer_manage")
                 .count();
             reported.lock().unwrap().push(advertised_count);
-            sse_tool_call("timer-cancel", "timer_manage", r#"{"action":"cancel","timer_id":"managed-timer"}"#)
-                + &sse_finish("tool_calls")
+            sse_tool_call(
+                "timer-cancel",
+                "timer_manage",
+                r#"{"action":"cancel","timer_id":"managed-timer"}"#,
+            ) + &sse_finish("tool_calls")
         };
         sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
         socket.flush().unwrap();
     });
     let child = ResidentChild::spawn(
-        &storage_cfg, &data_root, &root.join("control.json"), &provider.base_url(),
-        "worker-timer-management", root.join("engine.stderr"),
+        &storage_cfg,
+        &data_root,
+        &root.join("control.json"),
+        &provider.base_url(),
+        "worker-timer-management",
+        root.join("engine.stderr"),
     );
 
-    for (suffix, enabled, expected) in [("disabled", false, "active"), ("enabled", true, "cancelled")] {
+    for (suffix, enabled, expected) in [
+        ("disabled", false, "active"),
+        ("enabled", true, "cancelled"),
+    ] {
         let mut config = json!({"model":"gpt-4.1", "schedulerEnabled":enabled});
         if !enabled {
             config["tools"] = json!([tofu_contracts::timer_management::specification()]);
         }
         let (turn, _, _) = enqueue_turn(
-            &client, "timer-manage", "Check the timer management tool.", config, suffix,
+            &client,
+            "timer-manage",
+            "Check the timer management tool.",
+            config,
+            suffix,
         );
         wait_until("timer management Turn settlement", || {
             let row = read_turn_record(&client, OWNER_ID, "timer-manage", &turn).ok()?;
             (row["status"] == "completed").then_some(row)
         });
-        let row = client.query("timer.get", timer.as_object(), None, None).unwrap();
+        let row = client
+            .query("timer.get", timer.as_object(), None, None)
+            .unwrap();
         assert_eq!(row["status"], expected);
         let counts = std::mem::take(&mut *advertised.lock().unwrap());
         assert!(!counts.is_empty(), "No provider calls for {suffix}");
-        assert!(counts.iter().all(|count| *count == usize::from(enabled)), "{suffix}: {counts:?}");
+        assert!(
+            counts.iter().all(|count| *count == usize::from(enabled)),
+            "{suffix}: {counts:?}"
+        );
     }
     child.terminate_and_expect_clean_exit();
     drop(provider);
@@ -3615,29 +4028,47 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
     let conversation = "timer-delivery";
     let now = "2026-12-04T09:00:00";
     let command = |operation: &str, id: &str, payload: Value| {
-        client.command(operation, payload.as_object(), Some(id), None).unwrap()
+        client
+            .command(operation, payload.as_object(), Some(id), None)
+            .unwrap()
     };
-    command("conversation.create", "timer-conversation", json!({
-        "conv_id": conversation, "user_id": OWNER_ID, "title": "Timer delivery"
-    }));
+    command(
+        "conversation.create",
+        "timer-conversation",
+        json!({
+            "conv_id": conversation, "user_id": OWNER_ID, "title": "Timer delivery"
+        }),
+    );
     for id in ["start", "waiting"] {
-        command("timer.create", id, json!({
-            "timer_id": id, "user_id": OWNER_ID, "conv_id": conversation,
-            "check_instruction": "Check status", "continuation_message": format!("Run {id} timer"),
-            "created_at": now, "updated_at": now
-        }));
+        command(
+            "timer.create",
+            id,
+            json!({
+                "timer_id": id, "user_id": OWNER_ID, "conv_id": conversation,
+                "check_instruction": "Check status", "continuation_message": format!("Run {id} timer"),
+                "created_at": now, "updated_at": now
+            }),
+        );
     }
     let fire = |timer: &str, request: &str, plan: bool| {
-        command("timer.update", request, json!({
-            "timer_id": timer, "user_id": OWNER_ID,
-            "delivery": {"now": now, "config": {"model": "gpt-4.1", "planMode": plan}}
-        }))
+        command(
+            "timer.update",
+            request,
+            json!({
+                "timer_id": timer, "user_id": OWNER_ID,
+                "delivery": {"now": now, "config": {"model": "gpt-4.1", "planMode": plan}}
+            }),
+        )
     };
     let checked = |request: &str| {
-        command("timer.update", request, json!({
-            "timer_id":"waiting","user_id":OWNER_ID,
-            "delivery":{"now":now,"config":{"model":"gpt-4.1"},"only_if_ready":true}
-        }))
+        command(
+            "timer.update",
+            request,
+            json!({
+                "timer_id":"waiting","user_id":OWNER_ID,
+                "delivery":{"now":now,"config":{"model":"gpt-4.1"},"only_if_ready":true}
+            }),
+        )
     };
     assert_eq!(checked("without-readiness")["outcome"], "not_ready");
     assert_eq!(fire("start", "plan-busy", true)["outcome"], "busy");
@@ -3648,9 +4079,17 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
     let job = read_worker_job(&client, first["execution_task_id"].as_str().unwrap());
     assert_eq!(job["status"], "queued");
     assert_eq!(fire("waiting", "busy-lane", false)["outcome"], "busy");
-    let timer = client.query("timer.get", json!({
-        "timer_id": "waiting", "user_id": OWNER_ID
-    }).as_object(), None, None).unwrap();
+    let timer = client
+        .query(
+            "timer.get",
+            json!({
+                "timer_id": "waiting", "user_id": OWNER_ID
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
     assert_eq!(timer["status"], "active");
 
     let storage = root.join("storage.json");
@@ -3668,7 +4107,11 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
     let child = ResidentChild::spawn(
-        &storage, &data, &control, &provider.base_url(), "timer-delivery",
+        &storage,
+        &data,
+        &control,
+        &provider.base_url(),
+        "timer-delivery",
         root.join("engine.stderr"),
     );
     let turn_id = job["payload"]["turnId"].as_str().unwrap();
@@ -3677,13 +4120,23 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
         (turn["status"] == "completed").then_some(turn)
     });
     let request = inputs.recv_timeout(WATCHDOG).unwrap();
-    assert!(request["messages"].as_array().unwrap().iter().any(|message| {
-        message["content"].as_str().is_some_and(|text| text.contains("Run start timer"))
-    }));
-    command("timer.poll.commit", "waiting-ready", json!({
-        "timer_id":"waiting","user_id":OWNER_ID,"poll_id":"waiting.p1",
-        "poll_time":now,"decision":"ready","reason":"Saved readiness verdict"
-    }));
+    assert!(request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("Run start timer"))
+        }));
+    command(
+        "timer.poll.commit",
+        "waiting-ready",
+        json!({
+            "timer_id":"waiting","user_id":OWNER_ID,"poll_id":"waiting.p1",
+            "poll_time":now,"decision":"ready","reason":"Saved readiness verdict"
+        }),
+    );
     let ready = checked("now-ready");
     assert_eq!(ready["outcome"], "started");
     assert_eq!(ready["reason"], "Saved readiness verdict");
@@ -3694,39 +4147,63 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
     fs::remove_dir_all(root).unwrap();
 }
 
-
 #[test]
 fn headless_task_checkpoint_and_replay_commit_or_roll_back_together() {
     let root = unique_test_dir("headless-journal");
     let db = IsolatedTofuDb::open_or_init(root.join("db"));
     let client = db.client();
     let task = "headless-journal";
-    let checkpoint = |status: &str, kind: &str, sequence: u64, version: u64, id: &str| {
-        client.command("task_results.checkpoint", json!({
+    let checkpoint =
+        |status: &str, kind: &str, sequence: u64, version: u64, id: &str| {
+            client.command("task_results.checkpoint", json!({
             "key": task, "user_id": OWNER_ID, "expected_version": version,
             "guard_contract":"tofu.task-results.checkpoint.guard/v1",
             "value": {"task_id": task, "user_id": OWNER_ID, "status": status, "content":"body"},
             "headless_event": {"taskId": task, "seq": sequence, "type": kind}
         }).as_object(), Some(id), None)
+        };
+    let replay = || {
+        client
+            .query(
+                "task_results.replay_get",
+                json!({
+                    "key":task, "user_id":OWNER_ID, "include_terminal_payload":true
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
     };
-    let replay = || client.query("task_results.replay_get", json!({
-        "key":task, "user_id":OWNER_ID, "include_terminal_payload":true
-    }).as_object(), None, None).unwrap();
 
-    assert_eq!(checkpoint("running", "start", 1, 0, "headless-start").unwrap()["version"], 1);
+    assert_eq!(
+        checkpoint("running", "start", 1, 0, "headless-start").unwrap()["version"],
+        1
+    );
     assert_eq!(replay()["status"], "running");
     let events = read_all_task_events(&client, task).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event"]["type"], "start");
-    client.command("event.append", json!({
-        "task_id": task, "user_id": OWNER_ID, "sequence": 2,
-        "event": {"taskId": task, "seq": 2, "type":"delta", "content":"body"}
-    }).as_object(), None, None).unwrap();
+    client
+        .command(
+            "event.append",
+            json!({
+                "task_id": task, "user_id": OWNER_ID, "sequence": 2,
+                "event": {"taskId": task, "seq": 2, "type":"delta", "content":"body"}
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
     assert!(checkpoint("done", "done", 2, 1, "headless-conflict").is_err());
     assert_eq!(replay()["status"], "running");
     let done = checkpoint("done", "done", 3, 1, "headless-done").unwrap();
     assert_eq!(done["version"], 2);
-    assert_eq!(checkpoint("done", "done", 3, 1, "headless-done").unwrap(), done);
+    assert_eq!(
+        checkpoint("done", "done", 3, 1, "headless-done").unwrap(),
+        done
+    );
     assert_eq!(replay()["status"], "done");
     assert_eq!(read_all_task_events(&client, task).unwrap().len(), 3);
     let _ = db.shutdown();
@@ -4028,11 +4505,24 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
     skipped["event"]["seq"] = json!(5);
     assert!(project(&active, json!([skipped])).is_err());
     assert!(project(&stale, json!([frame])).is_err());
-    assert!(project(&active, json!([frame,invalid])).is_err());
-    let bounds = client.query("event.bounds", json!({"task_id":task_id}).as_object(), None, None).unwrap();
+    assert!(project(&active, json!([frame, invalid])).is_err());
+    let bounds = client
+        .query(
+            "event.bounds",
+            json!({"task_id":task_id}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
     assert_eq!(bounds["next_cursor"], 3);
-    assert_eq!(project(&active, json!([frame])).unwrap()["results"][0]["inserted"], true);
-    assert_eq!(project(&active, json!([frame])).unwrap()["results"][0]["inserted"], false);
+    assert_eq!(
+        project(&active, json!([frame])).unwrap()["results"][0]["inserted"],
+        true
+    );
+    assert_eq!(
+        project(&active, json!([frame])).unwrap()["results"][0]["inserted"],
+        false
+    );
 
     let mut checkpoint = result["value"].clone();
     checkpoint["status"] = json!("done");
@@ -4083,9 +4573,17 @@ fn orchestration_role_admission_survives_reopen_and_replays_one_queued_job() {
     assert!(settle("terminal-settlement", 5, &active).is_err());
     assert_eq!(read_checkpoint()["status"], "done");
     assert_eq!(read_checkpoint()["content"], "Settled role");
-    let stop = client.command("worker_job.request_cancel", json!({
-        "task_id":task_id,"user_id":OWNER_ID,"reason":"too_late","now_ms":now_unix_ms(),
-    }).as_object(), Some("stop-between-role-and-flow"), None).unwrap();
+    let stop = client
+        .command(
+            "worker_job.request_cancel",
+            json!({
+                "task_id":task_id,"user_id":OWNER_ID,"reason":"too_late","now_ms":now_unix_ms(),
+            })
+            .as_object(),
+            Some("stop-between-role-and-flow"),
+            None,
+        )
+        .unwrap();
     assert_eq!(stop["accepted"], false);
     assert_eq!(stop["alreadyTerminal"], true);
     assert_eq!(stop["taskStatus"], "done");
@@ -4330,7 +4828,10 @@ fn orchestration_role_resident_uses_owner_model_and_recovers_without_reissuing()
         )
         .unwrap();
     let graph = events["events"].as_array().unwrap();
-    let step = graph.iter().find(|event| event["type"] == "step_complete").unwrap();
+    let step = graph
+        .iter()
+        .find(|event| event["type"] == "step_complete")
+        .unwrap();
     assert_eq!(step["outputProjection"]["usage"]["total_tokens"], 16);
     assert_eq!(graph.last().unwrap()["type"], "flow_complete");
     wait_job(&client, stopped, "cancelled");
@@ -4384,29 +4885,44 @@ fn public_browser_references_reach_the_model_from_owner_storage() {
     let token = "tofu_live_reference_reader";
     let chat_only = "tofu_live_reference_chat_only";
     for (id, key, scopes) in [
-        ("reference-owner", token, json!(["chat","conversations"])),
+        ("reference-owner", token, json!(["chat", "conversations"])),
         ("reference-chat-only", chat_only, json!(["chat"])),
     ] {
-        client.command(
-            "credential.create",
-            json!({
-                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":id,"name":id,
-                "prefix":"tofu_live_","scopes":scopes,"rate_limit_rpm":0,"rate_limit_tpd":0,
-                "created_at":now_unix_ms() as f64 / 1000.0,
-                "secret_hash":format!("{:x}", sha2::Sha256::digest(key)),
-            }).as_object(), Some(id), None,
-        ).unwrap();
+        client
+            .command(
+                "credential.create",
+                json!({
+                    "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":id,"name":id,
+                    "prefix":"tofu_live_","scopes":scopes,"rate_limit_rpm":0,"rate_limit_tpd":0,
+                    "created_at":now_unix_ms() as f64 / 1000.0,
+                    "secret_hash":format!("{:x}", sha2::Sha256::digest(key)),
+                })
+                .as_object(),
+                Some(id),
+                None,
+            )
+            .unwrap();
     }
     let command = |operation, id, body: Value| {
-        client.command(operation, body.as_object(), Some(id), None).unwrap()
+        client
+            .command(operation, body.as_object(), Some(id), None)
+            .unwrap()
     };
-    command("conversation.create", "reference-source", json!({
-        "conv_id":"reference-source","user_id":OWNER_ID,"title":"Owned source",
-    }));
-    command("turn.append_settled", "reference-content", json!({
-        "conversation_id":"reference-source","user_id":OWNER_ID,"command_id":"reference-content",
-        "turn_id":"reference-content","actor":"human","kind":"input","projection":{"content":"Stored source bytes"},
-    }));
+    command(
+        "conversation.create",
+        "reference-source",
+        json!({
+            "conv_id":"reference-source","user_id":OWNER_ID,"title":"Owned source",
+        }),
+    );
+    command(
+        "turn.append_settled",
+        "reference-content",
+        json!({
+            "conversation_id":"reference-source","user_id":OWNER_ID,"command_id":"reference-content",
+            "turn_id":"reference-content","actor":"human","kind":"input","projection":{"content":"Stored source bytes"},
+        }),
+    );
     let (sent, requests) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         sent.send(read_http_post_json(&mut socket)).unwrap();
@@ -4431,13 +4947,25 @@ fn public_browser_references_reach_the_model_from_owner_storage() {
     let accepted = api.request("POST", path, token, Some(body), 200)["data"].clone();
     let original = &accepted["submittedTurn"];
     assert_eq!(original["projection"]["content"], "");
-    assert_eq!(original["projection"]["convRefs"], json!([{"id":"reference-source","title":"Owned source"}]));
+    assert_eq!(
+        original["projection"]["convRefs"],
+        json!([{"id":"reference-source","title":"Owned source"}])
+    );
     assert!(original["projection"].get("convRefTexts").is_none());
     let child = ResidentChild::spawn(
-        &storage, &data, &root.join("control.json"), "", "browser-references", root.join("engine.stderr"),
+        &storage,
+        &data,
+        &root.join("control.json"),
+        "",
+        "browser-references",
+        root.join("engine.stderr"),
     );
     let request = requests.recv_timeout(WATCHDOG).unwrap().to_string();
-    for expected in ["[REFERENCED_CONVERSATION", "Owned source", "Stored source bytes"] {
+    for expected in [
+        "[REFERENCED_CONVERSATION",
+        "Owned source",
+        "Stored source bytes",
+    ] {
         assert!(request.contains(expected), "{request}");
     }
     assert!(!request.contains("Forged"), "{request}");
@@ -4447,17 +4975,25 @@ fn public_browser_references_reach_the_model_from_owner_storage() {
         (turn["status"] == "completed").then_some(turn)
     });
     let input_id = original["turnId"].as_str().unwrap();
-    let latest_input = read_turn_record(&client, OWNER_ID, "browser-reference-target", input_id).unwrap();
+    let latest_input =
+        read_turn_record(&client, OWNER_ID, "browser-reference-target", input_id).unwrap();
     let updated = api.request(
-        "POST", &format!("{path}/{turn_id}/attempts"), token, Some(json!({
+        "POST",
+        &format!("{path}/{turn_id}/attempts"),
+        token,
+        Some(json!({
             "commandId":"reference-remove","operation":"regenerate",
             "expectedProjectionRevision":completed["projectionRevision"],
             "expectedInputProjectionRevision":latest_input["projectionRevision"],
             "config":{"model":"gpt-4.1"},
             "inputUpdate":{"content":"Use only the new prompt", "convRefs":[]},
-        })), 200,
+        })),
+        200,
     );
-    assert_eq!(updated["data"]["submittedTurn"]["projection"]["convRefs"], json!([]));
+    assert_eq!(
+        updated["data"]["submittedTurn"]["projection"]["convRefs"],
+        json!([])
+    );
     let corrected = requests.recv_timeout(WATCHDOG).unwrap().to_string();
     assert!(corrected.contains("Use only the new prompt"));
     assert!(!corrected.contains("Stored source bytes"), "{corrected}");
@@ -4490,7 +5026,8 @@ fn public_browser_reply_quotes_reach_the_resident_model_and_regenerate() {
                 "name":"Quote owner","prefix":"tofu_live_","scopes":["chat","conversations"],
                 "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
                 "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
-            }).as_object(),
+            })
+            .as_object(),
             Some("quote-owner"),
             None,
         )
@@ -4512,23 +5049,42 @@ fn public_browser_reply_quotes_reach_the_resident_model_and_regenerate() {
     });
     let mut malformed = body.clone();
     malformed["message"]["replyQuotes"] = json!(["valid", {"text":"invalid"}]);
-    assert_eq!(api.request("POST", path, token, Some(malformed), 400)["status"], 400);
+    assert_eq!(
+        api.request("POST", path, token, Some(malformed), 400)["status"],
+        400
+    );
     let accepted = api.request("POST", path, token, Some(body.clone()), 200)["data"].clone();
     let original = &accepted["submittedTurn"];
     assert_eq!(original["projection"]["content"], "Discuss these excerpts");
-    assert_eq!(original["projection"]["replyQuotes"], json!(["First", "Second"]));
+    assert_eq!(
+        original["projection"]["replyQuotes"],
+        json!(["First", "Second"])
+    );
     let duplicate = api.request("POST", path, token, Some(body.clone()), 200);
-    assert_eq!(duplicate["data"]["attempt"]["taskId"], accepted["attempt"]["taskId"]);
+    assert_eq!(
+        duplicate["data"]["attempt"]["taskId"],
+        accepted["attempt"]["taskId"]
+    );
     let child = ResidentChild::spawn(
-        &storage, &data, &root.join("control.json"), "", "reply-quotes", root.join("engine.stderr")
+        &storage,
+        &data,
+        &root.join("control.json"),
+        "",
+        "reply-quotes",
+        root.join("engine.stderr"),
     );
     let turn_id = accepted["turn"]["turnId"].as_str().unwrap();
     let input_id = original["turnId"].as_str().unwrap();
     let check_prompt = |text: &str| {
         let request = requests.recv_timeout(WATCHDOG).unwrap();
-        assert!(request["messages"].as_array().unwrap().iter().any(|message| {
-            message["role"] == "user" && message["content"] == text
-        }), "{request}");
+        assert!(
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| { message["role"] == "user" && message["content"] == text }),
+            "{request}"
+        );
     };
     check_prompt("[引用1]\nFirst\n[/引用1]\n\n[引用2]\nSecond\n[/引用2]\n\nDiscuss these excerpts");
     let completed = wait_until("quoted send completion", || {
@@ -4543,9 +5099,18 @@ fn public_browser_reply_quotes_reach_the_resident_model_and_regenerate() {
         "config":{"model":"gpt-4.1"},
         "inputUpdate":{"content":"Discuss the corrected excerpt","replyQuotes":["Corrected"]},
     });
-    let response = api.request("POST", &format!("{path}/{turn_id}/attempts"), token, Some(body), 200);
+    let response = api.request(
+        "POST",
+        &format!("{path}/{turn_id}/attempts"),
+        token,
+        Some(body),
+        200,
+    );
     let corrected = &response["data"];
-    assert_eq!(corrected["submittedTurn"]["projection"]["replyQuotes"], json!(["Corrected"]));
+    assert_eq!(
+        corrected["submittedTurn"]["projection"]["replyQuotes"],
+        json!(["Corrected"])
+    );
     check_prompt("[引用]\nCorrected\n[/引用]\n\nDiscuss the corrected excerpt");
     let task = corrected["attempt"]["taskId"].as_str().unwrap();
     wait_until("quoted regenerate completion", || {
@@ -4570,43 +5135,68 @@ fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpo
     let control = root.join("control.json");
     let conversation = "native-regenerate-conversation";
     let command = |operation, id, body: Value| {
-        client.command(operation, body.as_object(), Some(id), None).unwrap()
+        client
+            .command(operation, body.as_object(), Some(id), None)
+            .unwrap()
     };
-    command("conversation.create", "conversation", json!({
-        "conv_id":conversation,"user_id":OWNER_ID,"title":"Regenerate",
-    }));
-    let original = command("turn.append_settled", "input", json!({
-        "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"input","turn_id":"input",
-        "actor":"human","kind":"input","projection":{"content":"Original user prompt"},
-    }));
-    let previous = command("turn.append_settled", "previous", json!({
-        "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"previous","turn_id":"reply",
-        "actor":"assistant","kind":"reply","projection":{"content":"Discarded answer"},
-    }));
+    command(
+        "conversation.create",
+        "conversation",
+        json!({
+            "conv_id":conversation,"user_id":OWNER_ID,"title":"Regenerate",
+        }),
+    );
+    let original = command(
+        "turn.append_settled",
+        "input",
+        json!({
+            "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"input","turn_id":"input",
+            "actor":"human","kind":"input","projection":{"content":"Original user prompt"},
+        }),
+    );
+    let previous = command(
+        "turn.append_settled",
+        "previous",
+        json!({
+            "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"previous","turn_id":"reply",
+            "actor":"assistant","kind":"reply","projection":{"content":"Discarded answer"},
+        }),
+    );
     let principal = json!({"kind":"user","subject_id":"account:browser",
         "owner_user_id":OWNER_ID,"tenant_id":TENANT_ID.to_string(),"scopes":[]});
-    let result = command("turn.attempt.create", "regenerate", json!({
-        "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"regenerate","turn_id":"reply",
-        "operation":"regenerate","dispatch_mode":"conversation_executor",
-        "expected_conversation_revision":previous["conversationRevision"],
-        "expected_projection_revision":previous["turn"]["projectionRevision"],
-        "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
-        "config":{"model":"gpt-4.1","protocol":"openai","apiKey":"test-key",
-            "_dispatchRequestStartedAtMs":now_unix_ms(),
-            "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
-    }));
+    let result = command(
+        "turn.attempt.create",
+        "regenerate",
+        json!({
+            "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"regenerate","turn_id":"reply",
+            "operation":"regenerate","dispatch_mode":"conversation_executor",
+            "expected_conversation_revision":previous["conversationRevision"],
+            "expected_projection_revision":previous["turn"]["projectionRevision"],
+            "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
+            "config":{"model":"gpt-4.1","protocol":"openai","apiKey":"test-key",
+                "_dispatchRequestStartedAtMs":now_unix_ms(),
+                "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
+        }),
+    );
     let task = result["attempt"]["taskId"].as_str().unwrap();
     assert_eq!(read_worker_job(&client, task)["status"], "queued");
     let (calls, requests) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         calls.send(read_http_post_json(&mut socket)).unwrap();
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
-        let events = sse_text("Fresh regenerated reply.") + &sse_finish("stop") + "data: [DONE]\n\n";
+        let events =
+            sse_text("Fresh regenerated reply.") + &sse_finish("stop") + "data: [DONE]\n\n";
         sse_chunk(&mut socket, &events).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
-    let child = ResidentChild::spawn(&storage, &data, &control, &provider.base_url(),
-        "owned-regenerate", root.join("engine.stderr"));
+    let child = ResidentChild::spawn(
+        &storage,
+        &data,
+        &control,
+        &provider.base_url(),
+        "owned-regenerate",
+        root.join("engine.stderr"),
+    );
     let settled = wait_until("regenerated Turn", || {
         let turn = read_turn_record(&client, OWNER_ID, conversation, "reply").ok()?;
         matches!(turn["status"].as_str(), Some("completed" | "failed")).then_some(turn)
@@ -4615,34 +5205,57 @@ fn resident_regenerates_an_owned_reply_from_its_original_input_without_a_checkpo
     assert_eq!(settled["projection"]["content"], "Fresh regenerated reply.");
     let request = requests.recv_timeout(WATCHDOG).unwrap();
     let messages = request["messages"].as_array().unwrap();
-    assert!(messages.iter().any(|msg| msg["content"] == "Original user prompt"));
-    assert!(messages.iter().all(|msg| msg["content"] != "Discarded answer"));
+    assert!(messages
+        .iter()
+        .any(|msg| msg["content"] == "Original user prompt"));
+    assert!(messages
+        .iter()
+        .all(|msg| msg["content"] != "Discarded answer"));
     wait_until("regenerate worker success", || {
         (read_worker_job(&client, task)["status"] == "succeeded").then_some(())
     });
     assert!(requests.try_recv().is_err());
-    let snapshot = client.query("conversation.get", json!({
-        "user_id":OWNER_ID,"conv_id":conversation,"include_messages":false,
-    }).as_object(), None, None).unwrap();
-    let edited = command("turn.attempt.create", "edited-regenerate", json!({
-        "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"edited-regenerate","turn_id":"reply",
-        "operation":"regenerate","dispatch_mode":"conversation_executor",
-        "expected_conversation_revision":snapshot["metadata"]["rev"],
-        "expected_projection_revision":settled["projectionRevision"],
-        "expected_input_projection_revision":original["turn"]["projectionRevision"],
-        "input_update":{"content":"Edited user prompt","contextSnapshot":{"snapshot":{"model":"gpt-4.1"}}},
-        "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
-        "config":{"model":"gpt-4.1","protocol":"openai","apiKey":"test-key",
-            "_dispatchRequestStartedAtMs":now_unix_ms(),
-            "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
-    }));
+    let snapshot = client
+        .query(
+            "conversation.get",
+            json!({
+                "user_id":OWNER_ID,"conv_id":conversation,"include_messages":false,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let edited = command(
+        "turn.attempt.create",
+        "edited-regenerate",
+        json!({
+            "conversation_id":conversation,"user_id":OWNER_ID,"command_id":"edited-regenerate","turn_id":"reply",
+            "operation":"regenerate","dispatch_mode":"conversation_executor",
+            "expected_conversation_revision":snapshot["metadata"]["rev"],
+            "expected_projection_revision":settled["projectionRevision"],
+            "expected_input_projection_revision":original["turn"]["projectionRevision"],
+            "input_update":{"content":"Edited user prompt","contextSnapshot":{"snapshot":{"model":"gpt-4.1"}}},
+            "target_actor":"assistant","target_kind":"reply","dispatch_principal":principal,
+            "config":{"model":"gpt-4.1","protocol":"openai","apiKey":"test-key",
+                "_dispatchRequestStartedAtMs":now_unix_ms(),
+                "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
+        }),
+    );
     assert_eq!(edited["submittedTurn"]["turnId"], "input");
-    assert_eq!(edited["submittedTurn"]["projection"]["content"], "Edited user prompt");
+    assert_eq!(
+        edited["submittedTurn"]["projection"]["content"],
+        "Edited user prompt"
+    );
     let edited_task = edited["attempt"]["taskId"].as_str().unwrap();
     let edited_request = requests.recv_timeout(WATCHDOG).unwrap();
     let edited_messages = edited_request["messages"].as_array().unwrap();
-    assert!(edited_messages.iter().any(|msg| msg["content"] == "Edited user prompt"));
-    assert!(edited_messages.iter().all(|msg| msg["content"] != "Original user prompt"));
+    assert!(edited_messages
+        .iter()
+        .any(|msg| msg["content"] == "Edited user prompt"));
+    assert!(edited_messages
+        .iter()
+        .all(|msg| msg["content"] != "Original user prompt"));
     wait_until("edited regenerate worker success", || {
         (read_worker_job(&client, edited_task)["status"] == "succeeded").then_some(())
     });
@@ -4779,9 +5392,22 @@ fn resident_serve_executes_only_one_fenced_project_consultation_request() {
     db.write_storage_config(&storage_cfg);
     let client = db.client();
 
-    let _ = exercise_fenced_project_consultation(&root, &storage_cfg, client.clone(), None, |binding| {
-        client.command("record.put", binding.as_object(), Some("project-binding"), None).unwrap();
-    });
+    let _ = exercise_fenced_project_consultation(
+        &root,
+        &storage_cfg,
+        client.clone(),
+        None,
+        |binding| {
+            client
+                .command(
+                    "record.put",
+                    binding.as_object(),
+                    Some("project-binding"),
+                    None,
+                )
+                .unwrap();
+        },
+    );
     db.shutdown();
     let _ = fs::remove_dir_all(&root);
 }
@@ -5000,7 +5626,9 @@ fn sql_orchestration_role_executes_once_and_recovers_publicly_after_worker_death
     assert_eq!(rounds.as_array().unwrap().len(), 1);
     assert_eq!(rounds[0]["cost"]["pricingSource"], "estimated");
     let rows = read_all_task_events(&client, &done_task).unwrap();
-    let mut usage = rows.iter().filter(|row| row["event"]["type"] == "round_usage");
+    let mut usage = rows
+        .iter()
+        .filter(|row| row["event"]["type"] == "round_usage");
     let estimate = &usage.next().unwrap()["event"]["usage"]["estimated_cost_usd"];
     assert!(estimate.as_f64().is_some_and(|cost| cost > 0.0));
     assert_eq!(&rounds[0]["cost"]["costUsd"], estimate);
@@ -5078,7 +5706,11 @@ fn public_sql_project_dispatch_reaches_the_resident_worker_and_settles_once() {
     let client = sidecar.client(&storage_cfg);
     assert_eq!(client.health(None)["ownerScopedTurnEvents"], 1);
     let execution = exercise_fenced_project_consultation(
-        &root, &storage_cfg, client.clone(), Some(&sidecar.backend), |binding| {
+        &root,
+        &storage_cfg,
+        client.clone(),
+        Some(&sidecar.backend),
+        |binding| {
             sqlite_fixture_command(&sidecar.backend, "record.put", "project-binding", binding);
         },
     );
@@ -5099,38 +5731,96 @@ fn public_sql_project_dispatch_reaches_the_resident_worker_and_settles_once() {
                    "attemptId":attempt,"turnId":execution["turnId"]},
         "post_messages":messages,
     });
-    let finalize = || client.command("compaction_archive.update_summary", finish.as_object(), Some("test-checkpoint-update"), None).unwrap();
+    let finalize = || {
+        client
+            .command(
+                "compaction_archive.update_summary",
+                finish.as_object(),
+                Some("test-checkpoint-update"),
+                None,
+            )
+            .unwrap()
+    };
     assert_eq!(finalize()["updated"], true);
     assert_eq!(finalize()["updated"], true);
-    let archives = client.query("compaction_archive.list", json!({
-        "conversation_id":"consult","archive_scope":"",
-    }).as_object(), None, None).unwrap();
-    assert!(archives["archives"].as_array().unwrap().iter().any(|item| item["id"] == archive_id));
+    let archives = client
+        .query(
+            "compaction_archive.list",
+            json!({
+                "conversation_id":"consult","archive_scope":"",
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(archives["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == archive_id));
     let checkpoint = read_checkpoint_archive(&client, OWNER_ID, "consult", &archive_id).unwrap();
-    assert_eq!(checkpoint["archive"]["receipt"]["status"], "completed", "{checkpoint}");
+    assert_eq!(
+        checkpoint["archive"]["receipt"]["status"], "completed",
+        "{checkpoint}"
+    );
     assert_eq!(checkpoint["archive"]["receipt"]["attemptId"], attempt);
     assert_eq!(checkpoint["postMessages"], messages);
     let mut other_config = tofu_storage_client::read_connection_file(&storage_cfg).unwrap();
     other_config.owner_id = OWNER_ID + 1;
     let other = StorageV2Client::new(other_config).unwrap();
     other.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-    let route = other.query("model_routing.get", json!({}).as_object(), None, None).unwrap();
+    let route = other
+        .query("model_routing.get", json!({}).as_object(), None, None)
+        .unwrap();
     assert!(route.is_null());
-    let key = other.query("model_routing.secret.get", json!({
-        "secret_reference":"sec-sql-route",
-    }).as_object(), None, None).unwrap();
+    let key = other
+        .query(
+            "model_routing.secret.get",
+            json!({
+                "secret_reference":"sec-sql-route",
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
     assert!(key.is_null());
-    let tenant = client.query("model_routing.get", json!({
-        "tenant_id":"other-tenant",
-    }).as_object(), None, None).unwrap_err();
+    let tenant = client
+        .query(
+            "model_routing.get",
+            json!({
+                "tenant_id":"other-tenant",
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap_err();
     assert_eq!(tenant.code, "database_forbidden");
-    let read = other.query("compaction_archive.get", json!({
-        "conversation_id":"consult","archive_id":archive_id,
-    }).as_object(), None, None).unwrap_err();
+    let read = other
+        .query(
+            "compaction_archive.get",
+            json!({
+                "conversation_id":"consult","archive_id":archive_id,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap_err();
     assert_eq!(read.code, "database_not_found");
-    let update = other.command("compaction_archive.update_summary", json!({
-        "archive_id":archive_id,"summary":"unrelated","tokens_after":0,"msgs_after":0,
-    }).as_object(), Some("other-checkpoint"), None).unwrap();
+    let update = other
+        .command(
+            "compaction_archive.update_summary",
+            json!({
+                "archive_id":archive_id,"summary":"unrelated","tokens_after":0,"msgs_after":0,
+            })
+            .as_object(),
+            Some("other-checkpoint"),
+            None,
+        )
+        .unwrap();
     assert_eq!(update["updated"], false);
     drop(sidecar);
     let _ = fs::remove_dir_all(&root);
@@ -5143,11 +5833,17 @@ fn sqlite_fixture_command(
     payload: Value,
 ) {
     let spec = &tofu_sql_authority::ops::registry()[operation];
-    backend.command(
-        operation, &format!("{:x}", sha2::Sha256::digest(payload.to_string())), Some(command),
-        &|session| (spec.handler)(session, payload.as_object().unwrap()),
-        Instant::now() + WATCHDOG, spec.receipt_required, spec.transaction_timeout_s,
-    ).unwrap();
+    backend
+        .command(
+            operation,
+            &format!("{:x}", sha2::Sha256::digest(payload.to_string())),
+            Some(command),
+            &|session| (spec.handler)(session, payload.as_object().unwrap()),
+            Instant::now() + WATCHDOG,
+            spec.receipt_required,
+            spec.transaction_timeout_s,
+        )
+        .unwrap();
 }
 
 const SQL_MOCK_API_KEY: &str = "sql-mock-catalog-fixture-key-only";
@@ -5161,15 +5857,34 @@ fn seed_sql_fixture_model_route(
     let fernet_key = URL_SAFE.encode([0x44u8; 32]).into_bytes();
     fs::write(data.join(".secret_encryption.key"), &fernet_key).unwrap();
     let secret_reference = "sec-sql-route";
-    let envelope = json!({"format":"tofu.credential-secret/v1","api_key":SQL_MOCK_API_KEY}).to_string();
-    let secret = seal_secret(&envelope, OWNER_ID, secret_reference, &fernet_key, [0x12; 16], 1_700_000_000).unwrap();
-    sqlite_fixture_command(backend, "model_routing.secret.put", "test-sql-route-key", json!({
-        "owner_user_id":OWNER_ID,"tenant_id":"","secret_reference":secret_reference,"ciphertext":secret,"updated_at":10.0,
-    }));
-    sqlite_fixture_command(backend, "model_routing.commit", "test-sql-route", json!({
-        "owner_user_id":OWNER_ID,"tenant_id":"","expected_revision":0,
-        "document":fixture_model_routing(provider_url, secret_reference),"updated_at":11.0,
-    }));
+    let envelope =
+        json!({"format":"tofu.credential-secret/v1","api_key":SQL_MOCK_API_KEY}).to_string();
+    let secret = seal_secret(
+        &envelope,
+        OWNER_ID,
+        secret_reference,
+        &fernet_key,
+        [0x12; 16],
+        1_700_000_000,
+    )
+    .unwrap();
+    sqlite_fixture_command(
+        backend,
+        "model_routing.secret.put",
+        "test-sql-route-key",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","secret_reference":secret_reference,"ciphertext":secret,"updated_at":10.0,
+        }),
+    );
+    sqlite_fixture_command(
+        backend,
+        "model_routing.commit",
+        "test-sql-route",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","expected_revision":0,
+            "document":fixture_model_routing(provider_url, secret_reference),"updated_at":11.0,
+        }),
+    );
 }
 
 const SQL_PROJECT_TOKEN: &str = "tofu_live_sql_project_owned_test_credential";
@@ -5195,17 +5910,20 @@ impl ComposedHttp {
     fn start_for_owner(root: &Path, storage: &Path, state: Option<&Path>, owner_id: u64) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
-        let app = tofu_server::composition::compose_with_resident(tofu_server::ServerConfig {
-            listen: address,
-            static_root: root.join("static"),
-            index_file: root.join("index.html"),
-            data_dir: root.join("data"),
-            storage: Some(tofu_server::StorageConfig {
-                connection_file: storage.into(),
-                owner_id,
-            }),
-            log_level: tofu_server::LogLevel::Error,
-        }, state.map(Path::to_path_buf))
+        let app = tofu_server::composition::compose_with_resident(
+            tofu_server::ServerConfig {
+                listen: address,
+                static_root: root.join("static"),
+                index_file: root.join("index.html"),
+                data_dir: root.join("data"),
+                storage: Some(tofu_server::StorageConfig {
+                    connection_file: storage.into(),
+                    owner_id,
+                }),
+                log_level: tofu_server::LogLevel::Error,
+            },
+            state.map(Path::to_path_buf),
+        )
         .unwrap();
         // Select the production private policy explicitly so this fixture does
         // not inherit the test runner's runtime auth configuration.
@@ -5249,12 +5967,22 @@ impl ComposedHttp {
             "batchId"
         };
         self.request(
-            "POST", &format!("/api/v4/project/coordination/{kind}/dispatch"), token,
-            Some(json!({"projectPath":project,field:id})), status,
+            "POST",
+            &format!("/api/v4/project/coordination/{kind}/dispatch"),
+            token,
+            Some(json!({"projectPath":project,field:id})),
+            status,
         )
     }
 
-    fn request(&self, method: &str, path: &str, token: &str, body: Option<Value>, status: u16) -> Value {
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+        status: u16,
+    ) -> Value {
         self.request_one_of(method, path, token, body, &[status])
     }
 
@@ -5283,7 +6011,8 @@ impl ComposedHttp {
         body: Option<Value>,
         statuses: &[u16],
     ) -> Value {
-        self.request_receipt(method, path, auth_header, body, statuses).1
+        self.request_receipt(method, path, auth_header, body, statuses)
+            .1
     }
 
     fn request_receipt(
@@ -5309,7 +6038,11 @@ fn http_request(
     statuses: &[u16],
 ) -> (u16, Value) {
     let body = body.map(|json| json.to_string()).unwrap_or_default();
-    let header = if auth_header.is_empty() { String::new() } else { format!("{auth_header}\r\n") };
+    let header = if auth_header.is_empty() {
+        String::new()
+    } else {
+        format!("{auth_header}\r\n")
+    };
     let mut socket = TcpStream::connect(address).unwrap();
     socket.set_read_timeout(Some(WATCHDOG)).unwrap();
     write!(socket,
@@ -5318,7 +6051,9 @@ fn http_request(
     ).unwrap();
     let mut response = String::new();
     socket.read_to_string(&mut response).unwrap();
-    let status = statuses.iter().copied()
+    let status = statuses
+        .iter()
+        .copied()
         .find(|status| response.starts_with(&format!("HTTP/1.1 {status} ")))
         .unwrap_or_else(|| panic!("{method} {path}: expected {statuses:?}, received {response}"));
     let value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -5357,61 +6092,104 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
         if let Some(sidecar) = &sidecar {
             sqlite_fixture_command(&sidecar.backend, operation, id, body);
         } else {
-            client.command(operation, body.as_object(), Some(id), None).unwrap();
+            client
+                .command(operation, body.as_object(), Some(id), None)
+                .unwrap();
         }
     };
     let owner = "tofu_live_desktop_pair_owner_fixture";
-    issue("credential.create", "pair-owner", json!({
-        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"pair-owner","name":"pair-owner",
-        "prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
-        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(owner)),
-    }));
+    issue(
+        "credential.create",
+        "pair-owner",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"pair-owner","name":"pair-owner",
+            "prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(owner)),
+        }),
+    );
     let foreign_owner = "tofu_live_desktop_pair_foreign_fixture";
     if sqlite {
-        issue("credential.create", "pair-foreign-owner", json!({
-            "owner_user_id":OWNER_ID + 1,"tenant_id":"","credential_id":"pair-foreign-owner",
-            "name":"pair-foreign-owner","prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
-            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(foreign_owner)),
-        }));
+        issue(
+            "credential.create",
+            "pair-foreign-owner",
+            json!({
+                "owner_user_id":OWNER_ID + 1,"tenant_id":"","credential_id":"pair-foreign-owner",
+                "name":"pair-foreign-owner","prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+                "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(foreign_owner)),
+            }),
+        );
     }
     let app = ComposedHttp::start(&root, &storage);
-    let mint = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
-    let code = mint["data"]["code"].as_str().unwrap();
-    let link = mint["data"]["link"].as_str().unwrap().split_once("#tofu-pair=").unwrap().1;
-    let link = link.split('&').next().unwrap();
-    let pair_body = |secret: &str| json!({
-        "code":secret,"node_id":"pairing-fixture-node","name":"Pairing fixture","platform":"linux","kind":"server",
-    });
-    let redeem = |app: &ComposedHttp, secret: &str, statuses: &[u16]| app.request_with_auth(
-        "POST", "/api/desktop/pair", "", Some(pair_body(secret)), statuses,
+    let mint = app.request(
+        "POST",
+        "/api/v4/desktop/pair-code",
+        owner,
+        Some(json!({})),
+        201,
     );
+    let code = mint["data"]["code"].as_str().unwrap();
+    let link = mint["data"]["link"]
+        .as_str()
+        .unwrap()
+        .split_once("#tofu-pair=")
+        .unwrap()
+        .1;
+    let link = link.split('&').next().unwrap();
+    let pair_body = |secret: &str| {
+        json!({
+            "code":secret,"node_id":"pairing-fixture-node","name":"Pairing fixture","platform":"linux","kind":"server",
+        })
+    };
+    let redeem = |app: &ComposedHttp, secret: &str, statuses: &[u16]| {
+        app.request_with_auth(
+            "POST",
+            "/api/desktop/pair",
+            "",
+            Some(pair_body(secret)),
+            statuses,
+        )
+    };
     let write_schema = |sidecar: &SqlSidecar, sql: &str| {
-        sidecar.backend.command(
-            "test.desktop_pairing_schema", "", None,
-            &|session| {
-                session.execute(sql, &[])?;
-                Ok(Value::Null)
-            },
-            Instant::now() + WATCHDOG, false, None,
-        ).unwrap();
+        sidecar
+            .backend
+            .command(
+                "test.desktop_pairing_schema",
+                "",
+                None,
+                &|session| {
+                    session.execute(sql, &[])?;
+                    Ok(Value::Null)
+                },
+                Instant::now() + WATCHDOG,
+                false,
+                None,
+            )
+            .unwrap();
     };
     if let Some(sidecar) = &sidecar {
-        write_schema(sidecar, concat!(
-            "CREATE TRIGGER force_desktop_pairing_failure BEFORE INSERT ON storage_records ",
-            "WHEN NEW.namespace = 'desktop.node.v1' BEGIN ",
-            "SELECT RAISE(ABORT, 'test-only failure recording a pending desktop'); END",
-        ));
+        write_schema(
+            sidecar,
+            concat!(
+                "CREATE TRIGGER force_desktop_pairing_failure BEFORE INSERT ON storage_records ",
+                "WHEN NEW.namespace = 'desktop.node.v1' BEGIN ",
+                "SELECT RAISE(ABORT, 'test-only failure recording a pending desktop'); END",
+            ),
+        );
         redeem(&app, code, &[500]);
-        sidecar.backend.query(
-            |session| {
-                let leaked = session.fetch_one(
-                    "SELECT id FROM auth_credentials WHERE name = 'Pairing fixture'", &[],
-                )?;
-                assert!(leaked.is_none());
-                Ok(Value::Null)
-            },
-            Instant::now() + WATCHDOG,
-        ).unwrap();
+        sidecar
+            .backend
+            .query(
+                |session| {
+                    let leaked = session.fetch_one(
+                        "SELECT id FROM auth_credentials WHERE name = 'Pairing fixture'",
+                        &[],
+                    )?;
+                    assert!(leaked.is_none());
+                    Ok(Value::Null)
+                },
+                Instant::now() + WATCHDOG,
+            )
+            .unwrap();
         write_schema(sidecar, "DROP TRIGGER force_desktop_pairing_failure");
     }
     // Separate ingress instances have separate failure budgets. Both hit the same
@@ -5446,16 +6224,22 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
     let poll = app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
         "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
     })), &[200]);
-    assert_eq!(poll["node"], json!({"state":"pending_confirmation","fingerprint":paired["fingerprint"]}));
+    assert_eq!(
+        poll["node"],
+        json!({"state":"pending_confirmation","fingerprint":paired["fingerprint"]})
+    );
     assert_eq!(poll["commands"], json!([]));
     let confirm = "/api/v4/desktop/nodes/pairing-fixture-node/confirm";
     if let Some(sidecar) = &sidecar {
         app.request("POST", confirm, foreign_owner, Some(json!({})), 401);
-        write_schema(sidecar, concat!(
+        write_schema(
+            sidecar,
+            concat!(
             "CREATE TRIGGER force_desktop_confirmation_failure BEFORE INSERT ON storage_records ",
             "WHEN NEW.namespace = 'desktop.device_policy.v1' BEGIN ",
             "SELECT RAISE(ABORT, 'test-only failure storing the confirmed desktop policy'); END",
-        ));
+        ),
+        );
         let confirmation = json!({"name": "Confirmed fixture"});
         app.request("POST", confirm, owner, Some(confirmation.clone()), 500);
         let pending_poll = app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
@@ -5465,7 +6249,10 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
         write_schema(sidecar, "DROP TRIGGER force_desktop_confirmation_failure");
         let activated = app.request("POST", confirm, owner, Some(confirmation), 200);
         assert_eq!(activated["data"]["state"], "active");
-        assert!(activated["data"]["revoked_credentials"].as_array().unwrap().is_empty());
+        assert!(activated["data"]["revoked_credentials"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         let active_poll = app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
             "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
         })), &[200]);
@@ -5477,8 +6264,18 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
     }
     redeem(&app, code, &[409]);
     redeem(&app, link, &[409]);
-    let replacement_mint = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
-    let replacement = redeem(&app, replacement_mint["data"]["code"].as_str().unwrap(), &[201]);
+    let replacement_mint = app.request(
+        "POST",
+        "/api/v4/desktop/pair-code",
+        owner,
+        Some(json!({})),
+        201,
+    );
+    let replacement = redeem(
+        &app,
+        replacement_mint["data"]["code"].as_str().unwrap(),
+        &[201],
+    );
     let replacement = &replacement["data"];
     let replacement_token = replacement["token"].as_str().unwrap();
     let new_id = replacement["id"].as_str().unwrap();
@@ -5489,14 +6286,22 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
         })), &[expected])
     };
     assert!(poll_node(&app, token, 200).get("node").is_none());
-    assert_eq!(poll_node(&app, replacement_token, 200)["node"]["fingerprint"], replacement["fingerprint"]);
-    let binding = |id| json!({"namespace":"desktop.node.credential.v1","key":format!("{OWNER_ID}:{id}")});
+    assert_eq!(
+        poll_node(&app, replacement_token, 200)["node"]["fingerprint"],
+        replacement["fingerprint"]
+    );
+    let binding =
+        |id| json!({"namespace":"desktop.node.credential.v1","key":format!("{OWNER_ID}:{id}")});
     let new_binding = binding(new_id);
     let fixture = |operation, id: &str, payload: &Value| {
         if let Some(sidecar) = &sidecar {
             sqlite_fixture_command(&sidecar.backend, operation, id, payload.clone());
         } else {
-            db.as_ref().unwrap().client().command(operation, payload.as_object(), Some(id), None).unwrap();
+            db.as_ref()
+                .unwrap()
+                .client()
+                .command(operation, payload.as_object(), Some(id), None)
+                .unwrap();
         }
     };
     let policy_key = OWNER_ID.to_string();
@@ -5510,28 +6315,50 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
         "defaults":{"computer":"other-node","server":"pairing-fixture-node","browser":null},
     });
     fixture("record.put", "pair-replacement-policy", &seeded_policy);
-    fixture("record.delete", "pair-remove-replacement-binding", &new_binding);
+    fixture(
+        "record.delete",
+        "pair-remove-replacement-binding",
+        &new_binding,
+    );
     app.request("POST", confirm, owner, Some(json!({})), 409);
     assert!(poll_node(&app, token, 200).get("node").is_none());
-    assert_eq!(poll_node(&app, replacement_token, 200)["node"]["fingerprint"], replacement["fingerprint"]);
+    assert_eq!(
+        poll_node(&app, replacement_token, 200)["node"]["fingerprint"],
+        replacement["fingerprint"]
+    );
     let mut value = new_binding.clone();
     value["expected_version"] = json!(0);
-    value["value"] = json!({"version":1,"owner":OWNER_ID,"credentialId":new_id,"nodeId":"pairing-fixture-node"});
+    value["value"] =
+        json!({"version":1,"owner":OWNER_ID,"credentialId":new_id,"nodeId":"pairing-fixture-node"});
     fixture("record.put", "pair-restore-replacement-binding", &value);
     if let Some(sidecar) = &sidecar {
-        write_schema(sidecar, concat!(
+        write_schema(
+            sidecar,
+            concat!(
             "CREATE TRIGGER force_replacement_binding_failure BEFORE DELETE ON storage_records ",
             "WHEN OLD.namespace = 'desktop.node.credential.v1' BEGIN ",
             "SELECT RAISE(ABORT, 'test-only failure retiring the old desktop binding'); END",
-        ));
+        ),
+        );
         app.request("POST", confirm, owner, Some(json!({})), 500);
         assert!(poll_node(&app, token, 200).get("node").is_none());
-        assert_eq!(poll_node(&app, replacement_token, 200)["node"]["fingerprint"], replacement["fingerprint"]);
+        assert_eq!(
+            poll_node(&app, replacement_token, 200)["node"]["fingerprint"],
+            replacement["fingerprint"]
+        );
         write_schema(sidecar, "DROP TRIGGER force_replacement_binding_failure");
     }
-    let activated = app.request("POST", confirm, owner, Some(json!({"name":"Replaced fixture"})), 200);
+    let activated = app.request(
+        "POST",
+        confirm,
+        owner,
+        Some(json!({"name":"Replaced fixture"})),
+        200,
+    );
     assert_eq!(activated["data"]["revoked_credentials"], json!([old_id]));
-    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
+    assert!(poll_node(&app, replacement_token, 200)
+        .get("node")
+        .is_none());
     poll_node(&app, token, 401);
     drop(app);
     if let Some(authority) = db.take() {
@@ -5545,71 +6372,142 @@ fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
         sidecar = Some(SqlSidecar::start(&root, &storage));
     }
     let app = ComposedHttp::start(&root, &storage);
-    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
+    assert!(poll_node(&app, replacement_token, 200)
+        .get("node")
+        .is_none());
     poll_node(&app, token, 401);
     let read = |payload: Value| {
         if let Some(sidecar) = &sidecar {
             let spec = &tofu_sql_authority::ops::registry()["record.get"];
-            sidecar.backend.query(
-                |session| (spec.handler)(session, payload.as_object().unwrap()),
-                Instant::now() + WATCHDOG,
-            ).unwrap()
+            sidecar
+                .backend
+                .query(
+                    |session| (spec.handler)(session, payload.as_object().unwrap()),
+                    Instant::now() + WATCHDOG,
+                )
+                .unwrap()
         } else {
-            db.as_ref().unwrap().client().query("record.get", payload.as_object(), None, None).unwrap()
+            db.as_ref()
+                .unwrap()
+                .client()
+                .query("record.get", payload.as_object(), None, None)
+                .unwrap()
         }
     };
     assert!(read(binding(old_id)).is_null());
-    assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
+    assert_eq!(
+        read(binding(new_id))["value"]["nodeId"],
+        "pairing-fixture-node"
+    );
     let policy = read(policy_identity.clone());
-    assert!(policy["value"]["ceilings"].get("pairing-fixture-node").is_none());
+    assert!(policy["value"]["ceilings"]
+        .get("pairing-fixture-node")
+        .is_none());
     assert_eq!(policy["value"]["ceilings"]["other-node"], ceiling);
     assert_eq!(policy["value"]["defaults"]["computer"], "other-node");
     assert!(policy["value"]["defaults"]["server"].is_null());
-    let twin_code = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
-    let twin = app.request_with_auth("POST", "/api/desktop/pair", "", Some(json!({
-        "code":twin_code["data"]["code"], "node_id":"pairing-twin",
-        "previous_node_id":"pairing-fixture-node", "kind":"server",
-    })), &[201]);
+    let twin_code = app.request(
+        "POST",
+        "/api/v4/desktop/pair-code",
+        owner,
+        Some(json!({})),
+        201,
+    );
+    let twin = app.request_with_auth(
+        "POST",
+        "/api/desktop/pair",
+        "",
+        Some(json!({
+            "code":twin_code["data"]["code"], "node_id":"pairing-twin",
+            "previous_node_id":"pairing-fixture-node", "kind":"server",
+        })),
+        &[201],
+    );
     let twin_token = twin["data"]["token"].as_str().unwrap();
     let poll_twin = |app: &ComposedHttp, expected: u16| {
         app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {twin_token}"), Some(json!({
             "agent":{"agent_id":"pairing-twin","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
         })), &[expected])
     };
-    assert_eq!(poll_twin(&app, 200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+    assert_eq!(
+        poll_twin(&app, 200)["node"]["fingerprint"],
+        twin["data"]["fingerprint"]
+    );
     let unobserving_ingress = ComposedHttp::start(&root, &storage);
-    unobserving_ingress.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 404);
+    unobserving_ingress.request(
+        "POST",
+        "/api/v4/desktop/nodes/pairing-twin/confirm",
+        owner,
+        Some(json!({})),
+        404,
+    );
     drop(unobserving_ingress);
-    assert_eq!(poll_twin(&app, 200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+    assert_eq!(
+        poll_twin(&app, 200)["node"]["fingerprint"],
+        twin["data"]["fingerprint"]
+    );
 
     // Losing every process-local observation also leaves the old incarnation and policy intact.
     drop(app);
     let app = ComposedHttp::start(&root, &storage);
-    app.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 404);
+    app.request(
+        "POST",
+        "/api/v4/desktop/nodes/pairing-twin/confirm",
+        owner,
+        Some(json!({})),
+        404,
+    );
     let old_registry = read(json!({
         "namespace":"desktop.node.v1", "key":format!("{OWNER_ID}:pairing-fixture-node"),
     }));
     assert_eq!(old_registry["value"]["state"], "active");
     assert_eq!(old_registry["value"]["credentialId"], new_id);
     assert_eq!(read(policy_identity), policy);
-    assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
-    assert_eq!(poll_twin(&app, 200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
-    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
-    let confirmed = app.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 200);
+    assert_eq!(
+        read(binding(new_id))["value"]["nodeId"],
+        "pairing-fixture-node"
+    );
+    assert_eq!(
+        poll_twin(&app, 200)["node"]["fingerprint"],
+        twin["data"]["fingerprint"]
+    );
+    assert!(poll_node(&app, replacement_token, 200)
+        .get("node")
+        .is_none());
+    let confirmed = app.request(
+        "POST",
+        "/api/v4/desktop/nodes/pairing-twin/confirm",
+        owner,
+        Some(json!({})),
+        200,
+    );
     assert_eq!(confirmed["data"]["state"], "active");
     assert_eq!(confirmed["data"]["revoked_credentials"], json!([]));
     assert!(poll_twin(&app, 200).get("node").is_none());
-    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
-    assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
+    assert!(poll_node(&app, replacement_token, 200)
+        .get("node")
+        .is_none());
+    assert_eq!(
+        read(binding(new_id))["value"]["nodeId"],
+        "pairing-fixture-node"
+    );
 
-    let fresh = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
+    let fresh = app.request(
+        "POST",
+        "/api/v4/desktop/pair-code",
+        owner,
+        Some(json!({})),
+        201,
+    );
     for _ in 0..10 {
         redeem(&app, "invalid-link", &[409]);
     }
     redeem(&app, fresh["data"]["code"].as_str().unwrap(), &[429]);
     drop(app);
     drop(sidecar);
-    if let Some(db) = db { db.shutdown(); }
+    if let Some(db) = db {
+        db.shutdown();
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -6957,7 +7855,10 @@ fn public_sqlite_first_edge_checklist_tool_role_resumes_without_reexecution() {
     public_checklist_tool_role_preserves_effects_after_stop_and_reopen(true, true);
 }
 
-fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bool, branched: bool) {
+fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(
+    sqlite: bool,
+    branched: bool,
+) {
     let root = unique_test_dir("public-orchestration-checklist");
     let storage = root.join("storage.json");
     let data = root.join("data");
@@ -6979,27 +7880,50 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
         "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
     });
     if let Some(sidecar) = &sidecar {
-        sqlite_fixture_command(&sidecar.backend, "credential.create", "checklist-owner", key);
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "credential.create",
+            "checklist-owner",
+            key,
+        );
     } else {
-        client.command("credential.create", key.as_object(), Some("checklist-owner"), None).unwrap();
+        client
+            .command(
+                "credential.create",
+                key.as_object(),
+                Some("checklist-owner"),
+                None,
+            )
+            .unwrap();
     }
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
     let (entered_second, wait_second) = mpsc::channel();
     let (release, finish) = mpsc::channel();
     let finish = Mutex::new(finish);
-    let checklist = json!({"items":[{"content":"Verify the task-scoped effect","status":"pending"}]});
+    let checklist =
+        json!({"items":[{"content":"Verify the task-scoped effect","status":"pending"}]});
     let provider = MockHttpServer::start(move |mut socket| {
         observed.fetch_add(1, Ordering::SeqCst);
         let body = read_http_post_json(&mut socket);
         assert_eq!(body["model"], "gpt-4.1-wire-routed");
         let messages = body["messages"].as_array().unwrap();
-        let user = messages.iter().find(|message| message["role"] == "user").unwrap();
+        let user = messages
+            .iter()
+            .find(|message| message["role"] == "user")
+            .unwrap();
         let scenario = user["content"].as_str().unwrap();
         let ungranted = scenario.ends_with("ungranted");
-        let names = body["tools"].as_array().into_iter().flatten()
-            .map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
-        assert!(!scenario.contains("Do not take the alternate branch"), "{scenario}");
+        let names = body["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            !scenario.contains("Do not take the alternate branch"),
+            "{scenario}"
+        );
         let finish_round = |reason| {
             sse_finish(reason)
                 + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n"
@@ -7007,7 +7931,10 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
         };
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         if names.is_empty() {
-            assert!(branched && scenario.contains("Prepare branch context"), "{scenario}");
+            assert!(
+                branched && scenario.contains("Prepare branch context"),
+                "{scenario}"
+            );
             sse_chunk(&mut socket, &sse_text("Durable predecessor output")).unwrap();
             sse_chunk(&mut socket, &finish_round("stop")).unwrap();
         } else if let Some(tool) = messages.iter().find(|message| message["role"] == "tool") {
@@ -7015,10 +7942,16 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
             assert_eq!(tool["tool_call_id"], "checklist-call");
             let content = tool["content"].as_str().unwrap();
             if ungranted {
-                assert!(content.contains("outside the accepted role checklist scope"), "{content}");
+                assert!(
+                    content.contains("outside the accepted role checklist scope"),
+                    "{content}"
+                );
             } else {
                 let actual: Value = serde_json::from_str(content).unwrap();
-                assert_eq!(actual, json!({"ok":true,"count":1,"items":checklist["items"]}));
+                assert_eq!(
+                    actual,
+                    json!({"ok":true,"count":1,"items":checklist["items"]})
+                );
             }
             entered_second.send(scenario.to_owned()).unwrap();
             if !scenario.ends_with("normal") && !ungranted {
@@ -7030,7 +7963,10 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
         } else {
             assert_eq!(names, ["todo_write"]);
             if branched {
-                assert!(scenario.contains("Durable predecessor output"), "{scenario}");
+                assert!(
+                    scenario.contains("Durable predecessor output"),
+                    "{scenario}"
+                );
             }
             let sse = if ungranted {
                 sse_tool_call("checklist-call", "todo_list", "{}")
@@ -7046,9 +7982,17 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     } else {
         seed_orchestration_role_model_route(&client, &data, &provider.base_url());
     }
-    let spawn = |name: &str| ResidentChild::spawn_with_state(
-        &storage, &data, &control, "", name, root.join(format!("{name}.stderr")), Some(&state),
-    );
+    let spawn = |name: &str| {
+        ResidentChild::spawn_with_state(
+            &storage,
+            &data,
+            &control,
+            "",
+            name,
+            root.join(format!("{name}.stderr")),
+            Some(&state),
+        )
+    };
     let child = spawn("role-checklist-original");
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     let path = "/api/v4/orchestrations/tasks";
@@ -7086,14 +8030,29 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
         }
         graph
     };
-    app.request("POST", path, token, Some(json!({"definition":definition(json!(["run_command"]))})), 501);
+    app.request(
+        "POST",
+        path,
+        token,
+        Some(json!({"definition":definition(json!(["run_command"]))})),
+        501,
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let start = |app: &ComposedHttp, scenario: &str| {
-        let launch = app.request("POST", path, token, Some(json!({
-            "definition":definition(json!(["todo_write"])),"input":scenario,
-        })), 201);
+        let launch = app.request(
+            "POST",
+            path,
+            token,
+            Some(json!({
+                "definition":definition(json!(["todo_write"])),"input":scenario,
+            })),
+            201,
+        );
         let id = launch["data"]["start"]["id"].as_str().unwrap().to_owned();
-        assert!(wait_second.recv_timeout(WATCHDOG).unwrap().ends_with(scenario));
+        assert!(wait_second
+            .recv_timeout(WATCHDOG)
+            .unwrap()
+            .ends_with(scenario));
         id
     };
     let settle = |app: &ComposedHttp, id: &str, status: &str| {
@@ -7104,26 +8063,59 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     };
     let assert_effect = |client: &StorageV2Client, id: &str, graph: &Value| {
         let task = tofu_contracts::orchestration_role_chain::task_id(id, usize::from(branched));
-        let raw = client.query("event.list", json!({"task_id":task,"after_sequence":0,"limit":64}).as_object(),
-            None, None).unwrap();
+        let raw = client
+            .query(
+                "event.list",
+                json!({"task_id":task,"after_sequence":0,"limit":64}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
         let rows = raw.as_array().unwrap();
-        let effects = rows.iter().filter_map(|row| {
-            let event = &row["event"];
-            (event["type"] == "tool_effect").then_some(event)
-        }).collect::<Vec<_>>();
+        let effects = rows
+            .iter()
+            .filter_map(|row| {
+                let event = &row["event"];
+                (event["type"] == "tool_effect").then_some(event)
+            })
+            .collect::<Vec<_>>();
         assert_eq!(effects.len(), 2, "{effects:?}");
         assert_eq!(effects[0]["executionEffect"]["state"], "entered");
         assert_eq!(effects[1]["executionEffect"]["state"], "returned");
-        assert_eq!(effects[0]["executionEffect"]["operationId"], effects[1]["executionEffect"]["operationId"]);
+        assert_eq!(
+            effects[0]["executionEffect"]["operationId"],
+            effects[1]["executionEffect"]["operationId"]
+        );
         assert_eq!(effects[1]["toolCallId"], "checklist-call");
         let events = graph["events"].as_array().unwrap();
-        assert_eq!(events.iter().filter(|event| {
-            event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
-        }).count(), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
+                })
+                .count(),
+            1
+        );
         if branched {
-            assert_eq!(events.iter().filter(|event| event["type"] == "flow_start").count(), 1);
-            assert_eq!(events.iter().filter(|event| event["type"] == "flow_complete").count(), 1);
-            let picks = events.iter().enumerate().filter(|(_, event)| event["type"] == "branch_pick")
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["type"] == "flow_start")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["type"] == "flow_complete")
+                    .count(),
+                1
+            );
+            let picks = events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| event["type"] == "branch_pick")
                 .collect::<Vec<_>>();
             assert_eq!(picks.len(), 1);
             let (index, pick) = picks[0];
@@ -7139,8 +8131,12 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     };
     let done = start(&app, "normal");
     let graph = settle(&app, &done, "done");
-    let completion = graph["events"].as_array().unwrap().iter()
-        .find(|event| event["type"] == "step_complete" && event["node_id"] == "checklist").unwrap();
+    let completion = graph["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == "step_complete" && event["node_id"] == "checklist")
+        .unwrap();
     assert_eq!(completion["output"], "Checklist applied by the worker");
     assert_eq!(completion["outputProjection"]["usage"]["total_tokens"], 32);
     assert_effect(&client, &done, &graph);
@@ -7165,7 +8161,10 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     let replacement = spawn("role-checklist-replacement");
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     let recovered = settle(&app, &interrupted, "error");
-    assert_eq!(recovered["run"]["error"], "The worker stopped after entering the model invocation.");
+    assert_eq!(
+        recovered["run"]["error"],
+        "The worker stopped after entering the model invocation."
+    );
     assert_effect(&client, &interrupted, &recovered);
     assert_eq!(calls.load(Ordering::SeqCst), if branched { 9 } else { 6 });
 
@@ -7174,22 +8173,42 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     let ungranted = start(&app, "ungranted");
     let graph = settle(&app, &ungranted, "done");
     assert!(graph["events"].as_array().unwrap().iter().any(|event| {
-        event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
+        event["type"] == "step_tool_event"
+            && event["event"]["type"] == "tool_complete"
             && event["event"]["isError"] == true
     }));
-    let denied_task = tofu_contracts::orchestration_role_chain::task_id(&ungranted, usize::from(branched));
-    let denied_replay = client.query("event.list", json!({
-        "task_id":denied_task,"after_sequence":0,"limit":64,
-    }).as_object(), None, None).unwrap();
-    assert!(denied_replay.as_array().unwrap().iter().all(|row| row["event"]["type"] != "tool_effect"));
+    let denied_task =
+        tofu_contracts::orchestration_role_chain::task_id(&ungranted, usize::from(branched));
+    let denied_replay = client
+        .query(
+            "event.list",
+            json!({
+                "task_id":denied_task,"after_sequence":0,"limit":64,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(denied_replay
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["event"]["type"] != "tool_effect"));
     let runs = app.request("GET", path, token, None, 200);
     let runs = runs["data"]["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 4);
     let calls_before_stop = calls.load(Ordering::SeqCst);
     replacement.terminate_and_expect_clean_exit();
-    let unavailable = app.request("POST", path, token, Some(json!({
-        "definition":definition(json!(["todo_write"])),"input":"no-resident",
-    })), 503);
+    let unavailable = app.request(
+        "POST",
+        path,
+        token,
+        Some(json!({
+            "definition":definition(json!(["todo_write"])),"input":"no-resident",
+        })),
+        503,
+    );
     assert_eq!(unavailable["code"], "execution_host_unavailable");
     let after = app.request("GET", path, token, None, 200);
     assert_eq!(after["data"]["runs"].as_array().unwrap(), runs);
@@ -7198,7 +8217,9 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     drop(provider);
     drop(client);
     drop(sidecar);
-    if let Some(db) = db { db.shutdown(); }
+    if let Some(db) = db {
+        db.shutdown();
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -7246,7 +8267,14 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
     if let Some(sidecar) = &sidecar {
         sqlite_fixture_command(&sidecar.backend, "credential.create", "chain-owner", key);
     } else {
-        client.command("credential.create", key.as_object(), Some("chain-owner"), None).unwrap();
+        client
+            .command(
+                "credential.create",
+                key.as_object(),
+                Some("chain-owner"),
+                None,
+            )
+            .unwrap();
     }
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -7266,7 +8294,9 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
         if polish && !prompt.contains("normal") {
             let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
         } else {
-            let text = if polish { "published response" } else if prompt.contains("normal") {
+            let text = if polish {
+                "published response"
+            } else if prompt.contains("normal") {
                 "settled draft normal"
             } else if prompt.contains("stop") {
                 "settled draft stop"
@@ -7285,9 +8315,17 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
         seed_orchestration_role_model_route(&client, &data, &provider.base_url());
     }
     assert_eq!(client.health(None)["ownerScopedOrchestrationRoleChain"], 1);
-    let spawn = |name: &str| ResidentChild::spawn_with_state(
-        &storage, &data, &control, "", name, root.join(format!("{name}.stderr")), Some(&state),
-    );
+    let spawn = |name: &str| {
+        ResidentChild::spawn_with_state(
+            &storage,
+            &data,
+            &control,
+            "",
+            name,
+            root.join(format!("{name}.stderr")),
+            Some(&state),
+        )
+    };
     let path = "/api/v4/orchestrations/tasks";
     let mut definition = json!({
         "name":"Draft and polish",
@@ -7308,7 +8346,10 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
         let nodes = definition["nodes"].as_array_mut().unwrap();
         nodes.push(json!({"id":"preflight","type":"control","kind":"branch"}));
         nodes.push(json!({"id":"finalize","type":"control","kind":"branch","params":{"classifier":"router"}}));
-        nodes.insert(1, json!({"id":"gate","type":"control","kind":"branch","params":{"classifier":null}}));
+        nodes.insert(
+            1,
+            json!({"id":"gate","type":"control","kind":"branch","params":{"classifier":null}}),
+        );
         nodes.insert(1, json!({"id":"discard","type":"role","role":"general",
             "params":{"objective":"Do not run this branch","model_override":"gpt-4.1","tools":[]}
         }));
@@ -7319,50 +8360,100 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
         ]);
     }
     let app = ComposedHttp::start_with_resident(&root, &storage, None);
-    app.request("POST", path, token, Some(json!({"definition":definition,"input":"no resident"})), 501);
+    app.request(
+        "POST",
+        path,
+        token,
+        Some(json!({"definition":definition,"input":"no resident"})),
+        501,
+    );
     drop(app);
     let child = spawn("multi-role-original");
     let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
     if branch {
         let mut classifier = definition.clone();
-        classifier["nodes"].as_array_mut().unwrap().iter_mut().find(|node| node["id"] == "gate")
+        classifier["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|node| node["id"] == "gate")
             .unwrap()["params"]["classifier"] = json!("router");
-        app.request("POST", path, token, Some(json!({"definition":classifier,"input":"classifier"})), 501);
+        app.request(
+            "POST",
+            path,
+            token,
+            Some(json!({"definition":classifier,"input":"classifier"})),
+            501,
+        );
     }
     let start = |app: &ComposedHttp, scenario: &str| {
         let result = app.request(
-            "POST", path, token, Some(json!({"definition":definition,"input":scenario})), 201,
+            "POST",
+            path,
+            token,
+            Some(json!({"definition":definition,"input":scenario})),
+            201,
         );
         let id = result["data"]["start"]["id"].as_str().unwrap().to_owned();
         let (second, prompt) = wait.recv_timeout(WATCHDOG).unwrap();
         assert!(!second && prompt.contains(scenario), "{prompt}");
         let (second, prompt) = wait.recv_timeout(WATCHDOG).unwrap();
-        assert!(second && prompt.contains(&format!("settled draft {scenario}")), "{prompt}");
+        assert!(
+            second && prompt.contains(&format!("settled draft {scenario}")),
+            "{prompt}"
+        );
         id
     };
     let replay = |app: &ComposedHttp, id: &str, expected: &str| {
-        wait_until(&format!("one settled multi-role graph ({id}, {expected})"), || {
-            let response = app.request("GET", &format!("{path}/{id}/events"), token, None, 200);
-            let graph = response["data"].clone();
-            (graph["status"] == expected).then_some(graph)
-        })
+        wait_until(
+            &format!("one settled multi-role graph ({id}, {expected})"),
+            || {
+                let response = app.request("GET", &format!("{path}/{id}/events"), token, None, 200);
+                let graph = response["data"].clone();
+                (graph["status"] == expected).then_some(graph)
+            },
+        )
     };
     let assert_graph = |graph: &Value, second_status: &str| {
         let events = graph["events"].as_array().unwrap();
-        assert_eq!(events.iter().filter(|event| event["type"] == "flow_start").count(), 1);
-        assert_eq!(events.iter().filter(|event| event["type"] == "flow_complete").count(), 1);
-        let steps = events.iter().filter(|event| event["type"] == "step_complete").collect::<Vec<_>>();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "flow_start")
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "flow_complete")
+                .count(),
+            1
+        );
+        let steps = events
+            .iter()
+            .filter(|event| event["type"] == "step_complete")
+            .collect::<Vec<_>>();
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0]["node_id"], "draft");
         assert_eq!(steps[0]["status"], "completed");
         assert_eq!(steps[0]["outputProjection"]["usage"]["total_tokens"], 16);
-        assert_eq!(steps[0]["outputProjection"]["apiRounds"][0]["cost"]["pricingSource"], "estimated");
+        assert_eq!(
+            steps[0]["outputProjection"]["apiRounds"][0]["cost"]["pricingSource"],
+            "estimated"
+        );
         assert_eq!(steps[1]["node_id"], "polish");
         assert_eq!(steps[1]["status"], second_status);
         if branch {
-            let picks = events.iter().enumerate().filter(|(_, event)| event["type"] == "branch_pick")
+            let picks = events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| event["type"] == "branch_pick")
                 .collect::<Vec<_>>();
-            assert_eq!(picks.len(), if second_status == "completed" { 3 } else { 2 });
+            assert_eq!(
+                picks.len(),
+                if second_status == "completed" { 3 } else { 2 }
+            );
             let (opening, first_pick) = picks[0];
             assert_eq!(first_pick["node_id"], "preflight");
             assert_eq!(first_pick["chosen"], "draft");
@@ -7393,7 +8484,13 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
     };
     let done = start(&app, "normal");
     assert_graph(&replay(&app, &done, "done"), "completed");
-    app.request("GET", &format!("/api/v4/tasks/orchestration-role-step%3A{done}%3A0/events"), token, None, 404);
+    app.request(
+        "GET",
+        &format!("/api/v4/tasks/orchestration-role-step%3A{done}%3A0/events"),
+        token,
+        None,
+        404,
+    );
     let stopped = start(&app, "stop");
     app.request("POST", &format!("{path}/{stopped}/abort"), token, None, 200);
     release.send(()).unwrap();
@@ -7416,7 +8513,9 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
     drop(provider);
     drop(client);
     drop(sidecar);
-    if let Some(db) = db { db.shutdown(); }
+    if let Some(db) = db {
+        db.shutdown();
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -7440,23 +8539,33 @@ fn project_responsibility_reads_preserve_owner_and_tenant() {
             if let Some(sidecar) = &sidecar {
                 sqlite_fixture_command(&sidecar.backend, operation, command, payload);
             } else {
-                client.command(operation, payload.as_object(), Some(command), None).unwrap();
+                client
+                    .command(operation, payload.as_object(), Some(command), None)
+                    .unwrap();
             }
         };
         let now = now_unix_ms() as f64 / 1000.0;
         let project = "/responsibility-fixture";
         let actors = [
             ("tofu_live_standing_owner_test", "standing-owner", None),
-            ("tofu_live_standing_tenant_test", "standing-tenant", Some("tenant-a")),
+            (
+                "tofu_live_standing_tenant_test",
+                "standing-tenant",
+                Some("tenant-a"),
+            ),
         ];
         let mut envelopes = Vec::new();
         for (token, credential, tenant) in actors {
-            write("credential.create", credential, json!({
-                "owner_user_id":OWNER_ID,"tenant_id":tenant.unwrap_or_default(),
-                "credential_id":credential,"name":credential,"scopes":["chat"],"prefix":"tofu_live_",
-                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now,
-                "secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
-            }));
+            write(
+                "credential.create",
+                credential,
+                json!({
+                    "owner_user_id":OWNER_ID,"tenant_id":tenant.unwrap_or_default(),
+                    "credential_id":credential,"name":credential,"scopes":["chat"],"prefix":"tofu_live_",
+                    "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now,
+                    "secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+                }),
+            );
             let request = json!({
                 "projectPath":project,"name":credential,"trigger":{"kind":"manual"},
                 "allowance":{"maxRuns":3,"maxTotalTokens":300,"deadline":now+300.0},"perRunSeconds":20,
@@ -7466,7 +8575,14 @@ fn project_responsibility_reads_preserve_owner_and_tenant() {
                     "profile":{"mode":"consult","tools":[],"readPaths":[],"writePaths":[]},
                     "budget":{"deadline":now+300.0,"maxTokens":100,"maxModelRequests":1}},
             });
-            let id = resp_validate_create(&request, OWNER_ID as i64, &json!(tenant), project, &json!(credential)).unwrap();
+            let id = resp_validate_create(
+                &request,
+                OWNER_ID as i64,
+                &json!(tenant),
+                project,
+                &json!(credential),
+            )
+            .unwrap();
             envelopes.push(json!({
                 "view":{"owner":OWNER_ID,"tenant":tenant,"projectPath":project,"responsibilityId":id,
                     "automationId":id,"state":"active","runsReserved":0,"tokensReserved":0,
@@ -7477,22 +8593,40 @@ fn project_responsibility_reads_preserve_owner_and_tenant() {
             }));
         }
         let key = format!("{OWNER_ID}:{:x}", sha2::Sha256::digest(project));
-        write("record.put", "standing-record", json!({
-            "namespace":RESPONSIBILITIES_NAMESPACE,"key":key,"expected_version":0,
-            "value":{"owner":OWNER_ID,"projectPath":project,"responsibilities":envelopes},
-        }));
+        write(
+            "record.put",
+            "standing-record",
+            json!({
+                "namespace":RESPONSIBILITIES_NAMESPACE,"key":key,"expected_version":0,
+                "value":{"owner":OWNER_ID,"projectPath":project,"responsibilities":envelopes},
+            }),
+        );
         let http = ComposedHttp::start(&root, &storage);
         let base = "/api/v4/project/coordination/responsibilities";
         let query = "path=%2Fresponsibility-fixture";
         for (index, (token, _, _)) in actors.iter().enumerate() {
             let own = &envelopes[index]["view"];
-            let other = envelopes[1-index]["view"]["responsibilityId"].as_str().unwrap();
+            let other = envelopes[1 - index]["view"]["responsibilityId"]
+                .as_str()
+                .unwrap();
             let id = own["responsibilityId"].as_str().unwrap();
             let listed = http.request("GET", &format!("{base}?{query}"), token, None, 200);
             assert_eq!(listed["data"]["responsibilities"], json!([own]));
-            let detail = http.request("GET", &format!("{base}/read?{query}&responsibilityId={id}"), token, None, 200);
+            let detail = http.request(
+                "GET",
+                &format!("{base}/read?{query}&responsibilityId={id}"),
+                token,
+                None,
+                200,
+            );
             assert_eq!(detail["data"], *own);
-            http.request("GET", &format!("{base}/read?{query}&responsibilityId={other}"), token, None, 403);
+            http.request(
+                "GET",
+                &format!("{base}/read?{query}&responsibilityId={other}"),
+                token,
+                None,
+                403,
+            );
         }
         drop(http);
         drop(client);
@@ -7521,33 +8655,51 @@ fn responsibility_publication_and_manual_run_use_the_same_durable_grant() {
             if let Some(sidecar) = &sidecar {
                 sqlite_fixture_command(&sidecar.backend, operation, command, payload);
             } else {
-                client.command(operation, payload.as_object(), Some(command), None).unwrap();
+                client
+                    .command(operation, payload.as_object(), Some(command), None)
+                    .unwrap();
             }
         };
         let now = now_unix_ms() as f64 / 1000.0;
         let project = "/responsibility-publication";
         let token = "tofu_live_responsibility_publication";
-        setup("credential.create", "publisher", json!({
-            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"publisher","name":"publisher",
-            "scopes":["chat","automations:read","automations:manage","automations:execute"],
-            "prefix":"tofu_live_","rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now,
-            "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
-        }));
+        setup(
+            "credential.create",
+            "publisher",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"publisher","name":"publisher",
+                "scopes":["chat","automations:read","automations:manage","automations:execute"],
+                "prefix":"tofu_live_","rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now,
+                "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
+            }),
+        );
         for id in ["lead", "worker"] {
-            client.command("conversation.create",json!({
-                "conv_id":id,"user_id":OWNER_ID,"settings":{"projectPath":project},
-            }).as_object(),Some(id),None).unwrap();
+            client
+                .command(
+                    "conversation.create",
+                    json!({
+                        "conv_id":id,"user_id":OWNER_ID,"settings":{"projectPath":project},
+                    })
+                    .as_object(),
+                    Some(id),
+                    None,
+                )
+                .unwrap();
         }
         let source = client.command("turn.append_settled",json!({
             "conversation_id":"lead","user_id":OWNER_ID,"command_id":"human-source",
             "actor":"human","kind":"input","projection":{"content":"Check the project every time I ask"},
             "turn_id":"human-source",
         }).as_object(),Some("human-source"),None).unwrap();
-        setup("record.put", "binding", json!({
-            "namespace":COORDINATION_BINDING_NAMESPACE,
-            "key":format!("{OWNER_ID}:{:x}",sha2::Sha256::digest(project)),"expected_version":0,
-            "value":{"user_id":OWNER_ID,"projectPath":project,"conversationId":"lead"},
-        }));
+        setup(
+            "record.put",
+            "binding",
+            json!({
+                "namespace":COORDINATION_BINDING_NAMESPACE,
+                "key":format!("{OWNER_ID}:{:x}",sha2::Sha256::digest(project)),"expected_version":0,
+                "value":{"user_id":OWNER_ID,"projectPath":project,"conversationId":"lead"},
+            }),
+        );
         let deadline = now + 300.0;
         let request = json!({
             "projectPath":project,"name":"Check the project","trigger":{"kind":"manual"},
@@ -7562,23 +8714,47 @@ fn responsibility_publication_and_manual_run_use_the_same_durable_grant() {
         let http = ComposedHttp::start(&root, &storage);
         let base = "/api/v4/project/coordination/responsibilities";
         let publication = |command: &str, request: Value, status| {
-            http.request_with_auth("POST", base,
+            http.request_with_auth(
+                "POST",
+                base,
                 &format!("Authorization: Bearer {token}\r\nIdempotency-Key: {command}"),
-                Some(request), &[status])
+                Some(request),
+                &[status],
+            )
         };
         let mut stale = request.clone();
         stale["assignment"]["authorizationSource"]["turnId"] = json!("missing-source");
         publication("stale-source", stale, 409);
-        let listed = || http.request("GET", &format!("{base}?path=%2Fresponsibility-publication"), token, None, 200);
+        let listed = || {
+            http.request(
+                "GET",
+                &format!("{base}?path=%2Fresponsibility-publication"),
+                token,
+                None,
+                200,
+            )
+        };
         assert_eq!(listed()["data"]["responsibilities"], json!([]));
         let published = publication("owned-grant", request.clone(), 200);
         let view = &published["data"];
         assert_eq!(view["state"], "active");
         assert_eq!(view["runsReserved"], 0);
         let id = view["automationId"].as_str().unwrap();
-        let automation = http.request("GET", &format!("/api/v4/automations/definitions/{id}"), token, None, 200);
-        assert_eq!(automation["data"]["definition"]["steps"][0]["action"], "project.responsibility.run");
-        assert_eq!(publication("owned-grant", request.clone(), 200)["data"], *view);
+        let automation = http.request(
+            "GET",
+            &format!("/api/v4/automations/definitions/{id}"),
+            token,
+            None,
+            200,
+        );
+        assert_eq!(
+            automation["data"]["definition"]["steps"][0]["action"],
+            "project.responsibility.run"
+        );
+        assert_eq!(
+            publication("owned-grant", request.clone(), 200)["data"],
+            *view
+        );
         let mut changed = request;
         changed["assignment"]["brief"] = json!("Change the frozen grant");
         publication("owned-grant", changed, 409);
@@ -7588,7 +8764,10 @@ fn responsibility_publication_and_manual_run_use_the_same_durable_grant() {
         let observed = Arc::clone(&provider_calls);
         let provider = MockHttpServer::start(move |mut socket| {
             let request = read_http_post_json(&mut socket);
-            assert_eq!(request["messages"], json!([{"role":"user","content":"Check the project"}]));
+            assert_eq!(
+                request["messages"],
+                json!([{"role":"user","content":"Check the project"}])
+            );
             assert!(request["tools"].is_null() || request["tools"] == json!([]));
             observed.fetch_add(1, Ordering::SeqCst);
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
@@ -7608,18 +8787,31 @@ fn responsibility_publication_and_manual_run_use_the_same_durable_grant() {
         let trigger = json!({"requestId":"responsibility-manual-run","expectedRevision":automation["data"]["revision"]});
         let accepted = http.request("POST", &start, token, Some(trigger.clone()), 200);
         let engine_log = root.join("engine.stderr");
-        let child = ResidentChild::spawn(&storage, &root.join("data"), &root.join("control.json"), override_url,
-            "responsibility-resident", engine_log.clone());
+        let child = ResidentChild::spawn(
+            &storage,
+            &root.join("data"),
+            &root.join("control.json"),
+            override_url,
+            "responsibility-resident",
+            engine_log.clone(),
+        );
         let run = wait_until("responsibility settles through the resident", || {
             let runs = http.request("GET", &start, token, None, 200);
             let run = runs["data"]["items"].as_array()?.first()?;
             if run["status"] == "failed" {
-                panic!("responsibility execution failed: {runs}\n{}\n{}", listed(), fs::read_to_string(&engine_log).unwrap_or_default());
+                panic!(
+                    "responsibility execution failed: {runs}\n{}\n{}",
+                    listed(),
+                    fs::read_to_string(&engine_log).unwrap_or_default()
+                );
             }
             (run["status"] == "succeeded").then(|| run.clone())
         });
         assert_eq!(run["id"], accepted["data"]["id"]);
-        assert_eq!(http.request("POST", &start, token, Some(trigger), 200)["data"]["id"], run["id"]);
+        assert_eq!(
+            http.request("POST", &start, token, Some(trigger), 200)["data"]["id"],
+            run["id"]
+        );
         let view = &listed()["data"]["responsibilities"][0];
         assert_eq!(view["runsReserved"], 1);
         assert_eq!(view["tokensReserved"], 100);
@@ -7633,12 +8825,27 @@ fn responsibility_publication_and_manual_run_use_the_same_durable_grant() {
         };
         let paused = change("pause", "pause-owned", &view["revision"], 200);
         assert_eq!(paused["data"]["state"], "paused");
-        assert_eq!(change("pause", "pause-owned", &view["revision"], 200)["data"], paused["data"]);
-        let auto = http.request("GET", &format!("/api/v4/automations/definitions/{id}"), token, None, 200);
+        assert_eq!(
+            change("pause", "pause-owned", &view["revision"], 200)["data"],
+            paused["data"]
+        );
+        let auto = http.request(
+            "GET",
+            &format!("/api/v4/automations/definitions/{id}"),
+            token,
+            None,
+            200,
+        );
         assert_eq!(auto["data"]["definition"]["enabled"], false);
-        http.request("POST", &start, token, Some(json!({
-            "requestId":"after-pause","expectedRevision":auto["data"]["revision"],
-        })), 409);
+        http.request(
+            "POST",
+            &start,
+            token,
+            Some(json!({
+                "requestId":"after-pause","expectedRevision":auto["data"]["revision"],
+            })),
+            409,
+        );
         let cancelled = change("cancel", "cancel-owned", &paused["data"]["revision"], 200);
         assert_eq!(cancelled["data"]["state"], "cancelled");
         assert_eq!(cancelled["data"]["tokensReserved"], 100);
@@ -7684,9 +8891,21 @@ fn exercise_automation_clock(sqlite: bool) {
         "secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
     });
     if let Some(sidecar) = &sidecar {
-        sqlite_fixture_command(&sidecar.backend, "credential.create", "clock-owner", credential);
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "credential.create",
+            "clock-owner",
+            credential,
+        );
     } else {
-        client.command("credential.create", credential.as_object(), Some("clock-owner"), None).unwrap();
+        client
+            .command(
+                "credential.create",
+                credential.as_object(),
+                Some("clock-owner"),
+                None,
+            )
+            .unwrap();
     }
 
     let app = ComposedHttp::start(&root, &storage);
@@ -7703,42 +8922,73 @@ fn exercise_automation_clock(sqlite: bool) {
     });
     let first = app.request("PUT", endpoint, token, Some(request.clone()), 200);
     assert_eq!(first["data"]["revision"], 1);
-    assert_eq!(first["data"]["definition"]["trigger"]["timezone"], "America/New_York");
-    assert_eq!(app.request("PUT", endpoint, token, Some(request.clone()), 200)["data"], first["data"]);
+    assert_eq!(
+        first["data"]["definition"]["trigger"]["timezone"],
+        "America/New_York"
+    );
+    assert_eq!(
+        app.request("PUT", endpoint, token, Some(request.clone()), 200)["data"],
+        first["data"]
+    );
     if let Some(sidecar) = &sidecar {
         let tenant_token = "tofu_live_other_automation_tenant_fixture";
-        sqlite_fixture_command(&sidecar.backend, "credential.create", "clock-other-tenant", json!({
-            "owner_user_id":OWNER_ID,"tenant_id":"other-tenant","credential_id":"clock-other-tenant",
-            "name":"clock-other-tenant","prefix":"tofu_live_","scopes":["automations:read","automations:manage","automations:execute","skills:read"],
-            "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64/1000.0,
-            "secret_hash":format!("{:x}",sha2::Sha256::digest(tenant_token)),
-        }));
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "credential.create",
+            "clock-other-tenant",
+            json!({
+                "owner_user_id":OWNER_ID,"tenant_id":"other-tenant","credential_id":"clock-other-tenant",
+                "name":"clock-other-tenant","prefix":"tofu_live_","scopes":["automations:read","automations:manage","automations:execute","skills:read"],
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64/1000.0,
+                "secret_hash":format!("{:x}",sha2::Sha256::digest(tenant_token)),
+            }),
+        );
         app.request("GET", endpoint, tenant_token, None, 404);
         let mut tenant_request = request;
         tenant_request["definition"]["name"] = json!("Other tenant inventory");
         let own = app.request("PUT", endpoint, tenant_token, Some(tenant_request), 200);
-        assert_eq!(app.request("GET", endpoint, tenant_token, None, 200)["data"], own["data"]);
-        assert_eq!(app.request("GET", endpoint, token, None, 200)["data"], first["data"]);
+        assert_eq!(
+            app.request("GET", endpoint, tenant_token, None, 200)["data"],
+            own["data"]
+        );
+        assert_eq!(
+            app.request("GET", endpoint, token, None, 200)["data"],
+            first["data"]
+        );
     }
-    let prefix = format!("{OWNER_ID}:{}:", &format!("{:x}", sha2::Sha256::digest(b""))[..32]);
+    let prefix = format!(
+        "{OWNER_ID}:{}:",
+        &format!("{:x}", sha2::Sha256::digest(b""))[..32]
+    );
     let record = client.query("record.get", json!({
         "user_id":OWNER_ID,"namespace":"automation.definitions.v1","key":format!("{prefix}iana-clock"),"automation_tenant":"",
     }).as_object(), None, None).unwrap();
-    let clock_id = record["value"]["triggerState"]["clockJobId"].as_str().unwrap();
+    let clock_id = record["value"]["triggerState"]["clockJobId"]
+        .as_str()
+        .unwrap();
     let job = read_worker_job(&client, clock_id);
     assert_eq!(job["taskKind"], "automation-clock");
     assert_eq!(job["payload"]["definitionRevision"], 1);
     assert_eq!(job["availableAtMs"], job["payload"]["firstDueMs"]);
-    assert!(job["availableAtMs"].as_u64().unwrap() > job["payload"]["publishedAtMs"].as_u64().unwrap());
-    assert_eq!(job["payload"]["definitionDigest"], record["value"]["compiled"]["digest"]);
+    assert!(
+        job["availableAtMs"].as_u64().unwrap() > job["payload"]["publishedAtMs"].as_u64().unwrap()
+    );
+    assert_eq!(
+        job["payload"]["definitionDigest"],
+        record["value"]["compiled"]["digest"]
+    );
 
     // A past publication exercises catch-up with a real worker lease without
     // waiting for a wall-clock boundary.
     let now = now_unix_ms() as i64;
     let cron = "0 9 * * 1";
     let zone = tofu_scheduler::calendar::parse_zone("America/New_York").unwrap();
-    let fields = tofu_scheduler::calendar::validate_calendar_schedule(cron, "America/New_York").unwrap();
-    let due = fields.due_slot_ms(zone, now - 8 * 86_400_000, now, "latest").unwrap().unwrap();
+    let fields =
+        tofu_scheduler::calendar::validate_calendar_schedule(cron, "America/New_York").unwrap();
+    let due = fields
+        .due_slot_ms(zone, now - 8 * 86_400_000, now, "latest")
+        .unwrap()
+        .unwrap();
     let mut definition = record["value"]["definition"].clone();
     definition["id"] = json!("overdue-clock");
     definition["trigger"]["schedule"] = json!(cron);
@@ -7746,7 +8996,10 @@ fn exercise_automation_clock(sqlite: bool) {
     let actions = record["value"]["compiled"]["actions"].clone();
     let definition_json = serde_json::to_string(&definition).unwrap();
     let actions_json = serde_json::to_string(&actions).unwrap();
-    let digest = format!("{:x}", sha2::Sha256::digest(format!("{definition_json}\n{actions_json}")));
+    let digest = format!(
+        "{:x}",
+        sha2::Sha256::digest(format!("{definition_json}\n{actions_json}"))
+    );
     let mut principal = record["value"]["grant"]["principal"].clone();
     principal["subject_id"] = json!(format!("automation:{OWNER_ID}:overdue-clock"));
     let promoted = client.command("automation.definition.update", json!({
@@ -7757,27 +9010,50 @@ fn exercise_automation_clock(sqlite: bool) {
             "compiled":{"digest":digest,"actions":actions,"stepOrder":["inventory"]}},
         "first_due_ms":due,"now_ms":due-1,
     }).as_object(), None, None).unwrap();
-    let overdue = promoted["value"]["triggerState"]["clockJobId"].as_str().unwrap();
+    let overdue = promoted["value"]["triggerState"]["clockJobId"]
+        .as_str()
+        .unwrap();
     let child = ResidentChild::spawn(
-        &storage, &root.join("data"), &root.join("control.json"), "",
-        "native-calendar-worker", root.join("engine.stderr"),
+        &storage,
+        &root.join("data"),
+        &root.join("control.json"),
+        "",
+        "native-calendar-worker",
+        root.join("engine.stderr"),
     );
-    let deferred = wait_until("clock settles a missed slot and schedules the next one", || {
-        let job = read_worker_job(&client, overdue);
-        (job["status"] == "suspended" && job["replayCursor"] == due).then_some(job)
-    });
-    assert_eq!(deferred["availableAtMs"].as_i64(), fields.next_after_ms(zone, now).unwrap());
-    let runs = app.request("GET", "/api/v4/automations/definitions/overdue-clock/runs", token, None, 200);
+    let deferred = wait_until(
+        "clock settles a missed slot and schedules the next one",
+        || {
+            let job = read_worker_job(&client, overdue);
+            (job["status"] == "suspended" && job["replayCursor"] == due).then_some(job)
+        },
+    );
+    assert_eq!(
+        deferred["availableAtMs"].as_i64(),
+        fields.next_after_ms(zone, now).unwrap()
+    );
+    let runs = app.request(
+        "GET",
+        "/api/v4/automations/definitions/overdue-clock/runs",
+        token,
+        None,
+        200,
+    );
     let runs = runs["data"]["items"].as_array().unwrap();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["trigger"]["occurredAt"].as_f64(), Some(due as f64 / 1000.0));
+    assert_eq!(
+        runs[0]["trigger"]["occurredAt"].as_f64(),
+        Some(due as f64 / 1000.0)
+    );
     assert_eq!(runs[0]["trigger"]["kind"], "schedule");
 
     drop(app);
     child.terminate_and_expect_clean_exit();
     client.close();
     drop(sidecar);
-    if let Some(db) = db { db.shutdown(); }
+    if let Some(db) = db {
+        db.shutdown();
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -7813,9 +9089,21 @@ fn exercise_automation_task_start(sqlite: bool) {
         "secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
     });
     if let Some(sidecar) = &sidecar {
-        sqlite_fixture_command(&sidecar.backend, "credential.create", "event-owner", credential);
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "credential.create",
+            "event-owner",
+            credential,
+        );
     } else {
-        client.command("credential.create", credential.as_object(), Some("event-owner"), None).unwrap();
+        client
+            .command(
+                "credential.create",
+                credential.as_object(),
+                Some("event-owner"),
+                None,
+            )
+            .unwrap();
     }
     let app = ComposedHttp::start(&root, &storage);
     let definition = "/api/v4/automations/definitions/show-start";
@@ -7830,7 +9118,10 @@ fn exercise_automation_task_start(sqlite: bool) {
     });
     let published = app.request("PUT", definition, token, Some(publication.clone()), 200);
     assert_eq!(published["data"]["revision"], 1);
-    assert_eq!(app.request("PUT", definition, token, Some(publication.clone()), 200)["data"], published["data"]);
+    assert_eq!(
+        app.request("PUT", definition, token, Some(publication.clone()), 200)["data"],
+        published["data"]
+    );
     let pending_definition = "/api/v4/automations/definitions/waiting-check";
     app.request("PUT", pending_definition, token, Some(json!({
         "requestId":"publish-waiting-check","expectedRevision":0,"definition":{
@@ -7843,19 +9134,49 @@ fn exercise_automation_task_start(sqlite: bool) {
         }
     })), 200);
     let conversation = "automation-presentation";
-    let (turn, attempt, task) = enqueue_turn(&client, conversation, "Display this start", json!({}), "automation-source");
+    let (turn, attempt, task) = enqueue_turn(
+        &client,
+        conversation,
+        "Display this start",
+        json!({}),
+        "automation-source",
+    );
     let worker = "task-start-fixture";
-    let job = claim_next_worker_job(&client, worker, &["conversation-attempt"], now_unix_ms(), 60_000,
-        "claim-automation-source").unwrap();
+    let job = claim_next_worker_job(
+        &client,
+        worker,
+        &["conversation-attempt"],
+        now_unix_ms(),
+        60_000,
+        "claim-automation-source",
+    )
+    .unwrap();
     assert_eq!(job["taskId"], task);
     let claim = WorkerClaim::from_job_document(&job, worker).unwrap();
     let start = json!({
         "user_id":OWNER_ID,"attempt_id":attempt,"task_id":task,"worker_claim":claim.to_json(),
         "automation_context":{"tenantId":"","origin":"human","automationChain":[]},
     });
-    let started = client.command("turn.attempt.start", start.as_object(), Some("automation-source-start"), None).unwrap();
+    let started = client
+        .command(
+            "turn.attempt.start",
+            start.as_object(),
+            Some("automation-source-start"),
+            None,
+        )
+        .unwrap();
     assert_eq!(started["status"], "running");
-    assert_eq!(client.command("turn.attempt.start", start.as_object(), Some("automation-source-start"), None).unwrap(), started);
+    assert_eq!(
+        client
+            .command(
+                "turn.attempt.start",
+                start.as_object(),
+                Some("automation-source-start"),
+                None
+            )
+            .unwrap(),
+        started
+    );
 
     wait_until("publication time follows the frozen first event", || {
         (now_unix_ms() > started["startedAt"].as_u64().unwrap()).then_some(())
@@ -7867,18 +9188,34 @@ fn exercise_automation_task_start(sqlite: bool) {
     app.request("PUT", late_definition, token, Some(late), 200);
 
     let child = ResidentChild::spawn(
-        &storage, &root.join("data"), &root.join("control.json"), "",
-        "native-automation-worker", root.join("engine.stderr"),
+        &storage,
+        &root.join("data"),
+        &root.join("control.json"),
+        "",
+        "native-automation-worker",
+        root.join("engine.stderr"),
     );
-    let url = format!("/api/v4/automations/conversations/{conversation}/attempts/{attempt}/presentations");
-    let projection = wait_until("owned presentation committed through the worker fence", || {
-        let response = app.request("GET", &url, token, None, 200);
-        response["data"]["items"].as_array().filter(|rows| !rows.is_empty())
-            .map(|rows| rows.clone())
-    });
+    let url = format!(
+        "/api/v4/automations/conversations/{conversation}/attempts/{attempt}/presentations"
+    );
+    let projection = wait_until(
+        "owned presentation committed through the worker fence",
+        || {
+            let response = app.request("GET", &url, token, None, 200);
+            response["data"]["items"]
+                .as_array()
+                .filter(|rows| !rows.is_empty())
+                .map(|rows| rows.clone())
+        },
+    );
     assert_eq!(projection.len(), 1);
-    assert_eq!(projection[0]["output"]["startedAt"].as_f64(), Some(started["startedAt"].as_f64().unwrap() / 1000.0));
-    assert!(projection[0]["output"]["text"].as_str().is_some_and(|text| text.contains("UTC")));
+    assert_eq!(
+        projection[0]["output"]["startedAt"].as_f64(),
+        Some(started["startedAt"].as_f64().unwrap() / 1000.0)
+    );
+    assert!(projection[0]["output"]["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("UTC")));
     let run = wait_until("automation terminal settlement", || {
         let runs = app.request("GET", &format!("{definition}/runs"), token, None, 200);
         let runs = runs["data"]["items"].as_array().unwrap();
@@ -7887,35 +9224,64 @@ fn exercise_automation_task_start(sqlite: bool) {
     });
     assert_eq!(run["status"], "succeeded");
     assert_eq!(run["trigger"]["evidence"]["turnId"], turn);
-    assert_eq!(app.request("GET", &format!("{late_definition}/runs"), token, None, 200)["data"]["items"], json!([]));
+    assert_eq!(
+        app.request("GET", &format!("{late_definition}/runs"), token, None, 200)["data"]["items"],
+        json!([])
+    );
 
-    let unavailable = wait_until("missing source fails without hiding the presentation", || {
-        let runs = app.request("GET", &format!("{pending_definition}/runs"), token, None, 200);
-        let run = runs["data"]["items"].as_array()?.first()?;
-        (run["status"] == "failed").then(|| run.clone())
-    });
+    let unavailable = wait_until(
+        "missing source fails without hiding the presentation",
+        || {
+            let runs = app.request(
+                "GET",
+                &format!("{pending_definition}/runs"),
+                token,
+                None,
+                200,
+            );
+            let run = runs["data"]["items"].as_array()?.first()?;
+            (run["status"] == "failed").then(|| run.clone())
+        },
+    );
     let check = &unavailable["steps"]["check"];
     assert_eq!(check["attempts"], 1);
-    assert_eq!(check["error"]["message"], "No managed skill source has been configured");
+    assert_eq!(
+        check["error"]["message"],
+        "No managed skill source has been configured"
+    );
 
     let ordinary = "ordinary-automation-start";
-    let (_, next_attempt, next_task) = enqueue_turn(&client, ordinary, "Start through the resident", json!({}), ordinary);
-    let url = format!("/api/v4/automations/conversations/{ordinary}/attempts/{next_attempt}/presentations");
+    let (_, next_attempt, next_task) = enqueue_turn(
+        &client,
+        ordinary,
+        "Start through the resident",
+        json!({}),
+        ordinary,
+    );
+    let url = format!(
+        "/api/v4/automations/conversations/{ordinary}/attempts/{next_attempt}/presentations"
+    );
     let projection = wait_until("ordinary resident start emits a canonical event", || {
         let response = app.request("GET", &url, token, None, 200);
-        response["data"]["items"].as_array().filter(|rows| rows.len() == 2).cloned()
+        response["data"]["items"]
+            .as_array()
+            .filter(|rows| rows.len() == 2)
+            .cloned()
     });
-    assert!(projection.iter().all(|item| item["attemptId"] == next_attempt));
+    assert!(projection
+        .iter()
+        .all(|item| item["attemptId"] == next_attempt));
     assert_eq!(read_worker_job(&client, &next_task)["taskId"], next_task);
 
     drop(app);
     child.terminate_and_expect_clean_exit();
     client.close();
     drop(sidecar);
-    if let Some(db) = db { db.shutdown(); }
+    if let Some(db) = db {
+        db.shutdown();
+    }
     fs::remove_dir_all(root).unwrap();
 }
-
 
 #[test]
 fn public_ephemeral_orchestration_uses_owned_headless_execution_and_replays_usage() {
@@ -8126,66 +9492,120 @@ fn exercise_fenced_project_consultation(
 
     let project = "/project";
     let mut conversations = vec![
-        "lead", "consult", "rejected", "revoked", "dependent", "after-review-changed",
-        "after-withdrawal", "queued-before-withdrawal", "linked-rework",
+        "lead",
+        "consult",
+        "rejected",
+        "revoked",
+        "dependent",
+        "after-review-changed",
+        "after-withdrawal",
+        "queued-before-withdrawal",
+        "linked-rework",
     ];
     if sql_backend.is_some() {
-        conversations.extend(["busy", "unsupported", "undersized", "browser-grant", "browser-batch-one", "browser-batch-two", "browser-rework"]);
+        conversations.extend([
+            "busy",
+            "unsupported",
+            "undersized",
+            "browser-grant",
+            "browser-batch-one",
+            "browser-batch-two",
+            "browser-rework",
+        ]);
     }
     for id in conversations {
-        client.command("conversation.create", json!({
-            "conv_id":id,"user_id":OWNER_ID,"settings":{"projectPath":project}
-        }).as_object(), Some(&format!("conversation:{id}")), None).unwrap();
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id":id,"user_id":OWNER_ID,"settings":{"projectPath":project}
+                })
+                .as_object(),
+                Some(&format!("conversation:{id}")),
+                None,
+            )
+            .unwrap();
     }
-    let source = client.command("turn.append_settled", json!({
-        "conversation_id":"lead","user_id":OWNER_ID,"command_id":"human-source",
-        "actor":"human","kind":"input","projection":{"content":"human"},
-        "turn_id":"source"
-    }).as_object(), Some("human-source"), None).unwrap();
+    let source = client
+        .command(
+            "turn.append_settled",
+            json!({
+                "conversation_id":"lead","user_id":OWNER_ID,"command_id":"human-source",
+                "actor":"human","kind":"input","projection":{"content":"human"},
+                "turn_id":"source"
+            })
+            .as_object(),
+            Some("human-source"),
+            None,
+        )
+        .unwrap();
     let key = format!("{OWNER_ID}:{:x}", sha2::Sha256::digest(project.as_bytes()));
-    let batch_id = repo_batch_identity("project.dispatch.v1", &key, SQL_PROJECT_BATCH_COMMAND).unwrap();
-    let browser_grant = repo_command_identity("project.dispatch.v1", &key, "browser-grant").unwrap();
-    let browser_rework = repo_command_identity("project.dispatch.v1", &key, "browser-rework").unwrap();
+    let batch_id =
+        repo_batch_identity("project.dispatch.v1", &key, SQL_PROJECT_BATCH_COMMAND).unwrap();
+    let browser_grant =
+        repo_command_identity("project.dispatch.v1", &key, "browser-grant").unwrap();
+    let browser_rework =
+        repo_command_identity("project.dispatch.v1", &key, "browser-rework").unwrap();
     let browser_batch = repo_batch_identity("project.dispatch.v1", &key, "browser-batch").unwrap();
-    let browser_workers: Vec<_> = (0..2).map(|ordinal| repo_batch_assignment_id(&browser_batch, ordinal).unwrap()).collect();
+    let browser_workers: Vec<_> = (0..2)
+        .map(|ordinal| repo_batch_assignment_id(&browser_batch, ordinal).unwrap())
+        .collect();
     put_binding(json!({
         "namespace":"project.coordination.binding.v1","key":key,"expected_version":0,
         "value":{"projectPath":project,"conversationId":"lead","revision":1,"availability":"available"}
     }));
     let now = now_unix_ms() as f64 / 1000.0;
     let source_witness = json!({"conversationId":"lead","turnId":"source","projectionRevision":source["turn"]["projectionRevision"]});
-    let request = |id: &str| json!({
-        "projectPath":project,"coordinatorId":"lead","recipientId":id,
-        "authorizationSource":source_witness,"brief":id,"model":"gpt-4.1",
-        "budget":{"deadline":now_unix_ms() as f64 / 1000.0 + 60.0,"maxTokens":64,"maxModelRequests":1},
-    });
-    let assignment = |id: &str, request: Value| json!({
-        "collection":"assignments","id":id,"expected_version":0,"value":{
-            "id":id,"execution":null,"modelAttempts":[],
-            "grant":{"owner":OWNER_ID,"tenant":null,"subject":format!("user:{OWNER_ID}"),
-                "createdAt":now - 1.0,"revoked":false,"revision":2,"bindingRevision":1,"lifecycleVersion":1},
-            "request":request,
-        }
-    });
+    let request = |id: &str| {
+        json!({
+            "projectPath":project,"coordinatorId":"lead","recipientId":id,
+            "authorizationSource":source_witness,"brief":id,"model":"gpt-4.1",
+            "budget":{"deadline":now_unix_ms() as f64 / 1000.0 + 60.0,"maxTokens":64,"maxModelRequests":1},
+        })
+    };
+    let assignment = |id: &str, request: Value| {
+        json!({
+            "collection":"assignments","id":id,"expected_version":0,"value":{
+                "id":id,"execution":null,"modelAttempts":[],
+                "grant":{"owner":OWNER_ID,"tenant":null,"subject":format!("user:{OWNER_ID}"),
+                    "createdAt":now - 1.0,"revoked":false,"revision":2,"bindingRevision":1,"lifecycleVersion":1},
+                "request":request,
+            }
+        })
+    };
     let explicit_consult = json!({"mode":"consult","tools":[],"readPaths":[],"writePaths":[],"maxToolCalls":0,"mcpServers":[]});
     let mut consult = request("consult");
     if sql_backend.is_none() {
         consult["profile"] = explicit_consult.clone();
     }
-    let mut changes = vec![assignment("consult", consult), assignment("revoked", request("revoked"))];
-    let (rejected_assignment, busy_assignment, rejected_brief) = if let Some(backend) = sql_backend {
+    let mut changes = vec![
+        assignment("consult", consult),
+        assignment("revoked", request("revoked")),
+    ];
+    let (rejected_assignment, busy_assignment, rejected_brief) = if let Some(backend) = sql_backend
+    {
         use tofu_project::dispatch_repo_core::repo_batch_requests_derive;
 
         for (token, id, owner, tenant) in [
             (SQL_PROJECT_TOKEN, "owned-project", OWNER_ID, ""),
             (SQL_FOREIGN_TOKEN, "foreign-project", OWNER_ID + 1, ""),
-            (SQL_TENANT_TOKEN, "tenant-project", OWNER_ID, "tenant-fixture"),
+            (
+                SQL_TENANT_TOKEN,
+                "tenant-project",
+                OWNER_ID,
+                "tenant-fixture",
+            ),
         ] {
-            sqlite_fixture_command(backend, "credential.create", id, json!({
-                "owner_user_id":owner,"tenant_id":tenant,"credential_id":id,"name":id,
-                "prefix":"tofu_live_","scopes":["chat"],"rate_limit_rpm":0,"rate_limit_tpd":0,
-                "created_at":now,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
-            }));
+            sqlite_fixture_command(
+                backend,
+                "credential.create",
+                id,
+                json!({
+                    "owner_user_id":owner,"tenant_id":tenant,"credential_id":id,"name":id,
+                    "prefix":"tofu_live_","scopes":["chat"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+                    "created_at":now,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+                }),
+            );
         }
         let mut unsupported = request("unsupported");
         unsupported["budget"]["maxModelRequests"] = json!(2);
@@ -8195,15 +9615,29 @@ fn exercise_fenced_project_consultation(
         changes.push(assignment("undersized", undersized));
         let mut foreign = assignment("foreign", request("consult"));
         foreign["value"]["grant"]["owner"] = json!(OWNER_ID + 1);
-        sqlite_fixture_command(backend, "project.dispatch.commit", "foreign-grant", json!({
-            "user_id":OWNER_ID + 1,"project_path":project,"head":{},"expected_revision":0,"changes":[foreign],
-        }));
-        client.command("turn.create_pair", json!({
-            "user_id":OWNER_ID,"conversation_id":"busy","command_id":"busy",
-            "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
-            "input_projection":{"content":"Occupied recipient"},"config":{},
-        }).as_object(), Some("busy"), None).unwrap();
-        let batch_worker_budget = json!({"deadline":now + 60.0,"maxTokens":192,"maxModelRequests":1});
+        sqlite_fixture_command(
+            backend,
+            "project.dispatch.commit",
+            "foreign-grant",
+            json!({
+                "user_id":OWNER_ID + 1,"project_path":project,"head":{},"expected_revision":0,"changes":[foreign],
+            }),
+        );
+        client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "user_id":OWNER_ID,"conversation_id":"busy","command_id":"busy",
+                    "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
+                    "input_projection":{"content":"Occupied recipient"},"config":{},
+                })
+                .as_object(),
+                Some("busy"),
+                None,
+            )
+            .unwrap();
+        let batch_worker_budget =
+            json!({"deadline":now + 60.0,"maxTokens":192,"maxModelRequests":1});
         let batch = json!({
             "projectPath":project,"coordinatorId":"lead","authorizationSource":source_witness,
             "objective":"Compare narrow options","budget":{"deadline":now + 60.0,"maxTokens":384,"maxModelRequests":2},
@@ -8212,10 +9646,16 @@ fn exercise_fenced_project_consultation(
                 {"recipientId":"busy","brief":"Compare the second option","model":"gpt-4.1","budget":batch_worker_budget},
             ],
         });
-        let ids: Vec<_> = (0..2).map(|index| repo_batch_assignment_id(&batch_id, index).unwrap()).collect();
+        let ids: Vec<_> = (0..2)
+            .map(|index| repo_batch_assignment_id(&batch_id, index).unwrap())
+            .collect();
         let children = repo_batch_requests_derive(&batch).unwrap();
         let brief = children[0]["brief"].as_str().unwrap().to_owned();
-        changes.extend(ids.iter().zip(children).map(|(id, request)| assignment(id, request)));
+        changes.extend(
+            ids.iter()
+                .zip(children)
+                .map(|(id, request)| assignment(id, request)),
+        );
         changes.push(json!({
             "collection":"batches","id":batch_id,"expected_version":0,
             "value":{"id":batch_id,"request":batch,"assignmentIds":ids},
@@ -8229,7 +9669,10 @@ fn exercise_fenced_project_consultation(
     let mut batch_count = 0;
     let mut append_grants = |revision, phase, mut changes: Vec<Value>, command_id| {
         let mut indexes = Vec::new();
-        for grant in changes.iter_mut().filter(|change| change["collection"] == "assignments") {
+        for grant in changes
+            .iter_mut()
+            .filter(|change| change["collection"] == "assignments")
+        {
             assignment_count += 1;
             let sequence = assignment_count + batch_count;
             indexes.push(json!({
@@ -8246,10 +9689,14 @@ fn exercise_fenced_project_consultation(
                 grant["value"]["sequence"] = json!(sequence);
             }
         }
-        for batch in changes.iter_mut().filter(|change| change["collection"] == "batches") {
+        for batch in changes
+            .iter_mut()
+            .filter(|change| change["collection"] == "batches")
+        {
             batch_count += 1;
             batch["id"] = json!(seg_key(batch["id"].as_str().unwrap()));
-            batch["value"] = json!({"record":batch["value"],"sequence":assignment_count + batch_count});
+            batch["value"] =
+                json!({"record":batch["value"],"sequence":assignment_count + batch_count});
         }
         changes.extend(indexes);
         client.command("project.dispatch.commit", json!({
@@ -8260,8 +9707,11 @@ fn exercise_fenced_project_consultation(
         }).as_object(), Some(command_id), None).unwrap();
     };
     append_grants(0, "copied", changes, "project-grants");
-    let new_documents: std::collections::HashSet<_> = [browser_grant.clone(), browser_rework.clone()].into_iter()
-        .chain(browser_workers.iter().cloned()).collect();
+    let new_documents: std::collections::HashSet<_> =
+        [browser_grant.clone(), browser_rework.clone()]
+            .into_iter()
+            .chain(browser_workers.iter().cloned())
+            .collect();
     let read_assignment = move |storage: &StorageV2Client, id: &str| {
         let wrapped = id == "consult" || new_documents.contains(id);
         let storage_id = if wrapped { seg_key(id) } else { id.to_owned() };
@@ -8283,7 +9733,11 @@ fn exercise_fenced_project_consultation(
     assert!(read_assignment(&client, "consult")["value"]["execution"].is_null());
     append_grants(1, "ready", vec![], "publish-project-grants");
     let mut staged = std::collections::HashMap::new();
-    let pre_staged = if sql_backend.is_some() { vec!["revoked"] } else { vec!["consult", "rejected", "revoked"] };
+    let pre_staged = if sql_backend.is_some() {
+        vec!["revoked"]
+    } else {
+        vec!["consult", "rejected", "revoked"]
+    };
     for id in pre_staged {
         let command = format!("project-dispatch:{id}");
         let birth = client.command("turn.create_pair", json!({
@@ -8291,9 +9745,19 @@ fn exercise_fenced_project_consultation(
             "command_id":command,"expected_conversation_revision":0,
             "project_birth":{"project_path":project,"assignment_id":id,"assignment_version":1,"tenant":null}
         }).as_object(), Some(&command), None).unwrap();
-        let attempt = birth["projectExecution"]["attemptId"].as_str().unwrap().to_owned();
+        let attempt = birth["projectExecution"]["attemptId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let task = format!("conversation-attempt:{attempt}");
-        dispatch_attempt_worker(&client, OWNER_ID, &attempt, now_unix_ms(), &format!("enqueue:{id}")).unwrap();
+        dispatch_attempt_worker(
+            &client,
+            OWNER_ID,
+            &attempt,
+            now_unix_ms(),
+            &format!("enqueue:{id}"),
+        )
+        .unwrap();
         staged.insert(id, task);
     }
     let revoked = read_assignment(&client, "revoked");
@@ -8317,7 +9781,10 @@ fn exercise_fenced_project_consultation(
         let (headers, request) = read_http_post_with_headers(&mut socket);
         if stored_provider_route {
             assert_eq!(request["model"], "gpt-4.1-wire-routed");
-            assert!(headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == &format!("Bearer {SQL_MOCK_API_KEY}")));
+            assert!(headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("authorization")
+                    && value == &format!("Bearer {SQL_MOCK_API_KEY}")));
         }
         let brief = request["messages"][0]["content"].as_str().unwrap();
         let id = if brief == provider_rejected_brief {
@@ -8336,11 +9803,26 @@ fn exercise_fenced_project_consultation(
         seen.lock().unwrap().push(brief.to_owned());
         assert_eq!(request["messages"].as_array().unwrap().len(), 1);
         assert!(request["tools"].is_null() || request["tools"] == json!([]));
-        let reserved = if stored_provider_route && (id == provider_rejected_assignment || browser_worker_ids.iter().any(|child| child == id)) { 192 } else { 64 };
-        assert!(request["max_tokens"].as_u64().is_some_and(|tokens| tokens > 0 && tokens < reserved));
+        let reserved = if stored_provider_route
+            && (id == provider_rejected_assignment
+                || browser_worker_ids.iter().any(|child| child == id))
+        {
+            192
+        } else {
+            64
+        };
+        assert!(request["max_tokens"]
+            .as_u64()
+            .is_some_and(|tokens| tokens > 0 && tokens < reserved));
         let intent = read_intent(&authority, id);
-        assert_eq!(intent["value"]["modelAttempts"][0]["phase"], "dispatch_intent");
-        assert_eq!(intent["value"]["modelAttempts"][0]["reserved_tokens"], reserved);
+        assert_eq!(
+            intent["value"]["modelAttempts"][0]["phase"],
+            "dispatch_intent"
+        );
+        assert_eq!(
+            intent["value"]["modelAttempts"][0]["reserved_tokens"],
+            reserved
+        );
         if id == "consult" || id == browser_grant_id {
             let row = &intent["value"];
             let reservation = &row["modelAttempts"][0];
@@ -8374,8 +9856,12 @@ fn exercise_fenced_project_consultation(
         &provider_base_url
     };
     let child = ResidentChild::spawn(
-        storage_cfg, &root.join("data"), &root.join("control.json"), provider_override,
-        "worker-bounded-project", root.join("engine.stderr"),
+        storage_cfg,
+        &root.join("data"),
+        &root.join("control.json"),
+        provider_override,
+        "worker-bounded-project",
+        root.join("engine.stderr"),
     );
     let http = sql_backend.map(|_| ComposedHttp::start(root, storage_cfg));
     let receipt_url = format!("/api/v4/project/coordination/batches?path=%2Fproject&commandId={SQL_PROJECT_BATCH_COMMAND}");
@@ -8383,19 +9869,29 @@ fn exercise_fenced_project_consultation(
         let receipt = http.request("GET", &receipt_url, SQL_PROJECT_TOKEN, None, 200);
         let receipt = &receipt["data"]["batch"];
         assert_eq!(receipt["batchId"], batch_id);
-        assert_eq!(receipt["assignments"][0]["assignmentId"], rejected_assignment);
+        assert_eq!(
+            receipt["assignments"][0]["assignmentId"],
+            rejected_assignment
+        );
         assert!(receipt["assignments"][0]["execution"].is_null());
         assert!(receipt["assignments"][1]["execution"].is_null());
         let hidden = http.request("GET", &receipt_url, SQL_TENANT_TOKEN, None, 200);
         assert!(hidden["data"]["batch"].is_null());
         let empty = "/api/v4/project/coordination/assignments?path=%2Fempty-documented-project";
-        assert_eq!(http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"], json!([]));
+        assert_eq!(
+            http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"],
+            json!([])
+        );
         client.command("project.dispatch.commit", json!({
             "user_id":OWNER_ID,"project_path":"/empty-documented-project","expected_revision":0,
             "head":{"dagPump":{}},"changes":[],
         }).as_object(), Some("another-project-owner-starts-the-head"), None).unwrap();
-        assert_eq!(http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"], json!([]));
-        let dispatch = |kind, id, status| http.dispatch(SQL_PROJECT_TOKEN, project, kind, id, status);
+        assert_eq!(
+            http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"],
+            json!([])
+        );
+        let dispatch =
+            |kind, id, status| http.dispatch(SQL_PROJECT_TOKEN, project, kind, id, status);
         let response = dispatch("assignments", "unsupported", 501);
         assert_eq!(response["code"], "project_dispatch_scope_unavailable");
         assert!(read_assignment(&client, "unsupported")["value"]["execution"].is_null());
@@ -8409,8 +9905,17 @@ fn exercise_fenced_project_consultation(
         assert_eq!(accepted["data"]["dispatch"], "accepted");
         let execution = &accepted["data"]["execution"];
         let task = execution["taskId"].as_str().unwrap();
-        assert_eq!(task, format!("conversation-attempt:{}", execution["attemptId"].as_str().unwrap()));
-        assert_eq!(dispatch("assignments", "consult", 200)["data"]["execution"]["taskId"], task);
+        assert_eq!(
+            task,
+            format!(
+                "conversation-attempt:{}",
+                execution["attemptId"].as_str().unwrap()
+            )
+        );
+        assert_eq!(
+            dispatch("assignments", "consult", 200)["data"]["execution"]["taskId"],
+            task
+        );
         staged.insert("consult", task.to_owned());
         let undersized = dispatch("assignments", "undersized", 200);
         assert_eq!(undersized["data"]["dispatch"], "accepted");
@@ -8420,27 +9925,51 @@ fn exercise_fenced_project_consultation(
         let batch = dispatch("batches", &batch_id, 200);
         assert_eq!(batch["data"]["dispatches"][0]["status"], "accepted");
         assert_eq!(batch["data"]["dispatches"][1]["status"], "deferred");
-        let task = batch["data"]["assignments"][0]["execution"]["taskId"].as_str().unwrap();
-        assert_eq!(dispatch("batches", &batch_id, 200)["data"]["assignments"][0]["execution"]["taskId"], task);
+        let task = batch["data"]["assignments"][0]["execution"]["taskId"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            dispatch("batches", &batch_id, 200)["data"]["assignments"][0]["execution"]["taskId"],
+            task
+        );
         assert!(read_assignment(&client, &busy_assignment)["value"]["execution"].is_null());
         staged.insert("rejected", task.to_owned());
     }
-    let mut terminal = vec![("consult", "succeeded"), ("rejected", "failed"), ("revoked", "cancelled")];
+    let mut terminal = vec![
+        ("consult", "succeeded"),
+        ("rejected", "failed"),
+        ("revoked", "cancelled"),
+    ];
     if sql_backend.is_some() {
         terminal.push(("undersized", "failed"));
     }
     for (id, expected) in terminal {
         let job = wait_until(id, || {
             let job = read_worker_job(&client, &staged[id]);
-            matches!(job["status"].as_str(), Some("cancelled" | "failed" | "succeeded")).then_some(job)
+            matches!(
+                job["status"].as_str(),
+                Some("cancelled" | "failed" | "succeeded")
+            )
+            .then_some(job)
         });
-        assert_eq!(job["status"], expected, "{job}; worker stderr: {}", fs::read_to_string(root.join("engine.stderr")).unwrap_or_default());
+        assert_eq!(
+            job["status"],
+            expected,
+            "{job}; worker stderr: {}",
+            fs::read_to_string(root.join("engine.stderr")).unwrap_or_default()
+        );
     }
     let mut observed = calls.lock().unwrap().clone();
     observed.sort();
     let mut expected = vec!["consult".to_owned(), rejected_brief];
     expected.sort();
-    assert_eq!(observed, expected, "batch job: {}; grant: {}", read_worker_job(&client, &staged["rejected"]), read_assignment(&client, &rejected_assignment));
+    assert_eq!(
+        observed,
+        expected,
+        "batch job: {}; grant: {}",
+        read_worker_job(&client, &staged["rejected"]),
+        read_assignment(&client, &rejected_assignment)
+    );
     let settled = read_assignment(&client, "consult");
     assert_eq!(settled["segmented"]["legacyMetadata"]["preserved"], true);
     assert_eq!(settled["segmented"]["sequence"], 1);
@@ -8455,22 +9984,43 @@ fn exercise_fenced_project_consultation(
     assert_eq!(receipt[0]["reported_tokens"], 0);
     if let Some(http) = &http {
         let undersized = read_assignment(&client, "undersized");
-        assert_eq!(undersized["value"]["modelAttempts"][0]["phase"], "settled", "{undersized}");
-        assert_eq!(undersized["value"]["modelAttempts"][0]["usage_complete"], true);
-        assert_eq!(undersized["value"]["modelAttempts"][0]["reported_tokens"], 0);
+        assert_eq!(
+            undersized["value"]["modelAttempts"][0]["phase"], "settled",
+            "{undersized}"
+        );
+        assert_eq!(
+            undersized["value"]["modelAttempts"][0]["usage_complete"],
+            true
+        );
+        assert_eq!(
+            undersized["value"]["modelAttempts"][0]["reported_tokens"],
+            0
+        );
         let terminal = http.dispatch(SQL_PROJECT_TOKEN, project, "assignments", "consult", 200);
         assert_eq!(terminal["data"]["execution"]["taskId"], staged["consult"]);
         let terminal = http.dispatch(SQL_PROJECT_TOKEN, project, "batches", &batch_id, 200);
-        assert_eq!(terminal["data"]["assignments"][0]["execution"]["taskId"], staged["rejected"]);
+        assert_eq!(
+            terminal["data"]["assignments"][0]["execution"]["taskId"],
+            staged["rejected"]
+        );
         assert_eq!(terminal["data"]["dispatches"][1]["status"], "deferred");
         let receipt = http.request("GET", &receipt_url, SQL_PROJECT_TOKEN, None, 200);
         assert_eq!(
             receipt["data"]["batch"]["assignments"][0]["execution"]["taskId"],
             staged["rejected"]
         );
-        assert_eq!(read_assignment(&client, &rejected_assignment)["value"]["modelAttempts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            read_assignment(&client, &rejected_assignment)["value"]["modelAttempts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
-    assert_eq!(read_assignment(&client, "revoked")["value"]["modelAttempts"], json!([]));
+    assert_eq!(
+        read_assignment(&client, "revoked")["value"]["modelAttempts"],
+        json!([])
+    );
     let stored_turn = client.query("turn.get", json!({
         "conversation_id":"consult","turn_id":settled["value"]["execution"]["turnId"],"user_id":OWNER_ID,
     }).as_object(), None, None).unwrap();
@@ -8484,11 +10034,16 @@ fn exercise_fenced_project_consultation(
     };
     let mut rework = request("linked-rework");
     rework["reworkOf"] = dependency.clone();
-    append_grants(2, "ready", vec![
-        dependency_grant("dependent"),
-        dependency_grant("after-review-changed"),
-        assignment("linked-rework", rework),
-    ], "dependent-grants");
+    append_grants(
+        2,
+        "ready",
+        vec![
+            dependency_grant("dependent"),
+            dependency_grant("after-review-changed"),
+            assignment("linked-rework", rework),
+        ],
+        "dependent-grants",
+    );
     let birth = |id: &str, nonce: &str| {
         client.command("turn.create_pair", json!({
             "user_id":OWNER_ID,"conversation_id":id,"dispatch_mode":"project_dispatch_birth_v1",
@@ -8506,7 +10061,10 @@ fn exercise_fenced_project_consultation(
     if let Some(http) = &http {
         let pending = http.dispatch(SQL_PROJECT_TOKEN, project, "assignments", "dependent", 200);
         assert_eq!(pending["data"]["dispatch"], "deferred", "{pending}");
-        assert_eq!(pending["data"]["dependencyStates"][0]["status"], "waiting_review");
+        assert_eq!(
+            pending["data"]["dependencyStates"][0]["status"],
+            "waiting_review"
+        );
     }
     assert!(birth("dependent", "dependent-before-review").is_err());
     assert!(read_assignment(&client, "dependent")["value"]["execution"].is_null());
@@ -8537,15 +10095,30 @@ fn exercise_fenced_project_consultation(
         let mut stale = review_request.clone();
         stale["resultRevision"] = json!(revision + 1);
         http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(stale), 409);
-        let accepted = http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request.clone()), 200);
+        let accepted = http.request(
+            "POST",
+            endpoint,
+            SQL_PROJECT_TOKEN,
+            Some(review_request.clone()),
+            200,
+        );
         assert_eq!(accepted["data"]["review"]["decision"], "accept");
         let version = read_assignment(&client, "consult")["version"].clone();
-        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request), 200);
+        http.request(
+            "POST",
+            endpoint,
+            SQL_PROJECT_TOKEN,
+            Some(review_request),
+            200,
+        );
         assert_eq!(read_assignment(&client, "consult")["version"], version);
         let list = "/api/v4/project/coordination/assignments?path=%2Fproject";
         let page = http.request("GET", list, SQL_PROJECT_TOKEN, None, 200);
         let visible = page["data"]["assignments"].as_array().unwrap();
-        let consult = visible.iter().find(|row| row["assignmentId"] == "consult").unwrap();
+        let consult = visible
+            .iter()
+            .find(|row| row["assignmentId"] == "consult")
+            .unwrap();
         assert_eq!(consult["review"]["decision"], "accept");
         assert_eq!(consult["execution"]["result"]["content"], "Bounded answer");
         assert!(consult["request"]["authorizationSource"].is_null());
@@ -8569,37 +10142,85 @@ fn exercise_fenced_project_consultation(
         enqueue("dependent", &attempt, "enqueue-reviewed-dependent").unwrap();
         attempt
     };
-    let dependent_task = format!("conversation-attempt:{}", dependent_attempt.as_str().unwrap());
+    let dependent_task = format!(
+        "conversation-attempt:{}",
+        dependent_attempt.as_str().unwrap()
+    );
     let completed = wait_until("reviewed dependency enters the resident", || {
         let job = read_worker_job(&client, &dependent_task);
-        matches!(job["status"].as_str(), Some("cancelled" | "failed" | "succeeded")).then_some(job)
+        matches!(
+            job["status"].as_str(),
+            Some("cancelled" | "failed" | "succeeded")
+        )
+        .then_some(job)
     });
     assert_eq!(completed["status"], "succeeded", "{completed}");
-    assert_eq!(calls.lock().unwrap().iter().filter(|prompt| *prompt == "dependent").count(), 1);
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|prompt| *prompt == "dependent")
+            .count(),
+        1
+    );
 
     let staged = birth("after-review-changed", "birth-before-review-changes").unwrap();
     let attempt = &staged["projectExecution"]["attemptId"];
-    let head_identity = json!({"user_id":OWNER_ID,"project_path":project,"collection":"head","id":"root"});
-    let before_link = client.query("project.dispatch.get", head_identity.as_object(), None, None).unwrap();
+    let head_identity =
+        json!({"user_id":OWNER_ID,"project_path":project,"collection":"head","id":"root"});
+    let before_link = client
+        .query(
+            "project.dispatch.get",
+            head_identity.as_object(),
+            None,
+            None,
+        )
+        .unwrap();
     let mut next_head = before_link["value"]["state"].clone();
     let sequence = next_head["nextSequence"].as_u64().unwrap() + 1;
     next_head["nextSequence"] = json!(sequence);
-    next_head["counts"]["assignments"] = json!(next_head["counts"]["assignments"].as_u64().unwrap() + 1);
+    next_head["counts"]["assignments"] =
+        json!(next_head["counts"]["assignments"].as_u64().unwrap() + 1);
     let mut denied = request("linked-rework");
     denied["reworkOf"] = dependency.clone();
     let denied = assignment("unreviewed-linked-grant", denied);
     let changes = tofu_project::dispatch_repo_ext::seg_build_changes(
-        "assignments", &denied["value"], sequence as i64, 0, true, &json!({}),
+        "assignments",
+        &denied["value"],
+        sequence as i64,
+        0,
+        true,
+        &json!({}),
     );
     assert!(client.command("project.dispatch.commit", json!({
         "user_id":OWNER_ID,"project_path":project,"expected_revision":before_link["version"],
         "head":next_head,"changes":changes,"verify_linked_rework":true,
     }).as_object(), Some("unreviewed-linked-grant"), None).is_err());
-    assert_eq!(client.query("project.dispatch.get", head_identity.as_object(), None, None).unwrap(), before_link);
-    assert!(client.query("project.dispatch.get", json!({
-        "user_id":OWNER_ID,"project_path":project,"collection":"assignments",
-        "id":seg_key("unreviewed-linked-grant"),
-    }).as_object(), None, None).unwrap().is_null());
+    assert_eq!(
+        client
+            .query(
+                "project.dispatch.get",
+                head_identity.as_object(),
+                None,
+                None
+            )
+            .unwrap(),
+        before_link
+    );
+    assert!(client
+        .query(
+            "project.dispatch.get",
+            json!({
+                "user_id":OWNER_ID,"project_path":project,"collection":"assignments",
+                "id":seg_key("unreviewed-linked-grant"),
+            })
+            .as_object(),
+            None,
+            None
+        )
+        .unwrap()
+        .is_null());
 
     assert!(birth("linked-rework", "linked-rework-before-review").is_err());
     assert!(read_assignment(&client, "linked-rework")["value"]["execution"].is_null());
@@ -8610,15 +10231,31 @@ fn exercise_fenced_project_consultation(
     let linked_task = format!("conversation-attempt:{}", rework_attempt.as_str().unwrap());
     let linked = wait_until("exact reviewed rework reaches the resident", || {
         let job = read_worker_job(&client, &linked_task);
-        matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
+        matches!(
+            job["status"].as_str(),
+            Some("failed" | "cancelled" | "succeeded")
+        )
+        .then_some(job)
     });
     assert_eq!(linked["status"], "succeeded", "{linked}");
-    assert_eq!(calls.lock().unwrap().iter().filter(|prompt| *prompt == "linked-rework").count(), 1);
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|prompt| *prompt == "linked-rework")
+            .count(),
+        1
+    );
     enqueue("after-review-changed", attempt, "enqueue-after-rework").unwrap();
     let task = format!("conversation-attempt:{}", attempt.as_str().unwrap());
     let completed = wait_until("born worker retains its prerequisite", || {
         let job = read_worker_job(&client, &task);
-        matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
+        matches!(
+            job["status"].as_str(),
+            Some("failed" | "cancelled" | "succeeded")
+        )
+        .then_some(job)
     });
     assert_eq!(completed["status"], "succeeded", "{completed}");
     child.terminate_and_expect_clean_exit();
@@ -8627,8 +10264,14 @@ fn exercise_fenced_project_consultation(
     let dependent_turn = client.query("turn.get", json!({
         "user_id":OWNER_ID,"conversation_id":"dependent","turn_id":dependent["value"]["execution"]["turnId"],
     }).as_object(), None, None).unwrap();
-    let dependent_revision = tofu_contracts::project_dispatch::result_revision(&dependent_turn).unwrap();
-    review("dependent", "accept", dependent_revision, "review-dependent");
+    let dependent_revision =
+        tofu_contracts::project_dispatch::result_revision(&dependent_turn).unwrap();
+    review(
+        "dependent",
+        "accept",
+        dependent_revision,
+        "review-dependent",
+    );
     let child_grant = |id| {
         let mut request = request(id);
         request["dependencies"] = json!([{
@@ -8636,22 +10279,44 @@ fn exercise_fenced_project_consultation(
         }]);
         assignment(id, request)
     };
-    append_grants(3, "ready", vec![child_grant("after-withdrawal"), child_grant("queued-before-withdrawal")], "transitive-dependency-grants");
+    append_grants(
+        3,
+        "ready",
+        vec![
+            child_grant("after-withdrawal"),
+            child_grant("queued-before-withdrawal"),
+        ],
+        "transitive-dependency-grants",
+    );
     assert!(birth("after-withdrawal", "transitive-review-still-pending").is_err());
     review("consult", "accept", revision, "restore-prerequisite-review");
     let to_queue = birth("after-withdrawal", "birth-before-withdrawal").unwrap();
     let queued = birth("queued-before-withdrawal", "birth-queued-before-withdrawal").unwrap();
     let queued_attempt = &queued["projectExecution"]["attemptId"];
-    enqueue("queued-before-withdrawal", queued_attempt, "enqueue-before-withdrawal").unwrap();
+    enqueue(
+        "queued-before-withdrawal",
+        queued_attempt,
+        "enqueue-before-withdrawal",
+    )
+    .unwrap();
     if let Some(http) = &http {
         let endpoint = "/api/v4/project/coordination/assignments/revoke";
         let request = json!({"projectPath":project,"assignmentId":"consult","expectedRevision":2});
-        http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(request.clone()), 200);
+        http.request(
+            "POST",
+            endpoint,
+            SQL_PROJECT_TOKEN,
+            Some(request.clone()),
+            200,
+        );
         let revoked = read_assignment(&client, "consult");
         assert_eq!(revoked["value"]["grant"]["revoked"], true);
         assert_eq!(revoked["value"]["grant"]["revision"], 3);
         http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(request), 200);
-        assert_eq!(revoked["version"], read_assignment(&client, "consult")["version"]);
+        assert_eq!(
+            revoked["version"],
+            read_assignment(&client, "consult")["version"]
+        );
     } else {
         let current = read_assignment(&client, "consult");
         let mut withdrawn = current["segmented"].clone();
@@ -8668,39 +10333,78 @@ fn exercise_fenced_project_consultation(
         assert_eq!(lookup["data"]["assignments"][0]["revoked"], true);
         assert_eq!(lookup["data"]["assignments"][0]["grantRevision"], 3);
     }
-    assert!(enqueue("after-withdrawal", &to_queue["projectExecution"]["attemptId"], "enqueue-after-withdrawal").is_err());
+    assert!(enqueue(
+        "after-withdrawal",
+        &to_queue["projectExecution"]["attemptId"],
+        "enqueue-after-withdrawal"
+    )
+    .is_err());
     let child = ResidentChild::spawn(
-        storage_cfg, &root.join("data"), &root.join("control.json"), provider_override,
-        "worker-review-withdrawn", root.join("withdrawn-engine.stderr"),
+        storage_cfg,
+        &root.join("data"),
+        &root.join("control.json"),
+        provider_override,
+        "worker-review-withdrawn",
+        root.join("withdrawn-engine.stderr"),
     );
     let task = format!("conversation-attempt:{}", queued_attempt.as_str().unwrap());
-    let terminal = wait_until("withdrawn transitive prerequisite fences paid entry", || {
-        let job = read_worker_job(&client, &task);
-        matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
-    });
+    let terminal = wait_until(
+        "withdrawn transitive prerequisite fences paid entry",
+        || {
+            let job = read_worker_job(&client, &task);
+            matches!(
+                job["status"].as_str(),
+                Some("failed" | "cancelled" | "succeeded")
+            )
+            .then_some(job)
+        },
+    );
     assert_ne!(terminal["status"], "succeeded", "{terminal}");
-    assert!(read_assignment(&client, "queued-before-withdrawal")["value"]["modelAttempts"].as_array().unwrap().is_empty());
-    assert!(!calls.lock().unwrap().iter().any(|prompt| prompt == "queued-before-withdrawal"));
+    assert!(
+        read_assignment(&client, "queued-before-withdrawal")["value"]["modelAttempts"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|prompt| prompt == "queued-before-withdrawal"));
     if let Some(http) = &http {
         let single = "/api/v4/project/coordination/assignments";
         let batch = "/api/v4/project/coordination/batches";
         let post = |endpoint, command, body, status| {
-            http.request_with_auth("POST", endpoint,
+            http.request_with_auth(
+                "POST",
+                endpoint,
                 &format!("Authorization: Bearer {SQL_PROJECT_TOKEN}\r\nIdempotency-Key: {command}"),
-                Some(body), &[status])
+                Some(body),
+                &[status],
+            )
         };
         let mut requested = request("browser-grant");
         requested["profile"] = explicit_consult;
         requested["budget"]["deadline"] = json!(now_unix_ms() as f64 / 1000.0 + 60.0);
-        http.request("POST", single, SQL_PROJECT_TOKEN, Some(requested.clone()), 400);
+        http.request(
+            "POST",
+            single,
+            SQL_PROJECT_TOKEN,
+            Some(requested.clone()),
+            400,
+        );
         let mut stale = requested.clone();
-        stale["authorizationSource"]["projectionRevision"] = json!(source_witness["projectionRevision"].as_u64().unwrap() + 1);
+        stale["authorizationSource"]["projectionRevision"] =
+            json!(source_witness["projectionRevision"].as_u64().unwrap() + 1);
         post(single, "stale-browser", stale, 409);
         let first = post(single, "browser-grant", requested.clone(), 200);
         assert_eq!(first["data"]["dispatch"], "accepted");
         assert_eq!(first["data"]["assignmentId"], browser_grant);
         let retry = post(single, "browser-grant", requested.clone(), 200);
-        assert_eq!(retry["data"]["execution"]["attemptId"], first["data"]["execution"]["attemptId"]);
+        assert_eq!(
+            retry["data"]["execution"]["attemptId"],
+            first["data"]["execution"]["attemptId"]
+        );
         let lookup = format!("{single}?path=%2Fproject&commandId=browser-grant");
         let receipt = http.request("GET", &lookup, SQL_PROJECT_TOKEN, None, 200);
         assert_eq!(receipt["data"]["assignments"][0]["request"], requested);
@@ -8722,8 +10426,12 @@ fn exercise_fenced_project_consultation(
         invalid["workers"][1]["recipientId"] = json!("not-an-owned-conversation");
         post(batch, "invalid-browser-batch", invalid, 409);
         let invalid_lookup = format!("{batch}?path=%2Fproject&commandId=invalid-browser-batch");
-        assert!(http.request("GET", &invalid_lookup, SQL_PROJECT_TOKEN, None, 200)["data"]["batch"].is_null());
-        let invalid_id = repo_batch_identity("project.dispatch.v1", &key, "invalid-browser-batch").unwrap();
+        assert!(
+            http.request("GET", &invalid_lookup, SQL_PROJECT_TOKEN, None, 200)["data"]["batch"]
+                .is_null()
+        );
+        let invalid_id =
+            repo_batch_identity("project.dispatch.v1", &key, "invalid-browser-batch").unwrap();
         let invalid_child = repo_batch_assignment_id(&invalid_id, 0).unwrap();
         for id in [invalid_child.clone(), seg_key(&invalid_child)] {
             assert!(read_assignment(&client, &id).is_null());
@@ -8732,10 +10440,18 @@ fn exercise_fenced_project_consultation(
         assert_eq!(admitted["data"]["batchId"], browser_batch);
         let reread = post(batch, "browser-batch", batch_request, 200);
         for (ordinal, id) in browser_workers.iter().enumerate() {
-            assert_eq!(admitted["data"]["dispatches"][ordinal]["status"], "accepted");
-            assert_eq!(admitted["data"]["assignments"][ordinal]["assignmentId"], *id);
-            assert_eq!(reread["data"]["assignments"][ordinal]["execution"]["attemptId"],
-                admitted["data"]["assignments"][ordinal]["execution"]["attemptId"]);
+            assert_eq!(
+                admitted["data"]["dispatches"][ordinal]["status"],
+                "accepted"
+            );
+            assert_eq!(
+                admitted["data"]["assignments"][ordinal]["assignmentId"],
+                *id
+            );
+            assert_eq!(
+                reread["data"]["assignments"][ordinal]["execution"]["attemptId"],
+                admitted["data"]["assignments"][ordinal]["execution"]["attemptId"]
+            );
         }
         for id in std::iter::once(&browser_grant).chain(&browser_workers) {
             let done = wait_until("HTTP-authorized consultation settles once", || {
@@ -8748,31 +10464,57 @@ fn exercise_fenced_project_consultation(
         }
 
         let predecessor = read_assignment(&client, &browser_grant);
-        let predecessor_task = format!("conversation-attempt:{}",
-            predecessor["value"]["execution"]["attemptId"].as_str().unwrap());
+        let predecessor_task = format!(
+            "conversation-attempt:{}",
+            predecessor["value"]["execution"]["attemptId"]
+                .as_str()
+                .unwrap()
+        );
         let finished = wait_until("browser rework predecessor has a completed Turn", || {
             let job = read_worker_job(&client, &predecessor_task);
-            matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
+            matches!(
+                job["status"].as_str(),
+                Some("failed" | "cancelled" | "succeeded")
+            )
+            .then_some(job)
         });
         assert_eq!(finished["status"], "succeeded", "{finished}");
-        let predecessor_turn = client.query("turn.get", json!({
-            "user_id":OWNER_ID,"conversation_id":"browser-grant",
-            "turn_id":predecessor["value"]["execution"]["turnId"],
-        }).as_object(), None, None).unwrap();
-        let result_revision = tofu_contracts::project_dispatch::result_revision(&predecessor_turn).unwrap();
+        let predecessor_turn = client
+            .query(
+                "turn.get",
+                json!({
+                    "user_id":OWNER_ID,"conversation_id":"browser-grant",
+                    "turn_id":predecessor["value"]["execution"]["turnId"],
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let result_revision =
+            tofu_contracts::project_dispatch::result_revision(&predecessor_turn).unwrap();
         let mut rework = request("browser-rework");
         rework["reworkOf"] = json!({"assignmentId":browser_grant,"grantRevision":1,"resultRevision":result_revision});
         post(single, "browser-rework", rework.clone(), 409);
         assert!(read_assignment(&client, &browser_rework).is_null());
         let review_path = "/api/v4/project/coordination/assignments/review";
-        http.request("POST", review_path, SQL_PROJECT_TOKEN, Some(json!({
-            "projectPath":project,"assignmentId":browser_grant,"expectedRevision":1,
-            "decision":"rework","note":"","resultRevision":result_revision,
-        })), 200);
+        http.request(
+            "POST",
+            review_path,
+            SQL_PROJECT_TOKEN,
+            Some(json!({
+                "projectPath":project,"assignmentId":browser_grant,"expectedRevision":1,
+                "decision":"rework","note":"","resultRevision":result_revision,
+            })),
+            200,
+        );
         let admitted = post(single, "browser-rework", rework.clone(), 200);
         let replay = post(single, "browser-rework", rework, 200);
         assert_eq!(admitted["data"]["assignmentId"], browser_rework);
-        assert_eq!(admitted["data"]["execution"]["attemptId"], replay["data"]["execution"]["attemptId"]);
+        assert_eq!(
+            admitted["data"]["execution"]["attemptId"],
+            replay["data"]["execution"]["attemptId"]
+        );
         let done = wait_until("HTTP-authenticated linked rework settles", || {
             let row = read_assignment(&client, &browser_rework);
             (row["value"]["modelAttempts"][0]["phase"] == "settled").then_some(row)
@@ -8798,30 +10540,71 @@ fn exercise_fenced_project_consultation(
         assert_eq!(unauthorized.code, "database_conflict");
         assert!(read_worker_job(&client, &task_id).is_null());
         let response = post(scope, command, request.clone(), 200);
-        assert_eq!(response["data"]["revocations"][0]["cancellation"]["state"], "terminal", "{response}");
-        assert!(matches!(response["data"]["revocations"][1]["cancellation"]["state"].as_str(), Some("signaled" | "terminal")), "{response}");
+        assert_eq!(
+            response["data"]["revocations"][0]["cancellation"]["state"], "terminal",
+            "{response}"
+        );
+        assert!(
+            matches!(
+                response["data"]["revocations"][1]["cancellation"]["state"].as_str(),
+                Some("signaled" | "terminal")
+            ),
+            "{response}"
+        );
         let queued = read_worker_job(&client, &task_id);
-        assert!(queued["cancelRequestedAtMs"].as_u64().is_some_and(|at| at > 0), "{queued}");
+        assert!(
+            queued["cancelRequestedAtMs"]
+                .as_u64()
+                .is_some_and(|at| at > 0),
+            "{queued}"
+        );
         let retry = format!("{scope}/retry");
         let view = wait_until("scope cancellation settles the unstarted Attempt", || {
-            let response = http.request("POST", &retry, SQL_PROJECT_TOKEN, Some(json!({
-                "projectPath":project,"changeId":response["data"]["changeId"],
-            })), 200);
+            let response = http.request(
+                "POST",
+                &retry,
+                SQL_PROJECT_TOKEN,
+                Some(json!({
+                    "projectPath":project,"changeId":response["data"]["changeId"],
+                })),
+                200,
+            );
             (response["data"]["stopConfirmed"] == true).then(|| response["data"].clone())
         });
-        assert_eq!(view["revocations"][1]["cancellation"]["state"], "terminal", "{view}");
+        assert_eq!(
+            view["revocations"][1]["cancellation"]["state"], "terminal",
+            "{view}"
+        );
         assert_eq!(view["notifications"].as_array().unwrap().len(), 2);
         for notice in view["notifications"].as_array().unwrap() {
             assert_eq!(notice["state"], "submitted", "{view}");
-            assert_eq!(notice["messageEvidence"]["id"], notice["messageId"], "{view}");
+            assert_eq!(
+                notice["messageEvidence"]["id"], notice["messageId"],
+                "{view}"
+            );
             assert_eq!(notice["messageEvidence"]["state"], "submitted");
         }
         assert_eq!(post(scope, command, request, 200)["data"], view);
         let history = format!("{scope}?path=%2Fproject&commandId={command}");
-        assert_eq!(http.request("GET", &history, SQL_PROJECT_TOKEN, None, 200)["data"]["scopeChanges"], json!([view]));
-        assert_eq!(http.request("GET", &history, SQL_TENANT_TOKEN, None, 200)["data"]["scopeChanges"], json!([]));
-        assert!(read_assignment(&client, "after-withdrawal")["value"]["modelAttempts"].as_array().unwrap().is_empty());
-        assert!(!calls.lock().unwrap().iter().any(|prompt| prompt == "after-withdrawal"));
+        assert_eq!(
+            http.request("GET", &history, SQL_PROJECT_TOKEN, None, 200)["data"]["scopeChanges"],
+            json!([view])
+        );
+        assert_eq!(
+            http.request("GET", &history, SQL_TENANT_TOKEN, None, 200)["data"]["scopeChanges"],
+            json!([])
+        );
+        assert!(
+            read_assignment(&client, "after-withdrawal")["value"]["modelAttempts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|prompt| prompt == "after-withdrawal"));
     }
     child.terminate_and_expect_clean_exit();
     drop(provider);
@@ -8847,14 +10630,26 @@ fn resident_serve_preserves_the_bound_attempt_on_legacy_project_takeover() {
     );
     let legacy_worker = "legacy-project-worker";
     let job = claim_next_worker_job(
-        &client, legacy_worker, &["conversation-attempt"], now_unix_ms(), 60_000,
+        &client,
+        legacy_worker,
+        &["conversation-attempt"],
+        now_unix_ms(),
+        60_000,
         "claim-legacy-project-worker",
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(job["taskId"], task_id);
     let claim = WorkerClaim::from_job_document(&job, legacy_worker).unwrap();
     let started = start_attempt(
-        &client, OWNER_ID, &attempt_id, &task_id, &claim, None, "start-legacy-project-worker",
-    ).unwrap();
+        &client,
+        OWNER_ID,
+        &attempt_id,
+        &task_id,
+        &claim,
+        None,
+        "start-legacy-project-worker",
+    )
+    .unwrap();
     assert_eq!(started["status"], "running");
     client.close();
     let db = IsolatedTofuDb::open_or_init(db.shutdown());
@@ -8875,16 +10670,26 @@ fn resident_serve_preserves_the_bound_attempt_on_legacy_project_takeover() {
     );
     let closed = wait_until("legacy project job retirement", || {
         let job = read_worker_job(&client, &task_id);
-        matches!(job["status"].as_str(), Some("cancelled" | "failed" | "succeeded")).then_some(job)
+        matches!(
+            job["status"].as_str(),
+            Some("cancelled" | "failed" | "succeeded")
+        )
+        .then_some(job)
     });
     child.terminate_and_expect_clean_exit();
     let turn = read_turn_record(&client, OWNER_ID, conversation, &turn_id).unwrap();
     assert_eq!(turn["currentAttemptId"], attempt_id);
     assert_eq!(turn["status"], "interrupted");
     assert_eq!(turn["settlement"]["cause"], "server_restart");
-    assert_eq!(read_attempt(&client, OWNER_ID, &attempt_id, false).unwrap()["status"], "interrupted");
+    assert_eq!(
+        read_attempt(&client, OWNER_ID, &attempt_id, false).unwrap()["status"],
+        "interrupted"
+    );
     assert_eq!(closed["status"], "cancelled");
-    assert_eq!(closed["error"]["code"], "project_dispatch_runtime_unavailable");
+    assert_eq!(
+        closed["error"]["code"],
+        "project_dispatch_runtime_unavailable"
+    );
     assert_eq!(provider_calls.load(Ordering::Relaxed), 0);
     drop(provider);
     db.shutdown();
@@ -8941,14 +10746,24 @@ fn resident_serve_interrupts_a_previously_queued_project_dispatch_before_provide
 
     let guarded = wait_until("project dispatch interruption receipt", || {
         let job = read_worker_job(&client, &guarded_task);
-        matches!(job["status"].as_str(), Some("cancelled" | "failed" | "succeeded")).then_some(job)
+        matches!(
+            job["status"].as_str(),
+            Some("cancelled" | "failed" | "succeeded")
+        )
+        .then_some(job)
     });
     assert_eq!(guarded["status"], "cancelled");
-    assert_eq!(guarded["error"]["code"], "project_dispatch_runtime_unavailable");
+    assert_eq!(
+        guarded["error"]["code"],
+        "project_dispatch_runtime_unavailable"
+    );
     let attempt = read_attempt(&client, OWNER_ID, &guarded_attempt, false).unwrap();
     assert_eq!(attempt["status"], "interrupted");
     let turn = read_turn_record(&client, OWNER_ID, "project-consultation", &guarded_turn).unwrap();
-    assert_eq!(turn["settlement"]["cause"], "project_dispatch_runtime_unavailable");
+    assert_eq!(
+        turn["settlement"]["cause"],
+        "project_dispatch_runtime_unavailable"
+    );
     let events = read_all_task_events(&client, &guarded_task).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event"]["type"], "aborted");
@@ -8956,7 +10771,10 @@ fn resident_serve_interrupts_a_previously_queued_project_dispatch_before_provide
         let job = read_worker_job(&client, &ordinary_task);
         (job["status"] == "succeeded").then_some(())
     });
-    assert_eq!(*calls.lock().unwrap(), vec![json!("This ordinary request may continue.")]);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![json!("This ordinary request may continue.")]
+    );
 
     child.terminate_and_expect_clean_exit();
     drop(provider);

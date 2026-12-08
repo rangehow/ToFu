@@ -68,7 +68,10 @@ struct NativeNetworkLaunch {
 }
 
 fn read_saved_server_rows(launch: &NativeNetworkLaunch) -> Option<serde_json::Map<String, Value>> {
-    let path = launch.config_dir.join("mcp_servers").join(format!("{}.json", launch.owner));
+    let path = launch
+        .config_dir
+        .join("mcp_servers")
+        .join(format!("{}.json", launch.owner));
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -151,11 +154,12 @@ impl McpHostClient {
             return is_executable_file(path).then(|| path.to_path_buf());
         }
         if let Some(root) = repo_hint {
-            for rel in [
-                "target/release/tofu-mcp-host",
-                "target/debug/tofu-mcp-host",
-            ] {
+            for rel in ["target/release/tofu-mcp-host", "target/debug/tofu-mcp-host"] {
                 let candidate = root.join(rel);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+                let candidate = root.join(format!("{rel}{}", std::env::consts::EXE_SUFFIX));
                 if is_executable_file(&candidate) {
                     return Some(candidate);
                 }
@@ -163,17 +167,27 @@ impl McpHostClient {
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let candidate = dir.join("tofu-mcp-host");
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
+                for name in [
+                    "tofu-mcp-host".to_owned(),
+                    format!("tofu-mcp-host{}", std::env::consts::EXE_SUFFIX),
+                ] {
+                    let candidate = dir.join(name);
+                    if is_executable_file(&candidate) {
+                        return Some(candidate);
+                    }
                 }
             }
         }
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join("tofu-mcp-host");
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
+                for name in [
+                    "tofu-mcp-host".to_owned(),
+                    format!("tofu-mcp-host{}", std::env::consts::EXE_SUFFIX),
+                ] {
+                    let candidate = dir.join(name);
+                    if is_executable_file(&candidate) {
+                        return Some(candidate);
+                    }
                 }
             }
         }
@@ -406,12 +420,23 @@ impl McpHostClient {
         )
     }
 
-    pub(crate) fn settings_snapshot(&self, owner: u64, budget: Duration) -> Result<Value, McpCallError> {
+    pub(crate) fn settings_snapshot(
+        &self,
+        owner: u64,
+        budget: Duration,
+    ) -> Result<Value, McpCallError> {
         if !self.has_native_network(owner) {
-            return Err(McpCallError::new("unavailable", "Owner MCP host is unavailable"));
+            return Err(McpCallError::new(
+                "unavailable",
+                "Owner MCP host is unavailable",
+            ));
         }
         let deadline = Instant::now() + budget;
-        let process = self.process.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let process = self
+            .process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let Some(process) = process else {
             return Ok(json!({"servers":{}}));
         };
@@ -432,7 +457,9 @@ impl McpHostClient {
         budget: Duration,
     ) -> Result<Value, McpCallError> {
         self.mutate_saved_settings(
-            owner, budget, "replace_saved_tool_filter",
+            owner,
+            budget,
+            "replace_saved_tool_filter",
             json!({"owner_user_id":owner,"name":name,"tools":tools}),
             |path| {
                 #[cfg(unix)]
@@ -440,37 +467,54 @@ impl McpHostClient {
                     let result = tofu_core_utils::mcp_settings::McpSettingsFile::open(path)
                         .and_then(|file| file.replace_disabled_tools(name, tools));
                     Ok(match result {
-                        Ok(_file) => json!({"applied":false,"mcp_tool_summary":{"servers":[],"total":0}}),
+                        Ok(_file) => {
+                            json!({"applied":false,"mcp_tool_summary":{"servers":[],"total":0}})
+                        }
                         Err(error) => json!({"error":error.code()}),
                     })
                 }
                 #[cfg(not(unix))]
                 {
                     let _ = path;
-                    Err(McpCallError::new("unavailable", "Cold MCP Settings update is unavailable"))
+                    Err(McpCallError::new(
+                        "unavailable",
+                        "Cold MCP Settings update is unavailable",
+                    ))
                 }
             },
         )
     }
 
     pub(crate) fn remove_saved_server(
-        &self, owner: u64, name: &str, budget: Duration,
+        &self,
+        owner: u64,
+        name: &str,
+        budget: Duration,
     ) -> Result<Value, McpCallError> {
         self.mutate_saved_settings(
-            owner, budget, "remove_saved_server",
+            owner,
+            budget,
+            "remove_saved_server",
             json!({"owner_user_id":owner,"name":name}),
             |path| {
                 #[cfg(unix)]
                 {
-                    Ok(match tofu_core_utils::mcp_settings::McpSettingsFile::remove_offline(path, name) {
-                        Ok(()) => json!({"removed":true}),
-                        Err(error) => json!({"error":error.code()}),
-                    })
+                    Ok(
+                        match tofu_core_utils::mcp_settings::McpSettingsFile::remove_offline(
+                            path, name,
+                        ) {
+                            Ok(()) => json!({"removed":true}),
+                            Err(error) => json!({"error":error.code()}),
+                        },
+                    )
                 }
                 #[cfg(not(unix))]
                 {
                     let _ = path;
-                    Err(McpCallError::new("unavailable", "Cold MCP Settings update is unavailable"))
+                    Err(McpCallError::new(
+                        "unavailable",
+                        "Cold MCP Settings update is unavailable",
+                    ))
                 }
             },
         )
@@ -485,20 +529,35 @@ impl McpHostClient {
         offline: impl FnOnce(&Path) -> Result<Value, McpCallError>,
     ) -> Result<Value, McpCallError> {
         let deadline = Instant::now() + budget;
-        let launch = self.native_network.as_ref().filter(|launch| launch.owner == owner)
+        let launch = self
+            .native_network
+            .as_ref()
+            .filter(|launch| launch.owner == owner)
             .ok_or_else(|| McpCallError::new("unavailable", "Owner MCP host is unavailable"))?;
         let slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
-        let process = slot.as_ref().filter(|process| {
-            !process.closed.load(Ordering::SeqCst) || !process.child.lock()
-                .unwrap_or_else(|e| e.into_inner()).as_mut()
-                .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_some()))
-        }).cloned();
+        let process = slot
+            .as_ref()
+            .filter(|process| {
+                !process.closed.load(Ordering::SeqCst)
+                    || !process
+                        .child
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                        .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_some()))
+            })
+            .cloned();
         if let Some(process) = process {
             drop(slot);
             return self.request_on_process(&process, method, params, None, Some(deadline));
         }
         // Keep startup excluded until the cold saved row has been replaced.
-        offline(&launch.config_dir.join("mcp_servers").join(format!("{owner}.json")))
+        offline(
+            &launch
+                .config_dir
+                .join("mcp_servers")
+                .join(format!("{owner}.json")),
+        )
     }
 
     pub(crate) fn connect_configured(
@@ -563,22 +622,43 @@ impl McpHostClient {
         budget: Duration,
     ) -> Result<Value, McpCallError> {
         let deadline = Instant::now() + budget;
-        let launch = self.native_network.as_ref().filter(|launch| launch.owner == owner)
+        let launch = self
+            .native_network
+            .as_ref()
+            .filter(|launch| launch.owner == owner)
             .ok_or_else(|| McpCallError::new("unavailable", "Owner MCP host is unavailable"))?;
         let (method, params, already_closed, saved_settings_loaded) = if let Some(name) = name {
-            ("disconnect_saved_server", json!({"owner_user_id":owner,"name":name}), json!({"disconnected":true}), true)
+            (
+                "disconnect_saved_server",
+                json!({"owner_user_id":owner,"name":name}),
+                json!({"disconnected":true}),
+                true,
+            )
         } else {
             let rows = read_saved_server_rows(launch);
             let saved_settings_loaded = rows.is_some();
-            let names: Vec<_> = rows.unwrap_or_default().into_iter().map(|(name, _)| name)
+            let names: Vec<_> = rows
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, _)| name)
                 .filter(|name| !name.is_empty() && name.trim() == name)
                 .collect();
-            let closed: serde_json::Map<_, _> = names.iter()
+            let closed: serde_json::Map<_, _> = names
+                .iter()
                 .map(|name| (name.clone(), Value::Bool(true)))
                 .collect();
-            ("disconnect_saved_servers", json!({"owner_user_id":owner,"names":names}), json!({"disconnections":closed}), saved_settings_loaded)
+            (
+                "disconnect_saved_servers",
+                json!({"owner_user_id":owner,"names":names}),
+                json!({"disconnections":closed}),
+                saved_settings_loaded,
+            )
         };
-        let process = self.process.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let process = self
+            .process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let Some(process) = process else {
             return Ok(if saved_settings_loaded {
                 already_closed
@@ -586,7 +666,8 @@ impl McpHostClient {
                 json!({"error":"mcp_config_unavailable"})
             });
         };
-        let mut receipt = self.request_on_process(&process, method, params, None, Some(deadline))?;
+        let mut receipt =
+            self.request_on_process(&process, method, params, None, Some(deadline))?;
         if !saved_settings_loaded && receipt.is_object() {
             receipt["saved_settings"] = json!("unavailable");
         }
@@ -840,7 +921,11 @@ pub fn tool_mcp_call(
         (tool_name, args.clone())
     };
 
-    project_mcp_run(mcp_name, client.call_tool(owner_user_id, mcp_name, mcp_args, cancel), cancel)
+    project_mcp_run(
+        mcp_name,
+        client.call_tool(owner_user_id, mcp_name, mcp_args, cancel),
+        cancel,
+    )
 }
 
 pub(in crate::engine) fn project_mcp_run(

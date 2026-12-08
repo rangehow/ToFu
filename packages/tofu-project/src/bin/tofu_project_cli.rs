@@ -229,10 +229,16 @@ fn run_prepare_folder(args: &[String]) -> Result<Value, String> {
             "--apply" => options.apply = true,
             "--hash" => options.hash = true,
             "--nested-projects" if options.nested_projects.is_none() => {
-                options.nested_projects = Some(args.next().ok_or("Missing nested-project decision")?.clone());
+                options.nested_projects = Some(
+                    args.next()
+                        .ok_or("Missing nested-project decision")?
+                        .clone(),
+                );
             }
             "--shared-folder" => {
-                options.shared_folders.push(args.next().ok_or("Missing shared folder")?.clone());
+                options
+                    .shared_folders
+                    .push(args.next().ok_or("Missing shared folder")?.clone());
             }
             _ => return Err(format!("Unknown or repeated prepare-folder option: {flag}")),
         }

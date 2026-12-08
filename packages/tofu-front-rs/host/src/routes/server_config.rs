@@ -274,7 +274,12 @@ async fn handle_cost_experiment_report(
     }
     let saved = read_saved_server_config(routes);
     let report_error = || {
-        v4_internal_error(method, "Could not assemble the cost experiment report", path, request_id)
+        v4_internal_error(
+            method,
+            "Could not assemble the cost experiment report",
+            path,
+            request_id,
+        )
     };
     let Ok(mut report) = CostExperimentReport::new(
         saved.get("cost_experiment").unwrap_or(&Value::Null),
@@ -285,7 +290,10 @@ async fn handle_cost_experiment_report(
         return Some(report_error());
     };
     while let Some(query) = report.next_query() {
-        let page = match routes.query("task_results.cost_experiment_scan", query.clone()).await {
+        let page = match routes
+            .query("task_results.cost_experiment_scan", query.clone())
+            .await
+        {
             Ok(page) => page,
             Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
         };
@@ -362,9 +370,14 @@ async fn handle_get_server_config(
         false,
     ) {
         Ok(config) => config,
-        Err(_) => return Some(v4_internal_error(
-            method, "Could not read the cost experiment configuration", path, request_id,
-        )),
+        Err(_) => {
+            return Some(v4_internal_error(
+                method,
+                "Could not read the cost experiment configuration",
+                path,
+                request_id,
+            ))
+        }
     };
     let sdoc = server_config_static_doc();
     let mut models = sdoc
@@ -695,7 +708,9 @@ async fn handle_post_server_config(
 
             if let Some(raw_cost) = data_clone.get("cost_experiment") {
                 if let Some(updated) = cost_experiments::update_config(
-                    existing.get("cost_experiment"), raw_cost, now_millis(),
+                    existing.get("cost_experiment"),
+                    raw_cost,
+                    now_millis(),
                 )? {
                     changes.push(format!(
                         "cost_experiment (lifecycle={} traffic={}% optimized={}%)",
@@ -870,9 +885,17 @@ async fn handle_post_server_config(
             request_id,
         )),
         Ok(Err(JsonFileError::Mutator(error)))
-            if matches!(error.error_type, "CostExperimentBadRequest" | "CostExperimentTransitionError") =>
+            if matches!(
+                error.error_type,
+                "CostExperimentBadRequest" | "CostExperimentTransitionError"
+            ) =>
         {
-            Some(v4_bad_request(method, &format!("cost_experiment: {}", error.message), path, request_id))
+            Some(v4_bad_request(
+                method,
+                &format!("cost_experiment: {}", error.message),
+                path,
+                request_id,
+            ))
         }
         Ok(Err(_)) | Err(_) => Some(v4_internal_error(
             method,

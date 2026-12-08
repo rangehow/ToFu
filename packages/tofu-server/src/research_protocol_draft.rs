@@ -1,5 +1,8 @@
 //! One owner-model protocol proposal with recoverable, receipt-backed billing.
 
+use crate::execution_host::direct_billing::{
+    DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
+};
 use crate::{direct_model_price::DirectModelPrice, metered_text};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -12,9 +15,6 @@ use tofu_core_rs::engine::{
     provider_routing::{ModelRoutingStore, RouteLookup, StorageProviderResolver},
     provider_wire::StreamingTransportPort,
     types::{Message, ProviderOutcome, Role},
-};
-use crate::execution_host::direct_billing::{
-    DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
 };
 use tofu_front_host::routes::execution::research_draft_contract::{
     request_id, DraftScope, MAX_OUTPUT_TOKENS, NAMESPACE,

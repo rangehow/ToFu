@@ -16,12 +16,12 @@
 
 use std::str::FromStr;
 
-use http::{HeaderMap, Method, Response, StatusCode};
-use serde_json::{json, Value};
 use crate::licensing::{
     AdminError, AdminMintRequest, CommercialFeature, CommercialTier, DeliverableKind, DeviceError,
     LicenseStatus, OwnerLicenseSnapshot, StoreError,
 };
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Value};
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -909,15 +909,15 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
+    use crate::licensing::{
+        CommercialTier, LicensePayload, LicenseStore, LicenseSubject, SigningKeypair,
+        LICENSE_PAYLOAD_SCHEMA,
+    };
     use bytes::Bytes;
     use http::header::{ETAG, IF_NONE_MATCH};
     use http::{HeaderMap, HeaderValue, Method, StatusCode};
     use http_body_util::BodyExt;
     use serde_json::{json, Map, Value};
-    use crate::licensing::{
-        CommercialTier, LicensePayload, LicenseStore, LicenseSubject, SigningKeypair,
-        LICENSE_PAYLOAD_SCHEMA,
-    };
 
     use crate::auth::AuthContext;
     use crate::routes::{now_seconds, ApiStoragePort, NativeRoutes, RouteStorageError};

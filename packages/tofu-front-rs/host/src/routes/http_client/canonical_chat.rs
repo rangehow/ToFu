@@ -31,8 +31,14 @@ pub(super) async fn resolve(
     capability: &str,
 ) -> Result<ResolvedProviderTarget, String> {
     let local_only = !matches!(policy, RoutePolicy::Owned | RoutePolicy::ExplicitZeroOwned);
-    let free_only = matches!(policy, RoutePolicy::FreeLocal | RoutePolicy::ExplicitZeroLocal | RoutePolicy::ExplicitZeroOwned);
-    let paid = matches!(policy, RoutePolicy::PaidLocal | RoutePolicy::PaidHeadlessLocal);
+    let free_only = matches!(
+        policy,
+        RoutePolicy::FreeLocal | RoutePolicy::ExplicitZeroLocal | RoutePolicy::ExplicitZeroOwned
+    );
+    let paid = matches!(
+        policy,
+        RoutePolicy::PaidLocal | RoutePolicy::PaidHeadlessLocal
+    );
     let anthropic_paid = policy == RoutePolicy::PaidHeadlessLocal;
     let model = requested_model
         .map(str::trim)
@@ -128,7 +134,12 @@ pub(super) async fn resolve(
                 }
             }
             let candidate = candidate.to_json();
-            if paid || matches!(policy, RoutePolicy::ExplicitZeroLocal | RoutePolicy::ExplicitZeroOwned) {
+            if paid
+                || matches!(
+                    policy,
+                    RoutePolicy::ExplicitZeroLocal | RoutePolicy::ExplicitZeroOwned
+                )
+            {
                 let Some(rates) = tofu_contracts::direct_model_pricing::usd_rates(
                     &candidate["offering"]["actual_pricing"],
                 ) else {
@@ -160,8 +171,9 @@ pub(super) async fn resolve(
                             url::Host::Ipv6(ip) => ip.is_loopback(),
                             url::Host::Domain(host) => host == "localhost",
                         });
-                let local_protocol = matches!(prepared["protocol"].as_str(), Some("openai" | "local"))
-                    || (anthropic_paid && prepared["protocol"] == "anthropic");
+                let local_protocol =
+                    matches!(prepared["protocol"].as_str(), Some("openai" | "local"))
+                        || (anthropic_paid && prepared["protocol"] == "anthropic");
                 if !loopback
                     || !local_protocol
                     || candidate["credential"]["kind"] != "local_identity"
@@ -209,9 +221,7 @@ pub(super) async fn resolve(
 
             let metadata = &binding["metadata"];
             let private = &binding["private"];
-            if local_only
-                && (metadata["local_inference"] != true || !private["oauth"].is_null())
-            {
+            if local_only && (metadata["local_inference"] != true || !private["oauth"].is_null()) {
                 continue;
             }
             let protocol = metadata["protocol"].as_str().ok_or_else(unavailable)?;
@@ -220,13 +230,21 @@ pub(super) async fn resolve(
                     continue;
                 }
                 let Some(output_limit) = metadata["max_output_tokens"]
-                    .as_u64().filter(|limit| *limit > 0) else {
+                    .as_u64()
+                    .filter(|limit| *limit > 0)
+                else {
                     continue;
                 };
                 Some(PaidChatRoute {
                     revision: u64::try_from(revision).map_err(|_| unavailable())?,
-                    offering: metadata["offering_id"].as_str().ok_or_else(unavailable)?.to_owned(),
-                    deployment: metadata["deployment_id"].as_str().ok_or_else(unavailable)?.to_owned(),
+                    offering: metadata["offering_id"]
+                        .as_str()
+                        .ok_or_else(unavailable)?
+                        .to_owned(),
+                    deployment: metadata["deployment_id"]
+                        .as_str()
+                        .ok_or_else(unavailable)?
+                        .to_owned(),
                     output_limit,
                 })
             } else {
@@ -245,7 +263,10 @@ pub(super) async fn resolve(
             } else if base.ends_with(suffix) {
                 base.to_owned()
             } else {
-                private["endpoint"].as_str().ok_or_else(unavailable)?.to_owned()
+                private["endpoint"]
+                    .as_str()
+                    .ok_or_else(unavailable)?
+                    .to_owned()
             };
             let extra_headers = private["headers"]
                 .as_object()

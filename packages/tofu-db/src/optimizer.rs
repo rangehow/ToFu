@@ -285,9 +285,17 @@ pub enum Request {
         status: String,
         limit: usize,
     },
-    ApplyFetchQuality { proposal_id: String, now_unix_ms: u64 },
-    RevertFetchQuality { proposal_id: String, now_unix_ms: u64 },
-    ActiveFetchQuality { now_unix_ms: u64 },
+    ApplyFetchQuality {
+        proposal_id: String,
+        now_unix_ms: u64,
+    },
+    RevertFetchQuality {
+        proposal_id: String,
+        now_unix_ms: u64,
+    },
+    ActiveFetchQuality {
+        now_unix_ms: u64,
+    },
     ActionRecord {
         action: Action,
         updated_at_ms: u64,
@@ -350,12 +358,19 @@ impl Request {
             } => {
                 if !valid_text(id, 128, true)
                     || !valid_text(status, 64, true)
-                    || expected_status.as_ref().is_some_and(|value| !valid_text(value, 64, true))
+                    || expected_status
+                        .as_ref()
+                        .is_some_and(|value| !valid_text(value, 64, true))
                     || *updated_at_ms == 0
                 {
                     return Err(invalid_input("invalid optimizer proposal update"));
                 }
-                checked_byte_sum(&[id.len(), status.len(), expected_status.as_deref().unwrap_or("").len(), reason.len()])?
+                checked_byte_sum(&[
+                    id.len(),
+                    status.len(),
+                    expected_status.as_deref().unwrap_or("").len(),
+                    reason.len(),
+                ])?
             }
             Self::ProposalGet { id } => {
                 if !valid_text(id, 128, true) {
@@ -373,8 +388,10 @@ impl Request {
                 action,
                 updated_at_ms,
             } => {
-                if action.user_id != owner_user_id || !action.valid()
-                    || action.id.starts_with(quality::ID_PREFIX) || *updated_at_ms == 0
+                if action.user_id != owner_user_id
+                    || !action.valid()
+                    || action.id.starts_with(quality::ID_PREFIX)
+                    || *updated_at_ms == 0
                 {
                     return Err(invalid_input("invalid optimizer action record"));
                 }
@@ -410,8 +427,14 @@ impl Request {
                 }
                 checked_byte_sum(&[id.len(), reverted_at.len(), reason.len()])?
             }
-            Self::ApplyFetchQuality { proposal_id, now_unix_ms }
-            | Self::RevertFetchQuality { proposal_id, now_unix_ms } => {
+            Self::ApplyFetchQuality {
+                proposal_id,
+                now_unix_ms,
+            }
+            | Self::RevertFetchQuality {
+                proposal_id,
+                now_unix_ms,
+            } => {
                 if !valid_text(proposal_id, 128, true) || *now_unix_ms == 0 {
                     return Err(invalid_input("invalid fetch-quality proposal"));
                 }
@@ -605,7 +628,14 @@ fn scan_index(
     requested_rows: Option<usize>,
 ) -> io::Result<Vec<(EntityKey, Vec<u8>)>> {
     let (cursor, end) = namespace_range(transaction, namespace, prefix)?;
-    scan_range(database, transaction, namespace, cursor, end, requested_rows)
+    scan_range(
+        database,
+        transaction,
+        namespace,
+        cursor,
+        end,
+        requested_rows,
+    )
 }
 
 fn scan_range(
@@ -775,7 +805,11 @@ fn revert_action(
 }
 
 fn fetch_rule_id(proposal_id: &str) -> String {
-    format!("{}{:x}", quality::ID_PREFIX, Sha256::digest(proposal_id.as_bytes()))
+    format!(
+        "{}{:x}",
+        quality::ID_PREFIX,
+        Sha256::digest(proposal_id.as_bytes())
+    )
 }
 
 fn fetch_quality_apply(
@@ -790,8 +824,10 @@ fn fetch_quality_apply(
     let id = fetch_rule_id(proposal_id);
     if let Some(action) = get_action(database, transaction, &id)? {
         let current = action.proposal_id == proposal_id
-            && quality::Rule::from_metric(&action.pre_metric).is_some_and(|rule| rule.is_active(now))
-            && action.reverted_at.is_empty() && proposal.status == "applied";
+            && quality::Rule::from_metric(&action.pre_metric)
+                .is_some_and(|rule| rule.is_active(now))
+            && action.reverted_at.is_empty()
+            && proposal.status == "applied";
         return Ok(if current {
             json!({"status":"applied","log_id":id,"expires_at":action.expires_at})
         } else {
@@ -801,7 +837,8 @@ fn fetch_quality_apply(
     if proposal.status != "pending_review" {
         return Ok(json!({"status":"closed"}));
     }
-    let Some(rule) = quality::Rule::for_proposal(&proposal.action_type, &proposal.action_args, now) else {
+    let Some(rule) = quality::Rule::for_proposal(&proposal.action_type, &proposal.action_args, now)
+    else {
         return Ok(json!({"status":"invalid"}));
     };
     let expires_at = format_utc_iso8601((rule.expires_at_unix_ms / 1000) as i64);
@@ -811,7 +848,8 @@ fn fetch_quality_apply(
         proposal_id: proposal_id.to_owned(),
         applied_at: format_utc_iso8601((now / 1000) as i64),
         expires_at: expires_at.clone(),
-        pre_metric: serde_json::to_string(&rule).map_err(|_| invalid_data("fetch rule cannot be encoded"))?,
+        pre_metric: serde_json::to_string(&rule)
+            .map_err(|_| invalid_data("fetch rule cannot be encoded"))?,
         outcome_metric: String::new(),
         outcome_recorded_at: String::new(),
         reverted_at: String::new(),
@@ -835,8 +873,11 @@ fn fetch_quality_revert(
     let Some(mut action) = get_action(database, transaction, &id)? else {
         return Ok(json!({"status":"unconfirmed"}));
     };
-    if action.proposal_id != proposal_id || quality::Rule::from_metric(&action.pre_metric).is_none() {
-        return Err(invalid_data("owned fetch rule receipt does not match its proposal"));
+    if action.proposal_id != proposal_id || quality::Rule::from_metric(&action.pre_metric).is_none()
+    {
+        return Err(invalid_data(
+            "owned fetch rule receipt does not match its proposal",
+        ));
     }
     if proposal.status == "reverted" && !action.reverted_at.is_empty() {
         return Ok(json!({"status":"reverted","log_id":id}));
@@ -845,8 +886,22 @@ fn fetch_quality_revert(
         return Ok(json!({"status":"closed"}));
     }
     let reverted_at = format_utc_iso8601((now / 1000) as i64);
-    revert_action(database, transaction, &mut action, &reverted_at, "manual revert", now)?;
-    update_status(database, transaction, &mut proposal, "reverted", "manual revert", now)?;
+    revert_action(
+        database,
+        transaction,
+        &mut action,
+        &reverted_at,
+        "manual revert",
+        now,
+    )?;
+    update_status(
+        database,
+        transaction,
+        &mut proposal,
+        "reverted",
+        "manual revert",
+        now,
+    )?;
     Ok(json!({"status":"reverted","log_id":id}))
 }
 
@@ -868,14 +923,18 @@ fn active_fetch_quality(
         }
         let action = get_action(database, transaction, &row.id)?
             .ok_or_else(|| invalid_data("fetch rule index is inconsistent"))?;
-        if action.proposal_id != row.proposal_id || action.expires_at != row.expires_at
+        if action.proposal_id != row.proposal_id
+            || action.expires_at != row.expires_at
             || action.id != fetch_rule_id(&action.proposal_id)
         {
-            return Err(invalid_data("fetch rule expiry index does not match its receipt"));
+            return Err(invalid_data(
+                "fetch rule expiry index does not match its receipt",
+            ));
         }
         let rule = quality::Rule::from_metric(&action.pre_metric)
             .ok_or_else(|| invalid_data("fetch rule evidence missing"))?;
-        if rule.is_active(now) && action.reverted_at.is_empty()
+        if rule.is_active(now)
+            && action.reverted_at.is_empty()
             && get_proposal(database, transaction, &action.proposal_id)?
                 .is_some_and(|proposal| proposal.status == "applied")
         {
@@ -892,11 +951,17 @@ pub(crate) fn execute(
 ) -> io::Result<Option<Vec<u8>>> {
     request.validate(transaction.owner_user_id())?;
     match request {
-        Request::ApplyFetchQuality { proposal_id, now_unix_ms } => {
+        Request::ApplyFetchQuality {
+            proposal_id,
+            now_unix_ms,
+        } => {
             let result = fetch_quality_apply(database, transaction, proposal_id, *now_unix_ms)?;
             encode_optional(Some(&result))
         }
-        Request::RevertFetchQuality { proposal_id, now_unix_ms } => {
+        Request::RevertFetchQuality {
+            proposal_id,
+            now_unix_ms,
+        } => {
             let result = fetch_quality_revert(database, transaction, proposal_id, *now_unix_ms)?;
             encode_optional(Some(&result))
         }
@@ -943,11 +1008,20 @@ pub(crate) fn execute(
         } => {
             let current = get_proposal(database, transaction, id)?;
             let Some(mut proposal) = current.filter(|proposal| {
-                expected_status.as_ref().is_none_or(|status| status == &proposal.status)
+                expected_status
+                    .as_ref()
+                    .is_none_or(|status| status == &proposal.status)
             }) else {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             };
-            update_status(database, transaction, &mut proposal, status, reason, *updated_at_ms)?;
+            update_status(
+                database,
+                transaction,
+                &mut proposal,
+                status,
+                reason,
+                *updated_at_ms,
+            )?;
             Ok(Some(br#"{"changed":true}"#.to_vec()))
         }
         Request::ProposalGet { id } => {
@@ -1023,7 +1097,14 @@ pub(crate) fn execute(
             let Some(mut action) = get_action(database, transaction, id)? else {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             };
-            revert_action(database, transaction, &mut action, reverted_at, reason, *updated_at_ms)?;
+            revert_action(
+                database,
+                transaction,
+                &mut action,
+                reverted_at,
+                reason,
+                *updated_at_ms,
+            )?;
             Ok(Some(br#"{"changed":true}"#.to_vec()))
         }
         Request::ActionList {

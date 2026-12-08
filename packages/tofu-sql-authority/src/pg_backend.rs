@@ -175,8 +175,8 @@ fn rewrite_sql_constructs(sql: &str) -> String {
 
     // 3. COLLATE BINARY -> COLLATE "C"
     static RE_COLLATE_BINARY: OnceLock<Regex> = OnceLock::new();
-    let re_collate = RE_COLLATE_BINARY
-        .get_or_init(|| Regex::new(r"(?i)\bCOLLATE\s+BINARY\b").expect("valid static regex"));
+    let re_collate =
+        RE_COLLATE_BINARY.get_or_init(|| Regex::new(r"(?i)\bCOLLATE\s+BINARY\b").expect("valid static regex"));
     if re_collate.is_match(&s) {
         s = re_collate.replace_all(&s, r#"COLLATE "C""#).into_owned();
     }
@@ -204,8 +204,7 @@ fn rewrite_sql_constructs(sql: &str) -> String {
     //    json_extract(expr, '$[0]') -> ((expr)::jsonb -> 0)
     static RE_JSON_EXTRACT_PATH: OnceLock<Regex> = OnceLock::new();
     let re_jpath = RE_JSON_EXTRACT_PATH.get_or_init(|| {
-        Regex::new(r"(?i)\bjson_extract\s*\(\s*([^,]+?)\s*,\s*'\$\.([A-Za-z0-9_.]+)'\s*\)")
-            .expect("valid static regex")
+        Regex::new(r"(?i)\bjson_extract\s*\(\s*([^,]+?)\s*,\s*'\$\.([A-Za-z0-9_.]+)'\s*\)").expect("valid static regex")
     });
     if re_jpath.is_match(&s) {
         s = re_jpath
@@ -226,22 +225,22 @@ fn rewrite_sql_constructs(sql: &str) -> String {
 
     // 7. json_valid(expr) -> ((expr) IS NOT NULL) and json_type(expr) -> jsonb_typeof((expr)::jsonb)
     static RE_JSON_VALID: OnceLock<Regex> = OnceLock::new();
-    let re_jvalid = RE_JSON_VALID
-        .get_or_init(|| Regex::new(r"(?i)\bjson_valid\s*\(([^()]+)\)").expect("valid static regex"));
+    let re_jvalid =
+        RE_JSON_VALID.get_or_init(|| Regex::new(r"(?i)\bjson_valid\s*\(([^()]+)\)").expect("valid static regex"));
     if re_jvalid.is_match(&s) {
         s = re_jvalid.replace_all(&s, "(($1) IS NOT NULL)").into_owned();
     }
     static RE_JSON_TYPE: OnceLock<Regex> = OnceLock::new();
-    let re_jtype = RE_JSON_TYPE
-        .get_or_init(|| Regex::new(r"(?i)\bjson_type\s*\(([^()]+)\)").expect("valid static regex"));
+    let re_jtype =
+        RE_JSON_TYPE.get_or_init(|| Regex::new(r"(?i)\bjson_type\s*\(([^()]+)\)").expect("valid static regex"));
     if re_jtype.is_match(&s) {
         s = re_jtype.replace_all(&s, "jsonb_typeof(($1)::jsonb)").into_owned();
     }
 
     // 8. datetime('now') and strftime('%s', 'now')
     static RE_DATETIME_NOW: OnceLock<Regex> = OnceLock::new();
-    let re_dt = RE_DATETIME_NOW
-        .get_or_init(|| Regex::new(r"(?i)\bdatetime\s*\(\s*'now'\s*\)").expect("valid static regex"));
+    let re_dt =
+        RE_DATETIME_NOW.get_or_init(|| Regex::new(r"(?i)\bdatetime\s*\(\s*'now'\s*\)").expect("valid static regex"));
     if re_dt.is_match(&s) {
         s = re_dt.replace_all(&s, "CURRENT_TIMESTAMP").into_owned();
     }
@@ -254,8 +253,8 @@ fn rewrite_sql_constructs(sql: &str) -> String {
 
     // 9. GLOB -> POSIX regex match (~) using glob pattern conversion
     static RE_GLOB: OnceLock<Regex> = OnceLock::new();
-    let re_glob = RE_GLOB
-        .get_or_init(|| Regex::new(r"(?i)\b([A-Za-z_][A-Za-z0-9_.]*)\s+GLOB\s+\?").expect("valid static regex"));
+    let re_glob =
+        RE_GLOB.get_or_init(|| Regex::new(r"(?i)\b([A-Za-z_][A-Za-z0-9_.]*)\s+GLOB\s+\?").expect("valid static regex"));
     if re_glob.is_match(&s) {
         s = re_glob
             .replace_all(
@@ -702,7 +701,10 @@ impl PgBackend {
             deadline,
             true,
             1,
-            matches!(operation_name, "turn.context.read" | tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION),
+            matches!(
+                operation_name,
+                "turn.context.read" | tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION
+            ),
             None,
             true,
         )?;
@@ -919,9 +921,8 @@ impl PgBackend {
 // ── One-shot External PostgreSQL Migration & Cutover Quiescence ─────────────
 
 fn postgres_integrity_report(row: Option<Row>) -> Result<Value, StorageError> {
-    let row = row.ok_or_else(|| {
-        StorageError::new("database_unavailable", "PostgreSQL integrity check returned no rows")
-    })?;
+    let row =
+        row.ok_or_else(|| StorageError::new("database_unavailable", "PostgreSQL integrity check returned no rows"))?;
     Ok(json!({"ok": row.get("ok").truthy(), "checksums": row.text("checksums")}))
 }
 

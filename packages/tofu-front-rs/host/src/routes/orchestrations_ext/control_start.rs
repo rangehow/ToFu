@@ -81,45 +81,70 @@ pub(super) async fn handle(
             if durable && tenant.is_empty() {
                 if let Ok(gate) = prepare_human_gate_continuation(&definition, &input) {
                     return start_human_gate(
-                        routes, method, path, storage_boundary(), &source, &orch_id, &input,
-                        created_by, gate, request_id,
-                    ).await;
+                        routes,
+                        method,
+                        path,
+                        storage_boundary(),
+                        &source,
+                        &orch_id,
+                        &input,
+                        created_by,
+                        gate,
+                        request_id,
+                    )
+                    .await;
                 }
             }
             let single_role = plan_text_role_flow(&definition, &input).ok();
             if durable {
                 use super::durable_role::RolePlan;
                 let plan = single_role.map(RolePlan::Single).or_else(|| {
-                    plan_text_role_chain(&definition, &input).ok()
+                    plan_text_role_chain(&definition, &input)
+                        .ok()
                         .filter(|chain| chain.has_branches() || chain.node_ids().len() > 1)
                         .map(RolePlan::Chain)
                         .or_else(|| {
-                            use tofu_contracts::orchestration_role_chain::{permits_checklist_tools, Cursor};
-                            plan_text_role_chain_with_tools(&definition, &input, true, permits_checklist_tools)
-                                .ok().filter(|chain| {
-                                    chain.definition.as_object().and_then(|definition| {
+                            use tofu_contracts::orchestration_role_chain::{
+                                permits_checklist_tools, Cursor,
+                            };
+                            plan_text_role_chain_with_tools(
+                                &definition,
+                                &input,
+                                true,
+                                permits_checklist_tools,
+                            )
+                            .ok()
+                            .filter(|chain| {
+                                chain
+                                    .definition
+                                    .as_object()
+                                    .and_then(|definition| {
                                         if chain.has_branches() {
                                             Cursor::first_edge_with_checklist(definition)
                                         } else {
                                             Cursor::with_checklist(definition)
                                         }
-                                    }).is_some()
-                                })
-                                .map(RolePlan::Checklist)
+                                    })
+                                    .is_some()
+                            })
+                            .map(RolePlan::Checklist)
                         })
                 });
                 if let Some(plan) = plan {
                     if let Some(response) = super::durable_role::start(
                         routes, method, path, owner_id, tenant, &source, &orch_id, &input,
                         created_by, plan, request_id,
-                    ).await {
+                    )
+                    .await
+                    {
                         return response;
                     }
                 }
             } else if let Some(role) = single_role {
                 let response = super::text_role::start(
                     routes, method, path, owner_id, tenant, &source, role, request_id,
-                ).await;
+                )
+                .await;
                 if let Some(response) = response {
                     return response;
                 }
@@ -133,16 +158,28 @@ pub(super) async fn handle(
         Err(_) => return v4_internal_error(method, "RunServiceError", path, request_id),
     };
     let [start, finish] = run.events;
-    let events = [start].into_iter().chain(run.control_events).chain([finish]);
+    let events = [start]
+        .into_iter()
+        .chain(run.control_events)
+        .chain([finish]);
     if !durable {
         super::live_replay::publish(
-            routes, owner_id, tenant, &run_id, request_id, run.result, events.collect(),
+            routes,
+            owner_id,
+            tenant,
+            &run_id,
+            request_id,
+            run.result,
+            events.collect(),
         );
         return start_response(method, &run_id, &source, &run.inspection, false, request_id);
     }
     let definition = project_definition_layout(&run.definition);
     let journal = build_begin_events(&definition, &input, &Map::new(), "", false, None);
-    let events: Vec<Value> = [journal[0].clone(), journal[1].clone()].into_iter().chain(events).collect();
+    let events: Vec<Value> = [journal[0].clone(), journal[1].clone()]
+        .into_iter()
+        .chain(events)
+        .collect();
     let mut payload = storage_boundary();
     payload.extend([
         ("run_id".into(), json!(run_id)),

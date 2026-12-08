@@ -21,7 +21,9 @@ use serde_json::{json, Value};
 use tofu_core_rs::engine::memory_store::MemoryStore;
 use tofu_core_rs::engine::ports::{DurableStore, StoreError};
 use tofu_core_rs::engine::provider_adapters::ProviderVendor;
-use tofu_core_rs::engine::provider_routing::{ProviderDialect, RouteLookup, StorageProviderResolver};
+use tofu_core_rs::engine::provider_routing::{
+    ProviderDialect, RouteLookup, StorageProviderResolver,
+};
 use tofu_core_rs::engine::provider_wire::{
     HttpStreamingTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
@@ -47,7 +49,8 @@ use crate::execution_host::ops::StartRequest;
 mod headless;
 
 pub type HeadlessRoundSettlement = Box<dyn FnOnce(Value) -> Result<(), String> + Send>;
-pub type PaidHeadlessAdmitter = dyn Fn(&PaidHeadlessRoute, &str) -> Result<HeadlessRoundSettlement, String> + Send + Sync;
+pub type PaidHeadlessAdmitter =
+    dyn Fn(&PaidHeadlessRoute, &str) -> Result<HeadlessRoundSettlement, String> + Send + Sync;
 
 /// Composition defaults for the native engine factory.
 #[derive(Clone, Default)]
@@ -61,7 +64,9 @@ pub struct NativeEngineConfig {
 }
 
 /// Production `EnginePortsFactory`.
-pub type RouterProjectFactory = dyn Fn(&StartRequest) -> Option<Arc<tofu_core_rs::engine::tools::RouterProjectTool>> + Send + Sync;
+pub type RouterProjectFactory = dyn Fn(&StartRequest) -> Option<Arc<tofu_core_rs::engine::tools::RouterProjectTool>>
+    + Send
+    + Sync;
 
 pub struct NativeEnginePortsFactory {
     config: NativeEngineConfig,
@@ -98,7 +103,10 @@ impl NativeEnginePortsFactory {
         }
     }
 
-    fn shared_compaction_pool(&self, client: &Arc<StorageV2Client>) -> &Arc<ResidentCompactionWorker> {
+    fn shared_compaction_pool(
+        &self,
+        client: &Arc<StorageV2Client>,
+    ) -> &Arc<ResidentCompactionWorker> {
         self.compaction_pool.get_or_init(|| {
             ResidentCompactionWorker::new_shared(Arc::new(ClientCompactionStorage::new(
                 Arc::clone(client),
@@ -147,57 +155,59 @@ impl NativeEnginePortsFactory {
                 .ok()
                 .flatten()
         };
-        let (summary_model, summary_provider): (String, Arc<dyn tofu_core_rs::engine::ports::ProviderPort>) =
-            if let Some((cheap_model, routes)) = cheap {
-                let targets: Vec<WireEndpointTarget> = routes
-                    .into_iter()
-                    .map(|route| {
-                        let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
-                        WireEndpointTarget::from_resolved(route, cap)
-                    })
-                    .collect();
-                let transport = Arc::new(HttpStreamingTransport::new().map_err(|error| {
-                    HostError::LaunchFailed {
-                        detail: format!("compaction transport: {error:?}"),
-                    }
-                })?);
-                (
-                    cheap_model.clone(),
-                    Arc::new(ResilientStreamingProvider {
-                        routes: HashMap::from([(cheap_model, targets)]),
-                        transport,
-                        retry: RetryBackoffConfig {
-                            max_retries_per_endpoint: 0,
-                            max_total_attempts: 1,
-                            ..RetryBackoffConfig::default()
-                        },
-                        temperature: None,
-                        tools: None,
-                        reasoning: None,
-                        lineage: task.identity.conversation_id.clone(),
-                        working_dir: self.workspace(task).to_string_lossy().into_owned(),
-                        trace_id: format!("native-{}-ledger-compaction", task.identity.attempt_id),
-                        sleep_fn: None,
-                        circuit_breaker: None,
-                    }),
-                )
-            } else {
-                // Fall back to the task's own already-admitted route, stripping
-                // tools and reasoning/thinking effort so JSON sealing never
-                // pays reasoning-token overhead.
-                let mut summary_task = task.clone();
-                if let Some(provider_obj) = summary_task
-                    .context
-                    .as_object_mut()
-                    .and_then(|ctx| ctx.get_mut("provider"))
-                    .and_then(Value::as_object_mut)
-                {
-                    provider_obj.remove("reasoning");
-                    provider_obj.insert("maxTokens".to_owned(), json!(2048));
+        let (summary_model, summary_provider): (
+            String,
+            Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
+        ) = if let Some((cheap_model, routes)) = cheap {
+            let targets: Vec<WireEndpointTarget> = routes
+                .into_iter()
+                .map(|route| {
+                    let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
+                    WireEndpointTarget::from_resolved(route, cap)
+                })
+                .collect();
+            let transport = Arc::new(HttpStreamingTransport::new().map_err(|error| {
+                HostError::LaunchFailed {
+                    detail: format!("compaction transport: {error:?}"),
                 }
-                let provider = self.provider_with_tools(&summary_task, false)?;
-                (task.model.clone(), provider)
-            };
+            })?);
+            (
+                cheap_model.clone(),
+                Arc::new(ResilientStreamingProvider {
+                    routes: HashMap::from([(cheap_model, targets)]),
+                    transport,
+                    retry: RetryBackoffConfig {
+                        max_retries_per_endpoint: 0,
+                        max_total_attempts: 1,
+                        ..RetryBackoffConfig::default()
+                    },
+                    temperature: None,
+                    tools: None,
+                    reasoning: None,
+                    lineage: task.identity.conversation_id.clone(),
+                    working_dir: self.workspace(task).to_string_lossy().into_owned(),
+                    trace_id: format!("native-{}-ledger-compaction", task.identity.attempt_id),
+                    sleep_fn: None,
+                    circuit_breaker: None,
+                }),
+            )
+        } else {
+            // Fall back to the task's own already-admitted route, stripping
+            // tools and reasoning/thinking effort so JSON sealing never
+            // pays reasoning-token overhead.
+            let mut summary_task = task.clone();
+            if let Some(provider_obj) = summary_task
+                .context
+                .as_object_mut()
+                .and_then(|ctx| ctx.get_mut("provider"))
+                .and_then(Value::as_object_mut)
+            {
+                provider_obj.remove("reasoning");
+                provider_obj.insert("maxTokens".to_owned(), json!(2048));
+            }
+            let provider = self.provider_with_tools(&summary_task, false)?;
+            (task.model.clone(), provider)
+        };
         let owner = task.identity.owner_user_id;
         let conv = task.identity.conversation_id.clone();
         Ok(Arc::new(
@@ -293,7 +303,14 @@ impl NativeEnginePortsFactory {
         tools: Arc<dyn tofu_core_rs::engine::ports::ToolPort>,
         store: Arc<dyn tofu_core_rs::engine::ports::DurableStore>,
     ) -> EnginePorts {
-        EnginePorts { provider, tools, store, redactor: self.redactor(), ledger: None, compaction: None }
+        EnginePorts {
+            provider,
+            tools,
+            store,
+            redactor: self.redactor(),
+            ledger: None,
+            compaction: None,
+        }
     }
 
     pub fn human_gates(&self) -> &Arc<PendingHumanGateRegistry> {
@@ -312,14 +329,21 @@ impl NativeEnginePortsFactory {
         task: &StartRequest,
         include_tools: bool,
     ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
-        let owner_route = task.context.get("headlessCheckpoint")
+        let owner_route = task
+            .context
+            .get("headlessCheckpoint")
             .and_then(|_| task.context["headlessRoute"].as_object());
         let dispatch_route = self.config.storage_client.as_ref().and_then(|client| {
-            let dispatch = task.context["dagNodeId"].is_string() || task.context["dagCoordinatorWake"] == true;
+            let dispatch =
+                task.context["dagNodeId"].is_string() || task.context["dagCoordinatorWake"] == true;
             (dispatch && self.config.default_provider_base_url.is_none()).then(|| {
-                serde_json::Map::from_iter([("tenantId".to_owned(), json!(
-                    client.tenant_id().map(|tenant| tenant.to_string()).unwrap_or_default()
-                ))])
+                serde_json::Map::from_iter([(
+                    "tenantId".to_owned(),
+                    json!(client
+                        .tenant_id()
+                        .map(|tenant| tenant.to_string())
+                        .unwrap_or_default()),
+                )])
             })
         });
         self.provider_with_owner_route(task, owner_route.or(dispatch_route.as_ref()), include_tools)
@@ -464,12 +488,15 @@ impl NativeEnginePortsFactory {
                 }],
             );
         }
-        let transport = Arc::new(HttpStreamingTransport::new().map_err(|error| {
-            HostError::LaunchFailed {
-                detail: format!("provider transport: {error:?}"),
-            }
-        })?);
-        let mut tools = include_tools.then(|| provider.get("tools").and_then(Value::as_array).cloned()).flatten();
+        let transport =
+            Arc::new(
+                HttpStreamingTransport::new().map_err(|error| HostError::LaunchFailed {
+                    detail: format!("provider transport: {error:?}"),
+                })?,
+            );
+        let mut tools = include_tools
+            .then(|| provider.get("tools").and_then(Value::as_array).cloned())
+            .flatten();
         let timer_management_allowed = include_tools && self.permits_timer_management(task);
         if timer_management_allowed || tools.is_some() {
             ProductionToolPort::project_timer_management(
@@ -494,10 +521,18 @@ impl NativeEnginePortsFactory {
             if let Some(browser) = self.browser_tools(task) {
                 let mut specs = tools.take().unwrap_or_default();
                 browser.advertise(task.identity.owner_user_id, &mut specs);
-                if !specs.is_empty() { tools = Some(specs); }
+                if !specs.is_empty() {
+                    tools = Some(specs);
+                }
             }
         }
-        if include_tools && self.router_project.get().and_then(|factory| factory(task)).is_some() {
+        if include_tools
+            && self
+                .router_project
+                .get()
+                .and_then(|factory| factory(task))
+                .is_some()
+        {
             let specs = tools.get_or_insert_with(Vec::new);
             specs.retain(|spec| spec["function"]["name"] != "router_project");
             specs.push(json!({"type": "function", "function": {
@@ -514,9 +549,12 @@ impl NativeEnginePortsFactory {
             }}));
         }
         if task.context["dagNodeId"].as_str().is_some() {
-            let can_write = task.context["writeScopes"].as_array().is_some_and(|scopes| !scopes.is_empty());
+            let can_write = task.context["writeScopes"]
+                .as_array()
+                .is_some_and(|scopes| !scopes.is_empty());
             let schemas = tofu_core_rs::engine::tools::registry::builtin_tool_schemas()
-                .into_iter().collect::<std::collections::BTreeMap<_, _>>();
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>();
             tools = Some(schemas.into_iter()
                 .filter(|(name, _)| tofu_core_rs::engine::tools::tool_role_policy::dag_worker_tool(name, can_write))
                 .map(|(name, schema)| json!({"type":"function","function":{"name":name,"parameters":schema}}))
@@ -539,9 +577,19 @@ impl NativeEnginePortsFactory {
 
     fn colab_host(&self, task: &StartRequest) -> Option<Arc<McpHostClient>> {
         let resources_enabled = self.permits_resource_tools(task)
-            && task.context.as_object().is_none_or(ProductionToolPort::permits_resource_execution)
-            && self.config.data_root.join("config").join("colab-oauth.json").is_file();
-        resources_enabled.then(|| self.web_search_host(task.identity.owner_user_id)).flatten()
+            && task
+                .context
+                .as_object()
+                .is_none_or(ProductionToolPort::permits_resource_execution)
+            && self
+                .config
+                .data_root
+                .join("config")
+                .join("colab-oauth.json")
+                .is_file();
+        resources_enabled
+            .then(|| self.web_search_host(task.identity.owner_user_id))
+            .flatten()
     }
 
     fn permits_timer_management(&self, task: &StartRequest) -> bool {
@@ -720,10 +768,18 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             .then(|| self.web_search_host(task.identity.owner_user_id))
             .flatten();
         tools = tools.with_managed_web_search(search_enabled, search_host);
-        if task.context.as_object().is_some_and(ProductionToolPort::permits_resource_execution) {
-            tools.web_config.home_resources = self.public_page_data_dir.clone().map(|data_dir| {
-                web::HomeResourceEndpoint { data_dir, owner: task.identity.owner_user_id }
-            });
+        if task
+            .context
+            .as_object()
+            .is_some_and(ProductionToolPort::permits_resource_execution)
+        {
+            tools.web_config.home_resources =
+                self.public_page_data_dir
+                    .clone()
+                    .map(|data_dir| web::HomeResourceEndpoint {
+                        data_dir,
+                        owner: task.identity.owner_user_id,
+                    });
         }
         tools.browser = self.browser_tools(task);
         if ProductionToolPort::permits_conversation_input(task.context.as_object())
@@ -761,9 +817,16 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 .with_storage(Arc::clone(client), task.identity.conversation_id.clone())
                 .with_frame_id(frame_id);
         }
-        let node_id = task.context.get("dagNodeId").or_else(|| task.context.get("dag_node_id")).and_then(Value::as_str);
+        let node_id = task
+            .context
+            .get("dagNodeId")
+            .or_else(|| task.context.get("dag_node_id"))
+            .and_then(Value::as_str);
         let role = SessionRole::resolve(
-            task.context.get("sessionRole").or_else(|| task.context.get("session_role")).and_then(Value::as_str),
+            task.context
+                .get("sessionRole")
+                .or_else(|| task.context.get("session_role"))
+                .and_then(Value::as_str),
             node_id.is_some_and(|id| !id.trim().is_empty()),
         );
         tools = tools.with_session_role(role);
@@ -771,20 +834,32 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             tools = tools.with_router_project(tool);
         }
         if role == SessionRole::TaskWorkerL2
-            && task.context["writeScopes"].as_array().is_none_or(Vec::is_empty)
+            && task.context["writeScopes"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
         {
             tools = tools.with_dag_read_only();
         }
         if role == SessionRole::TaskWorkerL2 {
             if let (Some(client), Some(project), Some(node_id), Ok(owner)) = (
                 &self.config.storage_client,
-                task.context.get("projectPath").or_else(|| task.context.get("project_path")).and_then(Value::as_str).filter(|path| !path.is_empty()),
+                task.context
+                    .get("projectPath")
+                    .or_else(|| task.context.get("project_path"))
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty()),
                 node_id,
                 i64::try_from(task.identity.owner_user_id),
             ) {
-                tools = tools.with_dag_pulse(crate::execution_host::dag_pulse::DispatchLeasePulse::start(
-                    Arc::clone(client), owner, project.to_owned(), node_id.to_owned(), task.identity.conversation_id.clone(),
-                ));
+                tools = tools.with_dag_pulse(
+                    crate::execution_host::dag_pulse::DispatchLeasePulse::start(
+                        Arc::clone(client),
+                        owner,
+                        project.to_owned(),
+                        node_id.to_owned(),
+                        task.identity.conversation_id.clone(),
+                    ),
+                );
             }
         }
         let config = ledger_config(task, role, frame_id);
@@ -891,16 +966,12 @@ mod tests {
 
     #[test]
     fn sqlite_backend_never_attaches_tofudb_only_context_ledger() {
-        let mut cfg = ClientConfig::new(
-            "127.0.0.1",
-            1,
-            b"0123456789abcdef0123456789abcdef",
-            7,
-            None,
-        );
+        let mut cfg =
+            ClientConfig::new("127.0.0.1", 1, b"0123456789abcdef0123456789abcdef", 7, None);
         cfg.backend = StorageBackend::Sqlite;
         let client = Arc::new(StorageV2Client::new(cfg).unwrap());
-        let dir = std::env::temp_dir().join(format!("tofu-sqlite-ledger-gate-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tofu-sqlite-ledger-gate-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let factory = NativeEnginePortsFactory::new(NativeEngineConfig {
             data_root: dir.clone(),

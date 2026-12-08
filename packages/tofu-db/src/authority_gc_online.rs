@@ -1535,9 +1535,7 @@ impl OnlineGarbageCollector {
             let estimated_retained_bytes = if *retained == 0 {
                 0
             } else {
-                reference
-                    .file_bytes
-                    .saturating_mul(*retained as u64)
+                reference.file_bytes.saturating_mul(*retained as u64)
                     / u64::from(reference.block_count.max(1))
             };
             (estimated_retained_bytes, reference.file_bytes)

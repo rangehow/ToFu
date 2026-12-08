@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
 
-use serde_json::value::RawValue;
 use serde_json::json;
+use serde_json::value::RawValue;
 use serde_json::Map;
 use serde_json::Value;
 use sha2::Digest;
@@ -29,12 +29,52 @@ use crate::generated_tofudb_ir::TURN_LANE_INDEX_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_SEARCH_DIRTY_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_TOMBSTONE_AGE_INDEX_NAMESPACE;
 
-use super::{AppendSettledRequest, AttemptCreateRequest, AttemptDispatchWorkerRequest, AttendedAttemptDispatch, BranchCreateRequest, BranchDeleteRequest, CompactRequest, CreatePairRequest, EventRecordRequest, ProjectionUpdateRequest, QueueTransitionRequest, RelatedAnnounceRequest, SteerCommitRequest, TurnConflictKind, VisibleSyncRequest, event_retirement, metadata_summary, project_birth, recovery_index, typed_conflict};
-use super::keys_and_indexes::{AttemptEventAppend, AttemptLocator, CloneTurnSummary, CreatePairResponse, DOCUMENT_IDENTITY, DeleteTurnRow, INDEX_PAGE_ROWS, LaneState, MAX_CLONE_ROWS, MAX_DELETE_BRANCH_LANES, MAX_DELETE_ROWS, MAX_TOMBSTONE_PRUNE_ROWS, QueueResumeResponse, SYNC_DOCUMENT_IDENTITY, TOMBSTONE_RETENTION_MS, activity_index_key, after_key, append_attempt_event, append_attempt_turn_directory, append_settled_response_bytes, attempt_command_key, attempt_event_head_key, attempt_event_prefix, attempt_event_retention_index_key, attempt_event_retention_index_value, attempt_is_live, attempt_key, attempt_superseded_index_key, attempt_turn_count_key, attempt_turn_directory_key, conflict, conversation_prefix, conversation_sync_event, decode_age_index_identity, decode_attempt_locator, decode_tombstone_attempt_ids, decode_turn_value, decode_u64, directory_entry_text, dispatchable_index_key, dispatchable_index_value, effective_activity_timestamp, encode_activity_index_value, encode_attempt_locator, encode_lane_state, encode_response_raw, encode_tombstone_attempt_ids, encode_updated_index_value, entity_key, global_identity_claim_key, invalid_data, invalid_input, lane_compaction_index_key, lane_count_of, lane_has_live_attempt, lane_index_key, lane_last_turn_id, lane_prefix, lane_state_key, legacy_attempt_key, load_attempt_turn_directory, model_context_revision, not_found, projection_patch, put_attempt_timing_indexes, put_lane_compaction_index, put_legacy_recovery_index, read_lane_state, recovery_index_key, remove_directory_entry_indexes, scan_conversation_identity_namespace, scan_lane_compaction_metadata, serialize_document_with_raw_projection, set_lane_live_attempt, store_changed_lane_turn, store_delete_sync_event, store_projection_sync_event, store_sync_event, store_sync_retention_indexes, store_turn_upsert_sync_event, terminal_attempt_settled_at, tombstone_age_index_key, tombstone_index_key, turn_key, turn_logical_key, updated_index_key, validate_lane_compaction_metadata_target};
-use super::projection::{LoadedTurnForAttempt, ProjectionUpdateMode, StagedProjectionUpdate, encode_response, materialize_projection_head, materialize_turn, projection_head_from_document, public_turn, py_string, retire_projection_head, retire_updated_projection_head, terminalize_restored_projection, visible_flow_kind, visible_shape};
-use super::attempts::{attempt_dispatch_worker, attempt_get, bind_accepted_capabilities, json_truthy, load_attempt_for_update, load_current_turn_for_attempt, public_attempt, store_attempt_document, update_attempt_turn_lifecycle};
+use super::attempts::{
+    attempt_dispatch_worker, attempt_get, bind_accepted_capabilities, json_truthy,
+    load_attempt_for_update, load_current_turn_for_attempt, public_attempt, store_attempt_document,
+    update_attempt_turn_lifecycle,
+};
 use super::events_and_recovery::{event_record, pending_stop_matches};
+use super::keys_and_indexes::{
+    activity_index_key, after_key, append_attempt_event, append_attempt_turn_directory,
+    append_settled_response_bytes, attempt_command_key, attempt_event_head_key,
+    attempt_event_prefix, attempt_event_retention_index_key, attempt_event_retention_index_value,
+    attempt_is_live, attempt_key, attempt_superseded_index_key, attempt_turn_count_key,
+    attempt_turn_directory_key, conflict, conversation_prefix, conversation_sync_event,
+    decode_age_index_identity, decode_attempt_locator, decode_tombstone_attempt_ids,
+    decode_turn_value, decode_u64, directory_entry_text, dispatchable_index_key,
+    dispatchable_index_value, effective_activity_timestamp, encode_activity_index_value,
+    encode_attempt_locator, encode_lane_state, encode_response_raw, encode_tombstone_attempt_ids,
+    encode_updated_index_value, entity_key, global_identity_claim_key, invalid_data, invalid_input,
+    lane_compaction_index_key, lane_count_of, lane_has_live_attempt, lane_index_key,
+    lane_last_turn_id, lane_prefix, lane_state_key, legacy_attempt_key,
+    load_attempt_turn_directory, model_context_revision, not_found, projection_patch,
+    put_attempt_timing_indexes, put_lane_compaction_index, put_legacy_recovery_index,
+    read_lane_state, recovery_index_key, remove_directory_entry_indexes,
+    scan_conversation_identity_namespace, scan_lane_compaction_metadata,
+    serialize_document_with_raw_projection, set_lane_live_attempt, store_changed_lane_turn,
+    store_delete_sync_event, store_projection_sync_event, store_sync_event,
+    store_sync_retention_indexes, store_turn_upsert_sync_event, terminal_attempt_settled_at,
+    tombstone_age_index_key, tombstone_index_key, turn_key, turn_logical_key, updated_index_key,
+    validate_lane_compaction_metadata_target, AttemptEventAppend, AttemptLocator, CloneTurnSummary,
+    CreatePairResponse, DeleteTurnRow, LaneState, QueueResumeResponse, DOCUMENT_IDENTITY,
+    INDEX_PAGE_ROWS, MAX_CLONE_ROWS, MAX_DELETE_BRANCH_LANES, MAX_DELETE_ROWS,
+    MAX_TOMBSTONE_PRUNE_ROWS, SYNC_DOCUMENT_IDENTITY, TOMBSTONE_RETENTION_MS,
+};
+use super::projection::{
+    encode_response, materialize_projection_head, materialize_turn, projection_head_from_document,
+    public_turn, py_string, retire_projection_head, retire_updated_projection_head,
+    terminalize_restored_projection, visible_flow_kind, visible_shape, LoadedTurnForAttempt,
+    ProjectionUpdateMode, StagedProjectionUpdate,
+};
 use super::reads::get;
+use super::{
+    event_retirement, metadata_summary, project_birth, recovery_index, typed_conflict,
+    AppendSettledRequest, AttemptCreateRequest, AttemptDispatchWorkerRequest,
+    AttendedAttemptDispatch, BranchCreateRequest, BranchDeleteRequest, CompactRequest,
+    CreatePairRequest, EventRecordRequest, ProjectionUpdateRequest, QueueTransitionRequest,
+    RelatedAnnounceRequest, SteerCommitRequest, TurnConflictKind, VisibleSyncRequest,
+};
 
 /// Refuse to discard later history nobody acknowledged by exact identity.
 ///
@@ -74,7 +114,9 @@ pub(super) fn attended_discard_review(
         return Ok(None);
     }
     if json_truthy(&target["projection"]["_branchLanes"])
-        || rows.values().any(|row| target["laneId"].as_str() != Some(row.lane_id.as_str()))
+        || rows
+            .values()
+            .any(|row| target["laneId"].as_str() != Some(row.lane_id.as_str()))
     {
         return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
     }
@@ -88,14 +130,24 @@ pub(super) fn attended_discard_review(
             return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
         }
         let content = turn["projection"]["content"].as_str().unwrap_or_default();
-        let preview: String = content.lines().map(str::trim)
-            .find(|line| !line.is_empty()).unwrap_or_default().chars().take(160).collect();
-        later.push((row.ordinal, json!({
-            "turnId":id,"laneId":row.lane_id,"actor":turn["actor"],"kind":turn["kind"],
-            "status":turn["status"],"createdAt":turn["createdAt"],"preview":preview,
-        })));
+        let preview: String = content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect();
+        later.push((
+            row.ordinal,
+            json!({
+                "turnId":id,"laneId":row.lane_id,"actor":turn["actor"],"kind":turn["kind"],
+                "status":turn["status"],"createdAt":turn["createdAt"],"preview":preview,
+            }),
+        ));
     }
-    if acknowledged.is_some_and(|ids| ids.len() == rows.len() && ids.iter().all(|id| rows.contains_key(id)))
+    if acknowledged
+        .is_some_and(|ids| ids.len() == rows.len() && ids.iter().all(|id| rows.contains_key(id)))
         && dispatch.reviewed_conversation_revision == Some(dispatch.conversation_revision)
     {
         return Ok(None);
@@ -104,9 +156,15 @@ pub(super) fn attended_discard_review(
     let turns: Vec<Value> = later.into_iter().map(|(_, turn)| turn).collect();
     let turn_ids: Vec<&Value> = turns.iter().map(|turn| &turn["turnId"]).collect();
     let (kind, message) = if acknowledged.is_none() {
-        ("later_turns_unacknowledged", "Review the later Turns before discarding them.")
+        (
+            "later_turns_unacknowledged",
+            "Review the later Turns before discarding them.",
+        )
     } else {
-        ("later_turns_changed", "The conversation changed since those Turns were reviewed.")
+        (
+            "later_turns_changed",
+            "The conversation changed since those Turns were reviewed.",
+        )
     };
     Ok(Some(json!({
         "ok":false,"error":{"kind":kind,"message":message},
@@ -141,34 +199,59 @@ pub(crate) fn valid_attended_input_edit(update: &Map<String, Value>) -> bool {
     let attachments = submitted_document_ids(update.get("attachments").unwrap_or(&Value::Null));
     let images = submitted_image_ids(update.get("images").unwrap_or(&Value::Null));
     let videos = submitted_video_ids(update.get("videos").unwrap_or(&Value::Null));
-    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments" | "images" | "videos"))
-        && attachments.is_ok()
+    update.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "content"
+                | "contextSnapshot"
+                | "replyQuotes"
+                | "convRefs"
+                | "attachments"
+                | "images"
+                | "videos"
+        )
+    }) && attachments.is_ok()
         && update.get("images").is_none_or(Value::is_array)
         && images.is_ok()
         && update.get("videos").is_none_or(Value::is_array)
         && videos.is_ok()
         && update.get("replyQuotes").is_none_or(valid_reply_quotes)
-        && update.get("convRefs").is_none_or(valid_conversation_references)
-        && update.get("content").and_then(Value::as_str).is_some_and(|text| {
-            !text.trim().is_empty() || update.get("convRefs").is_some_and(has_conversation_references)
-                || attachments.is_ok_and(|ids| !ids.is_empty())
-                || images.is_ok_and(|ids| !ids.is_empty())
-                || videos.is_ok_and(|ids| !ids.is_empty())
-        })
+        && update
+            .get("convRefs")
+            .is_none_or(valid_conversation_references)
+        && update
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                !text.trim().is_empty()
+                    || update
+                        .get("convRefs")
+                        .is_some_and(has_conversation_references)
+                    || attachments.is_ok_and(|ids| !ids.is_empty())
+                    || images.is_ok_and(|ids| !ids.is_empty())
+                    || videos.is_ok_and(|ids| !ids.is_empty())
+            })
         && update.get("contextSnapshot").is_none_or(|context| {
-            valid_resume_input_update(&Map::from_iter([("contextSnapshot".into(), context.clone())]))
+            valid_resume_input_update(&Map::from_iter([(
+                "contextSnapshot".into(),
+                context.clone(),
+            )]))
         })
 }
 
 pub(super) fn valid_reply_quotes(value: &Value) -> bool {
-    value.as_array().is_some_and(|quotes| quotes.iter().all(Value::is_string))
+    value
+        .as_array()
+        .is_some_and(|quotes| quotes.iter().all(Value::is_string))
 }
 
 pub(super) fn valid_conversation_references(value: &Value) -> bool {
-    value.as_array().is_some_and(|refs| refs.iter().all(|reference| {
-        reference["id"].as_str().is_some_and(|id| !id.is_empty())
-            && reference["title"].is_string()
-    }))
+    value.as_array().is_some_and(|refs| {
+        refs.iter().all(|reference| {
+            reference["id"].as_str().is_some_and(|id| !id.is_empty())
+                && reference["title"].is_string()
+        })
+    })
 }
 
 pub(super) fn has_conversation_references(value: &Value) -> bool {
@@ -179,7 +262,10 @@ pub(super) fn apply_attended_input_edit(
     parent: &Map<String, Value>,
     update: &Map<String, Value>,
 ) -> io::Result<Map<String, Value>> {
-    let mut projection = parent.get("projection").and_then(Value::as_object).cloned()
+    let mut projection = parent
+        .get("projection")
+        .and_then(Value::as_object)
+        .cloned()
         .ok_or_else(|| invalid_data("submitted turn projection is malformed"))?;
     let changed_text = projection.get("content") != update.get("content");
     if let Some(context) = update.get("contextSnapshot") {
@@ -187,9 +273,12 @@ pub(super) fn apply_attended_input_edit(
         if context.is_null() {
             projection.remove("contextSnapshot");
         } else {
-            projection.insert("contextSnapshot".into(), json!({
-                "blockId": "turn-context", "snapshot": context["snapshot"],
-            }));
+            projection.insert(
+                "contextSnapshot".into(),
+                json!({
+                    "blockId": "turn-context", "snapshot": context["snapshot"],
+                }),
+            );
         }
     }
     if let Some(quotes) = update.get("replyQuotes") {
@@ -201,10 +290,22 @@ pub(super) fn apply_attended_input_edit(
     if !changed_text {
         return Ok(projection);
     }
-    for key in ["originalContent", "translatedContent", "translation",
-        "_translateDone", "_translateSkippedReason", "_translateModel", "_translateFailed",
-        "_translateError", "_translateTaskId", "_translateStatus", "_translateStatusKind",
-        "_translatePartial", "_translatePartialByRound", "_showingTranslation"] {
+    for key in [
+        "originalContent",
+        "translatedContent",
+        "translation",
+        "_translateDone",
+        "_translateSkippedReason",
+        "_translateModel",
+        "_translateFailed",
+        "_translateError",
+        "_translateTaskId",
+        "_translateStatus",
+        "_translateStatusKind",
+        "_translatePartial",
+        "_translatePartialByRound",
+        "_showingTranslation",
+    ] {
         projection.remove(key);
     }
     projection.insert("content".into(), update["content"].clone());
@@ -1198,7 +1299,10 @@ pub(crate) fn create_pair(
         return encode_response(&result);
     }
 
-    if let Some(scope) = request.config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE) {
+    if let Some(scope) = request
+        .config
+        .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+    {
         let scope: tofu_contracts::coordinator_report::ReportScope =
             serde_json::from_value(scope.clone())
                 .map_err(|_| invalid_input("Invalid Coordinator Turn scope"))?;
@@ -1210,18 +1314,27 @@ pub(crate) fn create_pair(
             || request.dispatch_principal.is_none()
             || request.require_new_conversation
         {
-            return Err(invalid_input("Coordinator scope requires an attended reply in its current conversation"));
+            return Err(invalid_input(
+                "Coordinator scope requires an attended reply in its current conversation",
+            ));
         }
         crate::coordinator_report_publication::require_scope(database, transaction, &scope)?;
     }
     if pending_stop_matches(
-        database, transaction, &request.conversation_id,
-        request.config.get("_dispatchRequestStartedAtMs"), request.created_at_ms,
+        database,
+        transaction,
+        &request.conversation_id,
+        request.config.get("_dispatchRequestStartedAtMs"),
+        request.created_at_ms,
     )? {
         return encode_response(&json!({"aborted": true}));
     }
     if request.require_new_conversation
-        && crate::conversation_header::active_exists(database, transaction, &request.conversation_id)?
+        && crate::conversation_header::active_exists(
+            database,
+            transaction,
+            &request.conversation_id,
+        )?
     {
         return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
     }
@@ -1348,9 +1461,16 @@ pub(crate) fn create_pair(
             ("images", TurnAttachmentKind::Image),
             ("videos", TurnAttachmentKind::Video),
         ] {
-            if let Some(attachments) = input_projection.get(field).filter(|input| kind.requires_retention(input)) {
+            if let Some(attachments) = input_projection
+                .get(field)
+                .filter(|input| kind.requires_retention(input))
+            {
                 let retained = crate::knowledge::retain_turn_attachments(
-                    database, transaction, kind, attachments, request.committed_at_ms,
+                    database,
+                    transaction,
+                    kind,
+                    attachments,
+                    request.committed_at_ms,
                 )?;
                 input_projection.insert(field.into(), Value::Array(retained));
             }
@@ -1409,10 +1529,7 @@ pub(crate) fn create_pair(
                 .map(Value::String)
                 .unwrap_or(Value::Null),
         ),
-        (
-            "projection".into(),
-            Value::Object(input_projection.clone()),
-        ),
+        ("projection".into(), Value::Object(input_projection.clone())),
         ("projectionRevision".into(), json!(1)),
         ("settlement".into(), submitted_settlement.clone()),
         ("createdAt".into(), json!(request.created_at_ms)),
@@ -1646,11 +1763,13 @@ pub(crate) fn create_pair(
     )?;
     let (public_output_attempt, output_raw, revision) = if request.dispatch_worker {
         let owner = transaction.owner_user_id();
-        let (principal, tenant_label) = request.dispatch_principal.clone().unwrap_or_else(|| (
-            json!({"kind": "user", "subject_id": format!("user:{owner}"),
+        let (principal, tenant_label) = request.dispatch_principal.clone().unwrap_or_else(|| {
+            (
+                json!({"kind": "user", "subject_id": format!("user:{owner}"),
                 "owner_user_id": owner, "tenant_id": null, "scopes": []}),
-            String::new(),
-        ));
+                String::new(),
+            )
+        });
         let dispatched = attempt_dispatch_worker(
             database,
             transaction,
@@ -1669,16 +1788,24 @@ pub(crate) fn create_pair(
         )?;
         let result: Value = serde_json::from_slice(&dispatched)
             .map_err(|_| invalid_data("Worker dispatch response cannot be decoded"))?;
-        let attempt = result.get("attempt").filter(|attempt| attempt.is_object())
-            .cloned().ok_or_else(|| invalid_data("Created attempt was not dispatched"))?;
-        let output = get(database, transaction, &request.conversation_id, &request.output_turn_id)?
-            .ok_or_else(|| invalid_data("Dispatched Turn is missing"))?;
-        let output = RawValue::from_string(String::from_utf8(output)
-            .map_err(|_| invalid_data("Dispatched Turn is not UTF-8"))?)
-            .map_err(|_| invalid_data("Dispatched Turn is not JSON"))?;
-        let revision = crate::conversation_header::revision(
-            database, transaction, &request.conversation_id,
-        )?;
+        let attempt = result
+            .get("attempt")
+            .filter(|attempt| attempt.is_object())
+            .cloned()
+            .ok_or_else(|| invalid_data("Created attempt was not dispatched"))?;
+        let output = get(
+            database,
+            transaction,
+            &request.conversation_id,
+            &request.output_turn_id,
+        )?
+        .ok_or_else(|| invalid_data("Dispatched Turn is missing"))?;
+        let output = RawValue::from_string(
+            String::from_utf8(output).map_err(|_| invalid_data("Dispatched Turn is not UTF-8"))?,
+        )
+        .map_err(|_| invalid_data("Dispatched Turn is not JSON"))?;
+        let revision =
+            crate::conversation_header::revision(database, transaction, &request.conversation_id)?;
         (attempt, output, revision)
     } else {
         (public_output_attempt, output_raw, revision)
@@ -2145,13 +2272,22 @@ pub(crate) fn answer_guidance(
         "commandId",
         crate::generated_tofudb_ir::MAX_HUMAN_GUIDANCE_IDENTITY_CHARACTERS,
     )?;
-    let scope = match (answer.get("expectedAttemptId"), answer.get("expectedProjectionRevision")) {
+    let scope = match (
+        answer.get("expectedAttemptId"),
+        answer.get("expectedProjectionRevision"),
+    ) {
         (None, None) => None,
         (Some(_), Some(revision)) => Some((
             text("expectedAttemptId", 128)?,
-            revision.as_u64().ok_or_else(|| invalid_input("Invalid guidance projection revision"))?,
+            revision
+                .as_u64()
+                .ok_or_else(|| invalid_input("Invalid guidance projection revision"))?,
         )),
-        _ => return Err(invalid_input("Guidance scope requires the Attempt and projection revision")),
+        _ => {
+            return Err(invalid_input(
+                "Guidance scope requires the Attempt and projection revision",
+            ))
+        }
     };
     let encoded_turn = get(database, transaction, conversation_id, turn_id)?
         .ok_or_else(|| not_found("Human guidance not ready"))?;
@@ -2196,8 +2332,14 @@ pub(crate) fn answer_guidance(
     if question.get("guidanceAnswerCommandId").is_some() {
         if question.get("guidanceResponse").and_then(Value::as_str) != Some(response)
             || scope.is_some_and(|(attempt, _)| {
-                question.get("guidanceAnswerAttemptId").and_then(Value::as_str) != Some(attempt)
-                    || question.get("guidanceAnswerCommandId").and_then(Value::as_str) != Some(command_id)
+                question
+                    .get("guidanceAnswerAttemptId")
+                    .and_then(Value::as_str)
+                    != Some(attempt)
+                    || question
+                        .get("guidanceAnswerCommandId")
+                        .and_then(Value::as_str)
+                        != Some(command_id)
             })
         {
             return Err(conflict("Human guidance already answered differently"));
@@ -2210,13 +2352,16 @@ pub(crate) fn answer_guidance(
     if scope.is_some_and(|(_, revision)| turn["projectionRevision"] != revision) {
         return Err(typed_conflict(TurnConflictKind::ProjectionStale));
     }
-    if (scope.is_some() && turn["status"] != "running") || !matches!(
-        turn.get("status").and_then(Value::as_str),
-        Some("pending" | "running")
-    ) || !matches!(
-        question.get("status").and_then(Value::as_str),
-        Some("pending" | "awaiting_human")
-    ) {
+    if (scope.is_some() && turn["status"] != "running")
+        || !matches!(
+            turn.get("status").and_then(Value::as_str),
+            Some("pending" | "running")
+        )
+        || !matches!(
+            question.get("status").and_then(Value::as_str),
+            Some("pending" | "awaiting_human")
+        )
+    {
         return Err(not_found("Human guidance not ready"));
     }
     if question.get("guidanceType").and_then(Value::as_str) == Some("choice") {
@@ -2263,7 +2408,11 @@ pub(crate) fn answer_guidance(
     )
 }
 
-pub(super) fn complete_guidance_round(question: &mut Map<String, Value>, response: &str, command_id: &str) {
+pub(super) fn complete_guidance_round(
+    question: &mut Map<String, Value>,
+    response: &str,
+    command_id: &str,
+) {
     let guidance_id = question.get("guidanceId").cloned();
     question.insert("guidanceResponse".to_owned(), json!(response));
     question.insert("guidanceAnswerCommandId".to_owned(), json!(command_id));
@@ -2430,7 +2579,8 @@ pub(crate) fn steer_commit(
         );
         if let Some(witness) = &request.router_report_notice {
             record["blockId"] = json!(&block_id);
-            record[tofu_contracts::router_report_notice::STEER_WITNESS_FIELD] = serde_json::to_value(witness)?;
+            record[tofu_contracts::router_report_notice::STEER_WITNESS_FIELD] =
+                serde_json::to_value(witness)?;
         }
         records.push(record);
     }
@@ -2631,7 +2781,10 @@ pub(super) fn visible_attempt_identity(attempt_id: &str, index: u64) -> String {
 
 /// Mirror SQL `_visible_settlement`, including its historical import seam.
 /// Evidence lives in the existing message contract; no wire verdict is added.
-pub(super) fn visible_settlement(message: &Map<String, Value>, live: bool) -> (&'static str, Value) {
+pub(super) fn visible_settlement(
+    message: &Map<String, Value>,
+    live: bool,
+) -> (&'static str, Value) {
     if live {
         return ("running", json!({}));
     }
@@ -3863,7 +4016,9 @@ pub(crate) fn compact(
         // Unbinding retains the versioned record. Its presence alone protects
         // the project's canonical Turns, even if the value cannot be decoded.
         if database.entity_get(transaction, &binding)?.is_some() {
-            return Err(conflict("coordinated project conversations cannot be compacted"));
+            return Err(conflict(
+                "coordinated project conversations cannot be compacted",
+            ));
         }
     }
     let summary_projection = serde_json::from_slice::<Value>(&request.summary_projection_json)

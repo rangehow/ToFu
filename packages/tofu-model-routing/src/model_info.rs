@@ -289,18 +289,13 @@ fn deepseek_line_version(model: &str) -> Option<(i64, i64)> {
             }
             if minor_idx < bytes.len()
                 && bytes[minor_idx].is_ascii_digit()
-                && !bytes
-                    .get(minor_idx + 1)
-                    .is_some_and(u8::is_ascii_digit)
+                && !bytes.get(minor_idx + 1).is_some_and(u8::is_ascii_digit)
             {
                 let minor = i64::from(bytes[minor_idx] - b'0');
                 return Some((major, minor));
             }
             // Otherwise fall back to skipping the optional minor group if next byte is not a digit.
-            if !bytes
-                .get(after_major)
-                .is_some_and(u8::is_ascii_digit)
-            {
+            if !bytes.get(after_major).is_some_and(u8::is_ascii_digit) {
                 return Some((major, 0));
             }
         }
@@ -466,9 +461,11 @@ mod tests {
             op_release_date(&json!({"model": "kimi-k3.1-pro"})).unwrap(),
             json!("2026-10-23")
         );
-        let profile =
-            op_static_context_profile(&ModelInfoState::default(), &json!({"model": "kimi-k3.1-pro"}))
-                .unwrap();
+        let profile = op_static_context_profile(
+            &ModelInfoState::default(),
+            &json!({"model": "kimi-k3.1-pro"}),
+        )
+        .unwrap();
         assert_eq!(profile["window"], json!(1_048_576));
         assert_eq!(profile["exact"], json!(true));
         assert_eq!(deepseek_line_version("deepseek-v4.1-flash"), Some((4, 1)));

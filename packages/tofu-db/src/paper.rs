@@ -583,5 +583,4 @@ mod tests {
         assert_eq!(rows.first().unwrap()["id"], "note-0000");
         assert_eq!(rows.last().unwrap()["id"], "note-1000");
     }
-
 }

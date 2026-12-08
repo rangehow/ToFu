@@ -1,6 +1,9 @@
 //! Authenticated, ephemeral paired byte streams. The desktop command
 //! authority offers workspace and public-web streams to the serving node.
-use super::{devices::{CommandFailure, DesktopCommands}, NativeRoutes};
+use super::{
+    devices::{CommandFailure, DesktopCommands},
+    NativeRoutes,
+};
 use crate::{auth::AuthContext, BoxBody, BoxError};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -17,15 +20,18 @@ use std::{
 };
 use tofu_resource_fabric::{
     migration::TreeVersion,
-    network::public_page::{WebRouteFailure, STREAM_COMMAND},
     native_workspace::{
-        valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, LIST, MUTATE, READ, UPLOAD_FILE, VERSION,
+        valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, LIST, MUTATE, READ, UPLOAD_FILE,
+        VERSION,
     },
+    network::public_page::{WebRouteFailure, STREAM_COMMAND},
     workspace_file::{FilePrefix, PREFIX_HEADER_BYTES},
 };
 #[cfg(target_os = "linux")]
 use tofu_resource_fabric::{
-    native_workspace::{NativeWorkspaceMutation, NativeWorkspaceUpload, CANCEL_EXECUTION, SEAL_MUTATION},
+    native_workspace::{
+        NativeWorkspaceMutation, NativeWorkspaceUpload, CANCEL_EXECUTION, SEAL_MUTATION,
+    },
     workspace_execution::{WorkspaceExecCommand, WorkspaceExecResult},
     workspace_mutation::{FileMutation, MutationReceipt, MutationTicket},
 };
@@ -96,18 +102,28 @@ impl WorkspaceBridge {
         }
         let bridge = self.clone();
         let mut completion = StreamCompletion(tokio::spawn(async move {
-            bridge.offer(&commands, &link, STREAM_COMMAND, params, Some(writer)).await
+            bridge
+                .offer(&commands, &link, STREAM_COMMAND, params, Some(writer))
+                .await
         }));
         if reader.fill_buf().await?.is_empty() {
             let receipt = match (&mut completion.0).await.map_err(io::Error::other)? {
                 Ok(receipt) => receipt,
-                Err(error) if error.get_ref().and_then(|cause| cause.downcast_ref::<CommandFailure>())
-                    == Some(&CommandFailure::Undelivered) => return Ok(None),
+                Err(error)
+                    if error
+                        .get_ref()
+                        .and_then(|cause| cause.downcast_ref::<CommandFailure>())
+                        == Some(&CommandFailure::Undelivered) =>
+                {
+                    return Ok(None)
+                }
                 Err(error) => return Err(error),
             };
             return match serde_json::from_value::<WebRouteFailure>(receipt) {
                 Ok(WebRouteFailure::ConnectionUnavailable) => Ok(None),
-                Err(_) => Err(io::Error::other("The paired node did not start the webpage stream.")),
+                Err(_) => Err(io::Error::other(
+                    "The paired node did not start the webpage stream.",
+                )),
             };
         }
         Ok(Some(BodyExt::boxed(DesktopStreamBody {
@@ -125,7 +141,15 @@ impl WorkspaceBridge {
         command: WorkspaceExecCommand,
     ) -> io::Result<WorkspaceExecResult> {
         let params = serde_json::to_value(command).map_err(io::Error::other)?;
-        let reply = self.offer(&routes.desktop_commands, link, tofu_resource_fabric::native_workspace::EXECUTE, params, None).await?;
+        let reply = self
+            .offer(
+                &routes.desktop_commands,
+                link,
+                tofu_resource_fabric::native_workspace::EXECUTE,
+                params,
+                None,
+            )
+            .await?;
         serde_json::from_value(reply).map_err(io::Error::other)
     }
 
@@ -146,7 +170,10 @@ impl WorkspaceBridge {
             writer.write_all(&body).await?;
             writer.shutdown().await
         };
-        let (receipt, _) = tokio::try_join!(self.offer(&routes.desktop_commands, link, MUTATE, params, Some(reader)), send)?;
+        let (receipt, _) = tokio::try_join!(
+            self.offer(&routes.desktop_commands, link, MUTATE, params, Some(reader)),
+            send
+        )?;
         serde_json::from_value(receipt).map_err(io::Error::other)
     }
 
@@ -167,17 +194,35 @@ impl WorkspaceBridge {
             let _ = writer.shutdown().await;
         };
         let (receipt, _) = tokio::join!(
-            self.offer(&routes.desktop_commands, link, UPLOAD_FILE, params, Some(reader)), send,
+            self.offer(
+                &routes.desktop_commands,
+                link,
+                UPLOAD_FILE,
+                params,
+                Some(reader)
+            ),
+            send,
         );
         serde_json::from_value(receipt?).map_err(io::Error::other)
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) async fn stop_execution(
-        &self, routes: &NativeRoutes, link: &Link, ticket: &MutationTicket,
+        &self,
+        routes: &NativeRoutes,
+        link: &Link,
+        ticket: &MutationTicket,
     ) -> io::Result<MutationReceipt> {
         let params = serde_json::to_value(ticket).map_err(io::Error::other)?;
-        let result = self.offer(&routes.desktop_commands, link, CANCEL_EXECUTION, params, None).await?;
+        let result = self
+            .offer(
+                &routes.desktop_commands,
+                link,
+                CANCEL_EXECUTION,
+                params,
+                None,
+            )
+            .await?;
         serde_json::from_value(result).map_err(io::Error::other)
     }
 
@@ -189,7 +234,9 @@ impl WorkspaceBridge {
         ticket: &MutationTicket,
     ) -> io::Result<MutationReceipt> {
         let params = serde_json::to_value(ticket).map_err(io::Error::other)?;
-        let result = self.offer(&routes.desktop_commands, link, SEAL_MUTATION, params, None).await?;
+        let result = self
+            .offer(&routes.desktop_commands, link, SEAL_MUTATION, params, None)
+            .await?;
         serde_json::from_value(result).map_err(io::Error::other)
     }
 
@@ -202,7 +249,9 @@ impl WorkspaceBridge {
         stream: Option<LocalStream>,
     ) -> io::Result<Option<TreeVersion>> {
         let params = serde_json::to_value(params).map_err(io::Error::other)?;
-        let result = self.offer(&routes.desktop_commands, link, command, params, stream).await?;
+        let result = self
+            .offer(&routes.desktop_commands, link, command, params, stream)
+            .await?;
         if command == VERSION && result["missing"] == true {
             return Ok(None);
         }
@@ -224,7 +273,13 @@ impl WorkspaceBridge {
         let mut reader = UnixStream::from_std(reader)?;
         let command = async {
             let receipt = self
-                .offer(&routes.desktop_commands, link, operation, params, Some(writer))
+                .offer(
+                    &routes.desktop_commands,
+                    link,
+                    operation,
+                    params,
+                    Some(writer),
+                )
                 .await?;
             if receipt["read"] == true {
                 Ok(())
@@ -246,7 +301,6 @@ impl WorkspaceBridge {
         params: Value,
         stream: Option<LocalStream>,
     ) -> io::Result<Value> {
-
         let active = Active {
             bridge: self,
             id: stream_id()?,
@@ -328,9 +382,7 @@ where
         return empty(StatusCode::NOT_FOUND);
     };
     match super::devices::resource_node_link(routes, principal, &offer.link.node).await {
-        Ok(Some((link, ceilings)))
-            if link == offer.link
-                && ceilings[offer.tier] == true => {}
+        Ok(Some((link, ceilings))) if link == offer.link && ceilings[offer.tier] == true => {}
         Ok(_) => return empty(StatusCode::NOT_FOUND),
         Err(_) => return empty(StatusCode::SERVICE_UNAVAILABLE),
     }
@@ -350,7 +402,11 @@ where
             .status(StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
             .header(http::header::CACHE_CONTROL, "no-store")
-            .body(BodyExt::boxed(DesktopStreamBody { reader: BufReader::new(stream), completion: None, tunnel }))
+            .body(BodyExt::boxed(DesktopStreamBody {
+                reader: BufReader::new(stream),
+                completion: None,
+                tunnel,
+            }))
             .expect("workspace stream response");
     }
     let mut body = request.into_body();
@@ -389,7 +445,9 @@ where
 fn stream_id() -> io::Result<String> {
     use ring::rand::SecureRandom;
     let mut nonce = [0; 16];
-    ring::rand::SystemRandom::new().fill(&mut nonce).map_err(|_| unavailable())?;
+    ring::rand::SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| unavailable())?;
     Ok(hex::encode(nonce))
 }
 
@@ -434,7 +492,11 @@ impl hyper::body::Body for DesktopStreamBody {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
-        if self.tunnel.as_ref().is_some_and(tcp::TunnelHalf::is_cancelled) {
+        if self
+            .tunnel
+            .as_ref()
+            .is_some_and(tcp::TunnelHalf::is_cancelled)
+        {
             return Poll::Ready(Some(Err(tcp_stream_closed())));
         }
         let reader = Pin::new(&mut self.reader);
@@ -444,7 +506,11 @@ impl hyper::body::Body for DesktopStreamBody {
             Poll::Ready(Ok([])) => {
                 if let Some(half) = &mut self.tunnel {
                     if half.is_cancelled() {
-                        return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "TCP service access ended").into())));
+                        return Poll::Ready(Some(Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "TCP service access ended",
+                        )
+                        .into())));
                     }
                     half.finish();
                 }
@@ -460,7 +526,9 @@ impl hyper::body::Body for DesktopStreamBody {
                     if receipt["complete"] == true {
                         Ok(())
                     } else {
-                        Err(io::Error::other("The paired node did not finish the webpage stream."))
+                        Err(io::Error::other(
+                            "The paired node did not finish the webpage stream.",
+                        ))
                     }
                 });
                 Poll::Ready(result.err().map(|error| Err(error.into())))

@@ -31,7 +31,8 @@ fn steer_running_router(
             super::core::FINISHED_ATTEMPT_SQL,
         ),
         &crate::params![
-            conversation, owner,
+            conversation,
+            owner,
             super::core::WORKER_TERMINAL_STATES[0],
             super::core::WORKER_TERMINAL_STATES[1],
             super::core::WORKER_TERMINAL_STATES[2],
@@ -44,8 +45,7 @@ fn steer_running_router(
     if task != format!("conversation-attempt:{attempt}") {
         return Ok(None);
     }
-    let Some((config, _, mode)) =
-        super::current_main_attempt(session, owner, conversation, &turn, &attempt, &task)?
+    let Some((config, _, mode)) = super::current_main_attempt(session, owner, conversation, &turn, &attempt, &task)?
     else {
         return Ok(None);
     };
@@ -139,14 +139,15 @@ pub(super) fn deliver(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
                 "user_id":owner, "conversation_id":reservation.destination.coordinator_id, "command_id":request.task_id,
                 "turn_id":request.task_id, "actor":"human", "kind":"router_report_notice", "projection":projection,
             }).as_object().expect("Router notice append payload"))?;
-            let text = projection["content"].as_str()
+            let text = projection["content"]
+                .as_str()
                 .ok_or_else(|| StorageError::protocol("Router notice content is missing"))?;
-            if let Some(mut steered) =
-                steer_running_router(session, owner, &reservation, &request.task_id, text)?
-            {
-                let events = appended["events"].as_array_mut()
+            if let Some(mut steered) = steer_running_router(session, owner, &reservation, &request.task_id, text)? {
+                let events = appended["events"]
+                    .as_array_mut()
                     .ok_or_else(|| StorageError::protocol("Router notice produced no sync event"))?;
-                let next = steered["events"].as_array_mut()
+                let next = steered["events"]
+                    .as_array_mut()
                     .ok_or_else(|| StorageError::protocol("Router steer produced no sync event"))?;
                 events.append(next);
             }

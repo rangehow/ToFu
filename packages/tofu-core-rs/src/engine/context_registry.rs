@@ -7,8 +7,7 @@ use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
-const CONTEXT_REGISTRY_JSON: &str =
-    include_str!("../../../../contracts/context_registry_v1.json");
+const CONTEXT_REGISTRY_JSON: &str = include_str!("../../../../contracts/context_registry_v1.json");
 
 const WORKING_FACTS_MEANING: &str = "Source-bound observations and owner assessments, not automatic truth or execution authorization. Use the latest version of each fact. Stale/unavailable records require fresh evidence; derived records need review.";
 const WORKING_FACTS_UNAVAILABLE_TEXT: &str = "Working facts are currently unavailable. Prior fact source bindings have not been revalidated; do not treat old assessments as current evidence. Retry read_working_facts.";
@@ -16,7 +15,8 @@ const WORKING_FACTS_UNAVAILABLE_TEXT: &str = "Working facts are currently unavai
 fn registry_doc() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
     DOC.get_or_init(|| {
-        serde_json::from_str(CONTEXT_REGISTRY_JSON).expect("valid contracts/context_registry_v1.json")
+        serde_json::from_str(CONTEXT_REGISTRY_JSON)
+            .expect("valid contracts/context_registry_v1.json")
     })
 }
 

@@ -540,7 +540,16 @@ pub fn start_streamed_command(
     on_exit: ExitSink,
     cancel: Stop,
 ) -> Result<(), String> {
-    start_streamed_command_with_cancel(command, cwd, timeout, shell, &[], on_chunk, on_exit, move || cancel.is_set())
+    start_streamed_command_with_cancel(
+        command,
+        cwd,
+        timeout,
+        shell,
+        &[],
+        on_chunk,
+        on_exit,
+        move || cancel.is_set(),
+    )
 }
 
 pub(crate) fn start_streamed_command_with_cancel(

@@ -11,11 +11,12 @@
   the exact archived dossier. The live harness loads a frozen manifest via
   `TOFU_LIVE_MANIFEST`; `free-depth-cases-v2` adds six cases (RFC 9110, Python
   3.13, WHO malaria, NTA Japan, Grundgesetz Art. 1, SEC Rule 10b-5) and
-  supports a repeat pass. Result: 24/24 facts, 0 errors, **1,806 ms mean**
-  versus Pi 2,709 ms, with 12/12 authority hosts; WCAG is 1.8 s at 10/10, EU
-  1.3 s at 8/8, and BOE 4.5 s at 8/9 is the remaining slow case. Repeat queries
-  reuse exact archived evidence (EU 466 ms, PostgreSQL 46 ms). The frozen
-  manifests live under `packages/tofu-core-rs/tests/fixtures/`.
+  supports a repeat pass. Result: 24/24 facts, 0 errors, **1,646 ms mean**
+  versus Pi 2,709 ms, with 11/12 authority hosts; WCAG is 1.9 s at 10/10, EU
+  1.4 s at 8/8, and BOE 1.6 s at 9/9. The one missing host hint is SEC; every
+  literal fact is present. Repeat queries reuse exact archived evidence (EU
+  466 ms, PostgreSQL 46 ms). The frozen manifests live under
+  `packages/tofu-core-rs/tests/fixtures/`.
 - `web_fetch` now supports `outline: true` and `sections: [n]` for
   heading-addressed page reads. Section text stays exact and shares the output
   budget; no extra network or model call is made.

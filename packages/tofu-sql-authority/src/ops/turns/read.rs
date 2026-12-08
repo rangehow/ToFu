@@ -244,9 +244,7 @@ pub fn turn_timing_trace_list(session: &Session<'_>, payload: &Payload) -> OpRes
         if include_request_counts
             && tofu_contracts::conversation_task_read::attempt_id(&task_id) == Some(attempt_id.as_str())
         {
-            record["request_count"] = json!(crate::ops::core::events::model_round_count(
-                session, &task_id,
-            )?);
+            record["request_count"] = json!(crate::ops::core::events::model_round_count(session, &task_id,)?);
         }
         records.push(record);
     }

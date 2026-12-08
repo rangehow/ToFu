@@ -338,7 +338,11 @@ impl CustomResourceRecord {
         if let Some(provider) = self.provider.as_deref().filter(|s| !s.is_empty()) {
             summary_parts.push(provider.to_owned());
         }
-        if let Some(sub) = self.linked_subscription.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(sub) = self
+            .linked_subscription
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             summary_parts.push(sub.to_owned());
         }
         if let Some(region) = self.region.as_deref().filter(|s| !s.is_empty()) {
@@ -443,7 +447,9 @@ pub fn clean_required_text(field: &str, raw: &str, max_len: usize) -> Result<Str
         return Err(format!("{field} is required."));
     }
     if trimmed.len() > max_len {
-        return Err(format!("{field} exceeds maximum length of {max_len} bytes."));
+        return Err(format!(
+            "{field} exceeds maximum length of {max_len} bytes."
+        ));
     }
     if trimmed.chars().any(|c| c.is_control()) {
         return Err(format!("{field} must not contain control characters."));
@@ -464,7 +470,9 @@ pub fn clean_optional_text(
         return Ok(None);
     }
     if trimmed.len() > max_len {
-        return Err(format!("{field} exceeds maximum length of {max_len} bytes."));
+        return Err(format!(
+            "{field} exceeds maximum length of {max_len} bytes."
+        ));
     }
     if trimmed.chars().any(|c| c.is_control() && c != '\n') {
         return Err(format!("{field} contains invalid control characters."));
@@ -542,10 +550,7 @@ pub fn clean_mount_path(raw: Option<&str>) -> Result<Option<String>, String> {
     if trimmed.chars().any(|c| c.is_control()) {
         return Err("mount_path must not contain control characters.".to_owned());
     }
-    if trimmed
-        .split(['/', '\\'])
-        .any(|segment| segment == "..")
-    {
+    if trimmed.split(['/', '\\']).any(|segment| segment == "..") {
         return Err("mount_path must not contain parent '..' segments.".to_owned());
     }
     Ok(Some(trimmed.to_owned()))
@@ -563,7 +568,9 @@ pub fn clean_tags(raw: Vec<String>) -> Result<Vec<String>, String> {
             continue;
         }
         if trimmed.len() > MAX_TAG_LEN {
-            return Err(format!("Tag exceeds maximum length of {MAX_TAG_LEN} bytes."));
+            return Err(format!(
+                "Tag exceeds maximum length of {MAX_TAG_LEN} bytes."
+            ));
         }
         if trimmed.chars().any(|c| c.is_control()) {
             return Err("Tags must not contain control characters.".to_owned());
@@ -656,9 +663,8 @@ pub fn filter_hub_items(
             let Some(q) = needle.as_deref() else {
                 return true;
             };
-            let matches_opt = |opt: Option<&str>| {
-                opt.is_some_and(|v| v.to_ascii_lowercase().contains(q))
-            };
+            let matches_opt =
+                |opt: Option<&str>| opt.is_some_and(|v| v.to_ascii_lowercase().contains(q));
             item.name.to_ascii_lowercase().contains(q)
                 || item.id.to_ascii_lowercase().contains(q)
                 || item.subtype.to_ascii_lowercase().contains(q)

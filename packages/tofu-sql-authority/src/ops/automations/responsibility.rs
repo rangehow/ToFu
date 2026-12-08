@@ -137,9 +137,8 @@ pub(super) fn reserve(
                     let collection = change["collection"]
                         .as_str()
                         .ok_or_else(|| integrity("Responsibility change collection is missing"))?;
-                    let change_id = change["id"]
-                        .as_str()
-                        .ok_or_else(|| integrity("Responsibility change id is missing"))?;
+                    let change_id =
+                        change["id"].as_str().ok_or_else(|| integrity("Responsibility change id is missing"))?;
                     let logical_key = format!("{key}:{collection}:{change_id}");
                     project_dispatch::record_put(session, DOCUMENTS, &logical_key, 0, &change["value"])?;
                 }

@@ -690,9 +690,14 @@ fn render_trading_html_sync(
 ) -> Result<String, String> {
     let tags = build_vite_asset_tags(project_root, "tradingReplay")?;
     let styles = css_link_tag(project_root, "styles");
-    let template = include_str!("../../../../../frontend/src/application-shell/trading-replays.html");
+    let template =
+        include_str!("../../../../../frontend/src/application-shell/trading-replays.html");
     let boot = boot_config_tag("tradingReplay", push_proof, ui_lang);
-    Ok(template.replacen(TRADING_ASSET_MARKER, &format!("{boot}\n{styles}\n{tags}\n"), 1))
+    Ok(template.replacen(
+        TRADING_ASSET_MARKER,
+        &format!("{boot}\n{styles}\n{tags}\n"),
+        1,
+    ))
 }
 
 fn html_page_response(
@@ -809,7 +814,8 @@ pub(crate) async fn handle(
             let (push_proof, minted_nonce) = compute_push_session(headers);
             let rendered = tokio::task::spawn_blocking(move || {
                 render_trading_html_sync(&root, &ui_lang, &push_proof)
-            }).await;
+            })
+            .await;
             match rendered {
                 Ok(Ok(html)) => Some(html_page_response(method, html, minted_nonce, false)),
                 _ => Some(frontend_unavailable_response(method)),
@@ -961,8 +967,11 @@ mod trading_replay_page_tests {
                 "file":"assets/trading-replays.js", "isEntry":true,
             },
         });
-        std::fs::write(root.path().join("static/vite/manifest.json"), manifest.to_string())
-            .unwrap();
+        std::fs::write(
+            root.path().join("static/vite/manifest.json"),
+            manifest.to_string(),
+        )
+        .unwrap();
         let html = render_trading_html_sync(root.path(), "en", "fixture-proof").unwrap();
         assert!(html.contains("id=\"tradingReplayQuery\""));
         assert!(html.contains("src=\"static/vite/assets/trading-replays.js\""));

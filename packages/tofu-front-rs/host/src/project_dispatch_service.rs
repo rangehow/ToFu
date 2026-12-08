@@ -44,9 +44,8 @@ use tofu_project::dag_pump::{
     apply_redline_resolution_to_dag, cancel_directive_subtree, compile_dag_plan,
     compute_project_context_sha256, evaluate_coordinator_wake_if_settled, on_worker_code_complete,
     on_worker_verification_failed, on_worker_verified_success, pump_ready_frontier,
-    reconcile_dag_revision, refresh_dependency_blockers, AbortWorkerCommand,
-    CoordinatorWakeSignal, NodeInputSpec, RedlineNodeResolution, SpawnWorkerCommand,
-    TransitionEffects,
+    reconcile_dag_revision, refresh_dependency_blockers, AbortWorkerCommand, CoordinatorWakeSignal,
+    NodeInputSpec, RedlineNodeResolution, SpawnWorkerCommand, TransitionEffects,
 };
 use tofu_project::project_lifecycle::{FollowUpAction, ProjectLifecycle};
 use tofu_project::topology_tracker::{
@@ -54,7 +53,9 @@ use tofu_project::topology_tracker::{
     TaskNodeState,
 };
 
-use crate::routes::{local_now, now_millis, query_param, sha256_hex, NativeRoutes, RouteStorageError};
+use crate::routes::{
+    local_now, now_millis, query_param, sha256_hex, NativeRoutes, RouteStorageError,
+};
 
 /// Maximum head-CAS publication attempts for one logical transition.
 pub const MAX_HEAD_CAS_RETRIES: usize = 8;
@@ -1143,7 +1144,10 @@ where
                     .head_state
                     .get(DELIVERED_WAKES_KEY)
                     .and_then(Value::as_array)
-                    .is_some_and(|list| list.iter().any(|entry| entry.as_str() == Some(marker.as_str())));
+                    .is_some_and(|list| {
+                        list.iter()
+                            .any(|entry| entry.as_str() == Some(marker.as_str()))
+                    });
             if already_delivered {
                 // The durable marker proves this exact wake was delivered by
                 // an earlier successful commit; a replay must not repeat it.
@@ -1546,9 +1550,13 @@ pub async fn resolve_decision(
         Some(port),
         |snapshot| {
             if snapshot.decisions.contains_key(&decision_id)
-                && !live_redline_decisions(snapshot, now_ms).iter().any(|card| card.decision_id == decision_id)
+                && !live_redline_decisions(snapshot, now_ms)
+                    .iter()
+                    .any(|card| card.decision_id == decision_id)
             {
-                return Err(DispatchError::Conflict("The decision is no longer live in this project revision".into()));
+                return Err(DispatchError::Conflict(
+                    "The decision is no longer live in this project revision".into(),
+                ));
             }
             let decision =
                 resolve_redline_by_owner(&mut snapshot.decisions, &decision_id, &chosen, now_ms)
@@ -1607,7 +1615,9 @@ pub async fn rework_memo(
         port,
         |snapshot| {
             if !lifecycle_from_state(&snapshot.head_state)?.admits_new_work() {
-                return Err(DispatchError::Conflict("Restore project follow-up before requesting rework".into()));
+                return Err(DispatchError::Conflict(
+                    "Restore project follow-up before requesting rework".into(),
+                ));
             }
             let directive = trigger_optimistic_memo_rework(
                 &mut snapshot.memos,
@@ -2010,10 +2020,7 @@ pub async fn sweep_due_router_scheduler_tasks(
         if !enabled {
             continue;
         }
-        let system_key = task
-            .get("system_key")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let system_key = task.get("system_key").and_then(Value::as_str).unwrap_or("");
         if !matches!(
             system_key,
             "router_watchdog_review" | "router_portfolio_review"
@@ -2076,7 +2083,9 @@ pub async fn sweep_due_router_scheduler_tasks(
             .get("command")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Scheduled Router review due; inspect stalled leads and open project boards.")
+            .unwrap_or(
+                "Scheduled Router review due; inspect stalled leads and open project boards.",
+            )
             .to_owned();
         let wake_port = Arc::clone(&port);
         let wake_conv = router_conv.clone();

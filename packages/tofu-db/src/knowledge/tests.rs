@@ -1,6 +1,6 @@
-use serde_json::Value;
 use crate::authority::AuthorityDatabase;
 use serde_json::json;
+use serde_json::Value;
 
 use super::*;
 

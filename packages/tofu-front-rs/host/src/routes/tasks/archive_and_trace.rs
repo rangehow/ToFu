@@ -80,7 +80,10 @@ fn bounded_trace_rows(
     }
 }
 
-pub(super) fn compact_trace_document(document: &Map<String, Value>, source_override: Option<&str>) -> Value {
+pub(super) fn compact_trace_document(
+    document: &Map<String, Value>,
+    source_override: Option<&str>,
+) -> Value {
     let scalar_fields = [
         "version",
         "taskId",
@@ -311,7 +314,11 @@ pub(super) async fn read_persisted_task_trace(
     Some(compact_trace_document(&document, Some(&source)))
 }
 
-pub(super) async fn persisted_task_accessible(routes: &NativeRoutes, task_id: &str, owner: i64) -> bool {
+pub(super) async fn persisted_task_accessible(
+    routes: &NativeRoutes,
+    task_id: &str,
+    owner: i64,
+) -> bool {
     let parent = task_id.split("#agent:").next().unwrap_or(task_id);
     let parent = if parent.is_empty() { task_id } else { parent };
     owned_task_replay_record(routes, parent, owner, false, false)
@@ -338,7 +345,9 @@ pub(super) async fn handle_task_trace(
         .filter(|attempt| !attempt.contains("#agent:"))
     {
         let response = match native_trace::read(routes, owner, task_id, attempt_id).await {
-            Ok(Some(document)) => v4_conditional_read_response(method, headers, &document, request_id),
+            Ok(Some(document)) => {
+                v4_conditional_read_response(method, headers, &document, request_id)
+            }
             Ok(None) => v4_not_found(method, "Task not found", path, request_id),
             Err(_) => crate::routes::v4_service_unavailable(
                 method,
@@ -539,8 +548,15 @@ async fn read_full_snapshot_events(
     let mut page_limit = 1000;
     loop {
         let batch = conversation_wire::read_snapshot_page(
-            routes, owner, conversation, task_id, after, &mut page_limit,
-        ).await.map_err(|_| ())?;
+            routes,
+            owner,
+            conversation,
+            task_id,
+            after,
+            &mut page_limit,
+        )
+        .await
+        .map_err(|_| ())?;
         if batch.is_empty() {
             break;
         }
@@ -621,28 +637,47 @@ pub(super) async fn handle_task_request_payload(
     if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(&task_id)
         .filter(|attempt| !attempt.contains("#agent:"))
     {
-        let round = round_num.parse::<u64>().ok()
+        let round = round_num
+            .parse::<u64>()
+            .ok()
             .filter(|round| *round > 0 && round.to_string() == round_num);
         if let Some(round) = round.filter(|_| kind == "request" && turn.is_empty()) {
             match round_receipt::read(routes, owner, &task_id, attempt, round).await {
                 Ok(Some(evidence)) => {
-                    return Some(v4_conditional_read_response(method, headers, &evidence, request_id));
+                    return Some(v4_conditional_read_response(
+                        method, headers, &evidence, request_id,
+                    ));
                 }
                 Ok(None) => {}
-                Err(_) => return Some(crate::routes::v4_service_unavailable(
-                    method, "Round evidence temporarily unavailable", path, request_id,
-                )),
+                Err(_) => {
+                    return Some(crate::routes::v4_service_unavailable(
+                        method,
+                        "Round evidence temporarily unavailable",
+                        path,
+                        request_id,
+                    ))
+                }
             }
         }
-        return Some(v4_not_found(method, "Round snapshot not found", path, request_id));
+        return Some(v4_not_found(
+            method,
+            "Round snapshot not found",
+            path,
+            request_id,
+        ));
     }
-    let parent = task_id.split_once("#agent:").map_or(task_id.as_str(), |(parent, _)| parent);
+    let parent = task_id
+        .split_once("#agent:")
+        .map_or(task_id.as_str(), |(parent, _)| parent);
     let record = match owned_task_replay_record(routes, parent, owner, false, false).await {
         Ok(Some((record, _))) => record,
         Ok(None) => return Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let conversation = record.get("conv_id").and_then(Value::as_str).unwrap_or_default();
+    let conversation = record
+        .get("conv_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if parent != task_id {
         let lookup = Map::from_iter([
             ("task_ids".into(), json!([parent])),
@@ -654,7 +689,8 @@ pub(super) async fn handle_task_request_payload(
             Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
         };
         if !sources["records"].as_array().is_some_and(|rows| {
-            rows.iter().any(|row| row["task_id"].as_str() == Some(task_id.as_str()))
+            rows.iter()
+                .any(|row| row["task_id"].as_str() == Some(task_id.as_str()))
         }) {
             return Some(v4_not_found(method, "Task not found", path, request_id));
         }
@@ -673,9 +709,14 @@ pub(super) async fn handle_task_request_payload(
 
     let events = match read_full_snapshot_events(routes, &task_id, owner, conversation).await {
         Ok(Some(rows)) => rows,
-        Ok(None) => return Some(crate::routes::v4_service_unavailable(
-            method, "Round evidence exceeds the retained read budget", path, request_id,
-        )),
+        Ok(None) => {
+            return Some(crate::routes::v4_service_unavailable(
+                method,
+                "Round evidence exceeds the retained read budget",
+                path,
+                request_id,
+            ))
+        }
         Err(()) => {
             return Some(crate::routes::v4_service_unavailable(
                 method,
@@ -705,7 +746,11 @@ pub(super) async fn handle_task_request_payload(
         let Some(mut p) = replay.rebuild(&ev.event_type, &ev.payload) else {
             continue;
         };
-        let t_key = p.get("turn").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let t_key = p
+            .get("turn")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         if p.get("degraded") == Some(&Value::Bool(true)) {
             p.remove("messages");
             p.remove("tools");

@@ -204,21 +204,14 @@ pub fn prepare_approval_op(payload: &Value) -> RpcResult<Value> {
         .get("effect")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let now_s = req
-        .get("now_ms")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| {
-            RpcError::automation_error(
-                "invalid_timestamp",
-                "Approval requires a valid now_ms timestamp",
-                None,
-            )
-        })?
-        / 1000.0;
-    let deadline_at = run
-        .get("deadlineAt")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let now_s = req.get("now_ms").and_then(Value::as_f64).ok_or_else(|| {
+        RpcError::automation_error(
+            "invalid_timestamp",
+            "Approval requires a valid now_ms timestamp",
+            None,
+        )
+    })? / 1000.0;
+    let deadline_at = run.get("deadlineAt").and_then(Value::as_f64).unwrap_or(0.0);
     let has_approval = state
         .get("approval")
         .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()));
@@ -580,11 +573,7 @@ pub fn new_run_op(payload: &Value) -> RpcResult<Value> {
         .get("automationChain")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            RpcError::automation_error(
-                "invalid_trigger",
-                "Invalid trigger evidence envelope",
-                None,
-            )
+            RpcError::automation_error("invalid_trigger", "Invalid trigger evidence envelope", None)
         })?;
     if chain.iter().any(|v| v.as_str() == Some(def_id)) {
         return Err(RpcError::automation_error(
@@ -899,7 +888,12 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
     let run = payload.get("run").unwrap_or(&Value::Null);
     let fence = payload.get("fence").unwrap_or(&Value::Null);
     let mut result = check_owned_run(run, fence, now)?;
-    if now >= result.get("deadlineAt").and_then(Value::as_f64).unwrap_or(0.0) {
+    if now
+        >= result
+            .get("deadlineAt")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    {
         let cancelled = do_request_cancel(&Value::Object(result), "deadline_exceeded", now)?;
         return Ok(json!({"run": cancelled, "step_id": Value::Null}));
     }
@@ -983,16 +977,15 @@ pub fn prepare_step_op(payload: &Value) -> RpcResult<Value> {
         let step = defs.get(step_id).ok_or_else(|| {
             RpcError::value_error(format!("snapshot missing step definition for {step_id}"))
         })?;
-        let after_arr = step
-            .get("after")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                RpcError::value_error(format!("snapshot step {step_id} missing after array"))
-            })?;
+        let after_arr = step.get("after").and_then(Value::as_array).ok_or_else(|| {
+            RpcError::value_error(format!("snapshot step {step_id} missing after array"))
+        })?;
         let mut parent_statuses: Vec<String> = Vec::with_capacity(after_arr.len());
         for p in after_arr {
             let ps = p.as_str().ok_or_else(|| {
-                RpcError::value_error(format!("snapshot step {step_id} after entry must be string"))
+                RpcError::value_error(format!(
+                    "snapshot step {step_id} after entry must be string"
+                ))
             })?;
             let pst = result
                 .get("steps")

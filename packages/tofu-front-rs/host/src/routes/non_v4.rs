@@ -52,9 +52,9 @@ use ring::digest::{Context, SHA256};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Cursor};
+use std::sync::{Mutex, OnceLock};
 use tofu_knowledge_studio::knowledge::indexed_document::MAX_OFFICE_XML_MEMBER_BYTES;
 use tofu_knowledge_studio::knowledge::ingest::extract_word_document_text;
-use std::sync::{Mutex, OnceLock};
 
 const CONTENT_SECURITY_POLICY: HeaderName = HeaderName::from_static("content-security-policy");
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
@@ -183,7 +183,11 @@ pub(super) fn text_body_response(
     resp
 }
 
-pub(super) fn plain_json_error(method: &Method, status: StatusCode, msg: &str) -> Response<BoxBody> {
+pub(super) fn plain_json_error(
+    method: &Method,
+    status: StatusCode,
+    msg: &str,
+) -> Response<BoxBody> {
     raw_json_response(method, status, &json!({ "ok": false, "error": msg }))
 }
 
@@ -642,16 +646,18 @@ fn published_response_file_info(
     }
     let format = row.get("format")?.as_str()?;
     match info["kind"].as_str()? {
-        "document" if format == "markdown"
-            && matches!(info["mime"].as_str(), Some("text/plain" | "text/markdown")) => {}
+        "document"
+            if format == "markdown"
+                && matches!(info["mime"].as_str(), Some("text/plain" | "text/markdown")) => {}
         "document"
             if matches!(access, ResponseFileAccess::Published)
                 && matches!(
                     (format, info["mime"].as_str()),
                     ("html", Some("text/html")) | ("svg", Some("image/svg+xml"))
                 ) => {}
-        "attachment" if matches!(access, ResponseFileAccess::Published)
-            && matches!(format, "markdown" | "file") => {}
+        "attachment"
+            if matches!(access, ResponseFileAccess::Published)
+                && matches!(format, "markdown" | "file") => {}
         _ => return None,
     }
     tofu_core_utils::artifacts::public_file_info(&json!({"info":info})).ok()
@@ -670,7 +676,8 @@ fn published_response_file(
 ) -> Response<BoxBody> {
     let missing = || plain_json_error(method, StatusCode::NOT_FOUND, "Artifact not found");
     row.insert("expected_user_id".into(), json!(owner_id));
-    let Ok(decoded) = tofu_core_utils::artifacts::decode_response_file_row(&Value::Object(row)) else {
+    let Ok(decoded) = tofu_core_utils::artifacts::decode_response_file_row(&Value::Object(row))
+    else {
         return missing();
     };
     if let PublishedFileDelivery::Download { interactive } = delivery {
@@ -1226,7 +1233,9 @@ pub(crate) async fn handle(
 
     // ── Desktop Bridge non-v4 ─────────────────────────────────────────
     if *method == Method::POST && path == "/api/desktop/poll" {
-        let Some(principal) = principal.filter(|principal| require_owner_id(Some(principal)).is_some()) else {
+        let Some(principal) =
+            principal.filter(|principal| require_owner_id(Some(principal)).is_some())
+        else {
             return Some(plain_json_error(
                 method,
                 StatusCode::UNAUTHORIZED,
@@ -1243,37 +1252,59 @@ pub(crate) async fn handle(
         };
         let (frame, negotiated_version) = if let Some(agent) = obj.get("agent") {
             let Some(frame) = agent.as_object().filter(|frame| {
-                frame.get("agent_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+                frame
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
             }) else {
                 return Some(plain_json_error(
-                    method, StatusCode::BAD_REQUEST, "desktop_agent_identity_required",
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "desktop_agent_identity_required",
                 ));
             };
             let (supported, active_limit, id_limit) = desktop_poll_contract();
-            let version = frame.get("protocol_version").filter(|value| !value.is_null());
+            let version = frame
+                .get("protocol_version")
+                .filter(|value| !value.is_null());
             if version.is_some_and(|version| version.as_i64() != Some(supported)) {
-                return Some(raw_json_response(method, StatusCode::UPGRADE_REQUIRED, &json!({
-                    "error": "desktop_protocol_upgrade_required",
-                    "supported_protocol_version": supported,
-                })));
+                return Some(raw_json_response(
+                    method,
+                    StatusCode::UPGRADE_REQUIRED,
+                    &json!({
+                        "error": "desktop_protocol_upgrade_required",
+                        "supported_protocol_version": supported,
+                    }),
+                ));
             }
             if version.is_some() {
                 let slots = frame.get("execution_slots").and_then(Value::as_u64);
-                let valid_ids = frame.get("active_command_ids").and_then(Value::as_array)
+                let valid_ids = frame
+                    .get("active_command_ids")
+                    .and_then(Value::as_array)
                     .is_some_and(|ids| {
-                        ids.len() <= active_limit && ids.iter().all(|id| {
-                            id.as_str().is_some_and(|id| !id.is_empty() && id.chars().count() <= id_limit)
-                        })
+                        ids.len() <= active_limit
+                            && ids.iter().all(|id| {
+                                id.as_str().is_some_and(|id| {
+                                    !id.is_empty() && id.chars().count() <= id_limit
+                                })
+                            })
                     });
                 if slots.is_none() || !valid_ids {
                     return Some(plain_json_error(
-                        method, StatusCode::BAD_REQUEST, "desktop_admission_frame_invalid",
+                        method,
+                        StatusCode::BAD_REQUEST,
+                        "desktop_admission_frame_invalid",
                     ));
                 }
             }
             (frame, version.map(|_| supported))
         } else {
-            if obj.get("protocol_version").and_then(Value::as_i64).is_some_and(|version| version < 1) {
+            if obj
+                .get("protocol_version")
+                .and_then(Value::as_i64)
+                .is_some_and(|version| version < 1)
+            {
                 return Some(plain_json_error(
                     method,
                     StatusCode::UPGRADE_REQUIRED,
@@ -1311,22 +1342,31 @@ pub(crate) async fn handle(
                 ));
             }
         };
-        if let (Some(version), Some(fingerprint)) = (negotiated_version, &poll.pending_fingerprint) {
-            return Some(raw_json_response(method, StatusCode::OK, &json!({
-                "protocol_version": version,
-                "server_time": now,
-                "commands": [],
-                "node": {"state": "pending_confirmation", "fingerprint": fingerprint},
-            })));
+        if let (Some(version), Some(fingerprint)) = (negotiated_version, &poll.pending_fingerprint)
+        {
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "protocol_version": version,
+                    "server_time": now,
+                    "commands": [],
+                    "node": {"state": "pending_confirmation", "fingerprint": fingerprint},
+                }),
+            ));
         }
         routes.note_desktop_poll();
         if let Some(version) = negotiated_version {
-            return Some(raw_json_response(method, StatusCode::OK, &json!({
-                "protocol_version": version,
-                "server_time": now,
-                "commands": poll.commands,
-                "manifest_resync_required": poll.manifest_resync_required,
-            })));
+            return Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "protocol_version": version,
+                    "server_time": now,
+                    "commands": poll.commands,
+                    "manifest_resync_required": poll.manifest_resync_required,
+                }),
+            ));
         }
         let node_id = frame
             .get("agent_id")
@@ -1867,21 +1907,36 @@ pub(crate) async fn handle(
             }
             if provider == "codex" {
                 let Some(ctx) = principal else {
-                    return Some(plain_json_error(method, StatusCode::UNAUTHORIZED, "Authentication required"));
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::UNAUTHORIZED,
+                        "Authentication required",
+                    ));
                 };
                 if *method != Method::POST {
-                    return Some(plain_json_error(method, StatusCode::METHOD_NOT_ALLOWED, "Send Codex logout as POST"));
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "Send Codex logout as POST",
+                    ));
                 }
                 if !super::oauth::can_use_host_oauth_files(routes, ctx)
                     || !super::oauth_ext::is_human_ui_provenance(ctx, headers, query, owner_id)
                 {
-                    return Some(plain_json_error(method, StatusCode::FORBIDDEN, "Sign out of Codex from your own Settings page"));
+                    return Some(plain_json_error(
+                        method,
+                        StatusCode::FORBIDDEN,
+                        "Sign out of Codex from your own Settings page",
+                    ));
                 }
                 if let Err(error) = super::oauth_device::logout(routes, owner_id).await {
                     return Some(plain_json_error(method, error.status, error.message));
                 }
-                return Some(raw_json_response(method, StatusCode::OK,
-                    &json!({"ok":true,"provider":provider,"logged_out":true})));
+                return Some(raw_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"ok":true,"provider":provider,"logged_out":true}),
+                ));
             }
             let mut del = Map::new();
             del.insert("owner_user_id".to_owned(), Value::from(owner_id));
@@ -2010,15 +2065,18 @@ pub(crate) async fn handle(
 
     // ── Response Assets & Surfaces ────────────────────────────────────
     if matches!(method, &Method::GET | &Method::HEAD) {
-        if matches!(path, "/api/response-surfaces/providers" | "/api/response-surfaces/resources") {
-            return Some(super::response_surfaces::handle(routes, method, path, query, principal).await);
+        if matches!(
+            path,
+            "/api/response-surfaces/providers" | "/api/response-surfaces/resources"
+        ) {
+            return Some(
+                super::response_surfaces::handle(routes, method, path, query, principal).await,
+            );
         }
         if let Some(raw_art_id) = path.strip_prefix("/api/response-assets/artifacts/") {
             if !raw_art_id.is_empty() && !raw_art_id.contains('/') {
                 let id = percent_decode_segment(raw_art_id).unwrap_or_default();
-                return Some(
-                    handle_response_artifact(routes, method, &id, query, principal).await,
-                );
+                return Some(handle_response_artifact(routes, method, &id, query, principal).await);
             }
         }
         if let Some(raw_asset_id) = path.strip_prefix("/api/response-assets/") {

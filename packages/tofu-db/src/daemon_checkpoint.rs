@@ -8,12 +8,12 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
+#[cfg(feature = "native-runtime-checkpoints")]
+use std::sync::atomic::Ordering;
 use std::{
     io,
     sync::{atomic::AtomicBool, Arc, Mutex},
 };
-#[cfg(feature = "native-runtime-checkpoints")]
-use std::sync::atomic::Ordering;
 
 #[path = "generated_checkpoint_transport.rs"]
 mod contract;

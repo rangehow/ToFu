@@ -690,7 +690,11 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             }
             let event_ids: Vec<String> = events
                 .iter()
-                .filter_map(|e| e.get("event").and_then(|ev| ev.get("event_id")).and_then(Value::as_str))
+                .filter_map(|e| {
+                    e.get("event")
+                        .and_then(|ev| ev.get("event_id"))
+                        .and_then(Value::as_str)
+                })
                 .map(ToString::to_string)
                 .collect();
             let raw_events: Vec<Value> = events

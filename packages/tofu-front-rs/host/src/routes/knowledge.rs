@@ -665,14 +665,13 @@ async fn handle_asset(
     };
 
     let Some(row) = raw.as_object() else {
-        return v4_not_found(
-            method,
-            "Knowledge asset not found",
-            path,
-            request_id,
-        );
+        return v4_not_found(method, "Knowledge asset not found", path, request_id);
     };
-    let stored_name = row.get("stored_name").and_then(Value::as_str).unwrap_or("").to_owned();
+    let stored_name = row
+        .get("stored_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     let data_dir = routes.data_dir().to_path_buf();
     let headers_only = method == Method::HEAD;
     let result = tokio::task::spawn_blocking(move || {
@@ -683,16 +682,12 @@ async fn handle_asset(
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok((bytes.len() as u64, Bytes::from(bytes)))
-    }).await;
+    })
+    .await;
     let (len, bytes) = match result {
         Ok(Ok(original)) => original,
         _ => {
-            return v4_not_found(
-                method,
-                "Knowledge asset not found",
-                path,
-                request_id,
-            );
+            return v4_not_found(method, "Knowledge asset not found", path, request_id);
         }
     };
 
@@ -867,7 +862,12 @@ async fn handle_delete_document(
     match doc.get("scope").and_then(Value::as_str) {
         Some("shared") => {
             let Some(digest) = doc.get("sha256").and_then(Value::as_str) else {
-                return super::v4_internal_error(method, "Knowledge document has no source digest", path, request_id);
+                return super::v4_internal_error(
+                    method,
+                    "Knowledge document has no source digest",
+                    path,
+                    request_id,
+                );
             };
             let patch = Map::from_iter([
                 ("user_id".into(), json!(owner)),
@@ -877,9 +877,16 @@ async fn handle_delete_document(
                 ("updates".into(), json!({"scope":"attachment"})),
             ]);
             let command = super::http_idempotency_command_id(
-                "knowledge.document.remove_library_membership", owner, document_id, headers, request_id,
+                "knowledge.document.remove_library_membership",
+                owner,
+                document_id,
+                headers,
+                request_id,
             );
-            match routes.command("knowledge.document.patch", patch, Some(command)).await {
+            match routes
+                .command("knowledge.document.patch", patch, Some(command))
+                .await
+            {
                 Ok(updated) if updated["scope"] == "attachment" => {}
                 Ok(_) => return missing(),
                 Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -887,8 +894,15 @@ async fn handle_delete_document(
         }
         Some("library") => {
             match super::media::delete_knowledge_document_and_files(
-                routes, owner, document_id, Some("library"), headers, request_id,
-            ).await {
+                routes,
+                owner,
+                document_id,
+                Some("library"),
+                headers,
+                request_id,
+            )
+            .await
+            {
                 Ok(true) => {}
                 Ok(false) => return missing(),
                 Err(error) => return v4_storage_problem(method, &error, path, request_id, false),

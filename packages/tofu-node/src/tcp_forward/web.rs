@@ -12,12 +12,8 @@ use tofu_resource_fabric::network::{
 
 pub(super) fn listen(target: WebTarget, port: u16, home: Arc<PairedHome>) -> Result<(), String> {
     let shared_export = matches!(target, WebTarget::Named(_));
-    let forward = WebForward::bind(
-        target.clone(),
-        port,
-        reader(home, shared_export),
-    )
-    .map_err(|error| format!("Could not bind the loopback listener: {error}"))?;
+    let forward = WebForward::bind(target.clone(), port, reader(home, shared_export))
+        .map_err(|error| format!("Could not bind the loopback listener: {error}"))?;
     println!("{}", forward.url(&target));
     io::stdout().flush().map_err(|error| error.to_string())?;
     forward.wait().map_err(|error| error.to_string())

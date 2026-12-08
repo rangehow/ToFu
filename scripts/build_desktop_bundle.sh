@@ -8,9 +8,11 @@
 #
 # Usage: scripts/build_desktop_bundle.sh [--skip-build] [--deb] [--out DIR]
 #
-# Outputs (Linux):  dist/Tofu-<version>-linux-<arch>.tar.gz
-#                   dist/Tofu-<version>-linux-<arch>.deb   (with --deb)
-# Outputs (macOS):  dist/Tofu-<version>-macos-<arch>.dmg   (when hdiutil exists)
+# Outputs (Linux):   dist/Tofu-<version>-linux-<arch>.tar.gz
+#                    dist/Tofu-<version>-linux-<arch>.deb   (with --deb)
+# Outputs (macOS):   dist/Tofu-<version>-macos-<arch>.dmg   (when hdiutil exists)
+# Outputs (Windows): dist/Tofu-<version>-windows-<arch>.zip (Git Bash/MSYS,
+#                    packaged with PowerShell Compress-Archive)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -49,15 +51,16 @@ STAGE="$OUT/desktop/Tofu"
 scripts/stage_native_bundle.sh "$STAGE" "$VERSION"
 
 # Desktop entry payload. `Tofu` is the same binary; argv[0] selects the
-# launcher. On Windows the copy is `Tofu.exe`.
+# launcher. Native Windows keeps the `.exe` suffix and does not take the Linux
+# menu/install metadata.
 if [[ -f "$STAGE/target/release/tofu.exe" ]]; then
   cp "$STAGE/target/release/tofu.exe" "$STAGE/Tofu.exe"
 else
   cp "$STAGE/target/release/tofu" "$STAGE/Tofu"
+  cp desktop/tofu.desktop "$STAGE/tofu.desktop"
+  cp desktop/install-linux.sh "$STAGE/install.sh"
+  chmod +x "$STAGE/Tofu" "$STAGE/install.sh" 2>/dev/null || true
 fi
-cp desktop/tofu.desktop "$STAGE/tofu.desktop"
-cp desktop/install-linux.sh "$STAGE/install.sh"
-chmod +x "$STAGE/Tofu" "$STAGE/install.sh" 2>/dev/null || true
 
 case "$(uname -s)" in
   Linux)
@@ -132,6 +135,82 @@ PLIST
     else
       echo "staged macOS app: $APP (hdiutil unavailable; unsigned local build)"
     fi
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    case "$(uname -m)" in
+      x86_64|amd64) ARCH=x86_64 ;;
+      aarch64|arm64) ARCH=aarch64 ;;
+      *) echo "unsupported Windows architecture: $(uname -m)" >&2; exit 1 ;;
+    esac
+    # A portable ZIP must not silently omit a production binary. Check the
+    # staged tree rather than the source tree so launcher and payload agree.
+    for required in \
+      VERSION \
+      static/dashboard.html \
+      Tofu.exe \
+      target/release/tofu.exe \
+      target/release/tofu-manager.exe \
+      target/release/tofu-db.exe \
+      target/release/tofu-sql-authority.exe \
+      target/release/tofu-engine.exe \
+      target/release/tofu-server.exe \
+      target/release/tofu-mcp-host.exe \
+      target/release/tofu-project-cli.exe \
+      target/release/tofu-overleaf-mcp.exe \
+      target/release/tofu-node.exe; do
+      [[ -s "$STAGE/$required" ]] || { echo "incomplete staged payload: $required" >&2; exit 1; }
+    done
+
+    POWERSHELL=""
+    for candidate in pwsh powershell powershell.exe; do
+      if command -v "$candidate" >/dev/null 2>&1; then
+        POWERSHELL="$candidate"
+        break
+      fi
+    done
+    [[ -n "$POWERSHELL" ]] || {
+      echo "PowerShell (pwsh or powershell) is required to create the Windows zip" >&2
+      exit 1
+    }
+    command -v cygpath >/dev/null 2>&1 || {
+      echo "cygpath is required to translate paths for PowerShell" >&2
+      exit 1
+    }
+
+    ps_quote() {
+      local value="$1"
+      [[ "$value" != *"'"* ]] || { echo "path contains a single quote: $value" >&2; exit 1; }
+      printf "'%s'" "$value"
+    }
+
+    ZIP="$OUT/Tofu-${VERSION}-windows-${ARCH}.zip"
+    rm -f "$ZIP" "$ZIP.sha256"
+    # Compress-Archive and Get-FileHash only accept native Windows paths.
+    STAGE_WIN="$(cygpath -w "$STAGE")"
+    ZIP_WIN="$(cygpath -w "$ZIP")"
+    SHA_WIN="$(cygpath -w "$ZIP.sha256")"
+    # -Path treats []*? as wildcards; a literal stage path must not contain
+    # them or the archive would silently select the wrong entries.
+    case "$STAGE_WIN" in
+      *'['*|*']'*|*'*'*|*'?'*)
+        echo "stage path contains PowerShell wildcard characters: $STAGE_WIN" >&2
+        exit 1
+        ;;
+    esac
+    "$POWERSHELL" -NoProfile -NonInteractive -Command "
+\$ErrorActionPreference = 'Stop'
+\$ProgressPreference = 'SilentlyContinue'
+\$stage = $(ps_quote "$STAGE_WIN")
+\$zip = $(ps_quote "$ZIP_WIN")
+\$sha = $(ps_quote "$SHA_WIN")
+\$name = $(ps_quote "$(basename "$ZIP")")
+Compress-Archive -Path (\$stage + '\*') -DestinationPath \$zip -CompressionLevel Optimal -Force
+\$hash = (Get-FileHash -LiteralPath \$zip -Algorithm SHA256).Hash.ToLowerInvariant()
+[System.IO.File]::WriteAllText(\$sha, \"\$hash  \$name\" + [char]10)
+"
+    [[ -s "$ZIP" ]] || { echo "zip was not created: $ZIP" >&2; exit 1; }
+    [[ -s "$ZIP.sha256" ]] || { echo "checksum was not created: $ZIP.sha256" >&2; exit 1; }
+    echo "built: $ZIP"
     ;;
   *)
     echo "unsupported host: $(uname -s); stage kept at $STAGE" >&2

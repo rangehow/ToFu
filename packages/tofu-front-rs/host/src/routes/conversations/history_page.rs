@@ -428,7 +428,11 @@ pub(super) async fn handle_turn_read(
     #[cfg(unix)]
     if let Some(principal) = principal {
         crate::routes::conversations_ext::attach_legacy_file_history_resume(
-            routes, principal, user_id, conv_id, &mut stored,
+            routes,
+            principal,
+            user_id,
+            conv_id,
+            &mut stored,
         )
         .await;
     }
@@ -1037,4 +1041,3 @@ pub(super) async fn handle_turn_history_page(
     let body = serde_json::to_vec(&page).unwrap_or_else(|_| b"{}".to_vec());
     Some(json_bytes_response(method, StatusCode::OK, body, None, &[]))
 }
-

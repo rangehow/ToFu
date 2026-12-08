@@ -1,7 +1,7 @@
 # Tofu desktop builds
 
-Standalone installers for Linux and macOS from the native Rust runtime — no
-Python, no conda, no bundled interpreter.
+Standalone portable bundles for Linux, macOS and Windows from the native Rust
+runtime — no Python, no conda, no bundled interpreter.
 
 **One artifact** ([remote execution](../docs/modules/remote_execution.md)):
 the bundle contains the application server, the desktop node/tray and the
@@ -12,7 +12,9 @@ built web UI. Every install is a peer node that joins servers by pairing
 
 Requirements: Rust (with the workspace toolchain), Node 22.12+, `npm`, `make`,
 and the platform packaging tools (`dpkg-deb` on Debian/Ubuntu, `hdiutil` on
-macOS).
+macOS, PowerShell 5.1+ with `Compress-Archive` on Windows). On Windows, build
+and package from Git Bash (MSYS2 or Cygwin) so the POSIX packaging scripts can
+run; the native payload is still a normal Windows `.exe` tree.
 
 ```bash
 make desktop-bundle
@@ -29,23 +31,27 @@ Outputs:
 | --- | --- |
 | Linux | `dist/Tofu-<version>-linux-<arch>.tar.gz` |
 | macOS | `dist/Tofu-<version>-macos-<arch>.dmg` (unsigned local build) |
+| Windows | `dist/Tofu-<version>-windows-<arch>.zip` (unsigned portable bundle) |
 
 Use `--skip-build` to package binaries that are already built, or
 `--out DIR` to change the output root. `--deb` additionally builds the
 Debian package through `desktop/build-deb.sh`; that package installs under
 `/opt/Tofu`, so use the tarball when the application root must be writable by
-the user.
+the user. When the host provides a SHA-256 tool, packaging writes a `.sha256`
+sidecar alongside the archive (the Windows path uses PowerShell).
 
 ## What is included
 
 - `Tofu` — the `tofu` binary copied under its desktop name; argv[0] starts the
-  desktop launcher (`packages/tofu-cli/src/desktop_launcher.rs`).
+  desktop launcher (`packages/tofu-cli/src/desktop_launcher.rs`). Native Windows
+  builds use `Tofu.exe` and the `.exe` payload names.
 - `tofu-server`, `tofu-engine`, `tofu-db`, `tofu-sql-authority`,
   `tofu-manager`, `tofu-node`, MCP and project CLIs.
 - `static/` — the built browser application.
 - `contracts/`, `scripts/`, sources and package manifests for in-place repair
   and provenance.
-- `install.sh`, `tofu.desktop` and the application icon for Linux integration.
+- `install.sh`, `tofu.desktop` and the application icon for Linux integration
+  (not included in the Windows ZIP).
 
 `Tofu` starts the application's `tofu-manager` on loopback, asks it to start
 the worker (storage, engine and resident services), opens the default browser
@@ -102,7 +108,8 @@ the server uses the per-user data directory (`XDG_DATA_HOME` /
 
 ```bash
 make desktop-bundle
-dist/desktop/Tofu/Tofu --help
+dist/desktop/Tofu/Tofu --help          # Linux/macOS stage
+dist/desktop/Tofu/Tofu.exe --help      # Windows stage
 cargo test --locked --offline -p tofu-cli
 cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml \
   --lib routes::devices::poll::tests::process_agent_polls_without_a_registry_record
@@ -114,8 +121,22 @@ with the same staging script; desktop artifacts are built by this script.
 
 ## Windows
 
-The Python-era PyInstaller payload and legacy NSIS/manifest templates were
-retired with the Python tree. Windows desktop packaging is not part of the
-current release workflow; a native Windows payload + installer remains a
-separate follow-up. The server runtime archive is platform-independent and can
-be built from source on Windows with the same native binaries.
+The Windows artifact is an unsigned portable ZIP, not an installer. Extract it
+and run `Tofu.exe`; the launcher behaves like the Linux/macOS entry (manager,
+worker, browser and tray) and keeps `data/`, `logs/` and the rest of the
+mutable state under the extracted application root when it is writable.
+
+```powershell
+Expand-Archive -Path Tofu-<version>-windows-x86_64.zip -DestinationPath Tofu
+.\Tofu\Tofu.exe
+```
+
+The ZIP is assembled by `scripts/build_desktop_bundle.sh` from the native
+`target/release/*.exe` tree staged by `scripts/stage_native_bundle.sh`, using
+PowerShell `Compress-Archive`, and ships a `.sha256` sidecar. The release
+workflow builds it on `windows-latest`.
+
+There is no NSIS installer, no installer-driven Start Menu integration and no
+Authenticode signing in this pipeline. Windows SmartScreen may warn on the
+unsigned executable; a signed installer remains a separate follow-up. Build
+from source in Git Bash when a local artifact is needed.

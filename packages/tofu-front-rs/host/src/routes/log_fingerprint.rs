@@ -207,7 +207,11 @@ pub(super) fn incident_fingerprint(entry: &Map<String, Value>) -> (String, Optio
     let level = value_or_empty_str(entry.get("level"));
     let level = if level.is_empty() { "WARNING" } else { &level };
     let logger = value_or_empty_str(entry.get("logger"));
-    let logger = if logger.is_empty() { "unknown" } else { &logger };
+    let logger = if logger.is_empty() {
+        "unknown"
+    } else {
+        &logger
+    };
     let sample = value_or_empty_str(entry.get("sample"));
     let text = if sample.is_empty() {
         value_or_empty_str(entry.get("template"))

@@ -11,7 +11,10 @@ pub(super) fn is_lower_hex_len(value: &str, expected_len: usize) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-pub(super) fn paper_document_tenant_matches(routes: &NativeRoutes, principal: Option<&AuthContext>) -> bool {
+pub(super) fn paper_document_tenant_matches(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+) -> bool {
     principal
         .and_then(|principal| principal.tenant_id.as_deref())
         .is_none_or(|tenant| {
@@ -1380,4 +1383,3 @@ pub(super) async fn handle_document_reading(
         Err(err) => storage_build_failure_response(method, &err, path, request_id),
     }
 }
-

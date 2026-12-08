@@ -3,7 +3,10 @@
 use super::*;
 
 pub(super) fn execute_claimed_job(ctx: &ServeContext, job: Value) {
-    let Some(task_id) = str_field(&job, "taskId").filter(|s| !s.is_empty()).map(str::to_owned) else {
+    let Some(task_id) = str_field(&job, "taskId")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
         eprintln!("tofu-engine serve: claimed job missing taskId");
         return;
     };
@@ -42,7 +45,8 @@ pub(super) fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
-    let staged_file_grant = attempt["config"][tofu_contracts::project_file_grant::MARKER].is_string();
+    let staged_file_grant =
+        attempt["config"][tofu_contracts::project_file_grant::MARKER].is_string();
     if handle_non_pending_attempt(
         ctx,
         &job,
@@ -85,19 +89,26 @@ fn execute_coordinator_deadline_job(ctx: &ServeContext, task_id: &str, claim: &W
         (tofu_contracts::coordinator_deadline::DELIVERY):delivery,
     });
     let command = format!("{task_id}:deadline:{}", claim.fencing_token);
-    if let Err(error) = ctx.client.command("record.put", payload.as_object(), Some(&command), None) {
-        eprintln!("tofu-engine serve: Coordinator deadline delivery failed: {}", error.code);
+    if let Err(error) = ctx
+        .client
+        .command("record.put", payload.as_object(), Some(&command), None)
+    {
+        eprintln!(
+            "tofu-engine serve: Coordinator deadline delivery failed: {}",
+            error.code
+        );
     }
 }
 
 fn execute_router_report_notice_job(ctx: &ServeContext, task_id: &str, claim: &WorkerClaim) {
-    let quiet_until_ms = match tofu_channels_router::router::owner_ops::report_quiet_end_ms(now_unix_ms()) {
-        Ok(value) => value,
-        Err(_) => {
-            eprintln!("tofu-engine serve: could not establish local Router quiet hours");
-            return;
-        }
-    };
+    let quiet_until_ms =
+        match tofu_channels_router::router::owner_ops::report_quiet_end_ms(now_unix_ms()) {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!("tofu-engine serve: could not establish local Router quiet hours");
+                return;
+            }
+        };
     let delivery = tofu_contracts::router_report_notice::Delivery {
         user_id: ctx.owner_user_id,
         task_id: task_id.to_owned(),
@@ -110,13 +121,24 @@ fn execute_router_report_notice_job(ctx: &ServeContext, task_id: &str, claim: &W
     let payload = serde_json::to_value(&delivery).expect("serialize Router report delivery");
     let command_id = format!("{task_id}:delivery:{}", claim.fencing_token);
     if let Err(error) = ctx.client.command(
-        tofu_contracts::router_report_notice::DELIVER_OPERATION, payload.as_object(), Some(&command_id), None,
+        tofu_contracts::router_report_notice::DELIVER_OPERATION,
+        payload.as_object(),
+        Some(&command_id),
+        None,
     ) {
-        eprintln!("tofu-engine serve: Router report delivery failed: {}", error.code);
+        eprintln!(
+            "tofu-engine serve: Router report delivery failed: {}",
+            error.code
+        );
     }
 }
 
-fn dispatch_specialized_job(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> bool {
+fn dispatch_specialized_job(
+    ctx: &ServeContext,
+    job: &Value,
+    task_id: &str,
+    claim: &WorkerClaim,
+) -> bool {
     if job["taskKind"] == tofu_storage_client::trading_replay_job::kind() {
         trading_replay::execute(ctx, job, task_id, claim);
         return true;
@@ -153,7 +175,10 @@ fn dispatch_specialized_job(ctx: &ServeContext, job: &Value, task_id: &str, clai
         execute_router_report_notice_job(ctx, task_id, claim);
         return true;
     }
-    if job["taskKind"].as_str().is_some_and(orchestration_text_role::handles_job) {
+    if job["taskKind"]
+        .as_str()
+        .is_some_and(orchestration_text_role::handles_job)
+    {
         orchestration_text_role::execute(ctx, job, task_id, claim);
         return true;
     }
@@ -163,7 +188,14 @@ fn dispatch_specialized_job(ctx: &ServeContext, job: &Value, task_id: &str, clai
     }
     if matches!(
         job["taskKind"].as_str(),
-        Some(tofu_contracts::research_survey_map::JOB_KIND | tofu_contracts::research_survey_map::MAP_BATCH_JOB | tofu_contracts::research_survey_map::REDUCE_JOB | tofu_contracts::research_survey_map::REDUCE_GROUP_JOB | tofu_contracts::research_survey_map::SYNTHESIS_JOB | tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB)
+        Some(
+            tofu_contracts::research_survey_map::JOB_KIND
+                | tofu_contracts::research_survey_map::MAP_BATCH_JOB
+                | tofu_contracts::research_survey_map::REDUCE_JOB
+                | tofu_contracts::research_survey_map::REDUCE_GROUP_JOB
+                | tofu_contracts::research_survey_map::SYNTHESIS_JOB
+                | tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB
+        )
     ) {
         research_survey_map::execute(ctx, job, task_id, claim);
         return true;
@@ -195,7 +227,11 @@ fn parse_conversation_job_identity(
         }
     };
     let planner_job = job["taskKind"] == PLANNER_JOB_KIND;
-    let job_contract = if planner_job { PLANNER_JOB_CONTRACT } else { CONVERSATION_JOB_CONTRACT };
+    let job_contract = if planner_job {
+        PLANNER_JOB_CONTRACT
+    } else {
+        CONVERSATION_JOB_CONTRACT
+    };
     if payload.get("contract").and_then(Value::as_str) != Some(job_contract) {
         finish_worker_job(
             &ctx.client,
@@ -289,8 +325,9 @@ fn handle_non_pending_attempt(
                     turn_id: turn_id.to_owned(),
                     attempt_id: attempt_id.to_owned(),
                 };
-                if let Err(error) = project_file_worker::FileWorker::bind(ctx, &identity, claim, &attempt["config"])
-                    .and_then(|worker| worker.checkpoint())
+                if let Err(error) =
+                    project_file_worker::FileWorker::bind(ctx, &identity, claim, &attempt["config"])
+                        .and_then(|worker| worker.checkpoint())
                 {
                     eprintln!("tofu-engine serve: could not recover project file checkpoint {task_id}: {error}");
                     integration::defer_claimed_effect(ctx, job, claim);
@@ -348,7 +385,6 @@ fn execute_conversation_attempt(
     planner_job: bool,
     staged_file_grant: bool,
 ) {
-
     let settle_pending = |cause| {
         let identity = StorageIdentity {
             owner_user_id: ctx.owner_user_id,
@@ -372,14 +408,20 @@ fn execute_conversation_attempt(
             turn_id: turn_id.to_owned(),
             attempt_id: attempt_id.to_owned(),
         };
-        if !antigravity::admitted(ctx, &identity, &attempt["config"], &job["payload"]["principal"]) {
+        if !antigravity::admitted(
+            ctx,
+            &identity,
+            &attempt["config"],
+            &job["payload"]["principal"],
+        ) {
             settle_pending("external_runtime_admission_required");
             return;
         }
     }
 
     let deadline_notice = tofu_contracts::coordinator_deadline::is_resident_notice(
-        &job["payload"]["principal"], ctx.owner_user_id,
+        &job["payload"]["principal"],
+        ctx.owner_user_id,
     );
     let staged_consultation = attempt["config"][project_consultation::MARKER].is_string();
     let staged_automation_agent =
@@ -398,21 +440,24 @@ fn execute_conversation_attempt(
         None
     };
     let automation_skill_material = match automation_budget {
-        Some(budget) => match automation::load_skill_material(ctx, &job, &attempt["config"], budget) {
-            Ok(material) => material,
-            Err(detail) => {
-                eprintln!("tofu-engine serve: automation skill input refused for {attempt_id}: {detail}");
-                settle_pending("automation_agent_skill_input_invalid");
-                return;
+        Some(budget) => {
+            match automation::load_skill_material(ctx, &job, &attempt["config"], budget) {
+                Ok(material) => material,
+                Err(detail) => {
+                    eprintln!("tofu-engine serve: automation skill input refused for {attempt_id}: {detail}");
+                    settle_pending("automation_agent_skill_input_invalid");
+                    return;
+                }
             }
-        },
+        }
         None => None,
     };
     // A legacy grant cannot enter the generic Turn runner.
     if attempt["config"]
         .as_object()
         .is_some_and(|config| config.contains_key(PROJECT_DISPATCH_ADMISSION_KEY))
-        && !staged_consultation && !staged_file_grant
+        && !staged_consultation
+        && !staged_file_grant
     {
         settle_pending(PROJECT_DISPATCH_RUNTIME_UNAVAILABLE);
         return;
@@ -480,32 +525,59 @@ fn execute_conversation_attempt(
         turn_id: turn_id.to_owned(),
         attempt_id: attempt_id.to_owned(),
     };
-    let limits = (!staged_consultation && !staged_file_grant && !staged_automation_agent && !deadline_notice)
+    let limits = (!staged_consultation
+        && !staged_file_grant
+        && !staged_automation_agent
+        && !deadline_notice)
         .then(|| attended_limits::read(&attempt, &job, ctx.owner_user_id))
         .flatten();
     let limits = match limits {
-        Some(limits) => match read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id) {
-            Ok(turn) if turn["laneId"] == "main" => Some(limits),
-            Ok(_) => None,
-            Err(error) => {
-                settle_attempt_refusal(ctx, &identity, &claim, "error", &error.code, &error.message,
-                    "execution_deadline_scope_unavailable");
-                return;
+        Some(limits) => {
+            match read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id) {
+                Ok(turn) if turn["laneId"] == "main" => Some(limits),
+                Ok(_) => None,
+                Err(error) => {
+                    settle_attempt_refusal(
+                        ctx,
+                        &identity,
+                        &claim,
+                        "error",
+                        &error.code,
+                        &error.message,
+                        "execution_deadline_scope_unavailable",
+                    );
+                    return;
+                }
             }
-        },
+        }
         None => None,
     };
     let mut inherited_limit = limits.is_some();
-    if matches!(attempt["operation"].as_str(), Some("continue" | "checkpoint_resume" | "answer_guidance")) {
+    if matches!(
+        attempt["operation"].as_str(),
+        Some("continue" | "checkpoint_resume" | "answer_guidance")
+    ) {
         if let Some(source_id) = attempt["config"]["_resumeSource"]["attemptId"].as_str() {
             match read_attempt(&ctx.client, ctx.owner_user_id, source_id, true) {
-                Ok(source) if source["conversationId"] == conversation_id && source["turnId"] == turn_id => {
-                    inherited_limit |= attended_limits::from_saved_config(&source["config"], ctx.owner_user_id).is_some();
+                Ok(source)
+                    if source["conversationId"] == conversation_id
+                        && source["turnId"] == turn_id =>
+                {
+                    inherited_limit |=
+                        attended_limits::from_saved_config(&source["config"], ctx.owner_user_id)
+                            .is_some();
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    settle_attempt_refusal(ctx, &identity, &claim, "error", &error.code,
-                        &error.message, "execution_budget_scope_unavailable");
+                    settle_attempt_refusal(
+                        ctx,
+                        &identity,
+                        &claim,
+                        "error",
+                        &error.code,
+                        &error.message,
+                        "execution_budget_scope_unavailable",
+                    );
                     return;
                 }
             }
@@ -513,21 +585,47 @@ fn execute_conversation_attempt(
     }
     if inherited_limit && attempt["operation"] != "generate" {
         let reason = "execution_budget_resume_unavailable";
-        settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
+        settle_attempt_refusal(
+            ctx,
+            &identity,
+            &claim,
+            "error",
+            "budget_exceeded",
+            reason,
+            reason,
+        );
         return;
     }
     if let Some(reason) = limits.as_ref().and_then(|limits| {
         attended_limits::model_preflight_refusal(limits, now_unix_ms() as f64 / 1000.0)
     }) {
-        settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
+        settle_attempt_refusal(
+            ctx,
+            &identity,
+            &claim,
+            "error",
+            "budget_exceeded",
+            reason,
+            reason,
+        );
         return;
     }
     let tool_limit = limits.as_ref().and_then(|limits| limits.max_tool_calls);
-    let deadline = limits.as_ref().and_then(attended_deadline::Deadline::from_limits);
-    if deadline.as_ref().is_some_and(attended_deadline::Deadline::expired) {
+    let deadline = limits
+        .as_ref()
+        .and_then(attended_deadline::Deadline::from_limits);
+    if deadline
+        .as_ref()
+        .is_some_and(attended_deadline::Deadline::expired)
+    {
         settle_attempt_refusal(
-            ctx, &identity, &claim, "error", "budget_exceeded",
-            attended_deadline::EXCEEDED, attended_deadline::EXCEEDED,
+            ctx,
+            &identity,
+            &claim,
+            "error",
+            "budget_exceeded",
+            attended_deadline::EXCEEDED,
+            attended_deadline::EXCEEDED,
         );
         return;
     }
@@ -539,10 +637,18 @@ fn execute_conversation_attempt(
         .unwrap_or_default();
     let consultation = if staged_consultation {
         let Some(admission) = project_consultation::Admission::read(
-            &ctx.client, ctx.owner_user_id, &attempt["config"], &started, task_id, &claim,
+            &ctx.client,
+            ctx.owner_user_id,
+            &attempt["config"],
+            &started,
+            task_id,
+            &claim,
         ) else {
             finish_worker_job(
-                &ctx.client, task_id, &claim, "failed",
+                &ctx.client,
+                task_id,
+                &claim,
+                "failed",
                 json!({"code":"project_model_reservation_missing"}),
             );
             return;
@@ -551,7 +657,10 @@ fn execute_conversation_attempt(
             "model":attempt["config"]["model"],
             "maxTokens":admission.output_cap().max(1),
             "tools":[],"autoTurnRetryMax":0,"streamingToolExec":false,
-        }).as_object().unwrap().clone();
+        })
+        .as_object()
+        .unwrap()
+        .clone();
         Some(admission)
     } else {
         None
@@ -559,7 +668,9 @@ fn execute_conversation_attempt(
     if staged_file_grant {
         attempt_config = json!({"model":attempt["config"]["model"],"tools":[],
             "autoTurnRetryMax":0,"streamingToolExec":false})
-            .as_object().expect("project file Attempt config").clone();
+        .as_object()
+        .expect("project file Attempt config")
+        .clone();
     }
     let model = match attempt_config
         .get("model")
@@ -643,7 +754,13 @@ fn execute_conversation_attempt(
         match project_file_worker::FileWorker::bind(ctx, &identity, &claim, &attempt["config"]) {
             Ok(worker) => Some(worker),
             Err(error) => {
-                settle_checkpoint_refusal(ctx, &identity, &claim, "project_file_workspace_unavailable", &error);
+                settle_checkpoint_refusal(
+                    ctx,
+                    &identity,
+                    &claim,
+                    "project_file_workspace_unavailable",
+                    &error,
+                );
                 return;
             }
         }
@@ -651,28 +768,44 @@ fn execute_conversation_attempt(
         None
     };
     let planner = planner_job || attempt_config.get("planMode") == Some(&Value::Bool(true));
-    let restricted_project = consultation.is_some() || file_worker.is_some() || staged_automation_agent;
+    let restricted_project =
+        consultation.is_some() || file_worker.is_some() || staged_automation_agent;
     let attended_checkpoint = is_attended_checkpoint_recovery(&attempt, &attempt_config);
-    let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
+    let has_resume_source = attempt_config
+        .get("_resumeSource")
+        .is_some_and(Value::is_object);
     let prepared_checkpoint = (attended_checkpoint && has_resume_source)
         .then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config));
     let resumed_usage = if attended_checkpoint {
         match &prepared_checkpoint {
             Some(Ok(checkpoint))
                 if !checkpoint.announced_without_entry.is_empty()
-                    || checkpoint.settled_tools.iter().any(|tool| tool.effect_state == "unknown")
+                    || checkpoint
+                        .settled_tools
+                        .iter()
+                        .any(|tool| tool.effect_state == "unknown")
                     || checkpoint.checkpoint_receipt["resumeWitness"]["toolRoundCount"]
                         != checkpoint.settled_tools.len() =>
             {
-                settle_checkpoint_refusal(ctx, &identity, &claim, "checkpoint_tool_effect_unconfirmed",
-                    "The source Attempt has a tool call without a confirmed result.");
+                settle_checkpoint_refusal(
+                    ctx,
+                    &identity,
+                    &claim,
+                    "checkpoint_tool_effect_unconfirmed",
+                    "The source Attempt has a tool call without a confirmed result.",
+                );
                 return;
             }
             Some(Ok(checkpoint)) => match attended_recovery_usage(checkpoint) {
                 Some(usage) => usage,
                 None => {
-                    settle_checkpoint_refusal(ctx, &identity, &claim, "checkpoint_usage_unconfirmed",
-                        "The source Attempt has no complete record of its model usage.");
+                    settle_checkpoint_refusal(
+                        ctx,
+                        &identity,
+                        &claim,
+                        "checkpoint_usage_unconfirmed",
+                        "The source Attempt has no complete record of its model usage.",
+                    );
                     return;
                 }
             },
@@ -681,8 +814,13 @@ fn execute_conversation_attempt(
                 return;
             }
             None => {
-                settle_checkpoint_refusal(ctx, &identity, &claim, "checkpoint_source_missing",
-                    "The accepted Continue has no source Attempt.");
+                settle_checkpoint_refusal(
+                    ctx,
+                    &identity,
+                    &claim,
+                    "checkpoint_source_missing",
+                    "The accepted Continue has no source Attempt.",
+                );
                 return;
             }
         }
@@ -691,38 +829,60 @@ fn execute_conversation_attempt(
     };
 
     let mut client_tools = HashMap::new();
-    let conversation_input_allowed = !planner && !restricted_project && !deadline_notice
+    let conversation_input_allowed = !planner
+        && !restricted_project
+        && !deadline_notice
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     let managed_owner_guidance = conversation_input_allowed
         && ctx.client.backend() == StorageBackend::Sqlite
-        && tofu_contracts::live_guidance::managed_source(&attempt_config, ctx.owner_user_id, conversation_id)
+        && tofu_contracts::live_guidance::managed_source(
+            &attempt_config,
+            ctx.owner_user_id,
+            conversation_id,
+        )
         && super::super::tools::response_documents::verified_attended_workspace(
-            &ctx.data_root, ctx.owner_user_id, conversation_id, &ctx.client, &attempt_config,
-        ).is_some();
-    let mut coordinator_report = if ctx.coordinator_report_available
-        && conversation_input_allowed
-        && !attended_checkpoint
+            &ctx.data_root,
+            ctx.owner_user_id,
+            conversation_id,
+            &ctx.client,
+            &attempt_config,
+        )
+        .is_some();
+    let mut coordinator_report =
+        if ctx.coordinator_report_available && conversation_input_allowed && !attended_checkpoint {
+            attempt_config
+                .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+                .and_then(|scope| {
+                    serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(
+                        scope.clone(),
+                    )
+                    .ok()
+                })
+                .filter(|scope| {
+                    scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id
+                })
+                .map(|scope| super::super::tools::coordinator_report::Binding {
+                    accepts_files: false,
+                    accepts_board_updates: ctx.coordinator_board_available,
+                    accepts_board_deadlines: ctx.coordinator_deadline_available,
+                    scope,
+                    turn_id: turn_id.to_owned(),
+                    attempt_id: attempt_id.to_owned(),
+                    worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+                        worker_id: claim.worker_id.clone(),
+                        fencing_token: claim.fencing_token,
+                    },
+                })
+        } else {
+            None
+        };
+    if let Some(specs) = attempt_config
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
     {
-        attempt_config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
-            .and_then(|scope| serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(scope.clone()).ok())
-            .filter(|scope| scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id)
-            .map(|scope| super::super::tools::coordinator_report::Binding {
-                accepts_files: false,
-                accepts_board_updates: ctx.coordinator_board_available,
-                accepts_board_deadlines: ctx.coordinator_deadline_available,
-                scope,
-                turn_id: turn_id.to_owned(),
-                attempt_id: attempt_id.to_owned(),
-                worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
-                    worker_id: claim.worker_id.clone(),
-                    fencing_token: claim.fencing_token,
-                },
-            })
-    } else {
-        None
-    };
-    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        let mut builtins: HashSet<String> = super::super::tools::builtin_tool_schemas().into_keys().collect();
+        let mut builtins: HashSet<String> = super::super::tools::builtin_tool_schemas()
+            .into_keys()
+            .collect();
         builtins.insert(super::super::tools::coordinator_report::NAME.to_owned());
         builtins.insert(super::super::tools::coordinator_board::NAME.to_owned());
         builtins.insert("produce_research".to_owned());
@@ -732,36 +892,68 @@ fn execute_conversation_attempt(
         builtins.insert(tofu_contracts::timer_management::CREATE_NAME.to_owned());
         builtins.insert(super::super::tools::response_documents::NAME.to_owned());
         builtins.insert(super::super::tools::file_effect_inspection::NAME.to_owned());
-        builtins.extend(ProductionToolPort::resource_specs().into_iter()
-            .chain([ProductionToolPort::resource_execute_spec()])
-            .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned)));
+        builtins.extend(
+            ProductionToolPort::resource_specs()
+                .into_iter()
+                .chain([ProductionToolPort::resource_execute_spec()])
+                .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned)),
+        );
         match super::super::client_tool_handoff::ClientTool::prepare(specs, &builtins) {
             Ok(tools) if tools.is_empty() || conversation_input_allowed => client_tools = tools,
             Ok(_) => {
-                finish_worker_job(&ctx.client, task_id, &claim, "failed",
-                    json!({"code": "client_tools_forbidden", "detail": "Delegated tasks cannot use client tools."}));
+                finish_worker_job(
+                    &ctx.client,
+                    task_id,
+                    &claim,
+                    "failed",
+                    json!({"code": "client_tools_forbidden", "detail": "Delegated tasks cannot use client tools."}),
+                );
                 return;
             }
             Err(detail) => {
-                finish_worker_job(&ctx.client, task_id, &claim, "failed",
-                    json!({"code": "client_tools_invalid", "detail": detail}));
+                finish_worker_job(
+                    &ctx.client,
+                    task_id,
+                    &claim,
+                    "failed",
+                    json!({"code": "client_tools_invalid", "detail": detail}),
+                );
                 return;
             }
         }
     }
 
-    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),
-            Some(super::super::tools::coordinator_report::NAME | super::super::tools::coordinator_board::NAME
-                | super::super::tools::file_effect_inspection::NAME)));
+    if let Some(specs) = attempt_config
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+    {
+        specs.retain(|spec| {
+            !matches!(
+                spec["function"]["name"].as_str(),
+                Some(
+                    super::super::tools::coordinator_report::NAME
+                        | super::super::tools::coordinator_board::NAME
+                        | super::super::tools::file_effect_inspection::NAME
+                )
+            )
+        });
     }
-    let background_stop_allowed = conversation_input_allowed && !conversation_id.is_empty()
+    let background_stop_allowed = conversation_input_allowed
+        && !conversation_id.is_empty()
         && super::super::tools::command_background::permits_stop(&attempt_config);
-    let background_poll_allowed = conversation_input_allowed && !conversation_id.is_empty()
+    let background_poll_allowed = conversation_input_allowed
+        && !conversation_id.is_empty()
         && super::super::tools::command_background::permits_poll(&attempt_config);
-    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),
-            Some("kill" | "kill_background_command" | "poll" | "check_background_command")));
+    if let Some(specs) = attempt_config
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+    {
+        specs.retain(|spec| {
+            !matches!(
+                spec["function"]["name"].as_str(),
+                Some("kill" | "kill_background_command" | "poll" | "check_background_command")
+            )
+        });
     }
     if background_poll_allowed {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
@@ -781,10 +973,15 @@ fn execute_conversation_attempt(
         && !conversation_id.is_empty()
         && ProductionToolPort::permits_timer_management(Some(&attempt_config));
     let timer_creation_allowed = timer_management_allowed
-        && tofu_contracts::timer_management::permits_literal_creation(&Value::Object(attempt_config.clone()))
+        && tofu_contracts::timer_management::permits_literal_creation(&Value::Object(
+            attempt_config.clone(),
+        ))
         && read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
             .is_ok_and(|turn| turn["laneId"] == "main" && turn["currentAttemptId"] == attempt_id);
-    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+    if let Some(specs) = attempt_config
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+    {
         ProductionToolPort::project_timer_management(specs, timer_management_allowed);
     } else if timer_management_allowed {
         attempt_config.insert(
@@ -792,7 +989,10 @@ fn execute_conversation_attempt(
             json!([tofu_contracts::timer_management::specification()]),
         );
     }
-    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+    if let Some(specs) = attempt_config
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+    {
         use tofu_contracts::timer_management::{create_specification, CREATE_NAME};
         specs.retain(|spec| spec["function"]["name"] != CREATE_NAME);
         if timer_creation_allowed {
@@ -803,22 +1003,36 @@ fn execute_conversation_attempt(
     let device_wait_allowed = ctx.device_wait_available
         && !attended_checkpoint
         && !restricted_project
-        && super::super::tools::device_wait::enabled(&ctx.client, ctx.owner_user_id, conversation_id, &attempt_config)
+        && super::super::tools::device_wait::enabled(
+            &ctx.client,
+            ctx.owner_user_id,
+            conversation_id,
+            &attempt_config,
+        )
         && read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
             .is_ok_and(|turn| turn["laneId"] == "main" && turn["currentAttemptId"] == attempt_id);
-    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+    if let Some(specs) = attempt_config
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+    {
         specs.retain(|spec| spec["function"]["name"] != super::super::tools::device_wait::NAME);
         if device_wait_allowed {
             specs.push(super::super::tools::device_wait::specification().clone());
         }
     } else if device_wait_allowed {
-        attempt_config.insert("tools".into(), json!([super::super::tools::device_wait::specification()]));
+        attempt_config.insert(
+            "tools".into(),
+            json!([super::super::tools::device_wait::specification()]),
+        );
     }
 
-    let resource_tools_allowed = !restricted_project && conversation_input_allowed && !conversation_id.is_empty();
+    let resource_tools_allowed =
+        !restricted_project && conversation_input_allowed && !conversation_id.is_empty();
     #[cfg(unix)]
     let working_fact_scope = tofu_contracts::working_facts_records::attempt_tenant(
-        &attempt_config, ctx.owner_user_id, conversation_id,
+        &attempt_config,
+        ctx.owner_user_id,
+        conversation_id,
     )
     .filter(|_| {
         !restricted_project
@@ -829,32 +1043,49 @@ fn execute_conversation_attempt(
     .map(|tenant| tenant.map(str::to_owned));
     #[cfg(unix)]
     if working_fact_scope.is_some() {
-        if let Some(specs) = attempt_config.entry("tools").or_insert_with(|| json!([])).as_array_mut() {
+        if let Some(specs) = attempt_config
+            .entry("tools")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        {
             super::super::tools::working_facts::project_specifications(specs);
         }
     }
     let response_publication = resource_tools_allowed
-        .then(|| super::super::tools::response_documents::PublicationRoot::verify(
-            &ctx.data_root,
-            ctx.owner_user_id,
-            conversation_id,
-            &ctx.client,
-            &attempt_config,
-            attempt["createdAt"].as_u64(),
-        ))
+        .then(|| {
+            super::super::tools::response_documents::PublicationRoot::verify(
+                &ctx.data_root,
+                ctx.owner_user_id,
+                conversation_id,
+                &ctx.client,
+                &attempt_config,
+                attempt["createdAt"].as_u64(),
+            )
+        })
         .flatten();
     if let Some(binding) = coordinator_report.as_mut() {
-        binding.accepts_files = ctx.coordinator_report_files_available && response_publication.is_some();
-        if let Some(specs) = attempt_config.entry("tools").or_insert_with(|| json!([])).as_array_mut() {
-            specs.push(super::super::tools::coordinator_report::specification(binding.accepts_files).clone());
+        binding.accepts_files =
+            ctx.coordinator_report_files_available && response_publication.is_some();
+        if let Some(specs) = attempt_config
+            .entry("tools")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        {
+            specs.push(
+                super::super::tools::coordinator_report::specification(binding.accepts_files)
+                    .clone(),
+            );
             if binding.accepts_board_updates {
                 specs.push(super::super::tools::coordinator_board::specification().clone());
             }
         }
     }
     #[cfg(unix)]
-    let managed_file_history = response_publication.is_some() && !attended_checkpoint
-        && attempt_config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE).is_none();
+    let managed_file_history = response_publication.is_some()
+        && !attended_checkpoint
+        && attempt_config
+            .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+            .is_none();
     if response_publication.is_some() {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
@@ -869,7 +1100,8 @@ fn execute_conversation_attempt(
     let colab_host = (resource_tools_allowed
         && ProductionToolPort::permits_resource_execution(&attempt_config)
         && colab_config.join("colab-oauth.json").is_file())
-        .then(|| ctx.mcp_client.clone()).flatten();
+    .then(|| ctx.mcp_client.clone())
+    .flatten();
     if resource_tools_allowed {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
@@ -883,17 +1115,23 @@ fn execute_conversation_attempt(
     let download_allowed = cfg!(unix)
         && resource_tools_allowed
         && ProductionToolPort::permits_resource_execution(&attempt_config)
-        && !attempt_config.get("disabledTools")
+        && !attempt_config
+            .get("disabledTools")
             .or_else(|| attempt_config.get("disabled_tools"))
             .and_then(Value::as_array)
-            .is_some_and(|names| names.iter().any(|name| name == super::super::tools::resource_download::NAME));
+            .is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name == super::super::tools::resource_download::NAME)
+            });
     if download_allowed {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
             super::super::tools::resource_download::advertise(specs);
         }
     }
-    let web_search_enabled = !restricted_project && super::super::tools::web::search_enabled(&attempt_config);
+    let web_search_enabled =
+        !restricted_project && super::super::tools::web::search_enabled(&attempt_config);
     if !web_search_enabled {
         if let Some(specs) = attempt_config
             .get_mut("tools")
@@ -906,7 +1144,11 @@ fn execute_conversation_attempt(
             .get("disabledTools")
             .or_else(|| attempt_config.get("disabled_tools"))
             .and_then(Value::as_array)
-            .is_some_and(|names| names.iter().any(|name| name == "web_fetch" || name == "fetch_url"));
+            .is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name == "web_fetch" || name == "fetch_url")
+            });
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
             super::super::tools::web::advertise_search(specs);
@@ -925,7 +1167,11 @@ fn execute_conversation_attempt(
         })
         .flatten();
     if let Some(browser) = &browser {
-        let mut specs = attempt_config.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut specs = attempt_config
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         browser.advertise(ctx.owner_user_id, &mut specs);
         if !specs.is_empty() {
             attempt_config.insert("tools".into(), Value::Array(specs));
@@ -936,29 +1182,58 @@ fn execute_conversation_attempt(
         attempt_config.insert("tools".into(), json!(worker.specs()));
     }
     let swarm = if !restricted_project && conversation_input_allowed && !attended_checkpoint {
-        swarm_native::prepare(ctx, &attempt_config, &model, conversation_id, turn_id, attempt_id, &claim)
+        swarm_native::prepare(
+            ctx,
+            &attempt_config,
+            &model,
+            conversation_id,
+            turn_id,
+            attempt_id,
+            &claim,
+        )
     } else {
         None
     };
-    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),
-            Some(swarm_native::TOOL | super::super::tools::swarm_archive::NAME)));
+    if let Some(specs) = attempt_config
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+    {
+        specs.retain(|spec| {
+            !matches!(
+                spec["function"]["name"].as_str(),
+                Some(swarm_native::TOOL | super::super::tools::swarm_archive::NAME)
+            )
+        });
         if swarm.is_some() {
             specs.push(swarm_native::specification());
             specs.push(super::super::tools::swarm_archive::specification());
         }
     } else if swarm.is_some() {
-        attempt_config.insert("tools".into(), json!([swarm_native::specification(), super::super::tools::swarm_archive::specification()]));
+        attempt_config.insert(
+            "tools".into(),
+            json!([
+                swarm_native::specification(),
+                super::super::tools::swarm_archive::specification()
+            ]),
+        );
     }
 
     let automation_mcp = match automation_budget {
-        Some(budget) => match automation::McpReadScope::load(ctx, &job, &attempt["config"], budget, &cancel) {
-            Ok(scope) => scope,
-            Err(detail) => {
-                settle_checkpoint_refusal(ctx, &identity, &claim, "automation_agent_mcp_unavailable", &detail);
-                return;
+        Some(budget) => {
+            match automation::McpReadScope::load(ctx, &job, &attempt["config"], budget, &cancel) {
+                Ok(scope) => scope,
+                Err(detail) => {
+                    settle_checkpoint_refusal(
+                        ctx,
+                        &identity,
+                        &claim,
+                        "automation_agent_mcp_unavailable",
+                        &detail,
+                    );
+                    return;
+                }
             }
-        },
+        }
         None => None,
     };
     if let Some(scope) = &automation_mcp {
@@ -966,15 +1241,27 @@ fn execute_conversation_attempt(
     }
     if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED) {
         settle_attempt_refusal(
-            ctx, &identity, &claim, "error", "budget_exceeded",
-            attended_deadline::EXCEEDED, attended_deadline::EXCEEDED,
+            ctx,
+            &identity,
+            &claim,
+            "error",
+            "budget_exceeded",
+            attended_deadline::EXCEEDED,
+            attended_deadline::EXCEEDED,
         );
         return;
     }
     if let Some(limit) = tool_limit {
-        if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-            specs.retain(|spec| limit > 0 && spec["function"]["name"].as_str()
-                .is_some_and(super::super::session::attended_tool_budget::advertises));
+        if let Some(specs) = attempt_config
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+        {
+            specs.retain(|spec| {
+                limit > 0
+                    && spec["function"]["name"]
+                        .as_str()
+                        .is_some_and(super::super::session::attended_tool_budget::advertises)
+            });
         }
     }
     if planner {
@@ -992,7 +1279,13 @@ fn execute_conversation_attempt(
         Err(detail) => {
             eprintln!("tofu-engine serve: provider config failed for {attempt_id}: {detail}");
             if attended_checkpoint {
-                settle_checkpoint_refusal(ctx, &identity, &claim, "provider_config_invalid", &detail);
+                settle_checkpoint_refusal(
+                    ctx,
+                    &identity,
+                    &claim,
+                    "provider_config_invalid",
+                    &detail,
+                );
                 return;
             }
             finish_worker_job(
@@ -1012,24 +1305,27 @@ fn execute_conversation_attempt(
             targets.retain(|target| target.protocol == Protocol::OpenAi);
         }
     }
-    let consultation_provider = consultation.as_ref().map(|admission| {
-        project_consultation::SingleCall::new(&provider, admission)
-    });
+    let consultation_provider = consultation
+        .as_ref()
+        .map(|admission| project_consultation::SingleCall::new(&provider, admission));
     let owned_attachment_provider = attachment_input::OwnedAttachmentProvider {
         provider: &provider,
         client: &ctx.client,
         owner: ctx.owner_user_id,
         data_root: &ctx.data_root,
     };
-    let file_provider = file_worker.as_ref().map(|worker| project_file_worker::FileProvider::new(&provider, worker));
+    let file_provider = file_worker
+        .as_ref()
+        .map(|worker| project_file_worker::FileProvider::new(&provider, worker));
     let agent_provider = automation_budget
         .map(|budget| automation::AgentProvider::new(&provider, budget, automation_mcp.as_ref()));
-    let provider_port: &dyn ProviderPort = match (&consultation_provider, &file_provider, &agent_provider) {
-        (Some(provider), _, _) => provider,
-        (_, Some(provider), _) => provider,
-        (_, _, Some(provider)) => provider,
-        _ => &owned_attachment_provider,
-    };
+    let provider_port: &dyn ProviderPort =
+        match (&consultation_provider, &file_provider, &agent_provider) {
+            (Some(provider), _, _) => provider,
+            (_, Some(provider), _) => provider,
+            (_, _, Some(provider)) => provider,
+            _ => &owned_attachment_provider,
+        };
     let mut turn_web_cfg = ctx.web_config.clone();
     turn_web_cfg.search_enabled = web_search_enabled;
     if let Some(browser) = browser.as_ref() {
@@ -1074,15 +1370,19 @@ fn execute_conversation_attempt(
         turn_web_cfg.allow_private_ips = allow_private;
     }
 
-let workspace_dir = response_publication.as_ref().map(|publication| publication.path.clone())
-    .unwrap_or_else(|| attempt_config
-        .get("workspace")
-        .or_else(|| attempt_config.get("workingDir"))
-        .or_else(|| attempt_config.get("working_dir"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ctx.data_root.clone()));
+    let workspace_dir = response_publication
+        .as_ref()
+        .map(|publication| publication.path.clone())
+        .unwrap_or_else(|| {
+            attempt_config
+                .get("workspace")
+                .or_else(|| attempt_config.get("workingDir"))
+                .or_else(|| attempt_config.get("working_dir"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| ctx.data_root.clone())
+        });
 
     let frame_id = attempt_config
         .get("frameId")
@@ -1106,7 +1406,8 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     }
     if swarm.is_some() {
         tools.tool_schemas.insert(
-            swarm_native::TOOL.into(), swarm_native::specification()["function"]["parameters"].clone(),
+            swarm_native::TOOL.into(),
+            swarm_native::specification()["function"]["parameters"].clone(),
         );
         tools.tool_schemas.insert(
             super::super::tools::swarm_archive::NAME.into(),
@@ -1127,7 +1428,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     if device_wait_allowed {
         tools = tools.with_device_wait(super::super::tools::device_wait::Binding {
             allow_selector: ctx.device_wait_selector_available,
-            attempt:attempt_id.to_owned(),turn:turn_id.to_owned(),worker_claim:claim.to_json(),
+            attempt: attempt_id.to_owned(),
+            turn: turn_id.to_owned(),
+            worker_claim: claim.to_json(),
         });
     }
     if timer_management_allowed {
@@ -1135,7 +1438,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     }
     if timer_creation_allowed {
         tools = tools.with_timer_creation(super::super::tools::timer_create::Binding {
-            attempt: attempt_id.to_owned(), turn: turn_id.to_owned(), worker_claim: claim.to_json(),
+            attempt: attempt_id.to_owned(),
+            turn: turn_id.to_owned(),
+            worker_claim: claim.to_json(),
         });
     }
     let colab_execution_available = colab_host.is_some();
@@ -1153,7 +1458,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         if managed_file_history {
             use super::super::tools::file_effect_inspection;
             tools.managed_file_write = Some(super::super::tools::managed_file_write::Binding {
-                data_root: ctx.data_root.clone(), turn_id: turn_id.to_owned(), claim: claim.clone(),
+                data_root: ctx.data_root.clone(),
+                turn_id: turn_id.to_owned(),
+                claim: claim.clone(),
             });
             tools.tool_schemas.insert(
                 file_effect_inspection::NAME.into(),
@@ -1166,9 +1473,14 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     tools.attended_tool_limit = tool_limit;
     tools.browser = browser;
     if conversation_input_allowed && !conversation_id.is_empty() {
-        tools = tools.with_command_stdin().with_owner_command_background(
-            &attempt_config, &ctx.data_root, attempt_id, Arc::clone(&ctx.shutdown),
-        )
+        tools = tools
+            .with_command_stdin()
+            .with_owner_command_background(
+                &attempt_config,
+                &ctx.data_root,
+                attempt_id,
+                Arc::clone(&ctx.shutdown),
+            )
             .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id)
             .with_managed_owner_guidance(managed_owner_guidance);
     }
@@ -1180,14 +1492,26 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         _ if planner => &no_tools,
         (Some(worker), _) => worker,
         (None, Some(scope)) => scope,
-        (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => &no_tools,
+        (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => {
+            &no_tools
+        }
         (None, None) => &tools,
     };
     let file_schemas = file_worker.as_ref().map(|worker| {
-        worker.specs().into_iter().map(|spec| {
-            let function = &spec["function"];
-            (function["name"].as_str().expect("file tool name").to_owned(), function["parameters"].clone())
-        }).collect::<HashMap<_, _>>()
+        worker
+            .specs()
+            .into_iter()
+            .map(|spec| {
+                let function = &spec["function"];
+                (
+                    function["name"]
+                        .as_str()
+                        .expect("file tool name")
+                        .to_owned(),
+                    function["parameters"].clone(),
+                )
+            })
+            .collect::<HashMap<_, _>>()
     });
 
     let offloader = StorageArtifactOffloader {
@@ -1206,32 +1530,39 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         attempt_id,
     );
 
-    let max_output_tokens = provider.routes.values().flatten().map(|target| target.max_tokens)
-        .max().unwrap_or(4096);
+    let max_output_tokens = provider
+        .routes
+        .values()
+        .flatten()
+        .map(|target| target.max_tokens)
+        .max()
+        .unwrap_or(4096);
     let max_inline_tool_chars = attempt_config
         .get("maxInlineToolChars")
         .or_else(|| attempt_config.get("max_inline_tool_chars"))
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(DEFAULT_MAX_INLINE_TOOL_CHARS);
-    let configured_window = attempt_config.get("contextWindow")
+    let configured_window = attempt_config
+        .get("contextWindow")
         .or_else(|| attempt_config.get("context_window"))
-        .and_then(Value::as_u64).filter(|window| *window > 0);
+        .and_then(Value::as_u64)
+        .filter(|window| *window > 0);
     let context_window = match (configured_window, route_context.window) {
         (Some(configured), Some(capacity)) => Some(configured.min(capacity)),
         (configured, capacity) => configured.or(capacity),
     };
     let context_budget = context_window.map(|window| {
-            let mut cfg = ContextBudgetConfig::new(conversation_id, window, max_output_tokens);
-            cfg.tool_schema_tokens = estimate_tool_schemas_tokens(
-                attempt_config
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice),
-            );
-            cfg.max_inline_tool_chars = max_inline_tool_chars;
-            cfg
-        });
+        let mut cfg = ContextBudgetConfig::new(conversation_id, window, max_output_tokens);
+        cfg.tool_schema_tokens = estimate_tool_schemas_tokens(
+            attempt_config
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice),
+        );
+        cfg.max_inline_tool_chars = max_inline_tool_chars;
+        cfg
+    });
 
     let approval_tools: HashSet<String> = attempt_config
         .get("requireApprovalTools")
@@ -1261,7 +1592,8 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     let require_action_on_open_work = matches!(
         attempt_config.get("sessionRole").and_then(Value::as_str),
         Some("project_coordinator_l1" | "global_router")
-    ) || attempt_config.get("dagCoordinatorWake") == Some(&Value::Bool(true));
+    ) || attempt_config.get("dagCoordinatorWake")
+        == Some(&Value::Bool(true));
 
     let ledger_eligible = ctx.client.backend() == StorageBackend::TofuDb
         && !conversation_id.is_empty()
@@ -1319,7 +1651,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         scheduled_summary: None,
         artifact_offloader: Some(&offloader),
         enable_tool_input_repair: true,
-        tool_schemas: file_schemas.as_ref().or_else(|| consultation.is_none().then_some(&tools.tool_schemas)),
+        tool_schemas: file_schemas
+            .as_ref()
+            .or_else(|| consultation.is_none().then_some(&tools.tool_schemas)),
         enable_streaming_tool_exec,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
@@ -1342,94 +1676,104 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     let adopted_checkpoint = if attended_checkpoint {
         prepared_checkpoint
     } else {
-        has_resume_source.then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config))
+        has_resume_source
+            .then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config))
     };
     let mut scheduled_retirement = None;
-    let outcome: Result<SessionOutcome, (String, String)> = if let Some(adopted) = adopted_checkpoint {
+    let outcome: Result<SessionOutcome, (String, String)> = if let Some(adopted) =
+        adopted_checkpoint
+    {
         match adopted {
             Err(err) => Err(err),
-                Ok(adopted) => {
-                    let mut initial_rounds: Vec<Value> = adopted
-                        .settled_tools
-                        .iter()
-                        .map(|t| {
-                            json!({
-                                "toolCallId": t.call_id,
-                                "toolName": t.tool_name,
-                                "toolContent": t.result,
-                                "status": if t.is_error { "error" } else { "done" },
-                            })
+            Ok(adopted) => {
+                let mut initial_rounds: Vec<Value> = adopted
+                    .settled_tools
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "toolCallId": t.call_id,
+                            "toolName": t.tool_name,
+                            "toolContent": t.result,
+                            "status": if t.is_error { "error" } else { "done" },
                         })
-                        .collect();
-                    initial_rounds.extend(adopted.guidance.into_iter().map(|guidance| guidance.round));
-                    let projection = Arc::new(LiveProjection::new(
+                    })
+                    .collect();
+                initial_rounds.extend(adopted.guidance.into_iter().map(|guidance| guidance.round));
+                let projection = Arc::new(
+                    LiveProjection::new(
                         adopted.projection_revision,
                         1,
                         adopted.committed_content.clone(),
-                        if attended_checkpoint { String::new() } else { adopted.committed_thinking.clone() },
-                        initial_rounds,
-                    ).with_recovery_history(resumed_usage, adopted.rolled_back));
-                    match StorageV2DurableStore::new(
-                        Arc::clone(&ctx.client),
-                        identity.clone(),
-                        CheckpointArchive {
-                            archive_id: format!("ckpt-{attempt_id}"),
-                            created_at_ms: now_unix_ms(),
+                        if attended_checkpoint {
+                            String::new()
+                        } else {
+                            adopted.committed_thinking.clone()
                         },
-                        projection,
-                        Arc::new(NoopRequeue),
-                    ) {
-                        Err(err) => Err((err.code, err.message)),
-                        Ok(base_store) => {
-                            let fenced = base_store.with_publication_fence(claim.to_json(), None);
-                            let store = ResidentDurableStore::new(
-                                fenced,
-                                Arc::clone(&ctx.registry),
-                                task_id.to_owned(),
-                            );
-                            let session_cfg = SessionConfig {
-                                task_id: task_id.to_owned(),
-                                attempt_id: attempt_id.to_owned(),
-                                turn_id: turn_id.to_owned(),
-                                owner_user_id: ctx.owner_user_id,
-                                primary_model: model.clone(),
-                                fallback_model,
-                                resumed_accepted_model: Some(model),
-                                auto_turn_retry_max,
-                            };
-                            let adopted_runtime_opts = RuntimeOptions {
-                                ledger: ledger_runtime_handles.as_ref().map(|(port, worker)| {
-                                    LedgerBinding {
-                                        port,
-                                        worker: worker
-                                            .as_deref()
-                                            .map(|w| w as &dyn super::super::ports::CompactionWorkerPort),
-                                        conversation_id: conversation_id.to_owned(),
-                                        frame_id,
-                                        append_initial: false,
-                                        cold_resume: true,
-                                    }
-                                }),
-                                ..runtime_opts
-                            };
-                            Ok(run_with_runtime(
-                                &session_cfg,
-                                adopted.messages,
-                                adopted.committed_content,
-                                &Ports {
-                                    provider: provider_port,
-                                    tools: tool_port,
-                                    store: &store,
-                                    sink: &wake_sink,
-                                    redactor: ctx.redactor.as_ref(),
-                                    pause: &pause,
-                                },
-                                &adopted_runtime_opts,
-                                &cancel,
-                            ))
-                        }
+                        initial_rounds,
+                    )
+                    .with_recovery_history(resumed_usage, adopted.rolled_back),
+                );
+                match StorageV2DurableStore::new(
+                    Arc::clone(&ctx.client),
+                    identity.clone(),
+                    CheckpointArchive {
+                        archive_id: format!("ckpt-{attempt_id}"),
+                        created_at_ms: now_unix_ms(),
+                    },
+                    projection,
+                    Arc::new(NoopRequeue),
+                ) {
+                    Err(err) => Err((err.code, err.message)),
+                    Ok(base_store) => {
+                        let fenced = base_store.with_publication_fence(claim.to_json(), None);
+                        let store = ResidentDurableStore::new(
+                            fenced,
+                            Arc::clone(&ctx.registry),
+                            task_id.to_owned(),
+                        );
+                        let session_cfg = SessionConfig {
+                            task_id: task_id.to_owned(),
+                            attempt_id: attempt_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            owner_user_id: ctx.owner_user_id,
+                            primary_model: model.clone(),
+                            fallback_model,
+                            resumed_accepted_model: Some(model),
+                            auto_turn_retry_max,
+                        };
+                        let adopted_runtime_opts = RuntimeOptions {
+                            ledger: ledger_runtime_handles.as_ref().map(|(port, worker)| {
+                                LedgerBinding {
+                                    port,
+                                    worker: worker.as_deref().map(|w| {
+                                        w as &dyn super::super::ports::CompactionWorkerPort
+                                    }),
+                                    conversation_id: conversation_id.to_owned(),
+                                    frame_id,
+                                    append_initial: false,
+                                    cold_resume: true,
+                                }
+                            }),
+                            ..runtime_opts
+                        };
+                        Ok(run_with_runtime(
+                            &session_cfg,
+                            adopted.messages,
+                            adopted.committed_content,
+                            &Ports {
+                                provider: provider_port,
+                                tools: tool_port,
+                                store: &store,
+                                sink: &wake_sink,
+                                redactor: ctx.redactor.as_ref(),
+                                pause: &pause,
+                            },
+                            &adopted_runtime_opts,
+                            &cancel,
+                        ))
                     }
                 }
+            }
         }
     } else {
         match read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id) {
@@ -1441,7 +1785,12 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                     .unwrap_or(0);
                 let working_view = if consultation.is_none() && file_worker.is_none() {
                     working_view::WorkingView::read(
-                        &ctx.client, &identity, &attempt, &turn, &attempt_config, &model,
+                        &ctx.client,
+                        &identity,
+                        &attempt,
+                        &turn,
+                        &attempt_config,
+                        &model,
                     )
                 } else {
                     None
@@ -1453,21 +1802,37 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 } else if let Some(worker) = &file_worker {
                     (None, Ok(vec![Message::text(Role::User, worker.brief())]))
                 } else {
-                    (None, load_initial_messages(
-                        &ctx.client, ctx.owner_user_id, conversation_id, &turn, &attempt_config,
-                    ).and_then(|mut messages| {
-                        #[cfg(target_os = "linux")]
-                        super::super::tools::command_background_wake::add_receipt_messages(
-                            &ctx.client, conversation_id, &attempt, &attempt_config, &mut messages,
-                        ).map_err(|error| error.message)?;
-                        Ok(messages)
-                    }))
+                    (
+                        None,
+                        load_initial_messages(
+                            &ctx.client,
+                            ctx.owner_user_id,
+                            conversation_id,
+                            &turn,
+                            &attempt_config,
+                        )
+                        .and_then(|mut messages| {
+                            #[cfg(target_os = "linux")]
+                            super::super::tools::command_background_wake::add_receipt_messages(
+                                &ctx.client,
+                                conversation_id,
+                                &attempt,
+                                &attempt_config,
+                                &mut messages,
+                            )
+                            .map_err(|error| error.message)?;
+                            Ok(messages)
+                        }),
+                    )
                 };
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
                     Ok(mut messages) => {
                         if planner {
-                            let end = messages.iter().take_while(|message| message.role == Role::System).count();
+                            let end = messages
+                                .iter()
+                                .take_while(|message| message.role == Role::System)
+                                .count();
                             messages.insert(end, Message::text(Role::System, concat!(
                                 "Draft a plan using the supplied conversation context. ",
                                 "Only text is available. Do not call tools or perform the work. ",
@@ -1477,7 +1842,10 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                             )));
                         }
                         if let Some(material) = automation_skill_material {
-                            let end = messages.iter().take_while(|message| message.role == Role::System).count();
+                            let end = messages
+                                .iter()
+                                .take_while(|message| message.role == Role::System)
+                                .count();
                             messages.insert(end, material);
                         }
                         if resource_tools_allowed
@@ -1500,7 +1868,8 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                 messages.insert(end, Message::text(Role::System, res_ctx));
                             }
                         }
-                        let planner_turn = planner && turn["actor"] == "planner" && turn["kind"] == "plan";
+                        let planner_turn =
+                            planner && turn["actor"] == "planner" && turn["kind"] == "plan";
                         let projection = Arc::new(
                             LiveProjection::new(
                                 base_revision,
@@ -1530,54 +1899,74 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     Arc::clone(&ctx.registry),
                                     task_id.to_owned(),
                                 );
-                                let scheduled_provider = route_context.scheduled_quote.as_ref().and_then(|_| {
-                                    if configured_window.is_some() {
-                                        return None;
-                                    }
-                                    let [target] = provider.routes.get(&model)?.as_slice() else {
-                                        return None;
-                                    };
-                                    Some(ResilientStreamingProvider {
-                                        routes: HashMap::from([(model.clone(), vec![target.clone()])]),
-                                        transport: Arc::clone(&provider.transport),
-                                        retry: RetryBackoffConfig {
-                                            max_retries_per_endpoint: 0, max_total_attempts: 1,
-                                            ..RetryBackoffConfig::default()
-                                        },
-                                        temperature: None, tools: None, reasoning: None,
-                                        lineage: provider.lineage.clone(),
-                                        working_dir: provider.working_dir.clone(),
-                                        trace_id: format!("{}-scheduled-compaction", provider.trace_id),
-                                        sleep_fn: None,
-                                        circuit_breaker: provider.circuit_breaker.clone(),
-                                    })
-                                });
+                                let scheduled_provider =
+                                    route_context.scheduled_quote.as_ref().and_then(|_| {
+                                        if configured_window.is_some() {
+                                            return None;
+                                        }
+                                        let [target] = provider.routes.get(&model)?.as_slice()
+                                        else {
+                                            return None;
+                                        };
+                                        Some(ResilientStreamingProvider {
+                                            routes: HashMap::from([(
+                                                model.clone(),
+                                                vec![target.clone()],
+                                            )]),
+                                            transport: Arc::clone(&provider.transport),
+                                            retry: RetryBackoffConfig {
+                                                max_retries_per_endpoint: 0,
+                                                max_total_attempts: 1,
+                                                ..RetryBackoffConfig::default()
+                                            },
+                                            temperature: None,
+                                            tools: None,
+                                            reasoning: None,
+                                            lineage: provider.lineage.clone(),
+                                            working_dir: provider.working_dir.clone(),
+                                            trace_id: format!(
+                                                "{}-scheduled-compaction",
+                                                provider.trace_id
+                                            ),
+                                            sleep_fn: None,
+                                            circuit_breaker: provider.circuit_breaker.clone(),
+                                        })
+                                    });
                                 let scheduled_scope = working_view.as_ref().and_then(|view| {
-                                    if restricted_project || staged_automation_agent || cancel.is_cancelled() {
+                                    if restricted_project
+                                        || staged_automation_agent
+                                        || cancel.is_cancelled()
+                                    {
                                         return None;
                                     }
                                     let summary = route_context.scheduled_quote.as_ref().zip(
-                                        scheduled_provider.as_ref().map(|provider| provider as &dyn ProviderPort),
+                                        scheduled_provider
+                                            .as_ref()
+                                            .map(|provider| provider as &dyn ProviderPort),
                                     );
                                     scheduled_compaction::Scope::new(
-                                        &ctx.client, &identity, &claim, &ctx.registry, summary,
+                                        &ctx.client,
+                                        &identity,
+                                        &claim,
+                                        &ctx.registry,
+                                        summary,
                                         view.scheduled_request_id().map(str::to_owned),
                                     )
                                 });
                                 let use_ledger =
                                     working_view.is_none() && scheduled_scope.is_none();
                                 let run_options = RuntimeOptions {
-                                    scheduled_summary: scheduled_scope.as_ref().map(
-                                        |scope| scope as &dyn super::super::context::ScheduledSummarySource,
-                                    ),
+                                    scheduled_summary: scheduled_scope.as_ref().map(|scope| {
+                                        scope as &dyn super::super::context::ScheduledSummarySource
+                                    }),
                                     ledger: use_ledger
                                         .then_some(ledger_runtime_handles.as_ref())
                                         .flatten()
                                         .map(|(port, worker)| LedgerBinding {
                                             port,
-                                            worker: worker
-                                                .as_deref()
-                                                .map(|w| w as &dyn super::super::ports::CompactionWorkerPort),
+                                            worker: worker.as_deref().map(|w| {
+                                                w as &dyn super::super::ports::CompactionWorkerPort
+                                            }),
                                             conversation_id: conversation_id.to_owned(),
                                             frame_id,
                                             append_initial: true,
@@ -1612,9 +2001,13 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     &cancel,
                                 );
                                 if outcome.terminal_committed {
-                                    if let Some(marker) = scheduled_scope.and_then(scheduled_compaction::Scope::into_claimed_marker) {
+                                    if let Some(marker) = scheduled_scope
+                                        .and_then(scheduled_compaction::Scope::into_claimed_marker)
+                                    {
                                         if working_view::WorkingView::stored_scheduled_request(
-                                            &ctx.client, &identity, &marker.request_id,
+                                            &ctx.client,
+                                            &identity,
+                                            &marker.request_id,
                                         ) {
                                             scheduled_retirement = Some(marker);
                                         }
@@ -1652,7 +2045,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 json!({})
             };
             ctx.registry.set_status(task_id, terminal_status);
-            if terminal_status == "succeeded" && session_outcome.finish_reason.as_deref() != Some("length") {
+            if terminal_status == "succeeded"
+                && session_outcome.finish_reason.as_deref() != Some("length")
+            {
                 if let Some(worker) = &file_worker {
                     if let Err(error) = worker.checkpoint() {
                         eprintln!("tofu-engine serve: could not checkpoint project file work {task_id}: {error}");
@@ -1686,7 +2081,10 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     }
     #[cfg(target_os = "linux")]
     super::super::tools::command_background_records::drive_wakes(
-        &ctx.data_root, &ctx.client, &ctx.shutdown, Some(conversation_id),
+        &ctx.data_root,
+        &ctx.client,
+        &ctx.shutdown,
+        Some(conversation_id),
     );
 }
 
@@ -1706,7 +2104,15 @@ fn settle_checkpoint_refusal(
     code: &str,
     detail: &str,
 ) {
-    settle_attempt_refusal(ctx, identity, claim, "checkpoint_refused", code, detail, "checkpoint_refused");
+    settle_attempt_refusal(
+        ctx,
+        identity,
+        claim,
+        "checkpoint_refused",
+        code,
+        detail,
+        "checkpoint_refused",
+    );
 }
 
 fn settle_attempt_refusal(
@@ -1761,7 +2167,8 @@ fn settle_attempt_refusal(
                 .then_some(("cancelled", pending_interruption_error("user_abort")));
         }
         let error = json!({"code":code, "detail":detail});
-        let mut events = super::super::events::Emitter::new(&identity.task_id, &identity.attempt_id);
+        let mut events =
+            super::super::events::Emitter::new(&identity.task_id, &identity.attempt_id);
         let terminal_event = events
             .emit(
                 "done",
@@ -1832,9 +2239,14 @@ fn finish_budget_worker_job(
 }
 
 pub(super) fn propagate_cancel_hints(
-    client: &StorageV2Client, registry: &ActiveTurnRegistry, worker_id: &str, reply: &Value,
+    client: &StorageV2Client,
+    registry: &ActiveTurnRegistry,
+    worker_id: &str,
+    reply: &Value,
 ) {
-    let Some(hints) = reply.get("cancelTasks") else { return };
+    let Some(hints) = reply.get("cancelTasks") else {
+        return;
+    };
     let tasks = match hints {
         Value::Array(tasks) if tasks.is_empty() => return,
         Value::Array(tasks) => Some(tasks),
@@ -1843,19 +2255,26 @@ pub(super) fn propagate_cancel_hints(
     };
     let owner = client.owner_id();
     for turn in registry.list_owned(owner) {
-        let Some(task_id) = turn["id"].as_str() else { continue };
-        if turn["aborted"] == true || tasks.is_some_and(|tasks| {
-            !tasks.iter().any(|task| task.as_str() == Some(task_id))
-        }) {
+        let Some(task_id) = turn["id"].as_str() else {
+            continue;
+        };
+        if turn["aborted"] == true
+            || tasks.is_some_and(|tasks| !tasks.iter().any(|task| task.as_str() == Some(task_id)))
+        {
             continue;
         }
         // A missed notification invalidates the cache, and every hint must
         // still agree with the owned durable job before it stops local work.
         let query = json!({"task_id":task_id,"user_id":owner});
-        if client.query("worker_job.get", query.as_object(), None, None).is_ok_and(|job| {
-            job["taskId"] == task_id && job["claimOwner"] == worker_id
-                && job["status"] == "running" && worker_cancellation_requested(&job)
-        }) {
+        if client
+            .query("worker_job.get", query.as_object(), None, None)
+            .is_ok_and(|job| {
+                job["taskId"] == task_id
+                    && job["claimOwner"] == worker_id
+                    && job["status"] == "running"
+                    && worker_cancellation_requested(&job)
+            })
+        {
             let _ = registry.cancel_task(task_id, "attempt_stopped_by_user");
         }
     }

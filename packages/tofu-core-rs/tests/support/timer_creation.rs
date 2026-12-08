@@ -189,7 +189,12 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
     drop(calls);
 
     let list = read_timers();
-    let timer = list.as_array().unwrap().iter().find(|timer| timer["conv_id"] == conv).unwrap();
+    let timer = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|timer| timer["conv_id"] == conv)
+        .unwrap();
     let timer_id = timer["id"].as_str().unwrap();
     assert_eq!(timer["conv_id"], conv);
     assert_eq!(timer["condition_kind"], "code");
@@ -297,12 +302,29 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
         fs::remove_file(&file).unwrap();
         fs::write(file, "fixture ready").unwrap();
 
-        let cancel_timer = list.as_array().unwrap().iter().find(|timer| timer["conv_id"] == cancel_conv).unwrap();
+        let cancel_timer = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|timer| timer["conv_id"] == cancel_conv)
+            .unwrap();
         let cancel_id = cancel_timer["id"].as_str().unwrap();
         let cancel_evidence = read_creator(cancel_id);
         assert_eq!(cancel_evidence["conversation_id"], cancel_conv);
-        app.request("POST", &format!("/api/v4/timer/{cancel_id}/cancel"), token, Some(json!({})), 200);
-        let cancelled = app.request("POST", &format!("/api/v4/timer/{cancel_id}/check"), token, Some(json!({})), 409);
+        app.request(
+            "POST",
+            &format!("/api/v4/timer/{cancel_id}/cancel"),
+            token,
+            Some(json!({})),
+            200,
+        );
+        let cancelled = app.request(
+            "POST",
+            &format!("/api/v4/timer/{cancel_id}/check"),
+            token,
+            Some(json!({})),
+            409,
+        );
         assert_eq!(cancelled["code"], "timer_inactive");
         let late = client.command("timer.update", json!({
             "timer_id":cancel_id,"user_id":OWNER_ID,
@@ -312,7 +334,13 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
             },
         }).as_object(), Some("cancelled-file-observation"), None).unwrap();
         assert_eq!(late["outcome"], "inactive");
-        let status = app.request("GET", &format!("/api/v4/timer/{cancel_id}/status"), token, None, 200);
+        let status = app.request(
+            "GET",
+            &format!("/api/v4/timer/{cancel_id}/status"),
+            token,
+            None,
+            200,
+        );
         assert_eq!(status["data"]["timer"]["status"], "cancelled");
         assert_eq!(status["data"]["timer"]["poll_count"], 0);
         assert_eq!(status["data"]["poll_log"], json!([]));
@@ -339,7 +367,13 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
     );
     assert!(read_creator("legacy-with-forged-creator").is_null());
     if workspace_predicate {
-        let forged = app.request("POST", "/api/v4/timer/legacy-with-forged-creator/check", token, Some(json!({})), 503);
+        let forged = app.request(
+            "POST",
+            "/api/v4/timer/legacy-with-forged-creator/check",
+            token,
+            Some(json!({})),
+            503,
+        );
         assert_eq!(forged["code"], "timer_readiness_unavailable");
     }
     let update_settings = |id: &str, updates: Value| {
@@ -421,7 +455,10 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
         200,
     );
     assert_eq!(status["data"]["timer"]["status"], "triggered");
-    assert_eq!(status["data"]["poll_log"].as_array().unwrap().len(), if workspace_predicate { 2 } else { 1 });
+    assert_eq!(
+        status["data"]["poll_log"].as_array().unwrap().len(),
+        if workspace_predicate { 2 } else { 1 }
+    );
     assert!(read_creator(timer_id).is_null());
     drop(app);
     drop(provider);

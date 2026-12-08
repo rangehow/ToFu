@@ -52,7 +52,8 @@ pub fn committed_record(record: &Value) -> Option<&str> {
 }
 
 fn is_report_block(block: &str) -> bool {
-    block.strip_prefix(REPORT_BLOCK_PREFIX)
+    block
+        .strip_prefix(REPORT_BLOCK_PREFIX)
         .is_some_and(crate::router_report_notice::is_relay_task_id)
 }
 
@@ -165,11 +166,17 @@ mod tests {
         let previous = json!({"_userSteerInjects":[{"blockId":block,"deliveryState":"pending"}]});
         let receipt = json!({"round":1,"blocks":[block]});
         let event = json!({"type":"round_end","roundNum":1,"reason":"complete"});
-        let delivery = Delivery::from_event(Some(&receipt), &event).unwrap().unwrap();
+        let delivery = Delivery::from_event(Some(&receipt), &event)
+            .unwrap()
+            .unwrap();
         let mut candidate = Map::new();
         confirm_records(previous.as_object().unwrap(), &mut candidate, &delivery).unwrap();
-        assert_eq!(candidate[COMMITTED_STEER_RECORDS][0]["deliveryState"], "delivered");
-        let malformed = json!({"round":1,"blocks":[format!("{REPORT_BLOCK_PREFIX}router-relay:fake")]});
+        assert_eq!(
+            candidate[COMMITTED_STEER_RECORDS][0]["deliveryState"],
+            "delivered"
+        );
+        let malformed =
+            json!({"round":1,"blocks":[format!("{REPORT_BLOCK_PREFIX}router-relay:fake")]});
         assert!(Delivery::from_event(Some(&malformed), &event).is_err());
     }
 }

@@ -1100,10 +1100,7 @@ pub(super) async fn hub_summary(
         None => 0,
     };
     let now_s = now_millis().div_euclid(1000);
-    let pending = auth
-        .pending
-        .as_ref()
-        .is_some_and(|p| p.expires_at > now_s);
+    let pending = auth.pending.as_ref().is_some_and(|p| p.expires_at > now_s);
     Ok(ColabHubSummary {
         configured,
         connected,

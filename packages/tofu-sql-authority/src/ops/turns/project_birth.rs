@@ -4,11 +4,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::project_dispatch::{
     dependency_evidence_consumed, dependency_states_permit, segmented_ready, tool_free_consultation_profile,
-    DependencyScope, DispatchDocument, ProjectDependency, LINKED_REWORK_CONFIG,
-    ProjectDependencyGraph,
+    DependencyScope, DispatchDocument, ProjectDependency, ProjectDependencyGraph, LINKED_REWORK_CONFIG,
 };
-use tofu_contracts::project_model_settlement::ModelSettlement;
 use tofu_contracts::project_file_grant::{FileGrantEffect, FileGrantLimits, MARKER as FILE_GRANT};
+use tofu_contracts::project_model_settlement::ModelSettlement;
 
 use super::core::{now_ms, turn_identity};
 use crate::codec::load;
@@ -32,7 +31,9 @@ fn record(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> 
 }
 
 pub(in crate::ops) fn assignment_document(
-    session: &Session<'_>, project_key: &str, id: &str,
+    session: &Session<'_>,
+    project_key: &str,
+    id: &str,
 ) -> OpResult<Option<DispatchDocument>> {
     let hashed = format!("{:x}", Sha256::digest(id.as_bytes()));
     let direct = record(session, DOCUMENTS, &format!("{project_key}:assignments:{id}"))?;
@@ -53,28 +54,37 @@ fn put_assignment(session: &Session<'_>, project_key: &str, document: &DispatchD
         return fail("database_integrity", "Project consultation version is unavailable");
     };
     record_put(
-        session, DOCUMENTS, &format!("{project_key}:assignments:{}", document.storage_id),
-        version, document.stored_value(),
+        session,
+        DOCUMENTS,
+        &format!("{project_key}:assignments:{}", document.storage_id),
+        version,
+        document.stored_value(),
     )?;
     Ok(())
 }
 
 pub(in crate::ops) fn settle_model_request(
-    session: &Session<'_>, owner: i64, project: &str, key: &str, settlement: &ModelSettlement,
+    session: &Session<'_>,
+    owner: i64,
+    project: &str,
+    key: &str,
+    settlement: &ModelSettlement,
 ) -> OpResult<Value> {
     use super::read::{attempt_get, turn_get};
     session.lock_key("turn_conversation", &format!("{owner}:{}", settlement.conversation_id));
-    let job = super::super::worker_jobs::claimed_job(session, &settlement.task_id, owner, &json!(settlement.worker_claim))?;
-    if job["taskKind"] != "conversation-attempt"
-        || job["payload"]["attemptId"] != settlement.attempt_id
-    {
+    let job =
+        super::super::worker_jobs::claimed_job(session, &settlement.task_id, owner, &json!(settlement.worker_claim))?;
+    if job["taskKind"] != "conversation-attempt" || job["payload"]["attemptId"] != settlement.attempt_id {
         return fail("database_conflict", "Project settlement escaped its worker job");
     }
     let turn = json!({"user_id":owner,"conversation_id":settlement.conversation_id,"turn_id":settlement.turn_id,"include_projection":false});
     let attempt = json!({"user_id":owner,"attempt_id":settlement.attempt_id,"include_execution_config":true});
-    if !settlement.matches_attempt(&attempt_get(session, attempt.as_object().expect("attempt payload"))?,
-        &turn_get(session, turn.as_object().expect("Turn payload"))?, owner as u64, project)
-    {
+    if !settlement.matches_attempt(
+        &attempt_get(session, attempt.as_object().expect("attempt payload"))?,
+        &turn_get(session, turn.as_object().expect("Turn payload"))?,
+        owner as u64,
+        project,
+    ) {
         return fail("database_conflict", "Project settlement escaped its live Attempt");
     }
     let Some(mut document) = assignment_document(session, key, &settlement.assignment_id)? else {
@@ -92,12 +102,17 @@ pub(in crate::ops) fn settle_model_request(
 }
 
 pub(in crate::ops) fn apply_file_grant_effect(
-    session: &Session<'_>, owner: i64, project: &str, key: &str, effect: &FileGrantEffect,
+    session: &Session<'_>,
+    owner: i64,
+    project: &str,
+    key: &str,
+    effect: &FileGrantEffect,
 ) -> OpResult<Value> {
     use super::read::{attempt_get, turn_get};
     session.lock_key("turn_conversation", &format!("{owner}:{}", effect.conversation_id));
     let job = super::super::worker_jobs::claimed_job(session, &effect.task_id, owner, &json!(effect.worker_claim))?;
-    if job["taskKind"] != "conversation-attempt" || job["payload"]["attemptId"] != effect.attempt_id
+    if job["taskKind"] != "conversation-attempt"
+        || job["payload"]["attemptId"] != effect.attempt_id
         || (!effect.is_settlement() && job["cancelRequestedAtMs"].as_i64().is_some_and(|when| when > 0))
     {
         return fail("database_conflict", "Project file effect escaped its worker job");
@@ -122,17 +137,31 @@ pub(in crate::ops) fn apply_file_grant_effect(
         };
         let binding = record(session, BINDINGS, key)?;
         if !tofu_contracts::project_dispatch::coordination_binding_matches(
-            &binding["value"], binding["version"].as_u64().unwrap_or_default(), owner as u64, project,
-            coordinator, &row["grant"]["bindingRevision"],
+            &binding["value"],
+            binding["version"].as_u64().unwrap_or_default(),
+            owner as u64,
+            project,
+            coordinator,
+            &row["grant"]["bindingRevision"],
         ) {
             return fail("database_conflict", "Project file coordination binding changed");
         }
-        validate_live(session, owner, &effect.conversation_id, project, coordinator, &row["grant"],
-            &row["request"]["authorizationSource"], created, key)?;
+        validate_live(
+            session,
+            owner,
+            &effect.conversation_id,
+            project,
+            coordinator,
+            &row["grant"],
+            &row["request"]["authorizationSource"],
+            created,
+            key,
+        )?;
         check_dependencies(session, owner, row, key, true)?;
     }
-    let update = match effect.apply(row, &attempt["config"], now_ms() as f64 / 1000.0,
-        |bytes| format!("{:x}", Sha256::digest(bytes))) {
+    let update = match effect
+        .apply(row, &attempt["config"], now_ms() as f64 / 1000.0, |bytes| format!("{:x}", Sha256::digest(bytes)))
+    {
         Ok(update) => update,
         Err(reason) => return fail("database_conflict", reason),
     };
@@ -156,13 +185,7 @@ pub(in crate::ops) fn verify_linked_rework(
     check_dependencies(session, owner, assignment, key, false)
 }
 
-fn check_dependencies(
-    session: &Session<'_>,
-    owner: i64,
-    row: &Value,
-    project_key: &str,
-    born: bool,
-) -> OpResult<()> {
+fn check_dependencies(session: &Session<'_>, owner: i64, row: &Value, project_key: &str, born: bool) -> OpResult<()> {
     let request = &row["request"];
     let Some(project) = request["projectPath"].as_str() else {
         return fail("database_conflict", "Missing project consultation dependency identity");
@@ -182,7 +205,8 @@ fn check_dependencies(
         let mut node = ProjectDependency { assignment: document.into_record(), ..Default::default() };
         let assignment = &node.assignment;
         if let (Some(recipient), Some(coordinator), Some(created)) = (
-            assignment["request"]["recipientId"].as_str(), assignment["request"]["coordinatorId"].as_str(),
+            assignment["request"]["recipientId"].as_str(),
+            assignment["request"]["coordinatorId"].as_str(),
             assignment["grant"]["createdAt"].as_f64().filter(|date| *date >= 0.0),
         ) {
             (node.participants_valid, node.stopped) =
@@ -190,9 +214,9 @@ fn check_dependencies(
             if !born && node.participants_valid && !node.stopped {
                 let receipt = record(session, DOCUMENTS, &format!("{project_key}:birth_receipts:{id}"))?;
                 let execution = &receipt["value"]["execution"];
-                if let (Some(attempt_id), Some(turn_id)) = (
-                    execution["attemptId"].as_str(), execution["turnId"].as_str(),
-                ) {
+                if let (Some(attempt_id), Some(turn_id)) =
+                    (execution["attemptId"].as_str(), execution["turnId"].as_str())
+                {
                     if *execution != assignment["execution"] {
                         graph.add(id, node, &scope);
                         continue;
@@ -206,9 +230,7 @@ fn check_dependencies(
                     if attempt["config"][marker] == request_fingerprint(&assignment["request"]) {
                         if let Some(task) = attempt["taskId"].as_str().filter(|_| files) {
                             session.lock_key("integration.workspace", &format!("{owner}|{project}|{task}"));
-                            node.workspace = crate::ops::integration::owned_workspace(
-                                session, owner, project, task,
-                            )?;
+                            node.workspace = crate::ops::integration::owned_workspace(session, owner, project, task)?;
                         }
                         node.attempt = attempt;
                     }
@@ -407,8 +429,12 @@ fn validate_live(
 ) -> OpResult<()> {
     let binding = record(session, BINDINGS, project_key)?;
     if !tofu_contracts::project_dispatch::coordination_binding_matches(
-        &binding["value"], binding["version"].as_u64().unwrap_or(0), owner as u64,
-        project, coordinator, &grant["bindingRevision"],
+        &binding["value"],
+        binding["version"].as_u64().unwrap_or(0),
+        owner as u64,
+        project,
+        coordinator,
+        &grant["bindingRevision"],
     ) {
         return fail("database_conflict", "Project coordination binding changed");
     }
@@ -552,8 +578,7 @@ fn associated_grant(
         return fail("database_conflict", "Project consultation is no longer the staged association");
     }
     if !cancel_only {
-        check_dependencies(session, owner, row, &project_key,
-            dependency_evidence_consumed(&row["request"], config))?;
+        check_dependencies(session, owner, row, &project_key, dependency_evidence_consumed(&row["request"], config))?;
     }
     Ok(AssociatedGrant { project_key, document })
 }
@@ -567,7 +592,8 @@ pub(super) fn check_scope_cancellation(
 ) -> OpResult<()> {
     let config = load(attempt.get("config_json"))?;
     let admission = &config[ADMISSION];
-    let (Some(project), Some(assignment)) = (admission["projectPath"].as_str(), admission["assignmentId"].as_str()) else {
+    let (Some(project), Some(assignment)) = (admission["projectPath"].as_str(), admission["assignmentId"].as_str())
+    else {
         return fail("database_conflict", "Missing retired project identity");
     };
     let recipient = attempt.text("conversation_id");
@@ -582,8 +608,13 @@ pub(super) fn check_scope_cancellation(
         return fail("database_conflict", "Missing retired project grant");
     };
     let witness = tofu_contracts::project_dispatch::ScopeCancellation {
-        owner: owner as u64, tenant: &tenant, project, assignment, recipient: &recipient,
-        turn: &attempt.text("turn_id"), attempt: &attempt.text("attempt_id"),
+        owner: owner as u64,
+        tenant: &tenant,
+        project,
+        assignment,
+        recipient: &recipient,
+        turn: &attempt.text("turn_id"),
+        attempt: &attempt.text("attempt_id"),
     };
     if !witness.authorizes(&scope["value"]["record"], change_id, row.record()) {
         return fail("database_conflict", "No exact withdrawn scope association for this Attempt");
@@ -671,7 +702,8 @@ pub(super) fn reserve_model(
         "reserved_tokens":tokens,"phase":"dispatch_intent","reported_tokens":0,
         "usage_complete":false,"account_observed_tokens":0,"account_nonce":&nonce[..32],
     });
-    let result = json!({"event":event,"brief":brief,"deadline":deadline,"tokens":tokens,"transactionalSettlement":true});
+    let result =
+        json!({"event":event,"brief":brief,"deadline":deadline,"tokens":tokens,"transactionalSettlement":true});
     document.record_mut()["modelAttempts"] = json!([event]);
     put_assignment(session, &project_key, &document)?;
     Ok(result)

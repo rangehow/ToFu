@@ -282,12 +282,12 @@ fn scheduler_ensure(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         Vec::new()
     } else {
         session.fetch_all(
-        &format!(
-            "SELECT {columns} FROM storage_scheduled_tasks \
+            &format!(
+                "SELECT {columns} FROM storage_scheduled_tasks \
              WHERE user_id=? AND system_key='' AND name=? AND task_type=? \
              ORDER BY created_at, id"
-        ),
-        &params![user_id, &name, &task_type],
+            ),
+            &params![user_id, &name, &task_type],
         )?
     };
     if optimizer_builtin && legacy_rows.len() > 1 {
@@ -467,7 +467,8 @@ fn scheduler_record_result(session: &Session<'_>, payload: &Payload) -> OpResult
         "SELECT id,user_id,name,run_count,last_run,last_result,last_status,system_key
          FROM storage_scheduled_tasks WHERE id=? AND user_id=?",
         &params![&task_id, user_id],
-    )? else {
+    )?
+    else {
         return Ok(json!({"changed": false}));
     };
     if optimizer_builtin {

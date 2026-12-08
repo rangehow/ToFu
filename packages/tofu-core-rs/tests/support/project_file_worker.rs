@@ -84,12 +84,20 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
         use tofu_project::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};
         prepare_managed_folder(
             &project,
-            &ManagedFolderOptions { apply: true, ..Default::default() },
+            &ManagedFolderOptions {
+                apply: true,
+                ..Default::default()
+            },
             || Ok(()),
-        ).unwrap();
+        )
+        .unwrap();
         fs::write(project.join("readme.txt"), UPDATED_INPUT).unwrap();
-        fs::OpenOptions::new().append(true).open(project.join(".git/info/exclude"))
-            .unwrap().write_all(b"new-reference/\n").unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(project.join(".git/info/exclude"))
+            .unwrap()
+            .write_all(b"new-reference/\n")
+            .unwrap();
         fs::create_dir(project.join("new-reference")).unwrap();
         fs::write(project.join(read_path), read_text).unwrap();
     }
@@ -170,11 +178,18 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
                 assert_eq!(messages[0], json!({"role":"user","content":BRIEF}));
                 let tools = input["tools"].as_array().unwrap();
                 assert_eq!(tools.len(), file_calls);
-                assert!(tools.iter().any(|tool| tool["function"]["name"] == "write_file"));
+                assert!(tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "write_file"));
                 if prepare && call == 0 {
-                    assert!(tools.iter().any(|tool| tool["function"]["name"] == "read_files"));
+                    assert!(tools
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == "read_files"));
                     let args = json!({"path":read_path}).to_string();
-                    (sse_tool_call("file-read", "read_files", &args), "tool_calls")
+                    (
+                        sse_tool_call("file-read", "read_files", &args),
+                        "tool_calls",
+                    )
                 } else if call + 1 == file_rounds - 1 {
                     if prepare {
                         assert!(messages.iter().any(|message| message["role"] == "tool"
@@ -270,10 +285,16 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
         && entry["reported_tokens"] == 16));
     let tools = row["toolAttempts"].as_array().unwrap();
     assert_eq!(tools.len(), file_calls);
-    assert!(tools.iter().any(|entry| entry["tool_call_id"] == "file-write"));
-    assert!(tools.iter().all(|entry| entry["phase"] == "executor_returned"));
+    assert!(tools
+        .iter()
+        .any(|entry| entry["tool_call_id"] == "file-write"));
+    assert!(tools
+        .iter()
+        .all(|entry| entry["phase"] == "executor_returned"));
     if prepare {
-        assert!(tools.iter().any(|entry| entry["tool_call_id"] == "file-read"));
+        assert!(tools
+            .iter()
+            .any(|entry| entry["tool_call_id"] == "file-read"));
     }
     let result =
         result_revision(&read_turn_record(&client, OWNER_ID, "recipient", turn).unwrap()).unwrap();
@@ -313,13 +334,24 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
     );
     assert!(!project.join("deliver.txt").exists());
     if prepare {
-        let manifest: Value = serde_json::from_slice(
-            &fs::read(project.join(".git/tofu-managed.json")).unwrap(),
-        ).unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(project.join(".git/tofu-managed.json")).unwrap())
+                .unwrap();
         if already_managed {
             assert_ne!(manifest["baseline"], staged["base_sha"]);
-            git(&["merge-base", "--is-ancestor", manifest["baseline"].as_str().unwrap(), staged["base_sha"].as_str().unwrap()]);
-            git(&["diff", "--exit-code", staged["base_sha"].as_str().unwrap(), "--", "readme.txt"]);
+            git(&[
+                "merge-base",
+                "--is-ancestor",
+                manifest["baseline"].as_str().unwrap(),
+                staged["base_sha"].as_str().unwrap(),
+            ]);
+            git(&[
+                "diff",
+                "--exit-code",
+                staged["base_sha"].as_str().unwrap(),
+                "--",
+                "readme.txt",
+            ]);
             assert_eq!(manifest["shared"], json!(["new-reference", "reference"]));
         } else {
             assert_eq!(manifest["baseline"], staged["base_sha"]);
@@ -328,7 +360,11 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
         assert!(project.join("AGENTS.md").is_file());
         assert_eq!(
             fs::read_to_string(project.join("readme.txt")).unwrap(),
-            if already_managed { UPDATED_INPUT } else { "Base\n" },
+            if already_managed {
+                UPDATED_INPUT
+            } else {
+                "Base\n"
+            },
         );
     }
 

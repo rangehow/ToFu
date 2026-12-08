@@ -14,9 +14,9 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_seconds, parse_query_pairs, percent_decode_segment, require_owner_id,
-    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_not_found,
-    v4_storage_problem, v4_unauthorized, NativeRoutes,
+    now_seconds, parse_query_pairs, percent_decode_segment, require_owner_id, tenant_id_str,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_not_found, v4_storage_problem,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
@@ -139,10 +139,13 @@ pub async fn handle(
                 oauth_tokens.insert("codex".to_owned(), json!({"expire": status["expire"]}));
             }
             let routing = json!({"document": doc});
-            let personal_cli = principal.is_some_and(|ctx| super::oauth::supports_antigravity(routes, ctx))
+            let personal_cli = principal
+                .is_some_and(|ctx| super::oauth::supports_antigravity(routes, ctx))
                 && tofu_oauth::antigravity::verified_account(&routing).is_some();
             let antigravity_model_count = if personal_cli {
-                super::oauth::read_cached_antigravity_models(&routes.data_dir()).await.len()
+                super::oauth::read_cached_antigravity_models(&routes.data_dir())
+                    .await
+                    .len()
             } else {
                 0
             };
@@ -394,10 +397,7 @@ pub async fn handle(
             let tenant = tenant_id_str(principal);
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
-            payload.insert(
-                "tenant_id".to_owned(),
-                Value::String(tenant.clone()),
-            );
+            payload.insert("tenant_id".to_owned(), Value::String(tenant.clone()));
             let (revision, doc) = match routes.query("model_routing.get", payload).await {
                 Ok(Value::Object(row)) if row["document"].is_object() => (
                     row["revision"].as_i64().unwrap_or(0),

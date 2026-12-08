@@ -19,11 +19,11 @@ use crate::{coerce, names, queue_policy, result, transport};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
+#[cfg(feature = "native-network")]
+use tofu_core_utils::mcp_settings::{McpSettingsError, McpSettingsFile};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-#[cfg(feature = "native-network")]
-use tofu_core_utils::mcp_settings::{McpSettingsError, McpSettingsFile};
 
 #[derive(Default, Clone)]
 struct Settings {
@@ -134,8 +134,10 @@ fn settings_connection_error(error: McpSettingsError) -> &'static str {
 impl Host {
     #[cfg(feature = "native-network")]
     fn saved_settings_owner(&self, params: &Value) -> Result<(u64, &std::path::Path), CallError> {
-        let invalid = || CallError::Invalid("Saved MCP Settings require the host's bound owner".into());
-        let owner = owner_param(params)?.filter(|owner| Some(*owner) == self.bound_owner)
+        let invalid =
+            || CallError::Invalid("Saved MCP Settings require the host's bound owner".into());
+        let owner = owner_param(params)?
+            .filter(|owner| Some(*owner) == self.bound_owner)
             .ok_or_else(invalid)?;
         let path = self.saved_settings.as_deref().ok_or_else(invalid)?;
         Ok((owner, path))
@@ -207,11 +209,18 @@ impl Host {
             | "native_colab_download"
             | "native_colab_resolve_runtime" => {
                 if self.bound_owner.is_none() {
-                    return Err(CallError::Invalid("Colab requires an owner-bound execution host.".into()));
+                    return Err(CallError::Invalid(
+                        "Colab requires an owner-bound execution host.".into(),
+                    ));
                 }
-                let network = Arc::new(crate::network::NetworkClient::exact(self.binding.clone(), None));
+                let network = Arc::new(crate::network::NetworkClient::exact(
+                    self.binding.clone(),
+                    None,
+                ));
                 let cancel = CancellationToken::new();
-                self.calls.lock().unwrap_or_else(|p| p.into_inner())
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
                     .insert(id.to_owned(), cancel.clone());
                 let result = tokio::select! {
                     biased;
@@ -225,7 +234,10 @@ impl Host {
                         }
                     } => result,
                 };
-                self.calls.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(id);
                 result
             }
             #[cfg(feature = "native-network")]
@@ -351,19 +363,22 @@ impl Host {
             "reenable_saved_server" => {
                 let (owner, path) = self.saved_settings_owner(params)?;
                 let name = str_param(params, "name")?;
-                let expected = params.get("config").filter(|row| {
-                    row["enabled"].as_bool() == Some(false)
-                }).ok_or_else(|| CallError::Invalid(
-                    "Missing disabled MCP configuration".into(),
-                ))?;
+                let expected = params
+                    .get("config")
+                    .filter(|row| row["enabled"].as_bool() == Some(false))
+                    .ok_or_else(|| {
+                        CallError::Invalid("Missing disabled MCP configuration".into())
+                    })?;
                 let mut enabled = expected.clone();
                 enabled["enabled"] = Value::Bool(true);
                 let bridge = self.bridge(Some(owner));
-                Ok(bridge.connect_saved_server_before_publish(name, enabled.clone(), || {
-                    McpSettingsFile::open(path)
-                        .and_then(|file| file.enable(name, expected, &enabled))
-                        .map_err(settings_connection_error)
-                }).await)
+                Ok(bridge
+                    .connect_saved_server_before_publish(name, enabled.clone(), || {
+                        McpSettingsFile::open(path)
+                            .and_then(|file| file.enable(name, expected, &enabled))
+                            .map_err(settings_connection_error)
+                    })
+                    .await)
             }
             #[cfg(feature = "native-network")]
             "connect_saved_server" | "connect_saved_servers" => {
@@ -374,11 +389,13 @@ impl Host {
                     let config = config.clone();
                     let bridge = &bridge;
                     async move {
-                        let receipt = bridge.connect_saved_server_before_publish(&name, config.clone(), || {
-                            McpSettingsFile::open(path)
-                                .and_then(|file| file.confirm(&name, &config))
-                                .map_err(settings_connection_error)
-                        }).await;
+                        let receipt = bridge
+                            .connect_saved_server_before_publish(&name, config.clone(), || {
+                                McpSettingsFile::open(path)
+                                    .and_then(|file| file.confirm(&name, &config))
+                                    .map_err(settings_connection_error)
+                            })
+                            .await;
                         (name, receipt)
                     }
                 };
@@ -387,14 +404,22 @@ impl Host {
                     let config = params
                         .get("config")
                         .filter(|value| value.is_object())
-                        .ok_or_else(|| CallError::Invalid("Missing saved MCP configuration".into()))?;
+                        .ok_or_else(|| {
+                            CallError::Invalid("Missing saved MCP configuration".into())
+                        })?;
                     return Ok(connect(name, config).await.1);
                 }
-                let configs = params.get("configs").and_then(Value::as_object)
+                let configs = params
+                    .get("configs")
+                    .and_then(Value::as_object)
                     .filter(|map| map.values().all(Value::is_object))
                     .ok_or_else(|| CallError::Invalid("Missing saved MCP configurations".into()))?;
-                let settled = futures::future::join_all(configs.iter().map(|(name, config)| connect(name, config))).await;
-                let connected: Map<_, _> = settled.into_iter()
+                let settled = futures::future::join_all(
+                    configs.iter().map(|(name, config)| connect(name, config)),
+                )
+                .await;
+                let connected: Map<_, _> = settled
+                    .into_iter()
                     .filter(|(_, receipt)| receipt["tools"].is_array())
                     .collect();
                 Ok(json!({"connections": connected}))
@@ -403,13 +428,27 @@ impl Host {
             "replace_saved_tool_filter" => {
                 let (owner, path) = self.saved_settings_owner(params)?;
                 let name = str_param(params, "name")?;
-                let mut tools: Vec<_> = params["tools"].as_array().and_then(|tools| {
-                    tools.iter().map(|tool| tool.as_str().filter(|name| !name.trim().is_empty())
-                        .map(str::to_owned)).collect::<Option<Vec<_>>>()
-                }).ok_or_else(|| CallError::Invalid("Missing disabled MCP tool list".into()))?;
+                let mut tools: Vec<_> = params["tools"]
+                    .as_array()
+                    .and_then(|tools| {
+                        tools
+                            .iter()
+                            .map(|tool| {
+                                tool.as_str()
+                                    .filter(|name| !name.trim().is_empty())
+                                    .map(str::to_owned)
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .ok_or_else(|| CallError::Invalid("Missing disabled MCP tool list".into()))?;
                 tools.sort();
                 tools.dedup();
-                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&Some(owner)).cloned();
+                let bridge = self
+                    .bridges
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Some(owner))
+                    .cloned();
                 let result = match bridge {
                     Some(bridge) => bridge.replace_saved_tool_filter(path, name, &tools).await,
                     None => McpSettingsFile::open(path)
@@ -422,7 +461,12 @@ impl Host {
             "remove_saved_server" => {
                 let (owner, path) = self.saved_settings_owner(params)?;
                 let name = str_param(params, "name")?;
-                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&Some(owner)).cloned();
+                let bridge = self
+                    .bridges
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&Some(owner))
+                    .cloned();
                 Ok(match bridge {
                     Some(bridge) => bridge.remove_saved_server(path, name).await,
                     None => match McpSettingsFile::remove_offline(path, name) {
@@ -737,40 +781,65 @@ impl Host {
             #[cfg(feature = "native-network")]
             "native_automation_mcp_catalog" => {
                 let (owner, path) = self.saved_settings_owner(params)?;
-                let servers: Vec<_> = params["servers"].as_array()
+                let servers: Vec<_> = params["servers"]
+                    .as_array()
                     .and_then(|names| names.iter().map(Value::as_str).collect::<Option<_>>())
-                    .ok_or_else(|| CallError::Invalid("The automation MCP selection is invalid".into()))?;
+                    .ok_or_else(|| {
+                        CallError::Invalid("The automation MCP selection is invalid".into())
+                    })?;
                 let rows = {
                     let file = McpSettingsFile::open(path)
                         .map_err(|error| CallError::Invalid(error.code().into()))?;
-                    servers.iter().map(|name| {
-                        file.server(name).filter(|row| row.is_object()
-                            && row.get("enabled").is_none_or(|value| value == true))
-                            .map(|row| (*name, row.clone()))
-                            .ok_or_else(|| CallError::Invalid("A selected MCP server is unavailable".into()))
-                    }).collect::<Result<Vec<_>, _>>()?
+                    servers
+                        .iter()
+                        .map(|name| {
+                            file.server(name)
+                                .filter(|row| {
+                                    row.is_object()
+                                        && row.get("enabled").is_none_or(|value| value == true)
+                                })
+                                .map(|row| (*name, row.clone()))
+                                .ok_or_else(|| {
+                                    CallError::Invalid(
+                                        "A selected MCP server is unavailable".into(),
+                                    )
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
                 };
                 let bridge = self.bridge(Some(owner));
                 let cancel = CancellationToken::new();
-                self.calls.lock().unwrap_or_else(|error| error.into_inner()).insert(id.into(), cancel.clone());
-                let connects = futures::future::try_join_all(rows.into_iter().map(|(name, config)| {
-                    let bridge = &bridge;
-                    async move {
-                        let result = bridge.connect_saved_server_before_publish(name, config.clone(), || {
-                            McpSettingsFile::open(path).and_then(|file| file.confirm(name, &config))
-                                .map_err(settings_connection_error)
-                        }).await;
-                        if !result["tools"].is_array() {
-                            return Err(CallError::Invalid("A selected MCP server could not be verified".into()));
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(id.into(), cancel.clone());
+                let connects =
+                    futures::future::try_join_all(rows.into_iter().map(|(name, config)| {
+                        let bridge = &bridge;
+                        async move {
+                            let result = bridge
+                                .connect_saved_server_before_publish(name, config.clone(), || {
+                                    McpSettingsFile::open(path)
+                                        .and_then(|file| file.confirm(name, &config))
+                                        .map_err(settings_connection_error)
+                                })
+                                .await;
+                            if !result["tools"].is_array() {
+                                return Err(CallError::Invalid(
+                                    "A selected MCP server could not be verified".into(),
+                                ));
+                            }
+                            Ok(())
                         }
-                        Ok(())
-                    }
-                }));
+                    }));
                 let result = tokio::select! {
                     result = connects => result.map(|_| bridge.automation_read_catalog(&servers)),
                     () = cancel.cancelled() => Err(CallError::Cancelled("Automation MCP selection cancelled".into())),
                 };
-                self.calls.lock().unwrap_or_else(|error| error.into_inner()).remove(id);
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(id);
                 result
             }
             #[cfg(feature = "native-network")]
@@ -780,29 +849,52 @@ impl Host {
                 let proof = str_param(params, "proof")?;
                 let bridge = self.bridge(Some(owner));
                 let cancel = CancellationToken::new();
-                self.calls.lock().unwrap_or_else(|error| error.into_inner()).insert(id.into(), cancel.clone());
-                let result = bridge.automation_read(name, proof, params["arguments"].clone(), path, cancel)
-                    .await.map(|output| output.relay_encode());
-                self.calls.lock().unwrap_or_else(|error| error.into_inner()).remove(id);
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(id.into(), cancel.clone());
+                let result = bridge
+                    .automation_read(name, proof, params["arguments"].clone(), path, cancel)
+                    .await
+                    .map(|output| output.relay_encode());
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(id);
                 result
             }
             #[cfg(all(feature = "native-network", target_os = "linux"))]
             "native_skill_metadata_admit" => {
                 self.saved_settings_owner(params)?;
                 crate::network::skill_archive::admit_metadata(
-                    self.binding.as_ref(), str_param(params, "environment")?,
-                ).await
+                    self.binding.as_ref(),
+                    str_param(params, "environment")?,
+                )
+                .await
             }
             #[cfg(all(feature = "native-network", target_os = "linux"))]
             "native_skill_archive" => {
                 let (owner, settings) = self.saved_settings_owner(params)?;
-                let data_root = settings.ancestors().nth(3)
-                    .ok_or_else(|| CallError::Invalid("Missing owned skill archive data directory".into()))?;
-                let network = crate::network::NetworkClient::exact(self.binding.clone(), Some("global".into()));
+                let data_root = settings.ancestors().nth(3).ok_or_else(|| {
+                    CallError::Invalid("Missing owned skill archive data directory".into())
+                })?;
+                let network = crate::network::NetworkClient::exact(
+                    self.binding.clone(),
+                    Some("global".into()),
+                );
                 let cancel = CancellationToken::new();
-                self.calls.lock().unwrap_or_else(|error| error.into_inner()).insert(id.into(), cancel.clone());
-                let result = crate::network::skill_archive::download(&network, data_root, owner, params, &cancel).await;
-                self.calls.lock().unwrap_or_else(|error| error.into_inner()).remove(id);
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(id.into(), cancel.clone());
+                let result = crate::network::skill_archive::download(
+                    &network, data_root, owner, params, &cancel,
+                )
+                .await;
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(id);
                 result
             }
             m if m.starts_with("credentials.") => {
@@ -854,7 +946,12 @@ impl Host {
                         "Saved MCP disconnection requires the host's bound owner".into(),
                     ));
                 }
-                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&owner).cloned();
+                let bridge = self
+                    .bridges
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&owner)
+                    .cloned();
                 if method == "disconnect_saved_server" {
                     let name = str_param(params, "name")?;
                     let confirmed = match bridge {
@@ -863,9 +960,15 @@ impl Host {
                     };
                     return Ok(json!({"disconnected":confirmed}));
                 }
-                let names = params["names"].as_array().and_then(|names| {
-                    names.iter().map(|name| name.as_str().map(str::to_owned)).collect::<Option<BTreeSet<_>>>()
-                }).ok_or_else(|| CallError::Invalid("Missing saved MCP server names".into()))?;
+                let names = params["names"]
+                    .as_array()
+                    .and_then(|names| {
+                        names
+                            .iter()
+                            .map(|name| name.as_str().map(str::to_owned))
+                            .collect::<Option<BTreeSet<_>>>()
+                    })
+                    .ok_or_else(|| CallError::Invalid("Missing saved MCP server names".into()))?;
                 let disconnections = match bridge {
                     Some(bridge) => bridge.disconnect_saved_servers(names).await,
                     None => names.into_iter().map(|name| (name, true)).collect(),
@@ -907,12 +1010,25 @@ impl Host {
             }
             "catalog.settings_snapshot" => {
                 let owner = self.owner(params)?;
-                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&owner).cloned();
-                Ok(bridge.map_or_else(|| json!({"servers":{}}), |bridge| bridge.settings_snapshot()))
+                let bridge = self
+                    .bridges
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&owner)
+                    .cloned();
+                Ok(bridge.map_or_else(
+                    || json!({"servers":{}}),
+                    |bridge| bridge.settings_snapshot(),
+                ))
             }
             "catalog.live_snapshot" | "catalog.live_management" => {
                 let owner = self.owner(params)?;
-                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&owner).cloned();
+                let bridge = self
+                    .bridges
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&owner)
+                    .cloned();
                 let snapshot = bridge.and_then(|bridge| {
                     if method == "catalog.live_management" {
                         bridge.live_tool_inventory()
@@ -1000,7 +1116,9 @@ pub async fn run_native(
                 native.clone(),
             ))
         });
-        let saved_settings = config_dir.join("mcp_servers").join(format!("{owner_id}.json"));
+        let saved_settings = config_dir
+            .join("mcp_servers")
+            .join(format!("{owner_id}.json"));
         let search = crate::managed_search::ManagedSearch::new(
             config_dir,
             native.exact_client(Some("global".into())),

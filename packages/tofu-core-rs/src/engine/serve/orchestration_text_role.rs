@@ -238,9 +238,10 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
                 let messages = parse_checkpoint_messages(&response["value"]["messages_snapshot"])
                     .map_err(|error| error.to_string())?;
                 let wire_tools = if has_tool {
-                    let module =
-                        crate::tools_catalog::tool_catalog::static_module_catalog(chain::CHECKLIST_TOOL)
-                            .map_err(|error| error.to_string())?;
+                    let module = crate::tools_catalog::tool_catalog::static_module_catalog(
+                        chain::CHECKLIST_TOOL,
+                    )
+                    .map_err(|error| error.to_string())?;
                     let spec = module["TODO_WRITE_TOOL"].clone();
                     if spec["function"]["name"] != chain::CHECKLIST_TOOL {
                         return Err("The checklist tool schema is unavailable".into());

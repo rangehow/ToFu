@@ -398,7 +398,8 @@ impl SnapshotRebuilder {
         if messages_verified {
             self.baselines.insert(key, history.clone());
             if legacy {
-                self.baselines.insert(SnapshotKey::V2(turn), history.clone());
+                self.baselines
+                    .insert(SnapshotKey::V2(turn), history.clone());
             }
         } else {
             self.baselines.remove(&key);
@@ -430,7 +431,9 @@ pub struct WireSnapshots {
 impl WireSnapshots {
     pub fn observe(&mut self, event: Value) {
         let is_snapshot = event["type"] == SNAPSHOT_TYPE;
-        let replay = self.rebuilder.get_or_insert_with(SnapshotRebuilder::default);
+        let replay = self
+            .rebuilder
+            .get_or_insert_with(SnapshotRebuilder::default);
         if let Some(mut frame) = replay.process_row(&json!({"payload": event})) {
             if is_snapshot {
                 self.incomplete = frame["degraded"] == true;
@@ -457,7 +460,9 @@ mod tests {
         let message = json!({"role": "user", "content": "initial"});
         let initial = json!({"turn": "t1", "kind": "request", "messages": [message]});
         assert_eq!(
-            replay.rebuild(SNAPSHOT_TYPE, initial.as_object().unwrap()).unwrap()["messages"],
+            replay
+                .rebuild(SNAPSHOT_TYPE, initial.as_object().unwrap())
+                .unwrap()["messages"],
             initial["messages"],
         );
 
@@ -466,7 +471,9 @@ mod tests {
             "prefixLen": 1, "prefixHash": "incorrect", "messageCount": 1, "newMessages": [],
         });
         assert_eq!(
-            replay.rebuild(SNAPSHOT_TYPE, corrupt.as_object().unwrap()).unwrap()["degraded"],
+            replay
+                .rebuild(SNAPSHOT_TYPE, corrupt.as_object().unwrap())
+                .unwrap()["degraded"],
             true,
         );
         let dependent = json!({
@@ -474,7 +481,9 @@ mod tests {
             "prefixLen": 1, "messageCount": 1, "newMessages": [],
         });
         assert_eq!(
-            replay.rebuild(SNAPSHOT_TYPE, dependent.as_object().unwrap()).unwrap()["degraded"],
+            replay
+                .rebuild(SNAPSHOT_TYPE, dependent.as_object().unwrap())
+                .unwrap()["degraded"],
             true,
         );
 

@@ -1,6 +1,6 @@
 //! Storage-independent construction of legacy project dispatch documents.
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 pub const SEG_FIELDS: &[(&str, &str)] = &[
@@ -135,7 +135,15 @@ pub fn append_document(
     }
     head["nextSequence"] = json!(sequence);
     head["counts"][field] = json!(count);
-    Some(seg_build_changes(field, row, sequence, 0, true, &json!({}), hash))
+    Some(seg_build_changes(
+        field,
+        row,
+        sequence,
+        0,
+        true,
+        &json!({}),
+        hash,
+    ))
 }
 
 pub fn copy_batch(
@@ -516,7 +524,8 @@ mod tests {
         });
         let mut source = json!({"version":1,"value":original});
         let mut head = Value::Null;
-        let advance = |head: &Value, source: &Value| plan(1, "/project", head, source, (2, usize::MAX), hash);
+        let advance =
+            |head: &Value, source: &Value| plan(1, "/project", head, source, (2, usize::MAX), hash);
         let frozen = advance(&head, &source).unwrap();
         let write = frozen.freeze_or_compact.unwrap();
         assert_eq!(write.expected_version, 1);

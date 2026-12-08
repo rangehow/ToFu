@@ -71,7 +71,9 @@ fn validate_task_carrier(carrier: &Value, owner: i64, task_id: &str, attempt: &s
     for row in preceding.iter().chain(std::iter::once(carrier)) {
         let event = &row["event"];
         if row["task_id"].as_str() != Some(task_id)
-            || ["user_id", "owner_user_id"].iter().any(|key| row.get(*key).is_some_and(|value| value.as_i64() != Some(owner)))
+            || ["user_id", "owner_user_id"]
+                .iter()
+                .any(|key| row.get(*key).is_some_and(|value| value.as_i64() != Some(owner)))
             || event.get("taskId").is_some_and(|id| id.as_str() != Some(task_id))
             || event.get("attemptId").is_some_and(|id| !owned_attempt(id))
         {
@@ -99,9 +101,11 @@ pub(super) fn event_record(session: &Session<'_>, payload: &Payload, settling_fl
 
 #[allow(clippy::too_many_lines)]
 fn record_with_scope(
-    session: &Session<'_>, payload: &Payload, settling_flow_parent: bool, owner_only: bool,
+    session: &Session<'_>,
+    payload: &Payload,
+    settling_flow_parent: bool,
+    owner_only: bool,
 ) -> OpResult<Value> {
-
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let background_ack = get(payload, "background_command_ack");
@@ -109,7 +113,8 @@ fn record_with_scope(
     let steer_delivery = tofu_contracts::turn_steer::Delivery::from_event(
         payload.get("steer_delivery"),
         task_event.get("event").unwrap_or(&Value::Null),
-    ).map_err(crate::error::StorageError::protocol)?;
+    )
+    .map_err(crate::error::StorageError::protocol)?;
     if truthy(get(payload, "terminal")) || !background_ack.is_null() {
         let identity = session.fetch_one(
             "SELECT a.conversation_id FROM storage_generation_attempts a JOIN storage_conversation_turns t ON t.turn_id=a.turn_id WHERE a.attempt_id=? AND t.user_id=?",
@@ -208,25 +213,27 @@ fn record_with_scope(
         _ => attempt.text("task_id"),
     };
     if !task_event.is_null() {
-        if claim_task.is_empty() || payload.get("task_id").is_some_and(|task| task.as_str() != Some(claim_task.as_str())) {
+        if claim_task.is_empty()
+            || payload.get("task_id").is_some_and(|task| task.as_str() != Some(claim_task.as_str()))
+        {
             return fail("database_forbidden", "Turn event carrier escaped its owned task");
         }
         validate_task_carrier(task_event, user_id, &claim_task, &attempt_id, &flow_root)?;
     }
     let terminal = truthy(get(payload, "terminal"));
-    if steer_delivery.is_some() && (
-        get(payload, "worker_claim").is_null()
-        || terminal
-        || truthy(get(payload, "slim"))
-        || text_or(get(payload, "status"), "running") != "running"
-        || attempt.text("status") != "running"
-        || turn.text("status") != "running"
-        || turn.text("lane_id") != "main"
-        || !flow_root.is_empty()
-        || claim_task != format!("conversation-attempt:{attempt_id}")
-        || get(payload, "task_id").as_str() != Some(claim_task.as_str())
-        || text_or(get(payload, "event_type"), "projection_updated") != "projection_updated"
-    ) {
+    if steer_delivery.is_some()
+        && (get(payload, "worker_claim").is_null()
+            || terminal
+            || truthy(get(payload, "slim"))
+            || text_or(get(payload, "status"), "running") != "running"
+            || attempt.text("status") != "running"
+            || turn.text("status") != "running"
+            || turn.text("lane_id") != "main"
+            || !flow_root.is_empty()
+            || claim_task != format!("conversation-attempt:{attempt_id}")
+            || get(payload, "task_id").as_str() != Some(claim_task.as_str())
+            || text_or(get(payload, "event_type"), "projection_updated") != "projection_updated")
+    {
         return fail("database_conflict", "Steer delivery requires its live main-lane Worker");
     }
     require_publication_claim(

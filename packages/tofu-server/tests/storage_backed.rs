@@ -325,7 +325,9 @@ fn seed_direct_wallet(client: &StorageV2Client, wallet: &str) -> u64 {
 #[test]
 fn direct_billing_recovers_a_frozen_invoice_after_tofudb_restart() {
     use tofu_business_domains::billing::native_ops::request_invoice_encode_op;
-    use tofu_server::execution_host::direct_billing::{DirectRequestBilling, DirectRequestRecovery};
+    use tofu_server::execution_host::direct_billing::{
+        DirectRequestBilling, DirectRequestRecovery,
+    };
 
     let directory = tempfile::tempdir().unwrap();
     let db_dir = directory.path().join("billing-authority");
@@ -525,8 +527,10 @@ fn direct_billing_admits_one_physical_request_and_binds_its_route() {
         json!({
             "user_id":wallet,"kind":"native_admission","amount_micro":0,"ref_type":"reserve",
             "ref_id":request_id,"ledger_id":"native-admission-on-direct-hold",
-        }).as_object(),
-        Some("native-admission-on-direct-hold"), None,
+        })
+        .as_object(),
+        Some("native-admission-on-direct-hold"),
+        None,
     );
     assert!(other_kind.is_err(), "{other_kind:?}");
     drop(client);

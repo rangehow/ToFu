@@ -1,10 +1,10 @@
 //! Execution arms for project dispatch, recent projects, project brain, workspaces, and automation steps.
 
-use std::io;
-use serde_json::{json};
-use super::super::helpers::{invalid_input};
-use super::super::types::{TransactionIrStep};
+use super::super::helpers::invalid_input;
+use super::super::types::TransactionIrStep;
 use super::PrepareContext;
+use serde_json::json;
+use std::io;
 
 pub(super) fn execute_step<F: Fn() -> bool>(
     ctx: &mut PrepareContext<'_, F>,
@@ -75,22 +75,55 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 request,
             )?));
         }
-        TransactionIrStep::VerifyProjectLinkedRework { project, assignment } => {
-            crate::turn::project_birth::verify_linked_rework(ctx.database, ctx.transaction, project, assignment)?;
+        TransactionIrStep::VerifyProjectLinkedRework {
+            project,
+            assignment,
+        } => {
+            crate::turn::project_birth::verify_linked_rework(
+                ctx.database,
+                ctx.transaction,
+                project,
+                assignment,
+            )?;
         }
-        TransactionIrStep::ProjectDispatchCutover { project, committed_at_ms, slot } => {
+        TransactionIrStep::ProjectDispatchCutover {
+            project,
+            committed_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::project_dispatch_cutover::advance(
-                ctx.database, ctx.transaction, project, *committed_at_ms,
+                ctx.database,
+                ctx.transaction,
+                project,
+                *committed_at_ms,
             )?));
         }
-        TransactionIrStep::ProjectModelSettlement { project, settlement, committed_at_ms, slot } => {
+        TransactionIrStep::ProjectModelSettlement {
+            project,
+            settlement,
+            committed_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::turn::project_birth::settle_model_request(
-                ctx.database, ctx.transaction, project, settlement, *committed_at_ms,
+                ctx.database,
+                ctx.transaction,
+                project,
+                settlement,
+                *committed_at_ms,
             )?));
         }
-        TransactionIrStep::ProjectFileGrantEffect { project, effect, committed_at_ms, slot } => {
+        TransactionIrStep::ProjectFileGrantEffect {
+            project,
+            effect,
+            committed_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::turn::project_birth::apply_file_grant_effect(
-                ctx.database, ctx.transaction, project, effect, *committed_at_ms,
+                ctx.database,
+                ctx.transaction,
+                project,
+                effect,
+                *committed_at_ms,
             )?));
         }
         TransactionIrStep::RecentProjectList { slot } => {

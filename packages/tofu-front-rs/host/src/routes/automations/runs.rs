@@ -49,7 +49,10 @@ pub(super) async fn handle_definition_runs(
     );
     payload.insert("limit".to_owned(), Value::from(limit as i64));
     payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
-    payload.insert("automation_tenant".to_owned(), json!(scope.tenant_opt.as_deref().unwrap_or_default()));
+    payload.insert(
+        "automation_tenant".to_owned(),
+        json!(scope.tenant_opt.as_deref().unwrap_or_default()),
+    );
     let raw = match routes.query("record.list", payload).await {
         Ok(v) => v,
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
@@ -309,7 +312,10 @@ fn is_valid_str_len(v: Option<&Value>, min: usize, max: usize) -> bool {
         .is_some_and(|s| (min..=max).contains(&s.chars().count()))
 }
 
-pub(super) fn validate_builtin_action_args(action_id: &str, args: &Map<String, Value>) -> Option<bool> {
+pub(super) fn validate_builtin_action_args(
+    action_id: &str,
+    args: &Map<String, Value>,
+) -> Option<bool> {
     let only_keys = |allowed: &[&str]| args.keys().all(|k| allowed.contains(&k.as_str()));
     match action_id {
         "project.responsibility.run" => Some(

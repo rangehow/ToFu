@@ -155,12 +155,13 @@ fn check(
                 json!({"currency":"USD","rates":[{"unit":"per_million_characters","price":10}]});
         }
         for (table, rows) in speech_catalog.as_object().unwrap() {
-            catalog["document"][table].as_array_mut().unwrap().extend(rows.as_array().unwrap().iter().cloned());
+            catalog["document"][table]
+                .as_array_mut()
+                .unwrap()
+                .extend(rows.as_array().unwrap().iter().cloned());
         }
     }
-    let speech = (case == Case::Audio).then(|| {
-        speech_provider(speech_listener.take().unwrap())
-    });
+    let speech = (case == Case::Audio).then(|| speech_provider(speech_listener.take().unwrap()));
     seed(
         "model_routing.commit",
         catalog.clone(),
@@ -269,11 +270,20 @@ fn check(
             panic!("HTTP 200 admitted and dispatched media-priced speech: {response}");
         }
         let refusal = json_response(&response, 503);
-        assert!(refusal["detail"].as_str().unwrap().contains("explicit zero"));
+        assert!(refusal["detail"]
+            .as_str()
+            .unwrap()
+            .contains("explicit zero"));
         assert_eq!(post(&server, LOOKUP, HASH)["found"], false);
-        assert!(observed.try_recv().is_err(), "script provider was contacted");
+        assert!(
+            observed.try_recv().is_err(),
+            "script provider was contacted"
+        );
         listener.set_nonblocking(true).unwrap();
-        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         return;
     }
     let start = post(&server, START, HASH);

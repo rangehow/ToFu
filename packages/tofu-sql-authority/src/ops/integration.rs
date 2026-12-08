@@ -3,7 +3,9 @@
 //! receipts and the bounded per-project event log).
 
 use serde_json::{json, Map, Value};
-use tofu_contracts::integration_execution::{IntegrationAdvance, IntegrationExecution, IntegrationProgress, SubmissionCheckpoint, EXECUTION_FIELD, JOB_KIND};
+use tofu_contracts::integration_execution::{
+    IntegrationAdvance, IntegrationExecution, IntegrationProgress, SubmissionCheckpoint, EXECUTION_FIELD, JOB_KIND,
+};
 
 use super::{register as add, OperationSpec, Registry};
 use crate::error::{internal, OpResult, StorageError};
@@ -505,9 +507,7 @@ fn get_workspace(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     owned_workspace(session, user_id, &project_root, &task_id)
 }
 
-pub(in crate::ops) fn owned_workspace(
-    session: &Session<'_>, owner: i64, project: &str, task: &str,
-) -> OpResult<Value> {
+pub(in crate::ops) fn owned_workspace(session: &Session<'_>, owner: i64, project: &str, task: &str) -> OpResult<Value> {
     match workspace_row(session, owner, project, task)? {
         Some(row) => row_document(&row),
         None => Ok(Value::Null),
@@ -542,9 +542,7 @@ fn save_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     if !matches!(state.as_str(), "running" | "checkpointed" | "quarantined" | "failed") {
         return Err(conflict(format!("Workspace state {state} cannot be checkpointed")));
     }
-    if let Some(origin) = file_completion::origin(
-        session, payload, user_id, &task_id, &row, &checkpoint_sha, now,
-    )? {
+    if let Some(origin) = file_completion::origin(session, payload, user_id, &task_id, &row, &checkpoint_sha, now)? {
         upsert_meta(session, user_id, &project_root, &task_id, &origin.to_string(), now)?;
     }
     if !base_sha.is_empty() {
@@ -585,10 +583,7 @@ fn submit_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     require_unpinned_workspace(&row)?;
-    if origin_document(row.get("origin_json"))
-        .get("_projectDispatchAdmission")
-        .is_some_and(Value::is_object)
-    {
+    if origin_document(row.get("origin_json")).get("_projectDispatchAdmission").is_some_and(Value::is_object) {
         return Err(conflict("A project assignment checkpoint requires its reviewed publication"));
     }
     if delivery_denied(&origin_document(row.get("origin_json"))) {
@@ -599,8 +594,8 @@ fn submit_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         if payload.get("queue_request_id").is_none() {
             return Err(protocol("A submission checkpoint requires a native integration job"));
         }
-        let proposed: SubmissionCheckpoint = serde_json::from_value(proposed.clone())
-            .map_err(|_| protocol("Invalid submission checkpoint"))?;
+        let proposed: SubmissionCheckpoint =
+            serde_json::from_value(proposed.clone()).map_err(|_| protocol("Invalid submission checkpoint"))?;
         proposed.apply(&mut view).map_err(conflict)?;
     } else if row.text("state") != "checkpointed" || !row.get("checkpoint_sha").truthy() {
         return Err(conflict("Only a freshly checkpointed workspace can be submitted"));
@@ -609,8 +604,14 @@ fn submit_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     session.execute(
         "UPDATE integration_workspaces SET state = ?, error = ?, updated_at = ?, base_sha = ?, checkpoint_sha = ? \
          WHERE id = ?",
-        &params!["ready", "", now, view["base_sha"].as_str().expect("workspace base"),
-            view["checkpoint_sha"].as_str().expect("workspace checkpoint"), row.int("id")?],
+        &params![
+            "ready",
+            "",
+            now,
+            view["base_sha"].as_str().expect("workspace base"),
+            view["checkpoint_sha"].as_str().expect("workspace checkpoint"),
+            row.int("id")?
+        ],
     )?;
     append_event(
         session,
@@ -634,10 +635,7 @@ fn retry_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     require_unpinned_workspace(&row)?;
-    if origin_document(row.get("origin_json"))
-        .get("_projectDispatchAdmission")
-        .is_some_and(Value::is_object)
-    {
+    if origin_document(row.get("origin_json")).get("_projectDispatchAdmission").is_some_and(Value::is_object) {
         return Err(conflict("A project assignment checkpoint requires its reviewed publication"));
     }
     if delivery_denied(&origin_document(row.get("origin_json"))) {
@@ -675,21 +673,36 @@ fn submission_receipt(job_id: Option<String>) -> Value {
     }
 }
 
-fn enqueue_integration(session: &Session<'_>, payload: &Payload, row: &Row, view: Value, now: f64) -> OpResult<Option<String>> {
+fn enqueue_integration(
+    session: &Session<'_>,
+    payload: &Payload,
+    row: &Row,
+    view: Value,
+    now: f64,
+) -> OpResult<Option<String>> {
     use sha2::{Digest, Sha256};
     let Some(raw) = payload.get("queue_request_id") else { return Ok(None) };
-    let command = raw.as_str().filter(|id| !id.is_empty() && id.len() <= 128)
+    let command = raw
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 128)
         .ok_or_else(|| protocol("Invalid integration submission command"))?;
     if payload.get("workspace_witness") != Some(&row_document(row)?) {
         return Err(conflict("Integration submission workspace changed"));
     }
-    let execution = IntegrationExecution::from_workspace(&view, command, |bytes| format!("{:x}", Sha256::digest(bytes)))
-        .ok_or_else(|| protocol("Integration submission could not pin the checkpoint"))?;
+    let execution =
+        IntegrationExecution::from_workspace(&view, command, |bytes| format!("{:x}", Sha256::digest(bytes)))
+            .ok_or_else(|| protocol("Integration submission could not pin the checkpoint"))?;
     let mut origin = origin_document(row.get("origin_json"));
     origin.insert(EXECUTION_FIELD.into(), json!({"jobId":execution.job_id}));
     origin.shift_remove("acceptanceRecord");
-    upsert_meta(session, execution.owner as i64, &execution.project_path, &execution.work_id,
-        &Value::Object(origin).to_string(), now)?;
+    upsert_meta(
+        session,
+        execution.owner as i64,
+        &execution.project_path,
+        &execution.work_id,
+        &Value::Object(origin).to_string(),
+        now,
+    )?;
     let job = json!({"task_id":execution.job_id,"user_id":execution.owner,"tenant_id":"",
         "task_kind":JOB_KIND,"idempotency_key":execution.job_id,"payload":execution,"now_ms":(now * 1000.0).round() as i64});
     crate::ops::worker_jobs::worker_job_enqueue_owned(session, job.as_object().expect("integration job object"))?;
@@ -797,18 +810,25 @@ fn claim_next(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 /// Apply one integration generation using the active owner and SQL worker epoch.
 fn advance_owned(session: &Session<'_>, payload: &Payload, advance: &Value) -> OpResult<Value> {
-    let advance: IntegrationAdvance = serde_json::from_value(advance.clone())
-        .map_err(|_| protocol("Invalid integration worker progress"))?;
+    let advance: IntegrationAdvance =
+        serde_json::from_value(advance.clone()).map_err(|_| protocol("Invalid integration worker progress"))?;
     let owner = integer(payload, "user_id", 1)?;
     let now = number(payload, "now")?;
     let lease = &advance.lease;
-    let job = crate::ops::worker_jobs::claimed_job(session, &lease.job_id, owner, &json!({
-        "worker_id": lease.worker_id, "fencing_token": lease.token,
-    }))?;
-    let execution: IntegrationExecution = serde_json::from_value(job["payload"].clone())
-        .map_err(|_| protocol("Malformed integration job"))?;
-    if job["taskKind"] != JOB_KIND || job["idempotencyKey"] != lease.job_id
-        || execution.job_id != lease.job_id || execution.owner != owner as u64
+    let job = crate::ops::worker_jobs::claimed_job(
+        session,
+        &lease.job_id,
+        owner,
+        &json!({
+            "worker_id": lease.worker_id, "fencing_token": lease.token,
+        }),
+    )?;
+    let execution: IntegrationExecution =
+        serde_json::from_value(job["payload"].clone()).map_err(|_| protocol("Malformed integration job"))?;
+    if job["taskKind"] != JOB_KIND
+        || job["idempotencyKey"] != lease.job_id
+        || execution.job_id != lease.job_id
+        || execution.owner != owner as u64
     {
         return Err(conflict("Integration job is outside the worker scope"));
     }
@@ -818,9 +838,7 @@ fn advance_owned(session: &Session<'_>, payload: &Payload, advance: &Value) -> O
     session.lock_key("integration.workspace", &format!("{owner}|{project}|{work}"));
     let row = required_workspace(session, owner, project, work)?;
     let current = row_document(&row)?;
-    if matches!(advance.progress, IntegrationProgress::Begin)
-        && !execution.matches_workspace(&current, owner as u64)
-    {
+    if matches!(advance.progress, IntegrationProgress::Begin) && !execution.matches_workspace(&current, owner as u64) {
         return Ok(json!({"superseded":true}));
     }
     if matches!(advance.progress, IntegrationProgress::Prepared { .. })
@@ -828,8 +846,14 @@ fn advance_owned(session: &Session<'_>, payload: &Payload, advance: &Value) -> O
     {
         return Err(conflict("Integration work was revoked"));
     }
-    if matches!(advance.progress, IntegrationProgress::Begin) && current["state"] == "ready"
-        && session.fetch_one("SELECT id FROM integration_workspaces WHERE project_root = ? AND state = 'integrating' LIMIT 1", &params![project])?.is_some()
+    if matches!(advance.progress, IntegrationProgress::Begin)
+        && current["state"] == "ready"
+        && session
+            .fetch_one(
+                "SELECT id FROM integration_workspaces WHERE project_root = ? AND state = 'integrating' LIMIT 1",
+                &params![project],
+            )?
+            .is_some()
     {
         return Err(conflict("Project already has an active integration"));
     }
@@ -840,9 +864,13 @@ fn advance_owned(session: &Session<'_>, payload: &Payload, advance: &Value) -> O
     upsert_meta(session, owner, project, work, &next["origin"].to_string(), now)?;
     session.execute(
         "UPDATE integration_workspaces SET state = ?, candidate_sha = ?, error = ?, updated_at = ? WHERE id = ?",
-        &params![next["state"].as_str().expect("projected state"),
+        &params![
+            next["state"].as_str().expect("projected state"),
             next["candidate_sha"].as_str().expect("projected candidate"),
-            next["error"].as_str().expect("projected error"), now, row.int("id")?],
+            next["error"].as_str().expect("projected error"),
+            now,
+            row.int("id")?
+        ],
     )?;
     if let Some((kind, message, detail)) = advance.progress.event() {
         append_event(session, owner, project, work, kind, message, detail, now)?;

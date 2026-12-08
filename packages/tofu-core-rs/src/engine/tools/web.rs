@@ -26,15 +26,15 @@ use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
 use tofu_resource_fabric::network::public_page::is_forbidden_hostname;
-use tofu_resource_fabric::{network::public_page::PublicWebRead, workspace_execution::CommandServiceReview};
 pub use tofu_resource_fabric::network::public_page::is_forbidden_ip;
+use tofu_resource_fabric::{
+    network::public_page::PublicWebRead, workspace_execution::CommandServiceReview,
+};
 use tofu_search_native::evidence::{
     document_sections, select_document_sections, DocumentSection, EvidencePage,
 };
 use tofu_search_native::formatting::{format_search_for_tool_response, FormatOptions};
-use tofu_search_native::fusion::{
-    fuse_and_rank_batches, FusePipelineOptions, SearchCandidate,
-};
+use tofu_search_native::fusion::{fuse_and_rank_batches, FusePipelineOptions, SearchCandidate};
 use tofu_search_native::passages::select_relevant_passages;
 use tofu_search_native::providers_api;
 use tofu_search_native::readability::{
@@ -334,20 +334,30 @@ fn resolve_checked_addrs(
 pub enum HttpFetchError {
     /// Refused before entering network I/O (bad scheme, malformed URL, SSRF block).
     Refused(String),
-    FetchQuality { rule: String, redirected: bool },
+    FetchQuality {
+        rule: String,
+        redirected: bool,
+    },
     Cancelled,
     Network(String),
-    SharedRouteApproval { direct_failure: String, review: CommandServiceReview },
+    SharedRouteApproval {
+        direct_failure: String,
+        review: CommandServiceReview,
+    },
 }
 
 impl fmt::Display for HttpFetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(msg) => write!(f, "refused: {msg}"),
-            Self::FetchQuality { rule, .. } => write!(f, "fetch_skip: the saved fetch-quality rule skips {rule}"),
+            Self::FetchQuality { rule, .. } => {
+                write!(f, "fetch_skip: the saved fetch-quality rule skips {rule}")
+            }
             Self::Cancelled => write!(f, "cancelled"),
             Self::Network(msg) => write!(f, "network error: {msg}"),
-            Self::SharedRouteApproval { direct_failure, .. } => write!(f, "network error: {direct_failure}"),
+            Self::SharedRouteApproval { direct_failure, .. } => {
+                write!(f, "network error: {direct_failure}")
+            }
         }
     }
 }
@@ -529,9 +539,7 @@ fn establish_connect_tunnel(
     let authorization = authorization
         .map(|value| format!("Proxy-Authorization: {value}\r\n"))
         .unwrap_or_default();
-    let req = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{authorization}\r\n"
-    );
+    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{authorization}\r\n");
     if let Err(err) = stream
         .write_all(req.as_bytes())
         .and_then(|()| stream.flush())
@@ -749,7 +757,9 @@ fn read_shared_public_page(
         }
         let reply = match reply {
             Ok(PublicWebRead::Response(reply)) if (200..600).contains(&reply.status) => reply,
-            Ok(PublicWebRead::ApprovalRequired { review }) => return Ok(PublicWebRead::ApprovalRequired { review }),
+            Ok(PublicWebRead::ApprovalRequired { review }) => {
+                return Ok(PublicWebRead::ApprovalRequired { review })
+            }
             _ => return Ok(PublicWebRead::Unavailable),
         };
         let mut body = match base64::engine::general_purpose::STANDARD.decode(reply.body_b64) {
@@ -831,7 +841,12 @@ pub fn http_fetch(
     read_http_response(
         config,
         FetchRequest {
-            method, url, extra_headers, body, allow_private_override, download: false,
+            method,
+            url,
+            extra_headers,
+            body,
+            allow_private_override,
+            download: false,
             fetch_quality_skip: &[],
         },
         cancel,
@@ -843,11 +858,8 @@ fn read_http_response(
     request: FetchRequest<'_>,
     cancel: &CancelToken,
 ) -> Result<HttpResponse, HttpFetchError> {
-    let (final_url, headers, (body, truncated)) = fetch_body(
-        config,
-        request,
-        cancel,
-        |headers, body, relay_truncated| {
+    let (final_url, headers, (body, truncated)) =
+        fetch_body(config, request, cancel, |headers, body, relay_truncated| {
             if relay_truncated || headers.content_encoding.is_empty() {
                 let (bytes, truncated) = read_bounded_body(body, config.max_body_bytes, cancel)?;
                 return Ok((bytes, truncated || relay_truncated));
@@ -856,11 +868,13 @@ fn read_http_response(
             let (decoded, decode_truncated) = decompress_body(
                 raw,
                 &headers.content_encoding,
-                config.max_body_bytes.saturating_mul(4).max(config.max_body_bytes),
+                config
+                    .max_body_bytes
+                    .saturating_mul(4)
+                    .max(config.max_body_bytes),
             )?;
             Ok((decoded, body_truncated || decode_truncated))
-        },
-    )?;
+        })?;
     Ok(HttpResponse {
         final_url,
         status: headers.status,
@@ -888,22 +902,36 @@ fn fetch_body<T>(
     cancel: &CancelToken,
     mut receive: impl FnMut(&ResponseHeaders, &mut dyn Read, bool) -> Result<T, HttpFetchError>,
 ) -> Result<(String, ResponseHeaders, T), HttpFetchError> {
-    let FetchRequest { method, url, extra_headers, body, allow_private_override, download, fetch_quality_skip } = request;
+    let FetchRequest {
+        method,
+        url,
+        extra_headers,
+        body,
+        allow_private_override,
+        download,
+        fetch_quality_skip,
+    } = request;
     if cancel.is_cancelled() {
         return Err(HttpFetchError::Cancelled);
     }
     let url = url.trim();
     if let Some(id) = tofu_resource_fabric::network::http_service::parse_address(url) {
         if method != "GET" || !extra_headers.is_empty() || body.is_some() {
-            return Err(HttpFetchError::Refused("Named HTTP resources support GET without caller headers or a body.".into()));
+            return Err(HttpFetchError::Refused(
+                "Named HTTP resources support GET without caller headers or a body.".into(),
+            ));
         }
-        let reply = receive_shared_web_stream(config, SharedWebTarget::Service(&id), cancel, &mut receive)?;
+        let reply =
+            receive_shared_web_stream(config, SharedWebTarget::Service(&id), cancel, &mut receive)?;
         let direct_failure = || "No authorized paired node can read this HTTP service.".to_owned();
         return match reply {
             PublicWebRead::Response((headers, Some(body))) => Ok((url.to_owned(), headers, body)),
-            PublicWebRead::ApprovalRequired { review } => Err(HttpFetchError::SharedRouteApproval {
-                direct_failure: direct_failure(), review,
-            }),
+            PublicWebRead::ApprovalRequired { review } => {
+                Err(HttpFetchError::SharedRouteApproval {
+                    direct_failure: direct_failure(),
+                    review,
+                })
+            }
             _ => Err(HttpFetchError::Network(direct_failure())),
         };
     }
@@ -929,8 +957,13 @@ fn fetch_body<T>(
         let parsed = ParsedHttpUrl::parse(&current_url).map_err(|err| {
             HttpFetchError::Refused(format!("invalid URL {current_url:?}: {err:?}"))
         })?;
-        if let Some(rule) = tofu_search_native::safety::blocked_url(&current_url, fetch_quality_skip) {
-            return Err(HttpFetchError::FetchQuality { rule, redirected: hop > 0 });
+        if let Some(rule) =
+            tofu_search_native::safety::blocked_url(&current_url, fetch_quality_skip)
+        {
+            return Err(HttpFetchError::FetchQuality {
+                rule,
+                redirected: hop > 0,
+            });
         }
         let connection = connect_http_hop(
             &parsed,
@@ -959,7 +992,11 @@ fn fetch_body<T>(
                 } else {
                     parsed.path.as_str()
                 };
-                let encoding = if download { "identity" } else { "gzip, deflate" };
+                let encoding = if download {
+                    "identity"
+                } else {
+                    "gzip, deflate"
+                };
                 let mut wire = Vec::with_capacity(256 + current_body.as_ref().map_or(0, Vec::len));
                 let _ = write!(
                     wire,
@@ -1006,9 +1043,7 @@ fn fetch_body<T>(
                 }
 
                 match parsed.scheme {
-                    HttpScheme::Http => {
-                        single_http_roundtrip(tcp, &wire, cancel, &mut receive)?
-                    }
+                    HttpScheme::Http => single_http_roundtrip(tcp, &wire, cancel, &mut receive)?,
                     HttpScheme::Https => {
                         if let Some(proxy) = proxy.as_ref() {
                             establish_connect_tunnel(
@@ -1032,31 +1067,53 @@ fn fetch_body<T>(
                 }
             }
             Err(HttpFetchError::Network(direct_failure))
-                if method == "GET" && body.is_none() && extra_headers.iter().all(|(name, _)| {
-                    name.eq_ignore_ascii_case("if-none-match") || name.eq_ignore_ascii_case("if-modified-since")
-                }) =>
+                if method == "GET"
+                    && body.is_none()
+                    && extra_headers.iter().all(|(name, _)| {
+                        name.eq_ignore_ascii_case("if-none-match")
+                            || name.eq_ignore_ascii_case("if-modified-since")
+                    }) =>
             {
                 let shared = if download {
-                    let Some(page) = tofu_resource_fabric::network::public_page::PublicPage::parse(&current_url) else {
+                    let Some(page) =
+                        tofu_resource_fabric::network::public_page::PublicPage::parse(&current_url)
+                    else {
                         return Err(HttpFetchError::Network(direct_failure));
                     };
-                    receive_shared_web_stream(config, SharedWebTarget::PublicPage(&page), cancel, &mut receive)?
+                    receive_shared_web_stream(
+                        config,
+                        SharedWebTarget::PublicPage(&page),
+                        cancel,
+                        &mut receive,
+                    )?
                 } else {
                     match read_shared_public_page(config, &current_url, cancel)? {
                         PublicWebRead::Response((headers, body, truncated)) => {
-                            let result = if redirects(&headers) { None }
-                                else { Some(receive(&headers, &mut body.as_slice(), truncated)?) };
+                            let result = if redirects(&headers) {
+                                None
+                            } else {
+                                Some(receive(&headers, &mut body.as_slice(), truncated)?)
+                            };
                             PublicWebRead::Response((headers, result))
                         }
                         PublicWebRead::Unavailable => PublicWebRead::Unavailable,
-                        PublicWebRead::ApprovalRequired { review } => PublicWebRead::ApprovalRequired { review: review.into() },
+                        PublicWebRead::ApprovalRequired { review } => {
+                            PublicWebRead::ApprovalRequired {
+                                review: review.into(),
+                            }
+                        }
                     }
                 };
                 match shared {
                     PublicWebRead::Response(result) => result,
-                    PublicWebRead::Unavailable => return Err(HttpFetchError::Network(direct_failure)),
+                    PublicWebRead::Unavailable => {
+                        return Err(HttpFetchError::Network(direct_failure))
+                    }
                     PublicWebRead::ApprovalRequired { review } => {
-                        return Err(HttpFetchError::SharedRouteApproval { direct_failure, review });
+                        return Err(HttpFetchError::SharedRouteApproval {
+                            direct_failure,
+                            review,
+                        });
                     }
                 }
             }
@@ -1080,7 +1137,8 @@ fn fetch_body<T>(
             }
         }
 
-        let body = response.ok_or_else(|| HttpFetchError::Network("response body missing".into()))?;
+        let body =
+            response.ok_or_else(|| HttpFetchError::Network("response body missing".into()))?;
         return Ok((current_url, headers, body));
     }
 
@@ -1088,30 +1146,52 @@ fn fetch_body<T>(
 }
 
 pub(super) fn download_to(
-    config: &WebToolConfig, url: &str, output: &mut impl Write, cancel: &CancelToken,
+    config: &WebToolConfig,
+    url: &str,
+    output: &mut impl Write,
+    cancel: &CancelToken,
 ) -> Result<(String, u64), HttpFetchError> {
     let (url, _, count) = fetch_body(
         config,
         FetchRequest {
-            method: "GET", url, extra_headers: &[], body: None,
-            allow_private_override: false, download: true, fetch_quality_skip: &[],
+            method: "GET",
+            url,
+            extra_headers: &[],
+            body: None,
+            allow_private_override: false,
+            download: true,
+            fetch_quality_skip: &[],
         },
         cancel,
         |headers, body, truncated| {
             if !(200..300).contains(&headers.status) || headers.status == 206 {
-                return Err(HttpFetchError::Network(format!("HTTP {} did not return a complete file", headers.status)));
+                return Err(HttpFetchError::Network(format!(
+                    "HTTP {} did not return a complete file",
+                    headers.status
+                )));
             }
-            if truncated || (!headers.content_encoding.is_empty() && !headers.content_encoding.eq_ignore_ascii_case("identity")) {
-                return Err(HttpFetchError::Network("The source did not deliver complete unencoded file bytes.".into()));
+            if truncated
+                || (!headers.content_encoding.is_empty()
+                    && !headers.content_encoding.eq_ignore_ascii_case("identity"))
+            {
+                return Err(HttpFetchError::Network(
+                    "The source did not deliver complete unencoded file bytes.".into(),
+                ));
             }
             let count = io::copy(body, output).map_err(|error| {
-                if cancel.is_cancelled() { HttpFetchError::Cancelled }
-                else { HttpFetchError::Network(format!("file transfer failed: {error}")) }
+                if cancel.is_cancelled() {
+                    HttpFetchError::Cancelled
+                } else {
+                    HttpFetchError::Network(format!("file transfer failed: {error}"))
+                }
             })?;
-            if headers.status != 204 && !headers.chunked
+            if headers.status != 204
+                && !headers.chunked
                 && headers.content_length.is_some_and(|length| count != length)
             {
-                return Err(HttpFetchError::Network("The file length did not match the source response.".into()));
+                return Err(HttpFetchError::Network(
+                    "The file length did not match the source response.".into(),
+                ));
             }
             Ok(count)
         },
@@ -1139,34 +1219,64 @@ fn receive_shared_web_stream<T>(
         let Ok(stream) = relay_socket::connect(&endpoint.data_dir, config.timeout) else {
             return Ok(PublicWebRead::Unavailable);
         };
-        let cancel_stream = stream.try_clone().map_err(|e| HttpFetchError::Network(e.to_string()))?;
-        let _cancel = cancel.on_cancel(move || { let _ = cancel_stream.shutdown(Shutdown::Both); });
+        let cancel_stream = stream
+            .try_clone()
+            .map_err(|e| HttpFetchError::Network(e.to_string()))?;
+        let _cancel = cancel.on_cancel(move || {
+            let _ = cancel_stream.shutdown(Shutdown::Both);
+        });
         let reply = match target {
-            SharedWebTarget::PublicPage(page) => relay_socket::request_public_stream_with_review(stream, endpoint.owner, page)
-                .map(|reply| reply.map_review(CommandServiceReview::PublicWeb)),
-            SharedWebTarget::Service(id) => relay_socket::request_http_service_with_review(stream, endpoint.owner, id)
-                .map(|reply| reply.map_review(CommandServiceReview::Named)),
+            SharedWebTarget::PublicPage(page) => {
+                relay_socket::request_public_stream_with_review(stream, endpoint.owner, page)
+                    .map(|reply| reply.map_review(CommandServiceReview::PublicWeb))
+            }
+            SharedWebTarget::Service(id) => {
+                relay_socket::request_http_service_with_review(stream, endpoint.owner, id)
+                    .map(|reply| reply.map_review(CommandServiceReview::Named))
+            }
         };
         if cancel.is_cancelled() {
             return Err(HttpFetchError::Cancelled);
         }
-        let (head, mut body) = match reply.map_err(|error| HttpFetchError::Network(format!("shared HTTP stream: {error}")))? {
+        let (head, mut body) = match reply
+            .map_err(|error| HttpFetchError::Network(format!("shared HTTP stream: {error}")))?
+        {
             PublicWebRead::Response(value) => value,
             PublicWebRead::Unavailable => return Ok(PublicWebRead::Unavailable),
-            PublicWebRead::ApprovalRequired { review } => return Ok(PublicWebRead::ApprovalRequired { review }),
+            PublicWebRead::ApprovalRequired { review } => {
+                return Ok(PublicWebRead::ApprovalRequired { review })
+            }
         };
         let headers = ResponseHeaders {
-            status: head.status, location: head.location, content_type: head.content_type,
-            content_encoding: String::new(), chunked: false, content_length: head.content_length,
-            etag: String::new(), last_modified: String::new(),
+            status: head.status,
+            location: head.location,
+            content_type: head.content_type,
+            content_encoding: String::new(),
+            chunked: false,
+            content_length: head.content_length,
+            etag: String::new(),
+            last_modified: String::new(),
         };
-        let result = if redirects(&headers) { None } else {
+        let result = if redirects(&headers) {
+            None
+        } else {
             Some(receive(&headers, &mut body, false)?)
         };
         Ok(PublicWebRead::Response((headers, result)))
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = (config, cancel, receive); match target { SharedWebTarget::PublicPage(page) => { let _ = page; }, SharedWebTarget::Service(id) => { let _ = id; } }; Ok(PublicWebRead::Unavailable) }
+    {
+        let _ = (config, cancel, receive);
+        match target {
+            SharedWebTarget::PublicPage(page) => {
+                let _ = page;
+            }
+            SharedWebTarget::Service(id) => {
+                let _ = id;
+            }
+        };
+        Ok(PublicWebRead::Unavailable)
+    }
 }
 
 fn connect_http_hop(
@@ -1578,11 +1688,9 @@ fn parse_provider_candidates(
                 })
                 .unwrap_or_default()
         }
-        SearchProviderKind::DuckDuckGo => {
-            parse_ddg_instant_answer_json(body, query, max_results)
-                .map(|rows| rows.into_iter().map(candidate_from_engine_row).collect())
-                .unwrap_or_default()
-        }
+        SearchProviderKind::DuckDuckGo => parse_ddg_instant_answer_json(body, query, max_results)
+            .map(|rows| rows.into_iter().map(candidate_from_engine_row).collect())
+            .unwrap_or_default(),
         SearchProviderKind::Gateway => {
             parse_gateway_json(body, "", "Gateway", api_key, false, freshness, None)
                 .ok()
@@ -1681,22 +1789,32 @@ fn fetch_single_url(
             return project_published_posting(url, &posting.feed, evidence, query, max_chars);
         }
     }
-    let is_named_service = tofu_resource_fabric::network::http_service::parse_address(url).is_some();
-    let archive = (!is_named_service).then(|| EvidenceArchive::open(config)).flatten();
+    let is_named_service =
+        tofu_resource_fabric::network::http_service::parse_address(url).is_some();
+    let archive = (!is_named_service)
+        .then(|| EvidenceArchive::open(config))
+        .flatten();
     let cached = archive.as_ref().and_then(|archive| archive.get(url));
     let headers = cached
         .as_ref()
         .map(ArchivedPage::conditional_headers)
         .unwrap_or_default();
     let recover_public_page = || {
-        if is_named_service { return None; }
+        if is_named_service {
+            return None;
+        }
         super::web_evidence::fallback_page(config, url, "", "", cancel)
     };
     let resp = match read_http_response(
         config,
         FetchRequest {
-            method: "GET", url, extra_headers: &headers, body: None,
-            allow_private_override: false, download: false, fetch_quality_skip,
+            method: "GET",
+            url,
+            extra_headers: &headers,
+            body: None,
+            allow_private_override: false,
+            download: false,
+            fetch_quality_skip,
         },
         cancel,
     ) {
@@ -1714,11 +1832,24 @@ fn fetch_single_url(
         }
         Ok(r) => r,
         Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
-        Err(error @ HttpFetchError::FetchQuality { redirected: false, .. }) => {
-            return ToolRun::RefusedBeforeEntry { reason: error.to_string() };
+        Err(
+            error @ HttpFetchError::FetchQuality {
+                redirected: false, ..
+            },
+        ) => {
+            return ToolRun::RefusedBeforeEntry {
+                reason: error.to_string(),
+            };
         }
-        Err(error @ HttpFetchError::FetchQuality { redirected: true, .. }) => {
-            return ToolRun::Finished { output: error.to_string(), is_error: true };
+        Err(
+            error @ HttpFetchError::FetchQuality {
+                redirected: true, ..
+            },
+        ) => {
+            return ToolRun::Finished {
+                output: error.to_string(),
+                is_error: true,
+            };
         }
         Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
         Err(error) => {
@@ -1735,7 +1866,10 @@ fn fetch_single_url(
                 return ToolRun::Cancelled { entered: true };
             }
             let message = match error {
-                HttpFetchError::SharedRouteApproval { direct_failure, review } => {
+                HttpFetchError::SharedRouteApproval {
+                    direct_failure,
+                    review,
+                } => {
                     *pending_review = Some(review);
                     direct_failure
                 }
@@ -2254,7 +2388,12 @@ mod evidence_tests {
             write!(socket, "HTTP/1.1 302 Found\r\nLocation: {redirected}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
         let cancel = CancelToken::new();
-        let run = tool_web_fetch(&config, &json!({"url":format!("http://{address}")}), &cancel, false);
+        let run = tool_web_fetch(
+            &config,
+            &json!({"url":format!("http://{address}")}),
+            &cancel,
+            false,
+        );
         server.join().unwrap();
         assert!(matches!(
             run, ToolRun::Finished { output, is_error: true }
@@ -2378,7 +2517,10 @@ mod evidence_tests {
                             "{{\"results\":[{{\"title\":\"Official fact\",\"url\":\"{base}/doc\",\"snippet\":\"The controlling value is 42 units.\"}}]}}"
                         ),
                     )
-                } else if request.to_ascii_lowercase().contains("if-none-match: \"v1\"") {
+                } else if request
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v1\"")
+                {
                     (304, "text/plain".into(), String::new())
                 } else {
                     (
@@ -2392,26 +2534,47 @@ mod evidence_tests {
         );
         let root = archive_root("revalidate");
         let config = archive_config(&base, &root);
-        let first = tool_web_search(&config, None, &json!({
-            "query": "controlling value",
-            "max_chars": 8000,
-        }), &CancelToken::new());
-        let second = tool_web_search(&config, None, &json!({
-            // A new facet keeps the exact archive preflight from answering,
-            // so this exercises the page revalidation path.
-            "query": "controlling value documented",
-            "max_chars": 8000,
-        }), &CancelToken::new());
+        let first = tool_web_search(
+            &config,
+            None,
+            &json!({
+                "query": "controlling value",
+                "max_chars": 8000,
+            }),
+            &CancelToken::new(),
+        );
+        let second = tool_web_search(
+            &config,
+            None,
+            &json!({
+                // A new facet keeps the exact archive preflight from answering,
+                // so this exercises the page revalidation path.
+                "query": "controlling value documented",
+                "max_chars": 8000,
+            }),
+            &CancelToken::new(),
+        );
         server.join().unwrap();
-        let ToolRun::Finished { output: first, is_error: false } = first else {
+        let ToolRun::Finished {
+            output: first,
+            is_error: false,
+        } = first
+        else {
             panic!("{first:?}");
         };
-        let ToolRun::Finished { output: second, is_error: false } = second else {
+        let ToolRun::Finished {
+            output: second,
+            is_error: false,
+        } = second
+        else {
             panic!("{second:?}");
         };
         assert!(first.contains("Source: search"), "{first}");
         assert!(second.contains("Source: cache"), "{second}");
-        assert!(second.contains("The controlling value is 42 units."), "{second}");
+        assert!(
+            second.contains("The controlling value is 42 units."),
+            "{second}"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2452,7 +2615,9 @@ mod evidence_tests {
                     (
                         200,
                         "text/plain".into(),
-                        format!("# FixtureDB\n- [Repeatable Read documentation]({base}/docs/fact)\n"),
+                        format!(
+                            "# FixtureDB\n- [Repeatable Read documentation]({base}/docs/fact)\n"
+                        ),
                     )
                 } else {
                     (
@@ -2731,7 +2896,10 @@ mod evidence_tests {
                             "{{\"results\":[{{\"title\":\"Official fact\",\"url\":\"{base}/doc\",\"snippet\":\"The controlling value is 42 units.\"}}]}}"
                         ),
                     )
-                } else if request.to_ascii_lowercase().contains("if-none-match: \"v1\"") {
+                } else if request
+                    .to_ascii_lowercase()
+                    .contains("if-none-match: \"v1\"")
+                {
                     (304, "text/plain".into(), String::new())
                 } else {
                     (
@@ -2751,7 +2919,16 @@ mod evidence_tests {
             &json!({"query": "controlling value", "max_chars": 8000}),
             &CancelToken::new(),
         );
-        assert!(matches!(search, ToolRun::Finished { is_error: false, .. }), "{search:?}");
+        assert!(
+            matches!(
+                search,
+                ToolRun::Finished {
+                    is_error: false,
+                    ..
+                }
+            ),
+            "{search:?}"
+        );
         let fetch = tool_web_fetch(
             &config,
             &json!({"url": format!("{base}/doc"), "query": "controlling value"}),
@@ -2781,7 +2958,10 @@ mod evidence_tests {
         use std::os::unix::net::UnixListener;
         use tofu_resource_fabric::{
             changes::{PublicWebReview, PublicWebReviewReason},
-            network::{public_page::{PublicPage, PublicPageReply}, relay_socket::socket_address},
+            network::{
+                public_page::{PublicPage, PublicPageReply},
+                relay_socket::socket_address,
+            },
             NodeId,
         };
 
@@ -2795,12 +2975,19 @@ mod evidence_tests {
         let pending = "https://assets.example/pending";
         let other = "https://assets.example/other";
         let home = NodeId::parse("home").unwrap();
-        let review = PublicWebReview::new(&PublicPage::parse(pending).unwrap(), &home, &home, PublicWebReviewReason::ShareMissing);
+        let review = PublicWebReview::new(
+            &PublicPage::parse(pending).unwrap(),
+            &home,
+            &home,
+            PublicWebReviewReason::ShareMissing,
+        );
         let expected = review.advice();
         let peer = thread::spawn(move || {
             for _ in 0..5 {
                 let (mut socket, _) = relay.accept().unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 let mut header = [0; 10];
                 socket.read_exact(&mut header).unwrap();
                 assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
@@ -2808,33 +2995,70 @@ mod evidence_tests {
                 socket.read_exact(&mut url).unwrap();
                 let reply = match std::str::from_utf8(&url).unwrap() {
                     address if address == cached => PublicWebRead::Response(PublicPageReply {
-                        status: 200, content_type: "text/plain".into(), location: None, truncated: false,
-                        body_b64: base64::engine::general_purpose::STANDARD.encode("Fresh shared text"),
+                        status: 200,
+                        content_type: "text/plain".into(),
+                        location: None,
+                        truncated: false,
+                        body_b64: base64::engine::general_purpose::STANDARD
+                            .encode("Fresh shared text"),
                     }),
-                    address if address == pending || address == other => PublicWebRead::ApprovalRequired { review: review.clone() },
+                    address if address == pending || address == other => {
+                        PublicWebRead::ApprovalRequired {
+                            review: review.clone(),
+                        }
+                    }
                     address => panic!("unexpected requested URL {address}"),
                 };
                 serde_json::to_writer(socket, &reply).unwrap();
             }
         });
         let config = WebToolConfig {
-            home_resources: Some(HomeResourceEndpoint { data_dir: root.clone(), owner: 7 }),
+            home_resources: Some(HomeResourceEndpoint {
+                data_dir: root.clone(),
+                owner: 7,
+            }),
             proxy_url: Some(proxy),
             wayback_endpoint: String::new(),
             wayback_cdx_endpoint: String::new(),
             ..WebToolConfig::default()
         };
-        EvidenceArchive::open(&config).unwrap().record(
-            cached, cached, "Old title", "", "Old cached text", "fixture", "", "direct", "",
-        ).unwrap();
+        EvidenceArchive::open(&config)
+            .unwrap()
+            .record(
+                cached,
+                cached,
+                "Old title",
+                "",
+                "Old cached text",
+                "fixture",
+                "",
+                "direct",
+                "",
+            )
+            .unwrap();
         let cancel = CancelToken::new();
-        let ToolRun::Finished { output, is_error: false } =
-            tool_web_fetch(&config, &json!({"urls":[cached, pending, pending]}), &cancel, true)
-        else { panic!("the batch must retain its successful response"); };
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = tool_web_fetch(
+            &config,
+            &json!({"urls":[cached, pending, pending]}),
+            &cancel,
+            true,
+        )
+        else {
+            panic!("the batch must retain its successful response");
+        };
         let result: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(result["service_reviews"], json!([expected]));
-        assert!(result["output"].as_str().unwrap().contains("Fresh shared text"));
-        assert!(!result["output"].as_str().unwrap().contains("Old cached text"));
+        assert!(result["output"]
+            .as_str()
+            .unwrap()
+            .contains("Fresh shared text"));
+        assert!(!result["output"]
+            .as_str()
+            .unwrap()
+            .contains("Old cached text"));
         for (url, can_review) in [(pending, false), (other, true)] {
             assert!(matches!(
                 tool_web_fetch(&config, &json!({"url":url}), &cancel, can_review),
@@ -2850,7 +3074,9 @@ mod evidence_tests {
     fn named_http_read_exposes_only_the_requested_home_review() {
         use std::os::unix::net::UnixListener;
         use tofu_resource_fabric::{
-            network::relay_socket::{socket_address, PUBLIC_STREAM_FRAME, PUBLIC_STREAM_REVIEW_STATUS},
+            network::relay_socket::{
+                socket_address, PUBLIC_STREAM_FRAME, PUBLIC_STREAM_REVIEW_STATUS,
+            },
             workspace_execution::NamedServiceReview,
             NodeId, ServiceId,
         };
@@ -2860,17 +3086,25 @@ mod evidence_tests {
         let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
         let service = "tofu://service/fixtures";
         let id = ServiceId::parse("fixtures").unwrap();
-        let review = NamedServiceReview::for_offer(id.clone(), NodeId::parse("home").unwrap(), "a".repeat(64));
-        let other = NamedServiceReview::for_offer(id, NodeId::parse("other").unwrap(), "a".repeat(64));
+        let review = NamedServiceReview::for_offer(
+            id.clone(),
+            NodeId::parse("home").unwrap(),
+            "a".repeat(64),
+        );
+        let other =
+            NamedServiceReview::for_offer(id, NodeId::parse("other").unwrap(), "a".repeat(64));
         let expected = review.advice();
         let peer = thread::spawn(move || {
             for reply in [&review, &review, &review, &other] {
                 let (mut socket, _) = relay.accept().unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 let mut header = [0; 10];
                 socket.read_exact(&mut header).unwrap();
                 assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
-                let mut request = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+                let mut request =
+                    vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
                 socket.read_exact(&mut request).unwrap();
                 assert_eq!(request[0], PUBLIC_STREAM_FRAME);
                 assert_eq!(&request[1..], service.as_bytes());
@@ -2879,16 +3113,34 @@ mod evidence_tests {
             }
         });
         let config = WebToolConfig {
-            home_resources: Some(HomeResourceEndpoint { data_dir: root.clone(), owner: 7 }),
+            home_resources: Some(HomeResourceEndpoint {
+                data_dir: root.clone(),
+                owner: 7,
+            }),
             ..WebToolConfig::default()
         };
-        EvidenceArchive::open(&config).unwrap().record(
-            service, service, "Fixture title", "", "Former private response", "fixture", "", "shared", "",
-        ).unwrap();
+        EvidenceArchive::open(&config)
+            .unwrap()
+            .record(
+                service,
+                service,
+                "Fixture title",
+                "",
+                "Former private response",
+                "fixture",
+                "",
+                "shared",
+                "",
+            )
+            .unwrap();
         let cancel = CancelToken::new();
-        let ToolRun::Finished { output, is_error: true } =
-            tool_web_fetch(&config, &json!({"url":service}), &cancel, true)
-        else { panic!("The read must wait for the owner"); };
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_web_fetch(&config, &json!({"url":service}), &cancel, true)
+        else {
+            panic!("The read must wait for the owner");
+        };
         let result: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(result["code"], "web_read_approval_required");
         assert_eq!(result["service_reviews"], json!([expected]));
@@ -2897,13 +3149,19 @@ mod evidence_tests {
         let mut staged = Vec::new();
         let Err(HttpFetchError::SharedRouteApproval { review, .. }) =
             download_to(&config, service, &mut staged, &cancel)
-        else { panic!("The download must wait for the owner"); };
+        else {
+            panic!("The download must wait for the owner");
+        };
         assert_eq!(review.advice(), expected);
         assert!(staged.is_empty());
         for can_review in [false, true] {
-            let ToolRun::Finished { output, is_error: true } =
-                tool_web_fetch(&config, &json!({"url":service}), &cancel, can_review)
-            else { panic!("A review is not a response"); };
+            let ToolRun::Finished {
+                output,
+                is_error: true,
+            } = tool_web_fetch(&config, &json!({"url":service}), &cancel, can_review)
+            else {
+                panic!("A review is not a response");
+            };
             assert!(!output.contains("review_request"));
         }
         peer.join().unwrap();
@@ -2943,22 +3201,52 @@ mod evidence_tests {
         );
         let root = archive_root("offline");
         let config = archive_config(&base, &root);
-        let first = tool_web_search(&config, None, &json!({
-            "query": "controlling value",
-            "max_chars": 8000,
-        }), &CancelToken::new());
-        assert!(matches!(first, ToolRun::Finished { is_error: false, .. }), "{first:?}");
-        let second = tool_web_search(&config, None, &json!({
-            "query": "controlling value",
-            "max_chars": 8000,
-        }), &CancelToken::new());
+        let first = tool_web_search(
+            &config,
+            None,
+            &json!({
+                "query": "controlling value",
+                "max_chars": 8000,
+            }),
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(
+                first,
+                ToolRun::Finished {
+                    is_error: false,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        let second = tool_web_search(
+            &config,
+            None,
+            &json!({
+                "query": "controlling value",
+                "max_chars": 8000,
+            }),
+            &CancelToken::new(),
+        );
         server.join().unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "repeat query used the network");
-        let ToolRun::Finished { output, is_error: false } = second else {
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "repeat query used the network"
+        );
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = second
+        else {
             panic!("{second:?}");
         };
         assert!(output.contains("Source: archive"), "{output}");
-        assert!(output.contains("The controlling value is 42 units."), "{output}");
+        assert!(
+            output.contains("The controlling value is 42 units."),
+            "{output}"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2995,23 +3283,52 @@ mod evidence_tests {
         );
         let root = archive_root("stale");
         let config = archive_config(&base, &root);
-        let first = tool_web_search(&config, None, &json!({
-            "query": "controlling value",
-            "max_chars": 8000,
-        }), &CancelToken::new());
-        assert!(matches!(first, ToolRun::Finished { is_error: false, .. }), "{first:?}");
-        let second = tool_web_search(&config, None, &json!({
-            // A new facet keeps the exact archive preflight from answering,
-            // so this exercises the stale-cache fallback.
-            "query": "controlling value documented",
-            "max_chars": 8000,
-        }), &CancelToken::new());
+        let first = tool_web_search(
+            &config,
+            None,
+            &json!({
+                "query": "controlling value",
+                "max_chars": 8000,
+            }),
+            &CancelToken::new(),
+        );
+        assert!(
+            matches!(
+                first,
+                ToolRun::Finished {
+                    is_error: false,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        let second = tool_web_search(
+            &config,
+            None,
+            &json!({
+                // A new facet keeps the exact archive preflight from answering,
+                // so this exercises the stale-cache fallback.
+                "query": "controlling value documented",
+                "max_chars": 8000,
+            }),
+            &CancelToken::new(),
+        );
         server.join().unwrap();
-        let ToolRun::Finished { output, is_error: false } = second else {
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = second
+        else {
             panic!("{second:?}");
         };
-        assert!(output.contains("Source: cache (source unreadable)"), "{output}");
-        assert!(output.contains("The controlling value is 42 units."), "{output}");
+        assert!(
+            output.contains("Source: cache (source unreadable)"),
+            "{output}"
+        );
+        assert!(
+            output.contains("The controlling value is 42 units."),
+            "{output}"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3229,14 +3546,20 @@ mod evidence_tests {
 fn fetch_quality_rules(config: &WebToolConfig) -> Option<Vec<String>> {
     use tofu_contracts::optimizer_fetch_quality as quality;
 
-    let mut rules = config.fetch_quality_settings.as_ref()
+    let mut rules = config
+        .fetch_quality_settings
+        .as_ref()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|source| tofu_search_native::json_lite::parse(&source).ok())
-        .map(|settings| tofu_search_native::host_search::saved_fetch_skip_domains(settings.get("search")))
+        .map(|settings| {
+            tofu_search_native::host_search::saved_fetch_skip_domains(settings.get("search"))
+        })
         .unwrap_or_default();
     if let Some(storage) = &config.fetch_quality_storage {
         let payload = json!({"user_id":storage.owner_id(),(quality::FLAG):true});
-        let stored = storage.query(quality::ACTIVE, payload.as_object(), None, None).ok()?;
+        let stored = storage
+            .query(quality::ACTIVE, payload.as_object(), None, None)
+            .ok()?;
         for domain in stored.as_array()? {
             rules.push(domain.as_str()?.to_owned());
         }
@@ -3249,7 +3572,10 @@ fn fetch_quality_rules(config: &WebToolConfig) -> Option<Vec<String>> {
 /// Built-in `web_fetch` / `fetch_url` handler. Supports single `url` or
 /// concurrent batch `urls: [...]` without any worker-pool concurrency cap.
 pub fn tool_web_fetch(
-    config: &WebToolConfig, args: &Value, cancel: &CancelToken, exposes_reviews: bool,
+    config: &WebToolConfig,
+    args: &Value,
+    cancel: &CancelToken,
+    exposes_reviews: bool,
 ) -> ToolRun {
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
@@ -3413,19 +3739,26 @@ pub fn tool_web_fetch(
         &mut review,
     );
     match run {
-        ToolRun::Finished { output, is_error } if exposes_reviews => web_read_result(output, is_error, review),
+        ToolRun::Finished { output, is_error } if exposes_reviews => {
+            web_read_result(output, is_error, review)
+        }
         other => other,
     }
 }
 
 pub(super) fn web_read_result(
-    output: String, is_error: bool, reviews: impl IntoIterator<Item = CommandServiceReview>,
+    output: String,
+    is_error: bool,
+    reviews: impl IntoIterator<Item = CommandServiceReview>,
 ) -> ToolRun {
-    let reviews = reviews.into_iter()
+    let reviews = reviews
+        .into_iter()
         .map(|review| {
             let address = match &review {
                 CommandServiceReview::PublicWeb(page) => page.target().to_owned(),
-                CommandServiceReview::Named(service) => tofu_resource_fabric::network::http_service::address(service.service_id()),
+                CommandServiceReview::Named(service) => {
+                    tofu_resource_fabric::network::http_service::address(service.service_id())
+                }
             };
             (address, review)
         })
@@ -3433,7 +3766,10 @@ pub(super) fn web_read_result(
     let output = if reviews.is_empty() {
         output
     } else {
-        let code = if reviews.values().any(|review| matches!(review, CommandServiceReview::Named(_))) {
+        let code = if reviews
+            .values()
+            .any(|review| matches!(review, CommandServiceReview::Named(_)))
+        {
             "web_read_approval_required"
         } else {
             "public_web_approval_required"
@@ -3670,10 +4006,19 @@ fn execute_single_search(
         Ok(r) => r,
         Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
         Err(error @ HttpFetchError::FetchQuality { .. }) => {
-            return ToolRun::Finished { output: error.to_string(), is_error: true };
+            return ToolRun::Finished {
+                output: error.to_string(),
+                is_error: true,
+            };
         }
         Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
-        Err(HttpFetchError::Network(msg) | HttpFetchError::SharedRouteApproval { direct_failure: msg, .. }) => {
+        Err(
+            HttpFetchError::Network(msg)
+            | HttpFetchError::SharedRouteApproval {
+                direct_failure: msg,
+                ..
+            },
+        ) => {
             return ToolRun::Finished {
                 output: format!("Error executing web_search for {trimmed:?}: {msg}"),
                 is_error: true,
@@ -3964,14 +4309,7 @@ pub fn tool_web_search(
         depth: default_depth,
         max_results: default_max_results,
     };
-    let run = execute_single_search(
-        config,
-        managed_search,
-        &spec,
-        max_chars,
-        cancel,
-        deadline,
-    );
+    let run = execute_single_search(config, managed_search, &spec, max_chars, cancel, deadline);
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
     }

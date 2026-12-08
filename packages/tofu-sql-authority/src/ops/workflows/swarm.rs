@@ -79,8 +79,11 @@ fn is_valid_user_id(value: Option<&Value>) -> bool {
 }
 
 fn guard_native_row(payload: &Payload, field: &str) -> OpResult<()> {
-    if payload.get(field).and_then(Value::as_str)
-        .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest).is_some()
+    if payload
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest)
+        .is_some()
     {
         return fail("database_conflict", "Native Swarm membership and results require their exact Worker");
     }
@@ -109,7 +112,9 @@ pub(super) fn public_agent_checkpoint_mark(session: &Session<'_>, payload: &Payl
 
 pub(super) fn session_save(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     match payload.get("save_mode").and_then(Value::as_str) {
-        Some(tofu_contracts::swarm_native_dispatch::LAUNCH_MODE) => return super::swarm_native::launch(session, payload),
+        Some(tofu_contracts::swarm_native_dispatch::LAUNCH_MODE) => {
+            return super::swarm_native::launch(session, payload)
+        }
         Some("native_worker_start") => return super::swarm_native::worker_start(session, payload),
         Some("native_worker_complete") => return super::swarm_native::worker_complete(session, payload),
         _ => {}
@@ -935,10 +940,8 @@ pub(super) fn agents_page(session: &Session<'_>, payload: &Payload) -> OpResult<
     };
     if cut.is_none() {
         if let Some(owner) = requested_read_owner(payload)? {
-            let row = session.fetch_one(
-                "SELECT config_json FROM swarm_sessions WHERE swarm_key = ?",
-                &params![&swarm_key],
-            )?;
+            let row = session
+                .fetch_one("SELECT config_json FROM swarm_sessions WHERE swarm_key = ?", &params![&swarm_key])?;
             let Some(row) = row else {
                 return Ok(json!({"agents":[],"next_after_agent_id":Value::Null}));
             };

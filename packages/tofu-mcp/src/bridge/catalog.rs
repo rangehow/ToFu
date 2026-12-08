@@ -67,7 +67,9 @@ impl Bridge {
     }
 
     fn enabled_tool_summary(state: &State, include_server: impl Fn(&str) -> bool) -> Value {
-        let mut counts: BTreeMap<&str, u64> = state.servers.keys()
+        let mut counts: BTreeMap<&str, u64> = state
+            .servers
+            .keys()
             .map(String::as_str)
             .filter(|name| include_server(name))
             .map(|name| (name, 0))
@@ -95,7 +97,8 @@ impl Bridge {
     /// Cached Settings status and its compact tool count in the same generation.
     pub(crate) fn settings_snapshot(&self) -> Value {
         let state = self.lock();
-        let servers: Map<_, _> = Self::server_rows(&state, true).into_iter()
+        let servers: Map<_, _> = Self::server_rows(&state, true)
+            .into_iter()
             .filter_map(|row| {
                 let name = row["name"].as_str()?.to_owned();
                 Some((name, row))
@@ -103,11 +106,12 @@ impl Bridge {
             .collect();
         let summary = Self::enabled_tool_summary(&state, |name| servers.contains_key(name));
         let now = self.wall();
-        let breaker: Map<_, _> = state.breaker.iter()
-            .map(|(name, &(failures, next))| (
-                name.clone(),
-                Self::breaker_view(failures, next, now),
-            ))
+        let breaker: Map<_, _> = state
+            .breaker
+            .iter()
+            .map(|(name, &(failures, next))| {
+                (name.clone(), Self::breaker_view(failures, next, now))
+            })
             .collect();
         json!({
             "servers": servers,
@@ -141,7 +145,12 @@ impl Bridge {
         if !state.started || state.servers.is_empty() {
             return None;
         }
-        Some(catalog_rows(&state).iter().map(catalog_snapshot_row).collect())
+        Some(
+            catalog_rows(&state)
+                .iter()
+                .map(catalog_snapshot_row)
+                .collect(),
+        )
     }
 
     /// The management projection includes disabled rows and servers with zero tools.
@@ -150,25 +159,34 @@ impl Bridge {
         if !state.started {
             return None;
         }
-        let servers: BTreeMap<_, _> = state.servers.iter()
+        let servers: BTreeMap<_, _> = state
+            .servers
+            .iter()
             .filter(|(_, handle)| {
-                handle.session.as_ref().is_none_or(|session| !session.is_transport_closed())
+                handle
+                    .session
+                    .as_ref()
+                    .is_none_or(|session| !session.is_transport_closed())
             })
             .map(|(name, _)| (name.as_str(), disabled_tools(&state.configs, name)))
             .collect();
-        let tools: Vec<_> = state.tool_index.values().filter_map(|row| {
-            let server = row["server_name"].as_str()?;
-            let name = row["tool_name"].as_str()?;
-            let disabled = servers.get(server)?;
-            Some(json!({
-                "server": server,
-                "name": name,
-                "namespaced_name": row["namespaced_name"],
-                "description": row["description"],
-                "input_schema": row["input_schema"],
-                "enabled": !disabled.contains(name),
-            }))
-        }).collect();
+        let tools: Vec<_> = state
+            .tool_index
+            .values()
+            .filter_map(|row| {
+                let server = row["server_name"].as_str()?;
+                let name = row["tool_name"].as_str()?;
+                let disabled = servers.get(server)?;
+                Some(json!({
+                    "server": server,
+                    "name": name,
+                    "namespaced_name": row["namespaced_name"],
+                    "description": row["description"],
+                    "input_schema": row["input_schema"],
+                    "enabled": !disabled.contains(name),
+                }))
+            })
+            .collect();
         Some(json!({"tools": tools, "servers_connected": servers.len()}))
     }
 

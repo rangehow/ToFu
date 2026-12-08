@@ -3,8 +3,8 @@
 ## Scope
 
 `desktop/` owns the native desktop bundle contract: the `Tofu` launcher entry,
-Linux menu/login integration, Debian metadata and the platform packaging
-scripts. The launcher implementation lives in
+Linux menu/login integration, Debian metadata, the Windows portable ZIP and the
+platform packaging scripts. The launcher implementation lives in
 `packages/tofu-cli/src/desktop_launcher.rs`; the tray, pairing and device
 protocol live in `packages/tofu-node/`. Server lifecycle and settings logic do
 not move into this directory.
@@ -35,5 +35,8 @@ cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.
   --lib routes::devices::poll::tests::process_agent_polls_without_a_registry_record
 ```
 
-Windows desktop packaging is not shipped by the current pipeline; do not claim
-a Windows installer until a native payload and authoring path exist.
+Windows ships as an unsigned portable ZIP built from the same native payload
+under Git Bash/MSYS (`Tofu.exe` plus `target/release/*.exe`, packaged with
+PowerShell `Compress-Archive` and a `.sha256` sidecar). Do not claim a signed
+NSIS installer, installer-managed Start Menu entries or Authenticode signing
+until those authoring and signing paths actually exist.

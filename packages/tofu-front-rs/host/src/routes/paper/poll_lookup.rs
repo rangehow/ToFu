@@ -52,21 +52,40 @@ pub(super) async fn handle_paper_task_stop(
     };
     let tenant = crate::routes::tenant_id_str(principal);
     let (terminal, unavailable) = match kind {
-        CancellablePaperKind::Report => ("Paper report has already finished", "Paper report stop could not be confirmed"),
-        CancellablePaperKind::Podcast => ("Paper podcast can no longer be stopped", "Paper podcast stop could not be confirmed"),
+        CancellablePaperKind::Report => (
+            "Paper report has already finished",
+            "Paper report stop could not be confirmed",
+        ),
+        CancellablePaperKind::Podcast => (
+            "Paper podcast can no longer be stopped",
+            "Paper podcast stop could not be confirmed",
+        ),
     };
-    Some(match stop_paper_task(owner_id, &tenant, task_id, kind).await {
-        PaperTaskStop::Confirmed => v4_json_response(
-            method, StatusCode::OK, &json!({"aborted":true,"task_id":task_id}), request_id,
-        ),
-        PaperTaskStop::NotFound => v4_not_found(method, "not_found", path, request_id),
-        PaperTaskStop::Terminal => crate::routes::v4_status_problem(
-            method, StatusCode::CONFLICT, terminal, path, request_id,
-        ),
-        PaperTaskStop::Unavailable => crate::routes::v4_status_problem(
-            method, StatusCode::SERVICE_UNAVAILABLE, unavailable, path, request_id,
-        ),
-    })
+    Some(
+        match stop_paper_task(owner_id, &tenant, task_id, kind).await {
+            PaperTaskStop::Confirmed => v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"aborted":true,"task_id":task_id}),
+                request_id,
+            ),
+            PaperTaskStop::NotFound => v4_not_found(method, "not_found", path, request_id),
+            PaperTaskStop::Terminal => crate::routes::v4_status_problem(
+                method,
+                StatusCode::CONFLICT,
+                terminal,
+                path,
+                request_id,
+            ),
+            PaperTaskStop::Unavailable => crate::routes::v4_status_problem(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                unavailable,
+                path,
+                request_id,
+            ),
+        },
+    )
 }
 
 pub(super) fn handle_paper_abort_idle(
@@ -367,7 +386,12 @@ pub(super) async fn handle_podcast_lookup(
         .map(str::to_owned)
         .unwrap_or_else(|| podcast_default_voice(routes));
     if let Some(task) = crate::routes::paper_pipeline::podcast::find_live(
-        owner_id, &crate::routes::tenant_id_str(principal), &phash, mode, lang, &voice,
+        owner_id,
+        &crate::routes::tenant_id_str(principal),
+        &phash,
+        mode,
+        lang,
+        &voice,
     ) {
         return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
     }
@@ -565,4 +589,3 @@ pub(super) fn handle_recommend_abort(
     }
     Some(v4_not_found(method, "task not found", path, request_id))
 }
-

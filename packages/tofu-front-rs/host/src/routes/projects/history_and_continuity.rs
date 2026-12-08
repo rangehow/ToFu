@@ -461,8 +461,14 @@ async fn read_progress_current(
             head: None,
         });
     }
-    let head = read_progress_head(routes, owner, project, &binding.conversation_id, binding.revision)
-        .await?;
+    let head = read_progress_head(
+        routes,
+        owner,
+        project,
+        &binding.conversation_id,
+        binding.revision,
+    )
+    .await?;
     Ok(ProgressCurrentState { binding, head })
 }
 
@@ -480,15 +486,24 @@ pub(in crate::routes) async fn coordinator_progress_summary(
         &binding.conversation_id,
         binding.revision,
     )
-    .await? else {
+    .await?
+    else {
         return Ok(None);
     };
-    let progress = dispatch_projects_misc("projects.proactive_view", &json!({
-        "head":head,"now_ms":now_millis(),
-    })).map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
-    let mut wire = dispatch_projects_misc("projects.wire", &json!({
-        "page":{"projects":[progress["view"]]},
-    })).map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
+    let progress = dispatch_projects_misc(
+        "projects.proactive_view",
+        &json!({
+            "head":head,"now_ms":now_millis(),
+        }),
+    )
+    .map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
+    let mut wire = dispatch_projects_misc(
+        "projects.wire",
+        &json!({
+            "page":{"projects":[progress["view"]]},
+        }),
+    )
+    .map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
     let Some(Value::Object(summary)) = wire
         .get_mut("projects")
         .and_then(Value::as_array_mut)
@@ -526,8 +541,7 @@ pub(in crate::routes) async fn read_progress_head(
                     s.get("owner").and_then(is_strict_int) == Some(owner)
                         && s.get("projectPath").and_then(Value::as_str) == Some(project)
                         && s.get("coordinatorId").and_then(Value::as_str) == Some(conversation)
-                        && s.get("bindingRevision").and_then(is_strict_int)
-                            == Some(revision)
+                        && s.get("bindingRevision").and_then(is_strict_int) == Some(revision)
                 })
         })
         .cloned();
@@ -730,7 +744,9 @@ pub(super) async fn load_committed_history_entries(
 
     let now = now_millis();
     let entries = tofu_turn_lifecycle::task_history::committed_history_records(
-        head, shown.into_iter().collect(), Some(task_keys),
+        head,
+        shown.into_iter().collect(),
+        Some(task_keys),
     )
     .into_iter()
     .map(|(record, task)| build_task_history_entry(&record, Some(board), task, now))
@@ -1064,13 +1080,12 @@ pub(super) async fn handle_coordination_report_links(
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     }
 
-    let known_tasks = match load_committed_history_entries(routes, owner, &project, Some(&coord_id))
-        .await
-    {
-        Ok(Some((_, _, entries))) => entries,
-        Ok(None) => Vec::new(),
-        Err(err) => return project_error_response(method, path, request_id, err),
-    };
+    let known_tasks =
+        match load_committed_history_entries(routes, owner, &project, Some(&coord_id)).await {
+            Ok(Some((_, _, entries))) => entries,
+            Ok(None) => Vec::new(),
+            Err(err) => return project_error_response(method, path, request_id, err),
+        };
 
     let prefix = report_links_prefix(owner, &project, &coord_id);
     let mut linked = Vec::new();
@@ -1381,7 +1396,9 @@ pub(super) async fn handle_coordination_assignments(
         Err(resp) => return Some(*resp),
     };
     let query = match parse_continuity_query(
-        query, &["path", "commandId", "assignmentId", "cursor"], &["path"],
+        query,
+        &["path", "commandId", "assignmentId", "cursor"],
+        &["path"],
     ) {
         Ok(query) => query,
         Err(error) => return Some(v4_bad_request(method, &error, path, request_id)),
@@ -1398,10 +1415,12 @@ pub(super) async fn handle_coordination_assignments(
         Ok(auth) => auth,
         Err(resp) => return Some(resp),
     };
-    Some(super::super::project_workspace::read_assignment_history(
-        routes, method, path, headers, auth,
-        &query, request_id,
-    ).await)
+    Some(
+        super::super::project_workspace::read_assignment_history(
+            routes, method, path, headers, auth, &query, request_id,
+        )
+        .await,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1429,9 +1448,17 @@ pub(super) async fn handle_coordination_scope_changes(
 
     let tenant = principal.and_then(|auth| auth.tenant_id.as_deref());
     match scope_change_history::read(
-        routes, owner, tenant, &project, q.get("commandId").map(String::as_str),
-    ).await {
-        Ok(data) => Some(v4_conditional_read_response(method, headers, &data, request_id)),
+        routes,
+        owner,
+        tenant,
+        &project,
+        q.get("commandId").map(String::as_str),
+    )
+    .await
+    {
+        Ok(data) => Some(v4_conditional_read_response(
+            method, headers, &data, request_id,
+        )),
         Err(error) => Some(project_error_response(method, path, request_id, error)),
     }
 }
@@ -1449,7 +1476,9 @@ pub(super) async fn responsibility_record(
     let row = routes.query("record.get", payload).await?;
     if !row.is_null() {
         tofu_project::dispatch_repo_ext::resp_check_project_record(&row["value"], owner, project)
-            .map_err(|error| RouteStorageError::new("database_integrity", error.to_string(), false, None, None))?;
+            .map_err(|error| {
+            RouteStorageError::new("database_integrity", error.to_string(), false, None, None)
+        })?;
     }
     Ok(row)
 }
@@ -1586,13 +1615,7 @@ pub(super) async fn handle_coordination_batches(
     };
     Some(
         super::super::project_workspace::read_batch_receipt(
-            routes,
-            method,
-            path,
-            headers,
-            auth,
-            &query,
-            request_id,
+            routes, method, path, headers, auth, &query, request_id,
         )
         .await,
     )

@@ -18,9 +18,7 @@ use serde_json::Value;
 use tofu_core_utils::json_store::replace_json_atomically;
 use tofu_process_identity::checkpoint_writer;
 use tofu_storage_client::{StorageBackend, StorageV2Client};
-use tofu_tasks::background::{
-    is_background_command_id, shlex_quote, wrap_for_record,
-};
+use tofu_tasks::background::{is_background_command_id, shlex_quote, wrap_for_record};
 
 const FORMAT: &str = "tofu.native-background/v1";
 const RECORD: &str = "record.json";
@@ -193,11 +191,17 @@ impl Record {
     }
 
     pub(super) fn stage_handoff_result(
-        &self, storage: &StorageV2Client, outcome: &super::command::CommandOutcome,
+        &self,
+        storage: &StorageV2Client,
+        outcome: &super::command::CommandOutcome,
     ) -> io::Result<()> {
         let payload = super::command_background::receipt_payload(
-            storage.owner_id(), &self.source.conversation, &self.source.command_id,
-            &self.source.command, outcome, self.completion_timestamp(),
+            storage.owner_id(),
+            &self.source.conversation,
+            &self.source.command_id,
+            &self.source.command,
+            outcome,
+            self.completion_timestamp(),
         );
         replace_json_atomically(&self.path.join("completion.json"), &payload)?;
         File::open(&self.path)?.sync_all()
@@ -555,7 +559,10 @@ impl Record {
             Ok(true) => return true,
             Ok(false) => {}
             Err(error) => {
-                eprintln!("background handoff {} journal cleanup failed ({error})", self.source.command_id);
+                eprintln!(
+                    "background handoff {} journal cleanup failed ({error})",
+                    self.source.command_id
+                );
                 return false;
             }
         }

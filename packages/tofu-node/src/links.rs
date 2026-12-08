@@ -194,7 +194,11 @@ impl NodeLinks {
         })
     }
 
-    fn start_attachment(&self, inner: &mut Inner, record: &Map<String, Value>) -> std::io::Result<()> {
+    fn start_attachment(
+        &self,
+        inner: &mut Inner,
+        record: &Map<String, Value>,
+    ) -> std::io::Result<()> {
         let id = text(record, "id");
         let url = text(record, "url");
         let label = Some(text(record, "label"))

@@ -1,13 +1,12 @@
-use crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES;
-use std::collections::BTreeMap;
-use base64::Engine as _;
-use serde_json::json;
-use serde_json::Map;
-use serde_json::Value;
-use sha2::Digest;
-use sha2::Sha256;
+use super::{
+    canonical_json, command_effects, command_effects_with_outbox, compile_event_item,
+    integrity_failure, is_python_falsy_json, map_storage_error, optional_nonnegative_integer,
+    owner_user_id, payload_object, positive_identity, python_truthy, request_digest, required_text,
+    SemanticExecutionError,
+};
 use crate::entity::EntityKey;
 use crate::generated_tofudb_ir::MAX_DESKTOP_AGENT_ID_CHARACTERS;
+use crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES;
 use crate::generated_tofudb_ir::MAX_MODEL_ROUTING_CIPHERTEXT_CHARACTERS;
 use crate::generated_tofudb_ir::MAX_MODEL_ROUTING_KEY_HINT_CHARACTERS;
 use crate::generated_tofudb_ir::MAX_MODEL_ROUTING_SECRET_REFERENCE_CHARACTERS;
@@ -37,7 +36,13 @@ use crate::semantic::AdmittedRequest;
 use crate::transaction_ir::TransactionIr;
 use crate::transaction_ir::TransactionIrResult;
 use crate::transaction_ir::TransactionIrStep;
-use super::{SemanticExecutionError, canonical_json, command_effects, command_effects_with_outbox, compile_event_item, integrity_failure, is_python_falsy_json, map_storage_error, optional_nonnegative_integer, owner_user_id, payload_object, positive_identity, python_truthy, request_digest, required_text};
+use base64::Engine as _;
+use serde_json::json;
+use serde_json::Map;
+use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
+use std::collections::BTreeMap;
 
 fn artifact_optional_text(
     payload: &Map<String, Value>,
@@ -53,7 +58,6 @@ fn artifact_optional_text(
     }
 }
 
-
 fn artifact_bool(
     payload: &Map<String, Value>,
     field: &str,
@@ -65,7 +69,6 @@ fn artifact_bool(
         _ => Err(SemanticExecutionError::InvalidPayload),
     }
 }
-
 
 pub(super) fn compile_artifact(
     admitted: AdmittedRequest<'_>,
@@ -335,7 +338,6 @@ pub(super) fn compile_artifact(
     })
 }
 
-
 pub(super) fn compile_receipt_prune(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -373,7 +375,6 @@ pub(super) fn compile_receipt_prune(
     })
 }
 
-
 fn optional_expected_version(
     payload: &Map<String, Value>,
 ) -> Result<Option<u64>, SemanticExecutionError> {
@@ -387,11 +388,12 @@ fn optional_expected_version(
     }
 }
 
-
-pub(super) fn record_composite_key(namespace: &str, key: &str) -> Result<Vec<u8>, SemanticExecutionError> {
+pub(super) fn record_composite_key(
+    namespace: &str,
+    key: &str,
+) -> Result<Vec<u8>, SemanticExecutionError> {
     crate::versioned_document::record_composite_key(namespace, key).map_err(map_storage_error)
 }
-
 
 pub(super) fn record_key(
     tenant_id: u64,
@@ -402,7 +404,6 @@ pub(super) fn record_key(
     crate::versioned_document::record_key(tenant_id, owner_user_id, namespace, key)
         .map_err(map_storage_error)
 }
-
 
 fn compile_device_policy_commit(
     admitted: AdmittedRequest<'_>,
@@ -556,7 +557,6 @@ fn compile_device_policy_commit(
     })
 }
 
-
 fn compile_channel_approval_records(
     payload: &Map<String, Value>,
     tenant_id: u64,
@@ -655,16 +655,17 @@ fn compile_channel_approval_records(
     ))
 }
 
-
 struct ResearchResumeIndex {
     logical_key: String,
     summary: Value,
     index_version: u64,
     record_version: u64,
     budget_key: String,
-    discovery: Option<(String, tofu_contracts::research_discovery::PublicationEvidence)>,
+    discovery: Option<(
+        String,
+        tofu_contracts::research_discovery::PublicationEvidence,
+    )>,
 }
-
 
 fn research_resume_index(
     payload: &Map<String, Value>,
@@ -735,8 +736,10 @@ fn research_resume_index(
         .ok_or(SemanticExecutionError::InvalidPayload)?;
     let discovery = if budgeted {
         let evidence = tofu_contracts::research_discovery::PublicationEvidence::from_terminal(
-            &payload["value"], crate::research::discovery_publication::hash,
-        ).ok_or(SemanticExecutionError::InvalidPayload)?;
+            &payload["value"],
+            crate::research::discovery_publication::hash,
+        )
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
         Some((task.to_owned(), evidence))
     } else {
         None
@@ -750,7 +753,6 @@ fn research_resume_index(
         discovery,
     }))
 }
-
 
 pub(super) fn compile_record(
     admitted: AdmittedRequest<'_>,
@@ -767,14 +769,22 @@ pub(super) fn compile_record(
             return Err(SemanticExecutionError::AuthorityScopeMismatch);
         }
         return Ok(TransactionIr {
-            tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+            tenant_id: admitted
+                .request
+                .tenant_id
+                .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
             owner_user_id: request.user_id,
             operation: admitted.operation.name.to_owned(),
             operation_kind: admitted.operation.kind,
             steps: vec![TransactionIrStep::RecoverCoordinatorDeadline {
-                request, updated_at_ms: now_unix_ms.max(1), slot: 0,
+                request,
+                updated_at_ms: now_unix_ms.max(1),
+                slot: 0,
             }],
-            result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+            result: TransactionIrResult::SlotOrLiteral {
+                slot: 0,
+                missing: b"null".to_vec(),
+            },
             command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
         });
     }
@@ -788,14 +798,22 @@ pub(super) fn compile_record(
             return Err(SemanticExecutionError::AuthorityScopeMismatch);
         }
         return Ok(TransactionIr {
-            tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+            tenant_id: admitted
+                .request
+                .tenant_id
+                .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
             owner_user_id: delivery.user_id,
             operation: admitted.operation.name.to_owned(),
             operation_kind: admitted.operation.kind,
             steps: vec![TransactionIrStep::CoordinatorDeadline {
-                delivery, updated_at_ms: now_unix_ms.max(1), slot: 0,
+                delivery,
+                updated_at_ms: now_unix_ms.max(1),
+                slot: 0,
             }],
-            result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+            result: TransactionIrResult::SlotOrLiteral {
+                slot: 0,
+                missing: b"null".to_vec(),
+            },
             command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
         });
     }
@@ -805,29 +823,45 @@ pub(super) fn compile_record(
         }
         let write = tofu_contracts::coordinator_board::from_payload(&payload, |input| {
             format!("{:x}", Sha256::digest(input.as_bytes()))
-        }).ok_or(SemanticExecutionError::InvalidPayload)?;
+        })
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
         if write.scope.owner != admitted.request.owner_id {
             return Err(SemanticExecutionError::AuthorityScopeMismatch);
         }
         return Ok(TransactionIr {
-            tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+            tenant_id: admitted
+                .request
+                .tenant_id
+                .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
             owner_user_id: write.scope.owner,
             operation: admitted.operation.name.to_owned(),
             operation_kind: admitted.operation.kind,
-            steps: vec![TransactionIrStep::CoordinatorBoard { write, updated_at_ms: now_unix_ms.max(1), slot: 0 }],
-            result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+            steps: vec![TransactionIrStep::CoordinatorBoard {
+                write,
+                updated_at_ms: now_unix_ms.max(1),
+                slot: 0,
+            }],
+            result: TransactionIrResult::SlotOrLiteral {
+                slot: 0,
+                missing: b"null".to_vec(),
+            },
             command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
         });
     }
     use tofu_contracts::working_facts_records as facts;
     if payload.contains_key(crate::tool_archive_records::CONVERSATION)
-        && crate::tool_archive_records::scope(admitted.request.owner_id, admitted.operation.name, &payload,
-            |bytes| format!("{:x}", Sha256::digest(bytes))).is_none()
+        && crate::tool_archive_records::scope(
+            admitted.request.owner_id,
+            admitted.operation.name,
+            &payload,
+            |bytes| format!("{:x}", Sha256::digest(bytes)),
+        )
+        .is_none()
     {
         return Err(SemanticExecutionError::AuthorityScopeMismatch);
     }
-    let working_fact_admission = facts::worker_admission(&payload)
-        .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+    let working_fact_admission =
+        facts::worker_admission(&payload).map_err(|_| SemanticExecutionError::InvalidPayload)?;
     if working_fact_admission.is_some() && admitted.operation.name != "record.put" {
         return Err(SemanticExecutionError::InvalidPayload);
     }
@@ -836,7 +870,11 @@ pub(super) fn compile_record(
     }
     let namespace = required_text(&payload, "namespace", 128)?.to_owned();
     if namespace == tofu_contracts::optimizer_run::NAMESPACE
-        && !tofu_contracts::optimizer_run::owns_record(admitted.request.owner_id, admitted.operation.name, &payload)
+        && !tofu_contracts::optimizer_run::owns_record(
+            admitted.request.owner_id,
+            admitted.operation.name,
+            &payload,
+        )
     {
         return Err(SemanticExecutionError::AuthorityScopeMismatch);
     }
@@ -981,96 +1019,148 @@ pub(super) fn compile_record(
                 },
             )
         }
-        "record.put" if matches!(payload.get("expected_version").and_then(Value::as_str),
-            Some(tofu_contracts::research_discovery_birth::BIRTH_PROTOCOL | tofu_contracts::research_discovery_birth::HARVEST_PROTOCOL)) =>
+        "record.put"
+            if matches!(
+                payload.get("expected_version").and_then(Value::as_str),
+                Some(
+                    tofu_contracts::research_discovery_birth::BIRTH_PROTOCOL
+                        | tofu_contracts::research_discovery_birth::HARVEST_PROTOCOL
+                )
+            ) =>
         {
             use tofu_contracts::research_discovery_birth::{self as birth, BirthRequest};
             let logical_key = required_text(&payload, "key", 512)?;
-            let task = tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
-                .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+            let task =
+                tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
+                    .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
             if namespace != tofu_contracts::research_discovery::RUNS
-                || payload.get("user_id").is_some_and(|user| user.as_u64() != Some(owner_user_id))
+                || payload
+                    .get("user_id")
+                    .is_some_and(|user| user.as_u64() != Some(owner_user_id))
                 || !task.starts_with("research-")
             {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
             let step = if payload["expected_version"] == birth::BIRTH_PROTOCOL {
-                let request: BirthRequest = serde_json::from_value(payload["research_birth"].clone())
-                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+                let request: BirthRequest =
+                    serde_json::from_value(payload["research_birth"].clone())
+                        .map_err(|_| SemanticExecutionError::InvalidPayload)?;
                 if !birth::valid_request(&request) || birth::task_id(&request) != task {
                     return Err(SemanticExecutionError::InvalidPayload);
                 }
-                TransactionIrStep::ResearchDiscoveryBirth { request, updated_at_ms: now_unix_ms, slot: 0 }
+                TransactionIrStep::ResearchDiscoveryBirth {
+                    request,
+                    updated_at_ms: now_unix_ms,
+                    slot: 0,
+                }
             } else {
                 let claim = crate::worker_job::PublicationClaim::parse(payload.get("worker_claim"))
                     .map_err(map_storage_error)?
                     .ok_or(SemanticExecutionError::InvalidPayload)?;
                 TransactionIrStep::ResearchDiscoveryHarvest {
-                    task: task.to_owned(), claim, updated_at_ms: now_unix_ms, slot: 0,
+                    task: task.to_owned(),
+                    claim,
+                    updated_at_ms: now_unix_ms,
+                    slot: 0,
                 }
             };
             (
                 vec![step],
-                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: Vec::new(),
+                },
             )
         }
-        "record.put" if payload.get("expected_version").and_then(Value::as_str)
-            == Some(tofu_contracts::research_survey_map::PROTOCOL) =>
+        "record.put"
+            if payload.get("expected_version").and_then(Value::as_str)
+                == Some(tofu_contracts::research_survey_map::PROTOCOL) =>
         {
             let logical_key = required_text(&payload, "key", 512)?;
-            let task = tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
-                .filter(|task| task.starts_with("research-"))
-                .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+            let task =
+                tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
+                    .filter(|task| task.starts_with("research-"))
+                    .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
             if namespace != tofu_contracts::research_discovery::RUNS
-                || payload.get("user_id").is_some_and(|user| user.as_u64() != Some(owner_user_id))
+                || payload
+                    .get("user_id")
+                    .is_some_and(|user| user.as_u64() != Some(owner_user_id))
             {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
             let command = serde_json::from_value(
-                payload.get("research_survey_map").cloned().ok_or(SemanticExecutionError::InvalidPayload)?,
+                payload
+                    .get("research_survey_map")
+                    .cloned()
+                    .ok_or(SemanticExecutionError::InvalidPayload)?,
             )
-                .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            .map_err(|_| SemanticExecutionError::InvalidPayload)?;
             let claim = crate::worker_job::PublicationClaim::parse(payload.get("worker_claim"))
                 .map_err(map_storage_error)?
                 .ok_or(SemanticExecutionError::InvalidPayload)?;
             (
                 vec![TransactionIrStep::ResearchSurveyMap {
-                    task: task.to_owned(), claim, command, updated_at_ms: now_unix_ms, slot: 0,
+                    task: task.to_owned(),
+                    claim,
+                    command,
+                    updated_at_ms: now_unix_ms,
+                    slot: 0,
                 }],
-                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: Vec::new(),
+                },
             )
         }
-        "record.put" if payload.get("expected_version").and_then(Value::as_str)
-            == Some(tofu_contracts::research_review_dispatch::protocol()) =>
+        "record.put"
+            if payload.get("expected_version").and_then(Value::as_str)
+                == Some(tofu_contracts::research_review_dispatch::protocol()) =>
         {
             use tofu_contracts::research_review_dispatch::{scoped_task, DispatchCommand};
             let logical_key = required_text(&payload, "key", 512)?;
             let task = scoped_task(owner_user_id, logical_key)
                 .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
             if namespace != tofu_contracts::research_discovery::RUNS
-                || payload.get("user_id").is_some_and(|user| user.as_u64() != Some(owner_user_id))
+                || payload
+                    .get("user_id")
+                    .is_some_and(|user| user.as_u64() != Some(owner_user_id))
             {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
             let command: DispatchCommand = serde_json::from_value(
-                payload.get("research_review").cloned().ok_or(SemanticExecutionError::InvalidPayload)?,
-            ).map_err(|_| SemanticExecutionError::InvalidPayload)?;
+                payload
+                    .get("research_review")
+                    .cloned()
+                    .ok_or(SemanticExecutionError::InvalidPayload)?,
+            )
+            .map_err(|_| SemanticExecutionError::InvalidPayload)?;
             (
                 vec![TransactionIrStep::ResearchReviewTransition {
-                    task: task.to_owned(), command, updated_at_ms: now_unix_ms, slot: 0,
+                    task: task.to_owned(),
+                    command,
+                    updated_at_ms: now_unix_ms,
+                    slot: 0,
                 }],
-                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: Vec::new(),
+                },
             )
         }
         "record.put" if namespace == "channels.v1" && payload.contains_key("channels_approval") => {
             compile_channel_approval_records(&payload, tenant_id, owner_user_id, now_unix_ms)?
         }
-        "record.put" if namespace == tofu_contracts::desktop_device_waits::WAITS
-            && payload.contains_key(tofu_contracts::desktop_device_waits::DELIVER) =>
+        "record.put"
+            if namespace == tofu_contracts::desktop_device_waits::WAITS
+                && payload.contains_key(tofu_contracts::desktop_device_waits::DELIVER) =>
         {
             use tofu_contracts::desktop_device_waits::{Delivery, DELIVER};
-            if payload.keys().any(|key| !matches!(key.as_str(), "namespace" | "user_id" | DELIVER))
-                || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner_user_id))
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "namespace" | "user_id" | DELIVER))
+                || payload
+                    .get("user_id")
+                    .is_some_and(|id| id.as_u64() != Some(owner_user_id))
             {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
@@ -1081,17 +1171,27 @@ pub(super) fn compile_record(
             }
             (
                 vec![TransactionIrStep::DesktopWaitDelivery {
-                    request: Box::new(request), now_unix_ms, slot: 0,
+                    request: Box::new(request),
+                    now_unix_ms,
+                    slot: 0,
                 }],
-                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: Vec::new(),
+                },
             )
         }
-        "record.put" if namespace == tofu_contracts::desktop_device_waits::WAITS
-            && payload.contains_key(tofu_contracts::desktop_device_waits::REGISTER) =>
+        "record.put"
+            if namespace == tofu_contracts::desktop_device_waits::WAITS
+                && payload.contains_key(tofu_contracts::desktop_device_waits::REGISTER) =>
         {
             use tofu_contracts::desktop_device_waits::{Registration, REGISTER};
-            if payload.keys().any(|key| !matches!(key.as_str(), "namespace" | "user_id" | REGISTER))
-                || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner_user_id))
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "namespace" | "user_id" | REGISTER))
+                || payload
+                    .get("user_id")
+                    .is_some_and(|id| id.as_u64() != Some(owner_user_id))
             {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
@@ -1103,17 +1203,27 @@ pub(super) fn compile_record(
                     now_unix_ms,
                     slot: 0,
                 }],
-                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: Vec::new(),
+                },
             )
         }
-        "record.put" if namespace == tofu_contracts::desktop_pairing::RECORDS
-            && payload.contains_key(tofu_contracts::desktop_pairing::REDEEM) =>
+        "record.put"
+            if namespace == tofu_contracts::desktop_pairing::RECORDS
+                && payload.contains_key(tofu_contracts::desktop_pairing::REDEEM) =>
         {
             use tofu_contracts::desktop_pairing::{Redemption, REDEEM};
-            if payload.keys().any(|key| !matches!(key.as_str(), "namespace" | "user_id" | REDEEM)) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "namespace" | "user_id" | REDEEM))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
-            if payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner_user_id)) {
+            if payload
+                .get("user_id")
+                .is_some_and(|id| id.as_u64() != Some(owner_user_id))
+            {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
             let request: Redemption = serde_json::from_value(payload[REDEEM].clone())
@@ -1127,15 +1237,23 @@ pub(super) fn compile_record(
                     now_unix_ms,
                     slot: 0,
                 }],
-                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: Vec::new(),
+                },
             )
         }
-        "record.put" if namespace == tofu_contracts::desktop_pairing::RECORDS
-            && payload.contains_key(tofu_contracts::desktop_pairing::REPLACE) =>
+        "record.put"
+            if namespace == tofu_contracts::desktop_pairing::RECORDS
+                && payload.contains_key(tofu_contracts::desktop_pairing::REPLACE) =>
         {
             use tofu_contracts::desktop_pairing::{Replacement, REPLACE};
-            if payload.keys().any(|key| !matches!(key.as_str(), "namespace" | "user_id" | REPLACE))
-                || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner_user_id))
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "namespace" | "user_id" | REPLACE))
+                || payload
+                    .get("user_id")
+                    .is_some_and(|id| id.as_u64() != Some(owner_user_id))
             {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
@@ -1146,17 +1264,27 @@ pub(super) fn compile_record(
             }
             (
                 vec![TransactionIrStep::DesktopPairingReplacement {
-                    request: Box::new(request), now_unix_ms, slot: 0,
+                    request: Box::new(request),
+                    now_unix_ms,
+                    slot: 0,
                 }],
-                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: Vec::new(),
+                },
             )
         }
-        "record.put" if namespace == tofu_contracts::desktop_pairing::RECORDS
-            && payload.contains_key(tofu_contracts::desktop_pairing::DETACH) =>
+        "record.put"
+            if namespace == tofu_contracts::desktop_pairing::RECORDS
+                && payload.contains_key(tofu_contracts::desktop_pairing::DETACH) =>
         {
             use tofu_contracts::desktop_pairing::{TokenDetach, DETACH};
-            if payload.keys().any(|key| !matches!(key.as_str(), "namespace" | "user_id" | DETACH))
-                || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(owner_user_id))
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "namespace" | "user_id" | DETACH))
+                || payload
+                    .get("user_id")
+                    .is_some_and(|id| id.as_u64() != Some(owner_user_id))
             {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
@@ -1167,9 +1295,14 @@ pub(super) fn compile_record(
             }
             (
                 vec![TransactionIrStep::DesktopTokenDetach {
-                    request: Box::new(request), now_unix_ms, slot: 0,
+                    request: Box::new(request),
+                    now_unix_ms,
+                    slot: 0,
                 }],
-                TransactionIrResult::SlotOrLiteral { slot: 0, missing: Vec::new() },
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: Vec::new(),
+                },
             )
         }
         "record.put" => {
@@ -1178,7 +1311,11 @@ pub(super) fn compile_record(
             let claim = if payload.contains_key(tofu_contracts::scheduled_compaction::CLAIM) {
                 let claim = tofu_contracts::scheduled_compaction::MarkerClaim::parse(&payload)
                     .ok_or(SemanticExecutionError::InvalidPayload)?;
-                let expected_key = format!("{}:{:x}", claim.owner, Sha256::digest(claim.conversation.as_bytes()));
+                let expected_key = format!(
+                    "{}:{:x}",
+                    claim.owner,
+                    Sha256::digest(claim.conversation.as_bytes())
+                );
                 if claim.owner != owner_user_id || logical_key != expected_key {
                     return Err(SemanticExecutionError::AuthorityScopeMismatch);
                 }
@@ -1186,15 +1323,21 @@ pub(super) fn compile_record(
             } else {
                 if namespace == tofu_contracts::scheduled_compaction::NAMESPACE
                     && (payload.get("expected_version").and_then(Value::as_u64) != Some(0)
-                        || payload.get("value").is_some_and(|value| value.get("claim").is_some()))
+                        || payload
+                            .get("value")
+                            .is_some_and(|value| value.get("claim").is_some()))
                 {
                     return Err(SemanticExecutionError::InvalidPayload);
                 }
                 None
             };
             let claimed_value = claim.as_ref().map(|claim| claim.claimed_value());
-            let value_json = canonical_json(claimed_value.as_ref()
-                .or_else(|| payload.get("value")).unwrap_or(&Value::Null))?;
+            let value_json = canonical_json(
+                claimed_value
+                    .as_ref()
+                    .or_else(|| payload.get("value"))
+                    .unwrap_or(&Value::Null),
+            )?;
             let index = research_resume_index(&payload, &namespace, owner_user_id)?;
             let (expected_version, result) = match &index {
                 Some(index) => (
@@ -1233,7 +1376,9 @@ pub(super) fn compile_record(
             }
             let working_fact_guard = if let Some(admission) = working_fact_admission {
                 let conversation = required_text(&payload, facts::CONVERSATION, 128)?.to_owned();
-                let document = payload.get("value").and_then(Value::as_object)
+                let document = payload
+                    .get("value")
+                    .and_then(Value::as_object)
                     .ok_or(SemanticExecutionError::InvalidPayload)?;
                 let tenant = match document.get("tenant") {
                     None | Some(Value::Null) => None,
@@ -1245,14 +1390,21 @@ pub(super) fn compile_record(
                     if !admission.matches_consumer(&payload, document) {
                         return Err(SemanticExecutionError::AuthorityScopeMismatch);
                     }
-                    facts::consumer_key(owner_user_id, tenant, &conversation, &admission.task_id(), hash)
+                    facts::consumer_key(
+                        owner_user_id,
+                        tenant,
+                        &conversation,
+                        &admission.task_id(),
+                        hash,
+                    )
                 } else {
                     facts::key(owner_user_id, tenant, &conversation, hash)
                 };
                 if expected_version.is_none()
                     || payload.get("user_id").and_then(Value::as_u64) != Some(owner_user_id)
                     || document.get("owner").and_then(Value::as_u64) != Some(owner_user_id)
-                    || document.get("conversationId").and_then(Value::as_str) != Some(conversation.as_str())
+                    || document.get("conversationId").and_then(Value::as_str)
+                        != Some(conversation.as_str())
                     || record_key != logical_key
                 {
                     return Err(SemanticExecutionError::AuthorityScopeMismatch);
@@ -1279,10 +1431,16 @@ pub(super) fn compile_record(
             });
             if let Some(index) = index {
                 let guard = match index.discovery {
-                    Some((task, evidence)) => TransactionIrStep::ResearchDiscoveryPublication { task, evidence },
+                    Some((task, evidence)) => {
+                        TransactionIrStep::ResearchDiscoveryPublication { task, evidence }
+                    }
                     None => TransactionIrStep::EntityRequireAbsent {
-                        key: record_key(tenant_id, owner_user_id,
-                            tofu_contracts::research_discovery::BUDGETS, &index.budget_key)?,
+                        key: record_key(
+                            tenant_id,
+                            owner_user_id,
+                            tofu_contracts::research_discovery::BUDGETS,
+                            &index.budget_key,
+                        )?,
                     },
                 };
                 steps.insert(0, guard);
@@ -1323,8 +1481,12 @@ pub(super) fn compile_record(
             let logical_key = required_text(&payload, "key", 512)?.to_owned();
             let key = record_key(tenant_id, owner_user_id, &namespace, &logical_key)?;
             let expected_version = optional_expected_version(&payload)?;
-            let expected_value_json = payload.get("expected_value").map(canonical_json).transpose()?;
-            if expected_value_json.is_some() && !expected_version.is_some_and(|version| version > 0) {
+            let expected_value_json = payload
+                .get("expected_value")
+                .map(canonical_json)
+                .transpose()?;
+            if expected_value_json.is_some() && !expected_version.is_some_and(|version| version > 0)
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             (
@@ -1405,7 +1567,6 @@ pub(super) fn compile_record(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_recent_project(
     admitted: AdmittedRequest<'_>,
@@ -1511,7 +1672,6 @@ pub(super) fn compile_recent_project(
     })
 }
 
-
 pub(super) fn compile_project_relink(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -1557,7 +1717,6 @@ pub(super) fn compile_project_relink(
     })
 }
 
-
 fn log_aggregate_optional_text(
     payload: &Map<String, Value>,
     field: &str,
@@ -1570,7 +1729,6 @@ fn log_aggregate_optional_text(
         _ => Err(SemanticExecutionError::InvalidPayload),
     }
 }
-
 
 pub(super) fn compile_log_aggregate(
     admitted: AdmittedRequest<'_>,
@@ -1733,7 +1891,6 @@ pub(super) fn compile_log_aggregate(
     })
 }
 
-
 pub(super) fn compile_plugin(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -1836,7 +1993,6 @@ pub(super) fn compile_plugin(
     })
 }
 
-
 pub(super) fn compile_optimizer(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -1867,7 +2023,9 @@ pub(super) fn compile_optimizer(
     };
     use tofu_contracts::optimizer_fetch_quality as quality;
     let native_fetch_quality = payload.contains_key(quality::FLAG);
-    if native_fetch_quality && !quality::owns_operation(owner_user_id, admitted.operation.name, &payload) {
+    if native_fetch_quality
+        && !quality::owns_operation(owner_user_id, admitted.operation.name, &payload)
+    {
         return Err(SemanticExecutionError::AuthorityScopeMismatch);
     }
     let request = match admitted.operation.name {
@@ -1879,9 +2037,9 @@ pub(super) fn compile_optimizer(
             proposal_id: required_text(&payload, "proposal_id", 128)?.to_owned(),
             now_unix_ms,
         },
-        quality::ACTIVE if native_fetch_quality => crate::optimizer::Request::ActiveFetchQuality {
-            now_unix_ms,
-        },
+        quality::ACTIVE if native_fetch_quality => {
+            crate::optimizer::Request::ActiveFetchQuality { now_unix_ms }
+        }
         "optimizer.proposal.create" => crate::optimizer::Request::ProposalCreate {
             proposal: crate::optimizer::Proposal {
                 user_id: owner_user_id,
@@ -1906,7 +2064,8 @@ pub(super) fn compile_optimizer(
         "optimizer.proposal.update" => crate::optimizer::Request::ProposalUpdate {
             id: required_text(&payload, "proposal_id", 128)?.to_owned(),
             status: required_text(&payload, "status", 64)?.to_owned(),
-            expected_status: payload.get("expected_status")
+            expected_status: payload
+                .get("expected_status")
                 .map(|_| required_text(&payload, "expected_status", 64).map(str::to_owned))
                 .transpose()?,
             reason: optional("reason", usize::MAX)?,
@@ -1986,7 +2145,6 @@ pub(super) fn compile_optimizer(
     })
 }
 
-
 pub(super) fn compile_paper_document(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -2021,7 +2179,6 @@ pub(super) fn compile_paper_document(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_paper_build_artifact(
     admitted: AdmittedRequest<'_>,
@@ -2081,7 +2238,6 @@ pub(super) fn compile_paper_build_artifact(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_paper_artifact(
     admitted: AdmittedRequest<'_>,
@@ -2344,7 +2500,6 @@ pub(super) fn compile_paper_artifact(
     })
 }
 
-
 pub(super) fn compile_paper_podcast(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -2455,7 +2610,6 @@ pub(super) fn compile_paper_podcast(
     })
 }
 
-
 pub(super) fn compile_paper_library(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -2505,7 +2659,8 @@ pub(super) fn compile_paper_library(
         }
         "paper.library.delete" => crate::paper_library::Request::Delete {
             paper_id: required_text(&payload, "id", 256)?.to_owned(),
-            expected_reference: payload.get("expected_reference")
+            expected_reference: payload
+                .get("expected_reference")
                 .map(|value| serde_json::from_value(value.clone()))
                 .transpose()
                 .map_err(|_| SemanticExecutionError::InvalidPayload)?,
@@ -2618,7 +2773,6 @@ pub(super) fn compile_paper_library(
     })
 }
 
-
 pub(super) fn compile_paper(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -2715,7 +2869,6 @@ pub(super) fn compile_paper(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_raw_archive(
     admitted: AdmittedRequest<'_>,
@@ -2838,7 +2991,6 @@ pub(super) fn compile_raw_archive(
     })
 }
 
-
 fn parse_research_artifact(
     row: &Map<String, Value>,
     publication_only: bool,
@@ -2871,7 +3023,6 @@ fn parse_research_artifact(
         updated_at_ms: now_unix_ms,
     })
 }
-
 
 fn compile_research_publication_pair(
     pair: &Value,
@@ -2929,7 +3080,6 @@ fn compile_research_publication_pair(
         })
         .collect()
 }
-
 
 pub(super) fn compile_research(
     admitted: AdmittedRequest<'_>,
@@ -2998,12 +3148,29 @@ pub(super) fn compile_research(
         },
         "research.workspace.put" => {
             let invalid = SemanticExecutionError::InvalidPayload;
-            let (owner, action, revision_key) = match (payload.get("manuscript_settlement"), payload.get("analysis_settlement")) {
+            let (owner, action, revision_key) = match (
+                payload.get("manuscript_settlement"),
+                payload.get("analysis_settlement"),
+            ) {
                 (None, None) => (None, "", "expected_revision"),
-                (Some(settlement), None) if payload["expected_revision"] == "research-manuscript-resume/v1" =>
-                    (Some(settlement.as_object().ok_or_else(|| invalid.clone())?), "manuscript", "manuscript_expected_revision"),
-                (None, Some(settlement)) if payload["expected_revision"] == "research-analysis-resume/v1" =>
-                    (Some(settlement.as_object().ok_or_else(|| invalid.clone())?), "analyze", "analysis_expected_revision"),
+                (Some(settlement), None)
+                    if payload["expected_revision"] == "research-manuscript-resume/v1" =>
+                {
+                    (
+                        Some(settlement.as_object().ok_or_else(|| invalid.clone())?),
+                        "manuscript",
+                        "manuscript_expected_revision",
+                    )
+                }
+                (None, Some(settlement))
+                    if payload["expected_revision"] == "research-analysis-resume/v1" =>
+                {
+                    (
+                        Some(settlement.as_object().ok_or_else(|| invalid.clone())?),
+                        "analyze",
+                        "analysis_expected_revision",
+                    )
+                }
                 _ => return Err(invalid),
             };
             let expected_revision = payload
@@ -3048,11 +3215,14 @@ pub(super) fn compile_research(
                         return Err(invalid.clone());
                     }
                     let analysis = if action == "analyze" {
-                        let evidence = owner.get("evidence")
+                        let evidence = owner
+                            .get("evidence")
                             .and_then(crate::research::AnalysisEvidence::parse)
                             .ok_or_else(|| invalid.clone())?;
                         if terminal["result"]["action"] != "analyze"
-                            || !terminal["result"]["tool_receipts"].as_array().is_some_and(Vec::is_empty)
+                            || !terminal["result"]["tool_receipts"]
+                                .as_array()
+                                .is_some_and(Vec::is_empty)
                             || !terminal["result"]["usage_snapshot"].is_object()
                             || terminal["result"]["usage_snapshot"] != terminal["usage_snapshot"]
                         {
@@ -3139,7 +3309,6 @@ pub(super) fn compile_research(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_knowledge(
     admitted: AdmittedRequest<'_>,
@@ -3275,9 +3444,16 @@ pub(super) fn compile_knowledge(
             }
             crate::knowledge::KnowledgeRequest::DocumentPatch {
                 document_id: document_id()?,
-                expected_scope_and_digest: match (payload.get("expected_scope"), payload.get("expected_sha256")) {
+                expected_scope_and_digest: match (
+                    payload.get("expected_scope"),
+                    payload.get("expected_sha256"),
+                ) {
                     (None, None) => None,
-                    (Some(Value::String(expected)), Some(Value::String(digest))) if media_metadata_json.is_none() && scope.is_some() => Some((expected.clone(), digest.to_ascii_lowercase())),
+                    (Some(Value::String(expected)), Some(Value::String(digest)))
+                        if media_metadata_json.is_none() && scope.is_some() =>
+                    {
+                        Some((expected.clone(), digest.to_ascii_lowercase()))
+                    }
                     _ => return Err(SemanticExecutionError::InvalidPayload),
                 },
                 scope,
@@ -3308,10 +3484,15 @@ pub(super) fn compile_knowledge(
             } else {
                 crate::knowledge::KnowledgeRequest::DocumentReplace {
                     document,
-                    expected_updated_at: payload.get("expected_updated_at").map(|value|
-                        value.as_f64().filter(|value| value.is_finite() && *value >= 0.0)
-                            .ok_or(SemanticExecutionError::InvalidPayload)
-                    ).transpose()?,
+                    expected_updated_at: payload
+                        .get("expected_updated_at")
+                        .map(|value| {
+                            value
+                                .as_f64()
+                                .filter(|value| value.is_finite() && *value >= 0.0)
+                                .ok_or(SemanticExecutionError::InvalidPayload)
+                        })
+                        .transpose()?,
                     now_unix_ms,
                 }
             }
@@ -3373,9 +3554,10 @@ pub(super) fn compile_knowledge(
             crate::knowledge::KnowledgeRequest::AssetUpdate {
                 asset_id: required_text(&payload, "asset_id", 128)?.to_owned(),
                 updates,
-                expected_claim_updated_at: payload.get("expected_claim_updated_at").map(|value| {
-                    value.as_f64().ok_or(SemanticExecutionError::InvalidPayload)
-                }).transpose()?,
+                expected_claim_updated_at: payload
+                    .get("expected_claim_updated_at")
+                    .map(|value| value.as_f64().ok_or(SemanticExecutionError::InvalidPayload))
+                    .transpose()?,
                 chunk_content: optional_chunk_text("chunk_content")?,
                 chunk_search_text: optional_chunk_text("chunk_search_text")?,
                 now_unix_ms,
@@ -3475,7 +3657,6 @@ pub(super) fn compile_knowledge(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_daily_cost(
     admitted: AdmittedRequest<'_>,
@@ -3615,7 +3796,6 @@ pub(super) fn compile_daily_cost(
     })
 }
 
-
 const SCHEDULER_NUMERIC_FIELDS: &[&str] = &[
     "enabled",
     "notify_on_failure",
@@ -3629,7 +3809,6 @@ const SCHEDULER_NUMERIC_FIELDS: &[&str] = &[
     "promotion_streak",
     "fallback_streak",
 ];
-
 
 const SCHEDULER_TEXT_FIELDS: &[&str] = &[
     "name",
@@ -3657,7 +3836,6 @@ const SCHEDULER_TEXT_FIELDS: &[&str] = &[
     "promoted_at",
 ];
 
-
 fn scheduler_task_id(payload: &Map<String, Value>) -> Result<String, SemanticExecutionError> {
     let field = if payload.contains_key("task_id") {
         "task_id"
@@ -3672,7 +3850,6 @@ fn scheduler_task_id(payload: &Map<String, Value>) -> Result<String, SemanticExe
     .map(str::to_owned)
 }
 
-
 fn scheduler_integer(value: &Value) -> Result<i64, SemanticExecutionError> {
     match value {
         Value::Bool(value) => Ok(i64::from(*value)),
@@ -3684,7 +3861,6 @@ fn scheduler_integer(value: &Value) -> Result<i64, SemanticExecutionError> {
         _ => Err(SemanticExecutionError::InvalidPayload),
     }
 }
-
 
 fn scheduler_optional_text(
     payload: &Map<String, Value>,
@@ -3698,7 +3874,6 @@ fn scheduler_optional_text(
     }
 }
 
-
 fn scheduler_truncated_text(
     payload: &Map<String, Value>,
     field: &str,
@@ -3710,7 +3885,6 @@ fn scheduler_truncated_text(
         _ => Err(SemanticExecutionError::InvalidPayload),
     }
 }
-
 
 pub(crate) fn scheduler_create_document(
     payload: &Map<String, Value>,
@@ -3768,7 +3942,6 @@ pub(crate) fn scheduler_create_document(
     Ok(document)
 }
 
-
 fn scheduler_updates(
     payload: &Map<String, Value>,
 ) -> Result<Map<String, Value>, SemanticExecutionError> {
@@ -3806,7 +3979,6 @@ fn scheduler_updates(
     }
     Ok(updates)
 }
-
 
 pub(super) fn compile_scheduler(
     admitted: AdmittedRequest<'_>,
@@ -3956,23 +4128,37 @@ pub(super) fn compile_scheduler(
             }
         }
         "scheduler.task.update" if payload.contains_key("manual_delivery") => {
-            if payload.keys().any(|key| !matches!(key.as_str(), "task_id" | "user_id" | "manual_delivery")) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "task_id" | "user_id" | "manual_delivery"))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
-            let raw = payload["manual_delivery"].as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
+            let raw = payload["manual_delivery"]
+                .as_object()
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
             if raw.len() != 6 {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
-            let tools = raw.get("tools_config").ok_or(SemanticExecutionError::InvalidPayload)?.clone();
-            let config = raw.get("config").and_then(Value::as_object)
-                .ok_or(SemanticExecutionError::InvalidPayload)?.clone();
-            let conversation_revision = raw.get("expected_revision").and_then(Value::as_u64)
+            let tools = raw
+                .get("tools_config")
+                .ok_or(SemanticExecutionError::InvalidPayload)?
+                .clone();
+            let config = raw
+                .get("config")
+                .and_then(Value::as_object)
+                .ok_or(SemanticExecutionError::InvalidPayload)?
+                .clone();
+            let conversation_revision = raw
+                .get("expected_revision")
+                .and_then(Value::as_u64)
                 .ok_or(SemanticExecutionError::InvalidPayload)?;
             crate::scheduler::Request::ManualDelivery {
                 task_id: scheduler_task_id(&payload)?,
                 delivery: crate::scheduler::Delivery {
                     target: required_text(raw, "target", 512)?.to_owned(),
-                    tools, config,
+                    tools,
+                    config,
                     command: required_text(raw, "command_id", 128)?.to_owned(),
                     now: required_text(raw, "now", 64)?.to_owned(),
                     conversation_revision,
@@ -4112,7 +4298,6 @@ pub(super) fn compile_scheduler(
     })
 }
 
-
 const TIMER_TEXT_FIELDS: &[&str] = &[
     "conv_id",
     "source_task_id",
@@ -4135,7 +4320,6 @@ const TIMER_TEXT_FIELDS: &[&str] = &[
     "origin",
 ];
 
-
 pub(super) fn timer_id(payload: &Map<String, Value>) -> Result<String, SemanticExecutionError> {
     required_text(
         payload,
@@ -4144,7 +4328,6 @@ pub(super) fn timer_id(payload: &Map<String, Value>) -> Result<String, SemanticE
     )
     .map(str::to_owned)
 }
-
 
 fn timer_create_document(
     payload: &Map<String, Value>,
@@ -4208,7 +4391,6 @@ fn timer_create_document(
     Ok(document)
 }
 
-
 pub(crate) fn timer_poll_document(
     payload: &Map<String, Value>,
 ) -> Result<Map<String, Value>, SemanticExecutionError> {
@@ -4241,7 +4423,6 @@ pub(crate) fn timer_poll_document(
     .expect("JSON object literal")
     .clone())
 }
-
 
 pub(super) fn compile_orchestration(
     admitted: AdmittedRequest<'_>,
@@ -4288,15 +4469,16 @@ pub(super) fn compile_orchestration(
     })
 }
 
-
 pub(super) fn compile_integration_workspace(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
     let payload = payload_object(&admitted.request.payload)?;
     if let Some(queue) = payload.get("queue_request_id") {
-        if !matches!(admitted.operation.name, "integration.workspace.submit" | "integration.workspace.retry")
-            || queue.as_str() != admitted.request.command_id.as_deref()
+        if !matches!(
+            admitted.operation.name,
+            "integration.workspace.submit" | "integration.workspace.retry"
+        ) || queue.as_str() != admitted.request.command_id.as_deref()
             || !queue.is_string()
         {
             return Err(SemanticExecutionError::InvalidPayload);
@@ -4353,7 +4535,6 @@ pub(super) fn compile_integration_workspace(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_swarm(
     admitted: AdmittedRequest<'_>,
@@ -4422,7 +4603,6 @@ pub(super) fn compile_swarm(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_queue(
     admitted: AdmittedRequest<'_>,
@@ -4681,7 +4861,6 @@ pub(super) fn compile_queue(
     })
 }
 
-
 pub(super) fn compile_timer(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -4702,7 +4881,10 @@ pub(super) fn compile_timer(
         .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
     let request = match admitted.operation.name {
         "timer.create" if payload.contains_key("literal_creation") => {
-            if payload.keys().any(|key| !matches!(key.as_str(), "user_id" | "literal_creation")) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "user_id" | "literal_creation"))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let creation: tofu_contracts::timer_management::LiteralTimerCreation =
@@ -4714,7 +4896,11 @@ pub(super) fn compile_timer(
             let now = tofu_contracts::utc::format_utc_iso8601((now_unix_ms / 1000) as i64);
             let fields = creation.storage_fields(owner_user_id, &now);
             crate::timer::Request::CreateLiteral {
-                document: timer_create_document(fields.as_object().unwrap(), &creation.timer_id, owner_user_id)?,
+                document: timer_create_document(
+                    fields.as_object().unwrap(),
+                    &creation.timer_id,
+                    owner_user_id,
+                )?,
                 creation,
                 updated_at_ms: now_unix_ms.max(1),
             }
@@ -4728,16 +4914,23 @@ pub(super) fn compile_timer(
             }
         }
         "timer.get" if payload.contains_key("model_transport") => {
-            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "model_transport")) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "model_transport"))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let request = serde_json::from_value(payload["model_transport"].clone())
                 .map_err(|_| SemanticExecutionError::InvalidPayload)?;
-            crate::timer::Request::ReadModelObservation { timer_id: timer_id(&payload)?, request }
+            crate::timer::Request::ReadModelObservation {
+                timer_id: timer_id(&payload)?,
+                request,
+            }
         }
         "timer.get" => crate::timer::Request::Get {
             timer_id: timer_id(&payload)?,
-            creator_evidence: payload.get("creator_evidence").and_then(Value::as_bool) == Some(true),
+            creator_evidence: payload.get("creator_evidence").and_then(Value::as_bool)
+                == Some(true),
         },
         "timer.list" => {
             let limit = usize::try_from(optional_nonnegative_integer(&payload, "limit", 50)?)
@@ -4750,8 +4943,12 @@ pub(super) fn compile_timer(
                 let before = match payload.get("before") {
                     None => None,
                     Some(value) => {
-                        let cursor = value.as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
-                        let created_at = cursor.get("created_at").and_then(Value::as_str)
+                        let cursor = value
+                            .as_object()
+                            .ok_or(SemanticExecutionError::InvalidPayload)?;
+                        let created_at = cursor
+                            .get("created_at")
+                            .and_then(Value::as_str)
                             .ok_or(SemanticExecutionError::InvalidPayload)?;
                         Some((created_at.to_owned(), timer_id(cursor)?))
                     }
@@ -4781,18 +4978,27 @@ pub(super) fn compile_timer(
             updated_at_ms: now_unix_ms.max(1),
         },
         "timer.update" if payload.contains_key("literal_check") => {
-            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "literal_check")) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "literal_check"))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let request: tofu_contracts::timer_management::LiteralCheck =
                 serde_json::from_value(payload["literal_check"].clone())
                     .map_err(|_| SemanticExecutionError::InvalidPayload)?;
             crate::timer::Request::LiteralCheck {
-                timer_id: timer_id(&payload)?, request, workspace: None, updated_at_ms: now_unix_ms.max(1),
+                timer_id: timer_id(&payload)?,
+                request,
+                workspace: None,
+                updated_at_ms: now_unix_ms.max(1),
             }
         }
         "timer.update" if payload.contains_key("workspace_check") => {
-            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "workspace_check")) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "workspace_check"))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let workspace: tofu_contracts::timer_management::WorkspaceFileCheck =
@@ -4806,17 +5012,25 @@ pub(super) fn compile_timer(
             }
         }
         "timer.update" if payload.contains_key("paid_recover") => {
-            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "paid_recover")) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "paid_recover"))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let request = serde_json::from_value(payload["paid_recover"].clone())
                 .map_err(|_| SemanticExecutionError::InvalidPayload)?;
             crate::timer::Request::RecoverPaidCheck {
-                timer_id: timer_id(&payload)?, request, updated_at_ms: now_unix_ms.max(1),
+                timer_id: timer_id(&payload)?,
+                request,
+                updated_at_ms: now_unix_ms.max(1),
             }
         }
         "timer.update" if payload.contains_key("paid_check") => {
-            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "paid_check")) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "paid_check"))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let timer_id = timer_id(&payload)?;
@@ -4826,10 +5040,17 @@ pub(super) fn compile_timer(
             if !request.valid(owner_user_id, &timer_id) {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
-            crate::timer::Request::PaidCheck { timer_id, request, updated_at_ms: now_unix_ms.max(1) }
+            crate::timer::Request::PaidCheck {
+                timer_id,
+                request,
+                updated_at_ms: now_unix_ms.max(1),
+            }
         }
         "timer.update" if payload.contains_key("model_transport") => {
-            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "model_transport")) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "model_transport"))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let timer_id = timer_id(&payload)?;
@@ -4839,10 +5060,17 @@ pub(super) fn compile_timer(
             if !request.valid(owner_user_id, &timer_id) {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
-            crate::timer::Request::ModelTransport { timer_id, request, updated_at_ms: now_unix_ms.max(1) }
+            crate::timer::Request::ModelTransport {
+                timer_id,
+                request,
+                updated_at_ms: now_unix_ms.max(1),
+            }
         }
         "timer.update" if payload.contains_key("evaluation") => {
-            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "evaluation")) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "evaluation"))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let admission: tofu_contracts::timer_management::EvaluationAdmission =
@@ -4852,27 +5080,50 @@ pub(super) fn compile_timer(
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             crate::timer::Request::AdmitEvaluation {
-                timer_id: timer_id(&payload)?, admission, updated_at_ms: now_unix_ms.max(1),
+                timer_id: timer_id(&payload)?,
+                admission,
+                updated_at_ms: now_unix_ms.max(1),
             }
         }
         "timer.update" if payload.contains_key("delivery") => {
-            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "delivery")) {
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "delivery"))
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
-            let delivery = payload["delivery"].as_object()
-                .filter(|delivery| delivery.keys().all(|key| matches!(key.as_str(), "config" | "now" | "expected_revision" | "only_if_ready")))
+            let delivery = payload["delivery"]
+                .as_object()
+                .filter(|delivery| {
+                    delivery.keys().all(|key| {
+                        matches!(
+                            key.as_str(),
+                            "config" | "now" | "expected_revision" | "only_if_ready"
+                        )
+                    })
+                })
                 .ok_or(SemanticExecutionError::InvalidPayload)?;
-            let config = delivery.get("config").and_then(Value::as_object)
-                .cloned().ok_or(SemanticExecutionError::InvalidPayload)?;
+            let config = delivery
+                .get("config")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
             crate::timer::Request::Deliver {
                 timer_id: timer_id(&payload)?,
                 config,
-                only_if_ready: delivery.get("only_if_ready").map(|flag| {
-                    flag.as_bool().ok_or(SemanticExecutionError::InvalidPayload)
-                }).transpose()?.unwrap_or(false),
-                expected_revision: delivery.get("expected_revision").map(|revision| {
-                    revision.as_u64().ok_or(SemanticExecutionError::InvalidPayload)
-                }).transpose()?,
+                only_if_ready: delivery
+                    .get("only_if_ready")
+                    .map(|flag| flag.as_bool().ok_or(SemanticExecutionError::InvalidPayload))
+                    .transpose()?
+                    .unwrap_or(false),
+                expected_revision: delivery
+                    .get("expected_revision")
+                    .map(|revision| {
+                        revision
+                            .as_u64()
+                            .ok_or(SemanticExecutionError::InvalidPayload)
+                    })
+                    .transpose()?,
                 now: required_text(delivery, "now", 64)?.to_owned(),
                 updated_at_ms: now_unix_ms.max(1),
             }
@@ -4930,10 +5181,13 @@ pub(super) fn compile_timer(
             crate::timer::Request::PollCommit {
                 timer_id: timer_id(&payload)?,
                 poll,
-                evaluation: payload.get("evaluation").map(|value| {
-                    serde_json::from_value(value.clone())
-                        .map_err(|_| SemanticExecutionError::InvalidPayload)
-                }).transpose()?,
+                evaluation: payload
+                    .get("evaluation")
+                    .map(|value| {
+                        serde_json::from_value(value.clone())
+                            .map_err(|_| SemanticExecutionError::InvalidPayload)
+                    })
+                    .transpose()?,
                 settled_model: None,
                 updated_at_ms: now_unix_ms.max(1),
             }
@@ -4983,7 +5237,6 @@ pub(super) fn compile_timer(
     })
 }
 
-
 pub(super) fn compile_coordinator_report(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -4999,7 +5252,10 @@ pub(super) fn compile_coordinator_report(
         return Err(SemanticExecutionError::AuthorityScopeMismatch);
     }
     Ok(TransactionIr {
-        tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+        tenant_id: admitted
+            .request
+            .tenant_id
+            .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
         owner_user_id: report.scope.owner,
         operation: admitted.operation.name.to_owned(),
         operation_kind: admitted.operation.kind,
@@ -5008,11 +5264,13 @@ pub(super) fn compile_coordinator_report(
             updated_at_ms: now_unix_ms.max(1),
             slot: 0,
         }],
-        result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+        result: TransactionIrResult::SlotOrLiteral {
+            slot: 0,
+            missing: b"null".to_vec(),
+        },
         command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
     })
 }
-
 
 pub(super) fn compile_router_report_notice(
     admitted: AdmittedRequest<'_>,
@@ -5029,16 +5287,25 @@ pub(super) fn compile_router_report_notice(
         return Err(SemanticExecutionError::AuthorityScopeMismatch);
     }
     Ok(TransactionIr {
-        tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+        tenant_id: admitted
+            .request
+            .tenant_id
+            .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
         owner_user_id: delivery.user_id,
         operation: admitted.operation.name.to_owned(),
         operation_kind: admitted.operation.kind,
-        steps: vec![TransactionIrStep::RouterReportNotice { delivery, updated_at_ms: now_unix_ms.max(1), slot: 0 }],
-        result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+        steps: vec![TransactionIrStep::RouterReportNotice {
+            delivery,
+            updated_at_ms: now_unix_ms.max(1),
+            slot: 0,
+        }],
+        result: TransactionIrResult::SlotOrLiteral {
+            slot: 0,
+            missing: b"null".to_vec(),
+        },
         command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
     })
 }
-
 
 pub(super) fn compile_project_brain(
     admitted: AdmittedRequest<'_>,
@@ -5211,7 +5478,6 @@ pub(super) fn compile_project_brain(
     })
 }
 
-
 pub(super) fn compile_browser_site_observation(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -5320,7 +5586,6 @@ pub(super) fn compile_browser_site_observation(
     })
 }
 
-
 fn provider_tenant_label(payload: &Map<String, Value>) -> Result<String, SemanticExecutionError> {
     match payload.get("tenant_id") {
         None => Ok(String::new()),
@@ -5328,7 +5593,6 @@ fn provider_tenant_label(payload: &Map<String, Value>) -> Result<String, Semanti
         _ => Err(SemanticExecutionError::InvalidPayload),
     }
 }
-
 
 fn provider_optional_text(
     payload: &Map<String, Value>,
@@ -5344,7 +5608,6 @@ fn provider_optional_text(
     }
 }
 
-
 fn provider_number(
     payload: &Map<String, Value>,
     field: &str,
@@ -5357,11 +5620,9 @@ fn provider_number(
     Ok(if value == 0.0 { 0.0 } else { value })
 }
 
-
 fn provider_physical_milliseconds(value: f64) -> u64 {
     ((value * 1_000.0) as u64).max(1)
 }
-
 
 pub(super) fn compile_model_continuation(
     admitted: AdmittedRequest<'_>,
@@ -5422,7 +5683,6 @@ pub(super) fn compile_model_continuation(
     })
 }
 
-
 pub(super) fn compile_invocation(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -5470,7 +5730,6 @@ pub(super) fn compile_invocation(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_model_routing(
     admitted: AdmittedRequest<'_>,
@@ -5690,7 +5949,6 @@ pub(super) fn compile_model_routing(
     })
 }
 
-
 fn worker_job_optional_text(
     payload: &Map<String, Value>,
     field: &str,
@@ -5702,7 +5960,6 @@ fn worker_job_optional_text(
         _ => Err(SemanticExecutionError::InvalidPayload),
     }
 }
-
 
 pub(super) fn worker_job_now(
     payload: &Map<String, Value>,
@@ -5718,7 +5975,6 @@ pub(super) fn worker_job_now(
     }
     Ok(now_ms)
 }
-
 
 pub(crate) fn worker_job_request_digest(
     tenant_label: &str,
@@ -5738,7 +5994,6 @@ pub(crate) fn worker_job_request_digest(
     }
     Ok(encoded)
 }
-
 
 pub(super) fn compile_automation_run(
     admitted: AdmittedRequest<'_>,
@@ -5812,7 +6067,8 @@ pub(super) fn compile_automation_run(
         ];
         let companion = payload.get("responsibility");
         let control = payload.get("responsibility_control");
-        if payload.len() != fields.len() + usize::from(companion.is_some()) + usize::from(control.is_some())
+        if payload.len()
+            != fields.len() + usize::from(companion.is_some()) + usize::from(control.is_some())
             || companion.is_some_and(|value| !value.is_object())
             || control.is_some_and(|value| !value.is_object())
             || fields.iter().any(|field| !payload.contains_key(*field))
@@ -5986,7 +6242,6 @@ pub(super) fn compile_automation_run(
     })
 }
 
-
 /// The explicit, de-duplicated kind filter shared by a claim and its horizon.
 fn worker_job_claim_kinds(
     payload: &Map<String, Value>,
@@ -6008,7 +6263,6 @@ fn worker_job_claim_kinds(
     }
     Ok(task_kinds)
 }
-
 
 pub(super) fn compile_worker_job(
     admitted: AdmittedRequest<'_>,
@@ -6162,7 +6416,8 @@ pub(super) fn compile_worker_job(
                 _ => return Err(SemanticExecutionError::InvalidPayload),
             };
             if payload.len()
-                != fields.len() + usize::from(payload.contains_key("observed_wake_sequence"))
+                != fields.len()
+                    + usize::from(payload.contains_key("observed_wake_sequence"))
                     + usize::from(automation_clock)
                 || fields.iter().any(|f| !payload.contains_key(*f))
             {
@@ -6175,7 +6430,9 @@ pub(super) fn compile_worker_job(
                 .filter(|v| {
                     *v >= now
                         && *v <= MAX_WORKER_JOB_CLOCK_MILLISECONDS
-                        && (automation_clock || v.saturating_sub(now) <= MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS)
+                        && (automation_clock
+                            || v.saturating_sub(now)
+                                <= MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS)
                 })
                 .ok_or(SemanticExecutionError::InvalidPayload)?;
             (
@@ -6308,7 +6565,6 @@ pub(super) fn compile_worker_job(
     })
 }
 
-
 pub(super) fn compile_task_result(
     admitted: AdmittedRequest<'_>,
     authority_now_ms: u64,
@@ -6379,20 +6635,30 @@ pub(super) fn compile_task_result(
             let status = value.get("status").and_then(Value::as_str);
             let headless_event = match payload.get("headless_event") {
                 None if !role || status == Some("running") => None,
-                Some(event) if guarded && !require_parent && role == payload.contains_key("worker_claim") => {
+                Some(event)
+                    if guarded
+                        && !require_parent
+                        && role == payload.contains_key("worker_claim") =>
+                {
                     let event_type = match (status, expected_version) {
                         (Some("running"), 0) if !role => "start",
                         (Some(status @ ("done" | "error" | "aborted")), 1..) => status,
                         _ => return Err(SemanticExecutionError::InvalidPayload),
                     };
-                    if event["type"] != event_type || event["taskId"] != task_id
-                        || event["seq"].as_u64().is_none_or(|seq| seq == 0 || (seq == 1) != (event_type == "start"))
+                    if event["type"] != event_type
+                        || event["taskId"] != task_id
+                        || event["seq"]
+                            .as_u64()
+                            .is_none_or(|seq| seq == 0 || (seq == 1) != (event_type == "start"))
                     {
                         return Err(SemanticExecutionError::InvalidPayload);
                     }
                     role_terminal_receipt = role;
                     let append = json!({"task_id":task_id, "sequence":event["seq"], "event":event});
-                    Some(compile_event_item(append.as_object().expect("appended event"), authority_now_ms)?)
+                    Some(compile_event_item(
+                        append.as_object().expect("appended event"),
+                        authority_now_ms,
+                    )?)
                 }
                 _ => return Err(SemanticExecutionError::InvalidPayload),
             };
@@ -6491,7 +6757,10 @@ pub(super) fn compile_task_result(
             }
             (
                 vec![TransactionIrStep::HeadlessTaskReplayPage { request, slot: 0 }],
-                TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: b"null".to_vec(),
+                },
             )
         }
         "task_results.replay_get" => {
@@ -6691,7 +6960,6 @@ pub(super) fn compile_task_result(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_tenant_user(
     admitted: AdmittedRequest<'_>,
@@ -6898,7 +7166,6 @@ pub(super) fn compile_tenant_user(
     })
 }
 
-
 pub(super) fn compile_credential(
     admitted: AdmittedRequest<'_>,
     authority_now_ms: u64,
@@ -7054,11 +7321,18 @@ pub(super) fn compile_credential(
             }],
             result(),
         ),
-        "credential.touch" if payload.contains_key(tofu_contracts::desktop_device_waits::OBSERVE) => {
+        "credential.touch"
+            if payload.contains_key(tofu_contracts::desktop_device_waits::OBSERVE) =>
+        {
             use tofu_contracts::desktop_device_waits::{Observation, OBSERVE};
-            if payload.keys().any(|key| !matches!(key.as_str(), "owner_user_id" | "user_id" | OBSERVE))
-                || payload.get("owner_user_id").and_then(Value::as_u64) != Some(admitted.request.owner_id)
-                || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(admitted.request.owner_id))
+            if payload
+                .keys()
+                .any(|key| !matches!(key.as_str(), "owner_user_id" | "user_id" | OBSERVE))
+                || payload.get("owner_user_id").and_then(Value::as_u64)
+                    != Some(admitted.request.owner_id)
+                || payload
+                    .get("user_id")
+                    .is_some_and(|id| id.as_u64() != Some(admitted.request.owner_id))
             {
                 return Err(SemanticExecutionError::AuthorityScopeMismatch);
             }
@@ -7069,7 +7343,9 @@ pub(super) fn compile_credential(
             }
             (
                 vec![TransactionIrStep::DesktopConnectionObservation {
-                    observation: Box::new(observation), now_unix_ms: authority_now_ms, slot: 0,
+                    observation: Box::new(observation),
+                    now_unix_ms: authority_now_ms,
+                    slot: 0,
                 }],
                 result(),
             )
@@ -7184,7 +7460,6 @@ pub(super) fn compile_credential(
             .transpose()?,
     })
 }
-
 
 pub(super) fn compile_billing(
     admitted: AdmittedRequest<'_>,
@@ -7587,7 +7862,6 @@ pub(super) fn compile_billing(
     })
 }
 
-
 fn validate_provider_update(field: &str, value: &Value) -> Result<Value, SemanticExecutionError> {
     let singleton = Map::from_iter([(field.to_owned(), value.clone())]);
     match field {
@@ -7617,7 +7891,6 @@ fn validate_provider_update(field: &str, value: &Value) -> Result<Value, Semanti
         _ => Err(SemanticExecutionError::InvalidPayload),
     }
 }
-
 
 pub(super) fn compile_provider(
     admitted: AdmittedRequest<'_>,
@@ -7776,7 +8049,6 @@ pub(super) fn compile_provider(
     })
 }
 
-
 pub(super) fn validate_desktop_response(response: &[u8]) -> Result<(), SemanticExecutionError> {
     let value: Value = serde_json::from_slice(response)
         .map_err(|_| integrity_failure("desktop egress agent response is not valid JSON"))?;
@@ -7808,8 +8080,9 @@ pub(super) fn validate_desktop_response(response: &[u8]) -> Result<(), SemanticE
     Ok(())
 }
 
-
-pub(super) fn compile_system(admitted: AdmittedRequest<'_>) -> Result<TransactionIr, SemanticExecutionError> {
+pub(super) fn compile_system(
+    admitted: AdmittedRequest<'_>,
+) -> Result<TransactionIr, SemanticExecutionError> {
     let payload = payload_object(&admitted.request.payload)?;
     if !payload.is_empty() || admitted.operation.name != "system.schema_version" {
         return Err(SemanticExecutionError::InvalidPayload);
@@ -7830,7 +8103,6 @@ pub(super) fn compile_system(admitted: AdmittedRequest<'_>) -> Result<Transactio
         command_effects: None,
     })
 }
-
 
 pub(super) fn compile_rate_limit(
     admitted: AdmittedRequest<'_>,

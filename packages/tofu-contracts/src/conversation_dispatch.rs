@@ -17,7 +17,10 @@ pub fn retain_usage_recovery_confirmation(
 ) {
     match previous.get(USAGE_RECOVERY_CONFIRMATION_FIELD) {
         Some(confirmation) => {
-            updated.insert(USAGE_RECOVERY_CONFIRMATION_FIELD.into(), confirmation.clone());
+            updated.insert(
+                USAGE_RECOVERY_CONFIRMATION_FIELD.into(),
+                confirmation.clone(),
+            );
         }
         None => {
             updated.remove(USAGE_RECOVERY_CONFIRMATION_FIELD);

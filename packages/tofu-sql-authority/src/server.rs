@@ -430,7 +430,10 @@ impl Server {
                 return Err(StorageError::protocol("Invalid Swarm watch scope"));
             }
             return self.backend.worker_control().swarms.watch_filtered(
-                &json!({"cursor":watch.cursor}), deadline, Some(crate::control::Hint::Swarm(watch.scope)), None,
+                &json!({"cursor":watch.cursor}),
+                deadline,
+                Some(crate::control::Hint::Swarm(watch.scope)),
+                None,
             );
         }
         if operation == WORKER_WATCH_OPERATION || operation == CONVERSATION_WATCH_OPERATION {
@@ -442,9 +445,9 @@ impl Server {
                 if operation == CONVERSATION_WATCH_OPERATION { &control.conversations } else { &control.workers };
             if operation == WORKER_WATCH_OPERATION && payload_value.get("user_id").is_some() {
                 let owner = payload_value["user_id"].as_i64().filter(|owner| *owner > 0);
-                let Some(owner) = owner.filter(|_| payload_value.as_object().is_some_and(|body| {
-                    body.len() == 2 && body.contains_key("cursor")
-                })) else {
+                let Some(owner) = owner.filter(|_| {
+                    payload_value.as_object().is_some_and(|body| body.len() == 2 && body.contains_key("cursor"))
+                }) else {
                     return Err(StorageError::protocol("Invalid owner-scoped worker watch request"));
                 };
                 return channel.watch_filtered(&json!({"cursor":payload_value["cursor"]}), deadline, None, Some(owner));
@@ -568,10 +571,12 @@ impl Server {
                 return Ok(metrics);
             }
             ("maintenance", "system.integrity_check") => return self.backend.integrity_check(deadline),
-            ("maintenance", "system.preflight") => return Ok(match &self.backend {
-                AuthorityBackend::Sqlite(backend) => backend.health()["preflight"].clone(),
-                AuthorityBackend::Postgres(backend) => backend.startup_preflight().clone(),
-            }),
+            ("maintenance", "system.preflight") => {
+                return Ok(match &self.backend {
+                    AuthorityBackend::Sqlite(backend) => backend.health()["preflight"].clone(),
+                    AuthorityBackend::Postgres(backend) => backend.startup_preflight().clone(),
+                })
+            }
             ("maintenance", "system.backup") => return self.backend.backup(deadline),
             ("maintenance", "system.baseline") => return self.backend.baseline(deadline),
             _ => {}
@@ -586,15 +591,17 @@ impl Server {
             return Err(StorageError::protocol("Storage payload must be an object"));
         };
         use tofu_contracts::account_patch::{
-            AccountPatch, AdminUserCreate, AdminUserKeyMint, ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD,
-            ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
-            ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD, OperatorKeyMutation,
-            OPERATOR_KEY_FIELD, OPERATOR_KEY_PROOF_FIELD,
+            AccountPatch, AdminUserCreate, AdminUserKeyMint, OperatorKeyMutation, ADMIN_USER_CREATE,
+            ADMIN_USER_CREATE_PROOF_FIELD, ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD, ADMIN_USER_PATCH,
+            ADMIN_USER_PATCH_PROOF_FIELD, OPERATOR_KEY_FIELD, OPERATOR_KEY_PROOF_FIELD,
         };
         use tofu_contracts::password_session::{self, PasswordSessionMint};
         let account_proof_field = match operation.as_str() {
-            "credential.create" | "credential.update" if payload.contains_key(OPERATOR_KEY_FIELD)
-                && payload.contains_key(OPERATOR_KEY_PROOF_FIELD) => Some(OPERATOR_KEY_PROOF_FIELD),
+            "credential.create" | "credential.update"
+                if payload.contains_key(OPERATOR_KEY_FIELD) && payload.contains_key(OPERATOR_KEY_PROOF_FIELD) =>
+            {
+                Some(OPERATOR_KEY_PROOF_FIELD)
+            }
             ADMIN_USER_PATCH => Some(ADMIN_USER_PATCH_PROOF_FIELD),
             ADMIN_USER_CREATE if payload.contains_key(ADMIN_USER_CREATE_PROOF_FIELD) => {
                 Some(ADMIN_USER_CREATE_PROOF_FIELD)
@@ -615,8 +622,11 @@ impl Server {
             }
             let mut body = payload.clone();
             let proof = body.remove(proof_field).ok_or_else(refused)?;
-            let signature = proof.as_str().filter(|text| text.len() == 64)
-                .and_then(|text| hex::decode(text).ok()).ok_or_else(refused)?;
+            let signature = proof
+                .as_str()
+                .filter(|text| text.len() == 64)
+                .and_then(|text| hex::decode(text).ok())
+                .ok_or_else(refused)?;
             let command_id = request.get("command_id").and_then(Value::as_str).ok_or_else(refused)?;
             let signed_body = Value::Object(body);
             let message = if operation == ADMIN_USER_PATCH {
@@ -637,7 +647,8 @@ impl Server {
             } else {
                 let mint: PasswordSessionMint = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
                 mint.sqlite_proof_message(command_id)
-            }.map_err(|_| refused())?;
+            }
+            .map_err(|_| refused())?;
             let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes()).map_err(|_| refused())?;
             mac.update(&message);
             mac.verify_slice(&signature).map_err(|_| refused())?;
@@ -658,7 +669,8 @@ impl Server {
         let payload = payload_value.as_object().expect("authority payload is an object");
         if payload.contains_key(password_session::LOOKUP_SCOPE_FIELD)
             && (operation != password_session::AUTHENTICATION
-                || kind != "query" || self.backend.backend_name() != "sqlite"
+                || kind != "query"
+                || self.backend.backend_name() != "sqlite"
                 || payload.get(password_session::LOOKUP_SCOPE_FIELD) != Some(&Value::Bool(true))
                 || payload.len() != 3
                 || !payload.get("user_id").and_then(Value::as_i64).is_some_and(|owner| owner > 0)
@@ -679,44 +691,54 @@ impl Server {
         if payload.contains_key(other_field) {
             return Err(read_scope_error());
         }
-        let account_read = payload.get(scope_field)
+        let account_read = payload
+            .get(scope_field)
             .map(|scope| serde_json::from_value::<AccountReadScope>(scope.clone()))
             .transpose()
             .map_err(|_| read_scope_error())?;
         if account_read.is_some_and(|scope| {
-            self.backend.backend_name() != "sqlite" || kind != "query" || !scope.permits(&operation)
+            self.backend.backend_name() != "sqlite"
+                || kind != "query"
+                || !scope.permits(&operation)
                 || (operation == ADMIN_USER_LIST
                     && payload.get("user_id").and_then(Value::as_u64) != Some(scope.owner_user_id))
         }) {
             return Err(read_scope_error());
         }
-        let billing_account = if account_read.is_some()
-            && matches!(operation.as_str(), PAYMENT_LIST | WALLET_GET | LEDGER_LIST)
-        {
-            Some(payload.get("user_id").and_then(Value::as_str).filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| StorageError::new("database_forbidden", "Billing read requires an account"))?)
-        } else {
-            None
-        };
+        let billing_account =
+            if account_read.is_some() && matches!(operation.as_str(), PAYMENT_LIST | WALLET_GET | LEDGER_LIST) {
+                Some(
+                    payload
+                        .get("user_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or_else(|| StorageError::new("database_forbidden", "Billing read requires an account"))?,
+                )
+            } else {
+                None
+            };
         let compaction = payload.get("_nativeManualCompaction") == Some(&Value::Bool(true));
-        let private_compaction_record = payload.get("namespace").and_then(Value::as_str)
-            == Some(crate::native_manual_compaction::RECORD_NAMESPACE);
-        if (compaction && self.backend.backend_name() != "sqlite")
-            || (private_compaction_record && !compaction)
-        {
+        let private_compaction_record =
+            payload.get("namespace").and_then(Value::as_str) == Some(crate::native_manual_compaction::RECORD_NAMESPACE);
+        if (compaction && self.backend.backend_name() != "sqlite") || (private_compaction_record && !compaction) {
             return Err(StorageError::new("database_forbidden", "Invalid native manual compaction scope"));
         }
         let device_wait = payload.get(tofu_contracts::desktop_device_waits::NATIVE_SCOPE) == Some(&Value::Bool(true));
         if (payload.contains_key(tofu_contracts::desktop_device_waits::REGISTER)
             || payload.contains_key(tofu_contracts::desktop_device_waits::DELIVER)
-            || payload.contains_key(tofu_contracts::desktop_device_waits::OBSERVE)) && !device_wait {
-            return Err(StorageError::new("database_forbidden", "Native desktop wait mutation requires its owner scope"));
+            || payload.contains_key(tofu_contracts::desktop_device_waits::OBSERVE))
+            && !device_wait
+        {
+            return Err(StorageError::new(
+                "database_forbidden",
+                "Native desktop wait mutation requires its owner scope",
+            ));
         }
         if device_wait && self.backend.backend_name() != "sqlite" {
             return Err(StorageError::new("database_forbidden", "Invalid native desktop wait scope"));
         }
-        let optimizer_run = payload.get("namespace").and_then(Value::as_str)
-            == Some(tofu_contracts::optimizer_run::NAMESPACE);
+        let optimizer_run =
+            payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::optimizer_run::NAMESPACE);
         if (optimizer_run || payload.contains_key(tofu_contracts::optimizer_run::SQLITE_SCOPE))
             && (self.backend.backend_name() != "sqlite"
                 || !tofu_contracts::optimizer_run::owns_sqlite_record(&operation, payload))
@@ -725,10 +747,17 @@ impl Server {
         }
         let draft_scope = payload.get("namespace").and_then(Value::as_str)
             == Some(tofu_contracts::research_protocol_draft::NAMESPACE)
-            || (operation.starts_with("billing.") && payload.get("ref_id").and_then(Value::as_str)
-                .and_then(tofu_contracts::research_protocol_draft::request_digest).is_some());
+            || (operation.starts_with("billing.")
+                && payload
+                    .get("ref_id")
+                    .and_then(Value::as_str)
+                    .and_then(tofu_contracts::research_protocol_draft::request_digest)
+                    .is_some());
         if draft_scope && !compaction {
-            return Err(StorageError::new("database_forbidden", "Research protocol draft requires its scoped authority"));
+            return Err(StorageError::new(
+                "database_forbidden",
+                "Research protocol draft requires its scoped authority",
+            ));
         }
         let direct_chat_wallet = operation.starts_with("billing.")
             && payload.get("ref_id").and_then(Value::as_str).is_some_and(|request| {
@@ -738,8 +767,8 @@ impl Server {
             return Err(StorageError::new("database_forbidden", "Direct chat wallet requires its scoped authority"));
         }
         let spec = self.resolve(&operation, &kind)?;
-        let receipt_required = spec.requires_receipt(payload) ||
-            (matches!(operation.as_str(), "turn.event.record" | "turn.event.record_batch")
+        let receipt_required = spec.requires_receipt(payload)
+            || (matches!(operation.as_str(), "turn.event.record" | "turn.event.record_batch")
                 && payload.get("_nativeOwnerScope") == Some(&Value::Bool(true)))
             || (operation == "event.append_batch"
                 && payload.get(tofu_contracts::headless_client_sqlite::EVENT_BATCH_SCOPE) == Some(&Value::Bool(true)));

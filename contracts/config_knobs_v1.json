@@ -3628,9 +3628,9 @@
       "status": "legacy"
     },
     "TOFU_SUPERVISOR_PORT": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
+      "description": "Loopback lifecycle-manager port served by the supervisor. The manager forwards this exact effective value (default 15001) to the managed worker so the browser restart/shutdown door can attach to the same manager.",
+      "owner": "packages/tofu-manager/src/manager/state.rs",
+      "status": "documented"
     },
     "TOFU_SWARM_AUTOCONTINUE": {
       "description": "Existing swarm autocontinue environment override, read through the local configuration adapter in lib/swarm/integration/_config.py; defaults and validation remain owned there.",

@@ -44,7 +44,11 @@ fn openai_error(
     err_type: &str,
     message: &str,
 ) -> Response<BoxBody> {
-    raw_json_response(method, status, &openai_error_body(status, err_type, message))
+    raw_json_response(
+        method,
+        status,
+        &openai_error_body(status, err_type, message),
+    )
 }
 
 fn openai_error_body(status: StatusCode, err_type: &str, message: &str) -> Value {
@@ -276,15 +280,17 @@ pub(crate) async fn handle(
                         Ok(completion) => completion,
                         Err(detail) => {
                             return Some(openai_error(
-                                method, StatusCode::BAD_GATEWAY, "upstream_error", detail,
+                                method,
+                                StatusCode::BAD_GATEWAY,
+                                "upstream_error",
+                                detail,
                             ));
                         }
                     };
                     if target.protocol != "anthropic" && raw.get("choices").is_some() {
                         return Some(raw_json_response(method, StatusCode::OK, &raw));
                     }
-                    let (content, usage, finish) =
-                        extract_completion_parts(&target.protocol, &raw);
+                    let (content, usage, finish) = extract_completion_parts(&target.protocol, &raw);
                     Some(raw_json_response(
                         method,
                         StatusCode::OK,
@@ -603,15 +609,17 @@ pub(crate) async fn handle(
                         Ok(completion) => completion,
                         Err(detail) => {
                             return Some(anthropic_error(
-                                method, StatusCode::BAD_GATEWAY, "api_error", detail,
+                                method,
+                                StatusCode::BAD_GATEWAY,
+                                "api_error",
+                                detail,
                             ));
                         }
                     };
                     if target.protocol == "anthropic" && raw.get("content").is_some() {
                         return Some(raw_json_response(method, StatusCode::OK, &raw));
                     }
-                    let (content, usage, finish) =
-                        extract_completion_parts(&target.protocol, &raw);
+                    let (content, usage, finish) = extract_completion_parts(&target.protocol, &raw);
                     let in_tok = usage
                         .get("prompt_tokens")
                         .and_then(Value::as_u64)

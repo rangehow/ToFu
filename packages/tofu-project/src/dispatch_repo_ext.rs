@@ -7,11 +7,11 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use tofu_contracts::project_responsibility::{
-    plan_reservation, reservations, schema as responsibility_schema, Allowance as ResponsibilityAllowance,
-    Reservation,
-};
 pub use tofu_contracts::project_responsibility::definition as resp_build_definition;
+use tofu_contracts::project_responsibility::{
+    plan_reservation, reservations, schema as responsibility_schema,
+    Allowance as ResponsibilityAllowance, Reservation,
+};
 
 use crate::dispatch_core::{canonical_compact_json, scope_relative};
 use crate::error::{ProjectError, ProjectResult};
@@ -145,7 +145,9 @@ pub fn resp_check_record(
             || principal["owner_user_id"] != owner
             || principal["tenant_id"] != tenant
         {
-            return Err(ProjectError::ProjectDispatch("Responsibility principal changed".into()));
+            return Err(ProjectError::ProjectDispatch(
+                "Responsibility principal changed".into(),
+            ));
         }
         let cmd_id = ro.get("commandId").cloned().unwrap_or(Value::Null);
         let identity = format!(
@@ -161,8 +163,7 @@ pub fn resp_check_record(
             ));
         }
         let allowance = responsibility_allowance(&view["request"])?;
-        reservations(view, &identity, &allowance, sha256_hex)
-            .map_err(ProjectError::value)?;
+        reservations(view, &identity, &allowance, sha256_hex).map_err(ProjectError::value)?;
     }
     Ok(())
 }
@@ -173,8 +174,12 @@ pub fn resp_check_project_record(value: &Value, owner: i64, project: &str) -> Pr
         value,
         owner,
         project,
-        limits["responsibilitiesPerProject"].as_u64().expect("responsibility count limit") as usize,
-        limits["maxRecordBytes"].as_u64().expect("responsibility record limit") as usize,
+        limits["responsibilitiesPerProject"]
+            .as_u64()
+            .expect("responsibility count limit") as usize,
+        limits["maxRecordBytes"]
+            .as_u64()
+            .expect("responsibility record limit") as usize,
     )
 }
 
@@ -205,12 +210,16 @@ pub fn resp_validate_create(
 
 fn responsibility_allowance(request: &Value) -> ProjectResult<ResponsibilityAllowance> {
     ResponsibilityAllowance::from_request(request).ok_or_else(|| {
-        ProjectError::ProjectDispatch("A finite consistent responsibility allowance is required".into())
+        ProjectError::ProjectDispatch(
+            "A finite consistent responsibility allowance is required".into(),
+        )
     })
 }
 
 pub fn resp_project_stopped(row: &Value, scope_changes: &[Value]) -> bool {
-    scope_changes.iter().any(|change| tofu_contracts::project_responsibility::stopped_by(row, change))
+    scope_changes
+        .iter()
+        .any(|change| tofu_contracts::project_responsibility::stopped_by(row, change))
 }
 
 pub use tofu_contracts::project_responsibility::child_settlement as resp_settlement;
@@ -828,7 +837,10 @@ mod tests {
         view["tokensReserved"] = json!(40);
         view["occurrences"] = json!([plan["occurrence"]]);
         let replay = resp_reserve_plan(&view, "pr_fixture", "first", true, 501.0).unwrap();
-        assert_eq!(replay, json!({"action":"existing","occurrence":plan["occurrence"]}));
+        assert_eq!(
+            replay,
+            json!({"action":"existing","occurrence":plan["occurrence"]})
+        );
         let next = resp_reserve_plan(&view, "pr_fixture", "second", false, 482.0).unwrap();
         assert_eq!(next, json!({"action":"terminate","state":"exhausted"}));
         let stopped = resp_reserve_plan(&view, "pr_fixture", "second", true, 482.0).unwrap();

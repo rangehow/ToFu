@@ -37,7 +37,8 @@ fn preview_deck(root: &Path) -> Vec<u8> {
     let path = root.join("preview.pptx");
     let pages = [0, 1].map(|tone| {
         let source = format!("tone-{tone}.png");
-        let image = tofu_core_utils::vault_api_utils::qr_matrix_to_png_data_uri(&[vec![tone]], 16, 0);
+        let image =
+            tofu_core_utils::vault_api_utils::qr_matrix_to_png_data_uri(&[vec![tone]], 16, 0);
         let bytes = STANDARD
             .decode(image.strip_prefix("data:image/png;base64,").unwrap())
             .unwrap();

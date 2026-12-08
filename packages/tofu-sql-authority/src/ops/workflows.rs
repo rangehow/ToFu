@@ -8,8 +8,8 @@ pub(crate) mod runs;
 mod swarm;
 mod swarm_admission;
 mod swarm_native;
-pub(crate) mod text_role;
 pub(crate) mod swarm_teardown;
+pub(crate) mod text_role;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

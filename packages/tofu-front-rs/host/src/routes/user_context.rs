@@ -749,9 +749,7 @@ fn migrate_legacy_context(
             }
             _ => json!({"type": "response_preference", "text": text}),
         };
-        if let Ok(Some(item)) =
-            normalize_context_item(&raw, "legacy_migration", Some(&now), true)
-        {
+        if let Ok(Some(item)) = normalize_context_item(&raw, "legacy_migration", Some(&now), true) {
             items.push(Value::Object(item));
         }
     }
@@ -777,7 +775,10 @@ fn inherit_context_doc(root: &Map<String, Value>) -> Map<String, Value> {
         let mut copy = raw.clone();
         if let Some(obj) = copy.as_object_mut() {
             obj.remove("id");
-            obj.insert("source".to_owned(), Value::String("legacy_migration".to_owned()));
+            obj.insert(
+                "source".to_owned(),
+                Value::String("legacy_migration".to_owned()),
+            );
         }
         if let Ok(Some(item)) = normalize_context_item(&copy, "legacy_migration", Some(&now), true)
         {
@@ -1109,7 +1110,8 @@ async fn handle_put_context(
             .unwrap_or_else(|p| p.into_inner());
         save_context_items_locked(&data_dir, owner_id, &items_val, "manual")
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to save user context",
@@ -1198,7 +1200,8 @@ async fn handle_create_context_item(
         saved.insert("change_id".to_owned(), Value::String(String::new()));
         Ok(Value::Object(saved))
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to create context item",
@@ -1325,7 +1328,8 @@ async fn handle_update_context_item(
             Err(SaveContextErr::Io(msg)) => UpdateCtxOutcome::Io(msg),
         }
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to update context item",
@@ -1431,7 +1435,8 @@ async fn handle_delete_context_item(
         append_context_change(&data_dir, &scope, "delete", Some(&removed), None);
         DelCtxOutcome::Deleted
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to delete context item",
@@ -1584,7 +1589,8 @@ async fn handle_undo_context_change(
         saved.insert("item".to_owned(), restored);
         UndoOutcome::Ok(Value::Object(saved))
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to undo context change",
@@ -2011,7 +2017,8 @@ async fn handle_resolve_profile_pending(
             _ => PendingOutcome::Error,
         }
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to resolve pending profile proposal",

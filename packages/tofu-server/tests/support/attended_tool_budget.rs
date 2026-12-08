@@ -1,9 +1,9 @@
 //! Exercise a real local file tool and a nested agent request under an attended tool allowance.
-use super::swarm_dispatch::{MODEL, connect_authority, read_request, send, start_swarm_resident};
+use super::swarm_dispatch::{connect_authority, read_request, send, start_swarm_resident, MODEL};
 use super::*;
 use tofu_core_rs::engine::storage_v2::{
-    WorkerClaim, claim_next_worker_job, dispatch_attempt_worker, read_attempt, read_turn_record,
-    start_attempt,
+    claim_next_worker_job, dispatch_attempt_worker, read_attempt, read_turn_record, start_attempt,
+    WorkerClaim,
 };
 
 #[test]

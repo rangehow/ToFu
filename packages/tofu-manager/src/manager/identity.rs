@@ -1,6 +1,8 @@
 //! Worker process identity verification, port conflict detection and adoption.
 
-use super::{env_from_value, env_value, obj, value_text, Inner, LifecycleManager, DEFAULT_BOOT_GRACE};
+use super::{
+    env_from_value, env_value, obj, value_text, Inner, LifecycleManager, DEFAULT_BOOT_GRACE,
+};
 use crate::envpolicy::{self, Env};
 use crate::json::{Object, ObjectExt};
 use crate::lockstatus::{self, port_accepts};

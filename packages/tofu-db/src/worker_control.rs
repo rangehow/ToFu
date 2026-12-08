@@ -15,8 +15,8 @@ use std::{
     },
     time::Duration,
 };
-use uuid::Uuid;
 use tofu_contracts::swarm_result_watch;
+use uuid::Uuid;
 
 #[path = "generated_worker_control.rs"]
 mod contract;
@@ -97,9 +97,12 @@ impl<H: Clone + Ord + Serialize> CommitWatch<H> {
                 .expect("declared generation") += 1;
         }
         for waiter in state.waiters.values_mut() {
-            waiter.observed.extend(hints.iter().filter(|hint| {
-                waiter.scope.as_ref().is_none_or(|scope| scope == *hint)
-            }).cloned());
+            waiter.observed.extend(
+                hints
+                    .iter()
+                    .filter(|hint| waiter.scope.as_ref().is_none_or(|scope| scope == *hint))
+                    .cloned(),
+            );
         }
         self.changed.notify_all();
     }
@@ -155,20 +158,35 @@ impl<H: Clone + Ord + Serialize> CommitWatch<H> {
         if request.cursor.as_ref() == Some(&state.cursor) && !state.closed && !cancelled() {
             let key = Uuid::new_v4();
             let scoped = scope.is_some();
-            state.waiters.insert(key, Waiter { scope, observed: BTreeSet::new() });
+            state.waiters.insert(
+                key,
+                Waiter {
+                    scope,
+                    observed: BTreeSet::new(),
+                },
+            );
             let (next, _) = self
                 .changed
                 .wait_timeout_while(state, timeout, |state| {
-                    !state.closed && !cancelled() && if scoped {
-                        request.cursor.as_ref().is_some_and(|old| old.epoch == state.cursor.epoch)
-                            && state.waiters[&key].observed.is_empty()
-                    } else {
-                        request.cursor.as_ref() == Some(&state.cursor)
-                    }
+                    !state.closed
+                        && !cancelled()
+                        && if scoped {
+                            request
+                                .cursor
+                                .as_ref()
+                                .is_some_and(|old| old.epoch == state.cursor.epoch)
+                                && state.waiters[&key].observed.is_empty()
+                        } else {
+                            request.cursor.as_ref() == Some(&state.cursor)
+                        }
                 })
                 .map_err(|_| io::Error::other("commit watch poisoned"))?;
             state = next;
-            let hints = state.waiters.remove(&key).expect("admitted commit watch").observed;
+            let hints = state
+                .waiters
+                .remove(&key)
+                .expect("admitted commit watch")
+                .observed;
             if request
                 .cursor
                 .as_ref()
@@ -292,9 +310,16 @@ impl WorkerControl {
         self.swarms.notify_cancel();
     }
 
-    pub(crate) fn publish_swarm_results(&self, tenant_id: u64, scopes: BTreeSet<swarm_result_watch::Scope>) {
+    pub(crate) fn publish_swarm_results(
+        &self,
+        tenant_id: u64,
+        scopes: BTreeSet<swarm_result_watch::Scope>,
+    ) {
         if !scopes.is_empty() {
-            let hints = scopes.into_iter().map(|scope| SwarmHint { tenant_id, scope }).collect();
+            let hints = scopes
+                .into_iter()
+                .map(|scope| SwarmHint { tenant_id, scope })
+                .collect();
             self.swarms.publish(&["change"], &hints);
         }
     }
@@ -341,35 +366,45 @@ impl WorkerControl {
                 let watch: swarm_result_watch::Request = serde_json::from_value(payload)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
                 if watch.scope.user_id != scope.owner_id || !watch.scope.validated() {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "invalid Swarm watch scope"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "invalid Swarm watch scope",
+                    ));
                 }
                 let cursor = serde_json::from_value(watch.cursor)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-                self.swarms.watch_filtered(WatchRequest { cursor }, timeout, cancellation,
-                    Some(SwarmHint { tenant_id: scope.tenant_id.unwrap_or(0), scope: watch.scope }))
+                self.swarms.watch_filtered(
+                    WatchRequest { cursor },
+                    timeout,
+                    cancellation,
+                    Some(SwarmHint {
+                        tenant_id: scope.tenant_id.unwrap_or(0),
+                        scope: watch.scope,
+                    }),
+                )
             } else {
-            if payload
-                .as_object()
-                .is_none_or(|v| v.len() != 1 || !v.contains_key("cursor"))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "commit watch requires cursor",
-                ));
-            }
-            let watch = serde_json::from_value(payload)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-            match request.operation.as_str() {
-                WATCH_OPERATION => self.workers.watch_cancelled(watch, timeout, cancellation),
-                CONVERSATION_WATCH_OPERATION => {
-                    self.conversations
-                        .watch_cancelled(watch, timeout, cancellation)
+                if payload
+                    .as_object()
+                    .is_none_or(|v| v.len() != 1 || !v.contains_key("cursor"))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "commit watch requires cursor",
+                    ));
                 }
-                _ => Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "unknown commit watch",
-                )),
-            }
+                let watch = serde_json::from_value(payload)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                match request.operation.as_str() {
+                    WATCH_OPERATION => self.workers.watch_cancelled(watch, timeout, cancellation),
+                    CONVERSATION_WATCH_OPERATION => {
+                        self.conversations
+                            .watch_cancelled(watch, timeout, cancellation)
+                    }
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unknown commit watch",
+                    )),
+                }
             }?;
             if let Some(barrier) = self.acknowledgement.get() {
                 barrier.wait_requested_acknowledged(
@@ -433,31 +468,57 @@ mod tests {
         let run = format!("swarm-run:{}", "a".repeat(64));
         let other_run = format!("swarm-run:{}", "b".repeat(64));
         let scope = swarm_result_watch::Scope::new(11, "conversation", &run).unwrap();
-        let first = control.swarms.watch(WatchRequest { cursor: None }, Duration::ZERO).unwrap();
+        let first = control
+            .swarms
+            .watch(WatchRequest { cursor: None }, Duration::ZERO)
+            .unwrap();
         let first: serde_json::Value = serde_json::from_slice(&first).unwrap();
         let cursor = serde_json::from_value(first["cursor"].clone()).unwrap();
         std::thread::scope(|threads| {
-            let waiting = threads.spawn(|| control.swarms.watch_filtered(
-                WatchRequest { cursor }, Duration::from_secs(5), None,
-                Some(SwarmHint { tenant_id: 7, scope: scope.clone() }),
-            ).unwrap());
+            let waiting = threads.spawn(|| {
+                control
+                    .swarms
+                    .watch_filtered(
+                        WatchRequest { cursor },
+                        Duration::from_secs(5),
+                        None,
+                        Some(SwarmHint {
+                            tenant_id: 7,
+                            scope: scope.clone(),
+                        }),
+                    )
+                    .unwrap()
+            });
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while control.swarms.state.lock().unwrap().waiters.is_empty() {
-                assert!(std::time::Instant::now() < deadline, "Swarm watch did not enrol");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Swarm watch did not enrol"
+                );
                 std::thread::yield_now();
             }
             for (tenant, hint) in [
                 (8, scope.clone()),
-                (7, swarm_result_watch::Scope::new(12, "conversation", &run).unwrap()),
-                (7, swarm_result_watch::Scope::new(11, "other-conversation", &run).unwrap()),
-                (7, swarm_result_watch::Scope::new(11, "conversation", &other_run).unwrap()),
+                (
+                    7,
+                    swarm_result_watch::Scope::new(12, "conversation", &run).unwrap(),
+                ),
+                (
+                    7,
+                    swarm_result_watch::Scope::new(11, "other-conversation", &run).unwrap(),
+                ),
+                (
+                    7,
+                    swarm_result_watch::Scope::new(11, "conversation", &other_run).unwrap(),
+                ),
             ] {
                 control.publish_swarm_results(tenant, BTreeSet::from([hint]));
                 let state = control.swarms.state.lock().unwrap();
                 assert!(state.waiters.values().next().unwrap().observed.is_empty());
             }
             control.publish_swarm_results(7, BTreeSet::from([scope.clone()]));
-            let response: serde_json::Value = serde_json::from_slice(&waiting.join().unwrap()).unwrap();
+            let response: serde_json::Value =
+                serde_json::from_slice(&waiting.join().unwrap()).unwrap();
             assert_eq!(response["results"], json!([scope]));
         });
     }

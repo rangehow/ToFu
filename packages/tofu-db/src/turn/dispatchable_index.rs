@@ -18,7 +18,9 @@ pub(crate) fn single_live_main_attempt(
     )?;
     // The second entry proves ambiguity; there is no need to read the rest.
     let entries = database.entity_scan(transaction, &start, &end, 2)?;
-    let [(key, turn_id)] = entries.as_slice() else { return Ok(None) };
+    let [(key, turn_id)] = entries.as_slice() else {
+        return Ok(None);
+    };
     let attempt_id = lane_live_attempt_id(key, conversation_prefix(conversation_id)?.len())?;
     let turn_id = std::str::from_utf8(turn_id)
         .map_err(|_| invalid_data("lane live attempt Turn identity is malformed"))?;

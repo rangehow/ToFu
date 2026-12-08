@@ -808,7 +808,11 @@ pub fn committed_history_records<'a>(
         }
     }
     let planned_keys: Vec<Value>;
-    let keys = if let Some(keys) = board_keys.or_else(|| head.get("taskKeys").and_then(Value::as_array).map(Vec::as_slice)) {
+    let keys = if let Some(keys) = board_keys.or_else(|| {
+        head.get("taskKeys")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+    }) {
         keys
     } else {
         planned_keys = plan_transition_in_memory(&Value::Null, &[], board, &Map::new(), false)
@@ -818,11 +822,14 @@ pub fn committed_history_records<'a>(
         &planned_keys
     };
     let board_tasks = board["tasks"].as_array().map_or(&[][..], Vec::as_slice);
-    let mut on_board: BTreeMap<_, _> = keys.iter().zip(board_tasks)
+    let mut on_board: BTreeMap<_, _> = keys
+        .iter()
+        .zip(board_tasks)
         .filter_map(|(key, task)| key.as_str().map(|key| (key.to_owned(), task)))
         .collect();
     let updated_at = board["updatedAt"].as_i64().unwrap_or(0);
-    let mut records: Vec<_> = indexed.into_iter()
+    let mut records: Vec<_> = indexed
+        .into_iter()
         .map(|(key, record)| (record, on_board.remove(&key)))
         .collect();
     for (key, task) in on_board {
@@ -1233,7 +1240,9 @@ mod tests {
                 "tasks":[{"title":"Legacy board title","status":"completed"}]},
         });
         let records = committed_history_records(head.as_object().unwrap(), BTreeMap::new(), None);
-        let [(record, Some(task))] = records.as_slice() else { panic!("{records:?}") };
+        let [(record, Some(task))] = records.as_slice() else {
+            panic!("{records:?}")
+        };
         assert_eq!(record["key"], title_key("Legacy board title"));
         assert_eq!(record["title"], task["title"]);
         assert_eq!(record["changedAt"], 17);

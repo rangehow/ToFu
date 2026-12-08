@@ -3,12 +3,12 @@
 use super::*;
 use crate::generated_project_dispatch_storage as contract;
 use crate::versioned_document::{self, PutRequest};
-use tofu_contracts::project_file_grant::{FileGrantLimits, MARKER as FILE_GRANT};
 use tofu_contracts::project_dispatch::{
-    dependency_evidence_consumed, dependency_states_permit, segmented_ready, tool_free_consultation_profile,
-    DependencyScope, DispatchDocument, ProjectDependency, LINKED_REWORK_CONFIG,
-    ProjectDependencyGraph,
+    dependency_evidence_consumed, dependency_states_permit, segmented_ready,
+    tool_free_consultation_profile, DependencyScope, DispatchDocument, ProjectDependency,
+    ProjectDependencyGraph, LINKED_REWORK_CONFIG,
 };
+use tofu_contracts::project_file_grant::{FileGrantLimits, MARKER as FILE_GRANT};
 
 pub(crate) const MODE: &str = "project_dispatch_birth_v1";
 const BINDINGS: &str = "project.coordination.binding.v1";
@@ -156,7 +156,10 @@ pub(crate) fn assignment_document(
     let segmented = record(database, transaction, contract::DOCUMENTS, &slot(&hashed))?;
     let document = DispatchDocument::resolve(id, &hashed, direct, segmented)
         .map_err(|_| conflict("Project assignment identity has inconsistent storage evidence"))?;
-    if document.as_ref().is_some_and(DispatchDocument::is_segmented) {
+    if document
+        .as_ref()
+        .is_some_and(DispatchDocument::is_segmented)
+    {
         let head = record(database, transaction, contract::HEADS, project_key)?;
         if !head.as_ref().is_some_and(|(head, _)| segmented_ready(head)) {
             return Err(conflict("Project grant cutover has not finished"));
@@ -201,7 +204,9 @@ pub(crate) fn participant_evidence(
             if let Some((stop, _)) = record(database, transaction, namespace, &key)? {
                 if stop["owner"] != owner
                     || stop["conversationId"] != participant
-                    || stop["occurredAt"].as_f64().is_none_or(|time| time >= created || time < 0.0)
+                    || stop["occurredAt"]
+                        .as_f64()
+                        .is_none_or(|time| time >= created || time < 0.0)
                 {
                     stopped = true;
                 }
@@ -253,7 +258,8 @@ fn check_dependencies(
         return Ok(());
     }
     let binding = record(database, transaction, BINDINGS, project_key)?
-        .ok_or_else(unready)?.0;
+        .ok_or_else(unready)?
+        .0;
     let scope = DependencyScope {
         owner: transaction.owner_user_id(),
         tenant: &row["grant"]["tenant"],
@@ -263,42 +269,65 @@ fn check_dependencies(
         let Some(document) = assignment_document(database, transaction, project_key, &id)? else {
             continue;
         };
-        let mut node = ProjectDependency { assignment: document.into_record(), ..Default::default() };
+        let mut node = ProjectDependency {
+            assignment: document.into_record(),
+            ..Default::default()
+        };
         let assignment = &node.assignment;
         if let (Some(recipient), Some(coordinator), Some(created)) = (
-            assignment["request"]["recipientId"].as_str(), assignment["request"]["coordinatorId"].as_str(),
-            assignment["grant"]["createdAt"].as_f64().filter(|date| *date >= 0.0),
+            assignment["request"]["recipientId"].as_str(),
+            assignment["request"]["coordinatorId"].as_str(),
+            assignment["grant"]["createdAt"]
+                .as_f64()
+                .filter(|date| *date >= 0.0),
         ) {
             (node.participants_valid, node.stopped) = participant_evidence(
-                database, transaction, [coordinator, recipient], scope.project, created,
+                database,
+                transaction,
+                [coordinator, recipient],
+                scope.project,
+                created,
             )?;
             if !born && node.participants_valid && !node.stopped {
                 let receipt_key = format!("{project_key}:birth_receipts:{id}");
                 let receipt = record(database, transaction, contract::DOCUMENTS, &receipt_key)?;
-                let execution = receipt.as_ref().map_or(&Value::Null, |(receipt, _)| &receipt["execution"]);
+                let execution = receipt
+                    .as_ref()
+                    .map_or(&Value::Null, |(receipt, _)| &receipt["execution"]);
                 if let (Some(attempt), Some(turn)) = (
-                    execution["attemptId"].as_str(), execution["turnId"].as_str(),
+                    execution["attemptId"].as_str(),
+                    execution["turnId"].as_str(),
                 ) {
                     if *execution != assignment["execution"] {
                         graph.add(id, node, &scope);
                         continue;
                     }
-                    if let Some(bytes) = attempt_get_with_config(database, transaction, attempt, true)? {
+                    if let Some(bytes) =
+                        attempt_get_with_config(database, transaction, attempt, true)?
+                    {
                         let document: Value = serde_json::from_slice(&bytes)
                             .map_err(|_| invalid_data("Malformed prerequisite Attempt"))?;
                         let files = assignment["request"]["profile"]["mode"] == "files";
                         let marker = if files { FILE_GRANT } else { CONSULTATION };
-                        if document["config"][marker] == request_fingerprint(&assignment["request"]) {
+                        if document["config"][marker] == request_fingerprint(&assignment["request"])
+                        {
                             if let Some(task) = document["taskId"].as_str().filter(|_| files) {
                                 node.workspace = crate::integration_workspace::owned_workspace(
-                                    database, transaction, scope.owner, scope.project, task,
+                                    database,
+                                    transaction,
+                                    scope.owner,
+                                    scope.project,
+                                    task,
                                 )?;
                             }
                             node.attempt = document;
                         }
                     }
-                    if let Some(bytes) = get_with_projection(database, transaction, recipient, turn, false, None)? {
-                        node.turn = serde_json::from_slice(&bytes).map_err(|_| invalid_data("Malformed prerequisite Turn"))?;
+                    if let Some(bytes) =
+                        get_with_projection(database, transaction, recipient, turn, false, None)?
+                    {
+                        node.turn = serde_json::from_slice(&bytes)
+                            .map_err(|_| invalid_data("Malformed prerequisite Turn"))?;
                     }
                 }
             }
@@ -306,7 +335,8 @@ fn check_dependencies(
         graph.add(id, node, &scope);
     }
     dependency_states_permit(&graph.states(&scope, &binding), born)
-        .then_some(()).ok_or_else(unready)
+        .then_some(())
+        .ok_or_else(unready)
 }
 
 pub(super) fn create_pair(
@@ -332,9 +362,10 @@ pub(super) fn create_pair(
             "projectExecution":receipt["execution"], "_needsStart":false, "idempotentReplay":true
         }));
     }
-    let mut document = assignment_document(database, transaction, &project_key, &birth.assignment_id)?
-        .filter(|document| document.version == birth.assignment_version)
-        .ok_or_else(|| conflict("Project assignment version changed"))?;
+    let mut document =
+        assignment_document(database, transaction, &project_key, &birth.assignment_id)?
+            .filter(|document| document.version == birth.assignment_version)
+            .ok_or_else(|| conflict("Project assignment version changed"))?;
     let row = document.record();
     let grant = &row["grant"];
     let frozen = &row["request"];
@@ -388,27 +419,40 @@ pub(super) fn create_pair(
         || ["delegation", "coordinatorWake"]
             .iter()
             .any(|field| !frozen[*field].is_null())
-        || ["attachments", "acceptance"]
-            .iter()
-            .any(|field| {
-                frozen
-                    .get(*field)
-                    .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
-            })
+        || ["attachments", "acceptance"].iter().any(|field| {
+            frozen
+                .get(*field)
+                .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+        })
     {
-        return Err(conflict(
-            "Project grant does not admit this native worker",
-        ));
+        return Err(conflict("Project grant does not admit this native worker"));
     }
     let (binding, version) = record(database, transaction, BINDINGS, &project_key)?
         .ok_or_else(|| conflict("Project coordination binding disappeared"))?;
     if !tofu_contracts::project_dispatch::coordination_binding_matches(
-        &binding, version, owner, &birth.project, coordinator, &grant["bindingRevision"],
+        &binding,
+        version,
+        owner,
+        &birth.project,
+        coordinator,
+        &grant["bindingRevision"],
     ) {
         return Err(conflict("Project coordination binding changed"));
     }
-    require_responsibility(database, transaction, &project_key, row, request.committed_at_ms)?;
-    check_participants(database, transaction, [coordinator, &request.conversation_id], &birth.project, created)?;
+    require_responsibility(
+        database,
+        transaction,
+        &project_key,
+        row,
+        request.committed_at_ms,
+    )?;
+    check_participants(
+        database,
+        transaction,
+        [coordinator, &request.conversation_id],
+        &birth.project,
+        created,
+    )?;
     check_dependencies(database, transaction, row, &project_key, false)?;
     let source_id = source["turnId"]
         .as_str()
@@ -453,11 +497,13 @@ pub(super) fn create_pair(
     }).as_object().unwrap().clone();
     if let Some(limits) = file_limits {
         pair.config.remove(CONSULTATION);
-        pair.config.insert(FILE_GRANT.into(), json!(request_fingerprint(frozen)));
+        pair.config
+            .insert(FILE_GRANT.into(), json!(request_fingerprint(frozen)));
         pair.config.insert("executionLimits".into(), json!(limits));
     }
     if !frozen["reworkOf"].is_null() {
-        pair.config.insert(LINKED_REWORK_CONFIG.into(), Value::Bool(true));
+        pair.config
+            .insert(LINKED_REWORK_CONFIG.into(), Value::Bool(true));
     }
     if document.is_segmented() {
         pair.config.insert(
@@ -539,7 +585,9 @@ pub(super) fn reserve_model(
     let mut document = assignment_document(database, transaction, &project_key, id)?
         .ok_or_else(|| conflict("Project grant disappeared"))?;
     if document.is_segmented() && !project_segmented_grants {
-        return Err(conflict("The worker cannot settle a segmented project grant"));
+        return Err(conflict(
+            "The worker cannot settle a segmented project grant",
+        ));
     }
     let row = document.record();
     let grant = &row["grant"];
@@ -589,14 +637,30 @@ pub(super) fn reserve_model(
     let (binding, version) = record(database, transaction, BINDINGS, &project_key)?
         .ok_or_else(|| conflict("Project coordination binding disappeared"))?;
     if !tofu_contracts::project_dispatch::coordination_binding_matches(
-        &binding, version, owner, project, coordinator, &grant["bindingRevision"],
+        &binding,
+        version,
+        owner,
+        project,
+        coordinator,
+        &grant["bindingRevision"],
     ) {
         return Err(conflict("Project coordination binding changed"));
     }
     require_responsibility(database, transaction, &project_key, row, now_ms)?;
-    check_participants(database, transaction, [coordinator, conversation_id], project, created)?;
-    check_dependencies(database, transaction, row, &project_key,
-        dependency_evidence_consumed(request, config))?;
+    check_participants(
+        database,
+        transaction,
+        [coordinator, conversation_id],
+        project,
+        created,
+    )?;
+    check_dependencies(
+        database,
+        transaction,
+        row,
+        &project_key,
+        dependency_evidence_consumed(request, config),
+    )?;
     let source = &request["authorizationSource"];
     let source_id = source["turnId"]
         .as_str()
@@ -620,11 +684,17 @@ pub(super) fn reserve_model(
     });
     document.record_mut()["modelAttempts"] = json!([event]);
     put(
-        database, transaction, format!("{project_key}:assignments:{}", document.storage_id),
-        document.version, document.stored_value(), now_ms,
+        database,
+        transaction,
+        format!("{project_key}:assignments:{}", document.storage_id),
+        document.version,
+        document.stored_value(),
+        now_ms,
     )?;
-    Ok(json!({"event":event,"brief":request_brief(document.record())?,"deadline":deadline,"tokens":tokens,
-        "transactionalSettlement":true}))
+    Ok(
+        json!({"event":event,"brief":request_brief(document.record())?,"deadline":deadline,"tokens":tokens,
+        "transactionalSettlement":true}),
+    )
 }
 
 fn request_brief(row: &Value) -> io::Result<&str> {
@@ -647,8 +717,14 @@ fn require_responsibility(
     let namespace = tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
     let envelope = crate::automation_run::read(database, transaction, namespace, key)?
         .ok_or_else(|| conflict("Standing responsibility disappeared"))?;
-    if !tofu_contracts::project_responsibility::child_admitted(&envelope["value"], assignment, now as f64 / 1000.0) {
-        return Err(conflict("Standing responsibility no longer admits this child"));
+    if !tofu_contracts::project_responsibility::child_admitted(
+        &envelope["value"],
+        assignment,
+        now as f64 / 1000.0,
+    ) {
+        return Err(conflict(
+            "Standing responsibility no longer admits this child",
+        ));
     }
     Ok(())
 }
@@ -668,17 +744,35 @@ pub(super) fn check_scope_cancellation(
     let project = admission["projectPath"].as_str().ok_or_else(refusal)?;
     let assignment = admission["assignmentId"].as_str().ok_or_else(refusal)?;
     let owner = transaction.owner_user_id();
-    if admission["owner"] != owner || admission["tenant"] != *tenant || admission["recipientId"] != recipient {
+    if admission["owner"] != owner
+        || admission["tenant"] != *tenant
+        || admission["recipientId"] != recipient
+    {
         return Err(refusal());
     }
     let project_key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
-    let key = format!("{project_key}:scope_changes:{:x}", Sha256::digest(change_id.as_bytes()));
-    let (scope, _) = record(database, transaction, contract::DOCUMENTS, &key)?.ok_or_else(refusal)?;
-    let row = assignment_document(database, transaction, &project_key, assignment)?.ok_or_else(refusal)?;
+    let key = format!(
+        "{project_key}:scope_changes:{:x}",
+        Sha256::digest(change_id.as_bytes())
+    );
+    let (scope, _) =
+        record(database, transaction, contract::DOCUMENTS, &key)?.ok_or_else(refusal)?;
+    let row = assignment_document(database, transaction, &project_key, assignment)?
+        .ok_or_else(refusal)?;
     let witness = tofu_contracts::project_dispatch::ScopeCancellation {
-        owner, tenant, project, assignment, recipient,
-        turn: attempt.get("turnId").and_then(Value::as_str).ok_or_else(refusal)?,
-        attempt: attempt.get("attemptId").and_then(Value::as_str).ok_or_else(refusal)?,
+        owner,
+        tenant,
+        project,
+        assignment,
+        recipient,
+        turn: attempt
+            .get("turnId")
+            .and_then(Value::as_str)
+            .ok_or_else(refusal)?,
+        attempt: attempt
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .ok_or_else(refusal)?,
     };
     if !witness.authorizes(&scope["record"], change_id, row.record()) {
         return Err(refusal());
@@ -713,27 +807,40 @@ pub(super) fn check_queue_association(
     let document = assignment_document(database, transaction, &key, expected_assignment)?
         .ok_or_else(refusal)?;
     let row = document.record();
-    let (receipt, _) = record(database, transaction, contract::DOCUMENTS, &receipt_key)?
-        .ok_or_else(refusal)?;
+    let (receipt, _) =
+        record(database, transaction, contract::DOCUMENTS, &receipt_key)?.ok_or_else(refusal)?;
     let execution = json!({"turnId":attempt["turnId"],"attemptId":attempt["attemptId"]});
     if receipt["execution"] != execution
         || row["execution"] != execution
         || row["id"] != expected_assignment
         || row["grant"]["owner"] != owner
         || row["grant"]["tenant"] != *tenant
-        || !tofu_contracts::project_dispatch::queue_grant_matches(&row["grant"], admission, cancel_only)
+        || !tofu_contracts::project_dispatch::queue_grant_matches(
+            &row["grant"],
+            admission,
+            cancel_only,
+        )
         || row["request"]["projectPath"] != project
         || row["request"]["recipientId"] != conversation_id
         || {
-            let marker = if row["request"]["profile"]["mode"] == "files" { FILE_GRANT } else { CONSULTATION };
+            let marker = if row["request"]["profile"]["mode"] == "files" {
+                FILE_GRANT
+            } else {
+                CONSULTATION
+            };
             config[marker] != request_fingerprint(&row["request"])
         }
     {
         return Err(refusal());
     }
     if !cancel_only {
-        check_dependencies(database, transaction, row, &key,
-            dependency_evidence_consumed(&row["request"], config))?;
+        check_dependencies(
+            database,
+            transaction,
+            row,
+            &key,
+            dependency_evidence_consumed(&row["request"], config),
+        )?;
     }
     Ok(())
 }

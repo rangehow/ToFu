@@ -19,12 +19,19 @@ impl std::error::Error for ControlClientError {}
 pub(super) fn reply_work_budget(method: &str) -> Duration {
     match method {
         "browser_poll" | "browser_cookie_presence" => tofu_browser::bridge::POLL_WAIT,
-        "mcp_connect_configured" | "mcp_disconnect_configured" | "mcp_replace_tool_filter"
+        "mcp_connect_configured"
+        | "mcp_disconnect_configured"
+        | "mcp_replace_tool_filter"
         | "mcp_remove_configured" => {
             let contract: Value = serde_json::from_str(include_str!(
                 "../../../../../contracts/command_control_v1.json"
-            )).expect("valid command control contract");
-            Duration::from_millis(contract["mcpConnectWorkMilliseconds"].as_u64().expect("MCP connect confirmation budget"))
+            ))
+            .expect("valid command control contract");
+            Duration::from_millis(
+                contract["mcpConnectWorkMilliseconds"]
+                    .as_u64()
+                    .expect("MCP connect confirmation budget"),
+            )
         }
         "channel_github_account_probe" => {
             let schema: Value = serde_json::from_str(include_str!(
@@ -73,7 +80,13 @@ impl CommandControlClient {
         deadline_unix_ms: Option<u64>,
     ) -> Result<Value, ControlClientError> {
         Self::call_inner(
-            endpoint, method, task_id, owner_id, params, deadline_unix_ms, None,
+            endpoint,
+            method,
+            task_id,
+            owner_id,
+            params,
+            deadline_unix_ms,
+            None,
         )
     }
 
@@ -83,7 +96,15 @@ impl CommandControlClient {
         params: Value,
         cancel: &CancelToken,
     ) -> Result<Value, ControlClientError> {
-        Self::call_inner(endpoint, "paper_build", "", owner_id, params, None, Some(cancel))
+        Self::call_inner(
+            endpoint,
+            "paper_build",
+            "",
+            owner_id,
+            params,
+            None,
+            Some(cancel),
+        )
     }
 
     fn call_inner(
@@ -204,8 +225,13 @@ impl CommandControlClient {
             code: "control_failed".into(),
             detail: format!("encode failed: {err}"),
         })?;
-        if payload["method"] == "browser_poll" && encoded.len().saturating_sub(4) > MAX_CONTROL_FRAME_BYTES {
-            return Err(ControlClientError {code:"browser_poll_too_large".into(),detail:"browser poll exceeds the private frame limit".into()});
+        if payload["method"] == "browser_poll"
+            && encoded.len().saturating_sub(4) > MAX_CONTROL_FRAME_BYTES
+        {
+            return Err(ControlClientError {
+                code: "browser_poll_too_large".into(),
+                detail: "browser poll exceeds the private frame limit".into(),
+            });
         }
         stream
             .write_all(&encoded)

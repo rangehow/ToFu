@@ -2306,7 +2306,15 @@ pub(crate) fn delete(
     logical_key: &str,
     expected_version: Option<u64>,
 ) -> io::Result<Vec<u8>> {
-    delete_matching(database, transaction, key, namespace, logical_key, expected_version, None)
+    delete_matching(
+        database,
+        transaction,
+        key,
+        namespace,
+        logical_key,
+        expected_version,
+        None,
+    )
 }
 
 pub(crate) fn delete_matching(
@@ -2327,10 +2335,15 @@ pub(crate) fn delete_matching(
         if expected_version.is_some_and(|expected| expected != document.version) {
             return Err(conflict());
         }
-        if expected_value_json.is_some() || namespace == tofu_contracts::scheduled_compaction::NAMESPACE {
+        if expected_value_json.is_some()
+            || namespace == tofu_contracts::scheduled_compaction::NAMESPACE
+        {
             let current = materialize_value(
-                database, transaction.tenant_id(), transaction.owner_user_id(),
-                &document.value, MAX_MIGRATION_DOCUMENT_BYTES,
+                database,
+                transaction.tenant_id(),
+                transaction.owner_user_id(),
+                &document.value,
+                MAX_MIGRATION_DOCUMENT_BYTES,
             )?;
             let current: Value = serde_json::from_slice(&current)
                 .map_err(|_| invalid_data("versioned document value is not JSON"))?;
@@ -2345,7 +2358,9 @@ pub(crate) fn delete_matching(
                 && current.get("claim").is_some()
             {
                 if expected_value_json.is_none() {
-                    return Err(invalid_input("Claimed scheduled compaction requires an exact cancellation witness"));
+                    return Err(invalid_input(
+                        "Claimed scheduled compaction requires an exact cancellation witness",
+                    ));
                 }
                 if scheduled_compaction_applying(database, transaction, &current)? {
                     return Ok(br#"{"deleted":false,"applying":true}"#.to_vec());
@@ -2369,7 +2384,9 @@ pub(crate) fn scheduled_compaction_applying(
         return Ok(false);
     };
     if claim.owner != transaction.owner_user_id() {
-        return Err(invalid_data("Scheduled compaction marker escaped the transaction owner"));
+        return Err(invalid_data(
+            "Scheduled compaction marker escaped the transaction owner",
+        ));
     }
     let task = format!("conversation-attempt:{}", claim.attempt);
     let proof = crate::worker_job::PublicationClaim {
@@ -2377,11 +2394,24 @@ pub(crate) fn scheduled_compaction_applying(
         fencing_token: claim.token,
     };
     match crate::worker_job::require_conversation_publication_claim(
-        database, transaction, claim.attempt, &task, Some(&proof), true, false,
+        database,
+        transaction,
+        claim.attempt,
+        &task,
+        Some(&proof),
+        true,
+        false,
     ) {
         Ok(()) => Ok(crate::turn::current_main_attempt_config(
-            database, transaction, claim.conversation, claim.turn, claim.attempt, &task, None,
-        )?.is_some()),
+            database,
+            transaction,
+            claim.conversation,
+            claim.turn,
+            claim.attempt,
+            &task,
+            None,
+        )?
+        .is_some()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(error),
     }

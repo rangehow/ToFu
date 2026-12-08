@@ -1,10 +1,10 @@
 //! Execution arms for queue, orchestration, swarm, coordinator, worker-job, and task-result steps.
 
-use std::io;
-use serde_json::{Value};
 use super::super::helpers::{execute_fenced_indexed_append, invalid_input};
-use super::super::types::{TransactionIrStep};
+use super::super::types::TransactionIrStep;
 use super::PrepareContext;
+use serde_json::Value;
+use std::io;
 
 pub(super) fn execute_step<F: Fn() -> bool>(
     ctx: &mut PrepareContext<'_, F>,
@@ -12,7 +12,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
 ) -> io::Result<()> {
     match step {
         TransactionIrStep::Queue { request, slot } => {
-            ctx.slots[*slot] = Some(crate::queue::execute(ctx.database, ctx.transaction, request)?);
+            ctx.slots[*slot] = Some(crate::queue::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
         }
         TransactionIrStep::ModelContinuation { request, slot } => {
             ctx.slots[*slot] = Some(crate::model_continuation::execute(
@@ -36,7 +40,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             )?);
         }
         TransactionIrStep::Swarm { request, slot } => {
-            ctx.slots[*slot] = Some(crate::swarm::execute(ctx.database, ctx.transaction, request)?);
+            ctx.slots[*slot] = Some(crate::swarm::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
         }
         TransactionIrStep::Scheduler { request, slot } => {
             ctx.slots[*slot] = Some(crate::scheduler::execute(
@@ -46,31 +54,70 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             )?);
         }
         TransactionIrStep::Timer { request, slot } => {
-            ctx.slots[*slot] = Some(crate::timer::execute(ctx.database, ctx.transaction, request)?);
+            ctx.slots[*slot] = Some(crate::timer::execute(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
         }
-        TransactionIrStep::CoordinatorDeadline { delivery, updated_at_ms, slot } => {
+        TransactionIrStep::CoordinatorDeadline {
+            delivery,
+            updated_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::coordinator_deadline::deliver(
-                ctx.database, ctx.transaction, delivery, *updated_at_ms,
+                ctx.database,
+                ctx.transaction,
+                delivery,
+                *updated_at_ms,
             )?));
         }
-        TransactionIrStep::RecoverCoordinatorDeadline { request, updated_at_ms, slot } => {
+        TransactionIrStep::RecoverCoordinatorDeadline {
+            request,
+            updated_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::coordinator_deadline::recover(
-                ctx.database, ctx.transaction, request, *updated_at_ms,
+                ctx.database,
+                ctx.transaction,
+                request,
+                *updated_at_ms,
             )?));
         }
-        TransactionIrStep::CoordinatorBoard { write, updated_at_ms, slot } => {
+        TransactionIrStep::CoordinatorBoard {
+            write,
+            updated_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::coordinator_board::commit(
-                ctx.database, ctx.transaction, write, *updated_at_ms,
+                ctx.database,
+                ctx.transaction,
+                write,
+                *updated_at_ms,
             )?));
         }
-        TransactionIrStep::CoordinatorReport { report, updated_at_ms, slot } => {
+        TransactionIrStep::CoordinatorReport {
+            report,
+            updated_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::coordinator_report_publication::publish(
-                ctx.database, ctx.transaction, report, *updated_at_ms,
+                ctx.database,
+                ctx.transaction,
+                report,
+                *updated_at_ms,
             )?));
         }
-        TransactionIrStep::RouterReportNotice { delivery, updated_at_ms, slot } => {
+        TransactionIrStep::RouterReportNotice {
+            delivery,
+            updated_at_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::router_report_delivery::deliver(
-                ctx.database, ctx.transaction, delivery, *updated_at_ms,
+                ctx.database,
+                ctx.transaction,
+                delivery,
+                *updated_at_ms,
             )?));
         }
         TransactionIrStep::WorkerJobEnqueue {
@@ -260,9 +307,15 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 },
             )?));
         }
-        TransactionIrStep::VerifyCoordinatorDueWitness { proposal, observed_at_ms } => {
+        TransactionIrStep::VerifyCoordinatorDueWitness {
+            proposal,
+            observed_at_ms,
+        } => {
             crate::coordinator_deadline::require_due_witness(
-                ctx.database, ctx.transaction, proposal, *observed_at_ms,
+                ctx.database,
+                ctx.transaction,
+                proposal,
+                *observed_at_ms,
             )?;
         }
         TransactionIrStep::TaskResultCheckpoint {
@@ -298,8 +351,12 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 worker_claim.as_ref(),
             )?;
             if let Some(event) = headless_event {
-                let result: Value = serde_json::from_slice(&checkpoint)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid task checkpoint receipt"))?;
+                let result: Value = serde_json::from_slice(&checkpoint).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid task checkpoint receipt",
+                    )
+                })?;
                 if result["owned"] == true {
                     let append = crate::indexed_stream::AppendRequest {
                         task_id: event.task_id.clone(),
@@ -313,12 +370,22 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                         // terminal task binding in the same ctx.transaction.
                         crate::indexed_stream::append(ctx.database, ctx.transaction, &append)?
                     } else {
-                        execute_fenced_indexed_append(ctx.database, ctx.transaction, &append, &[], None)?
+                        execute_fenced_indexed_append(
+                            ctx.database,
+                            ctx.transaction,
+                            &append,
+                            &[],
+                            None,
+                        )?
                     };
-                    let appended: Value = serde_json::from_slice(&appended)
-                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid task event receipt"))?;
+                    let appended: Value = serde_json::from_slice(&appended).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid task event receipt")
+                    })?;
                     if appended.get("rejected").is_some() {
-                        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "task event was fenced"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "task event was fenced",
+                        ));
                     }
                 }
             }
@@ -353,7 +420,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             )?);
         }
         TransactionIrStep::HeadlessTaskReplayPage { request, slot } => {
-            ctx.slots[*slot] = Some(crate::task_result::headless_replay_page(ctx.database, ctx.transaction, request)?);
+            ctx.slots[*slot] = Some(crate::task_result::headless_replay_page(
+                ctx.database,
+                ctx.transaction,
+                request,
+            )?);
         }
         TransactionIrStep::TaskResultSummaryList {
             requested_user_id,
@@ -455,7 +526,9 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 },
             )?));
         }
-        _ => unreachable!("step {step:?} dispatched to wrong prepare domain (orchestration_workers)"),
+        _ => {
+            unreachable!("step {step:?} dispatched to wrong prepare domain (orchestration_workers)")
+        }
     }
     Ok(())
 }

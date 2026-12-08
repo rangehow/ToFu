@@ -25,17 +25,17 @@
 //! closed rather than bypassing the authority's proxy policy.
 
 #[cfg(feature = "native-network")]
-pub(crate) mod github_account;
-#[cfg(feature = "native-network")]
 pub(crate) mod channel_observation;
+#[cfg(feature = "native-network")]
+pub(crate) mod github_account;
 #[cfg(feature = "native-network")]
 pub(crate) mod github_outbox;
 #[cfg(feature = "native-network")]
 pub mod native;
-#[cfg(all(feature = "native-network", target_os = "linux"))]
-pub(crate) mod skill_archive;
 #[cfg(feature = "provider-streaming")]
 pub mod provider_streaming;
+#[cfg(all(feature = "native-network", target_os = "linux"))]
+pub(crate) mod skill_archive;
 
 use crate::callback::BindingCalls;
 use crate::errors::CallError;

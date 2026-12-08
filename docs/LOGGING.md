@@ -1341,7 +1341,7 @@ When storage is healthy and the investigation centers on one conversation, read
 the durable transcript itself before correlating log slices:
 
 ```bash
-python3 debug/inspect_conversation.py <conversation_id>
+tofu inspect-conversation <conversation_id>
 ```
 
 The read-only inspector renders turn-native conversations through the same

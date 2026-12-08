@@ -1,9 +1,9 @@
 //! Absolute deadline for an attended main conversation Attempt with no token or tool limit.
 use super::super::cancel::CancelToken;
+use crate::engine::limits::{evaluate_local_limit_reason, ExecutionLimits};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use crate::engine::limits::{evaluate_local_limit_reason, ExecutionLimits};
 
 pub(in crate::engine) const EXCEEDED: &str = "execution_deadline_exceeded";
 

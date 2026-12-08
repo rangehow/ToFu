@@ -655,7 +655,15 @@ pub(crate) fn set_status(
     user_id: &str,
     status: &str,
 ) -> io::Result<Option<Vec<u8>>> {
-    update_state(database, transaction, user_id, None, None, Some(status), None)
+    update_state(
+        database,
+        transaction,
+        user_id,
+        None,
+        None,
+        Some(status),
+        None,
+    )
 }
 pub(crate) fn record_login(
     database: &AuthorityDatabase,
@@ -789,5 +797,4 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     }
-
 }

@@ -55,7 +55,10 @@ impl ProductionToolPort {
     }
 
     pub(crate) fn with_owner_command_background(
-        mut self, context: &Map<String, Value>, data_root: &std::path::Path, attempt_id: &str,
+        mut self,
+        context: &Map<String, Value>,
+        data_root: &std::path::Path,
+        attempt_id: &str,
         shutdown: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         self.command_background_root =
@@ -64,7 +67,9 @@ impl ProductionToolPort {
         self.command_poll_allowed = super::command_background::permits_poll(context);
         #[cfg(target_os = "linux")]
         if self.command_background_root.is_some()
-            && context.get("_projectDispatchAdmission").is_none_or(Value::is_null)
+            && context
+                .get("_projectDispatchAdmission")
+                .is_none_or(Value::is_null)
         {
             self.command_background_wake = Some((attempt_id.to_owned(), shutdown));
         }
@@ -73,10 +78,19 @@ impl ProductionToolPort {
             &self.registry,
             super::command_background::Delivery::owned(&self),
         ) {
-            let stop_scope = self.storage_client.as_ref().filter(|_| self.command_stop_allowed)
-                .and_then(|storage| crate::engine::resident::BackgroundCommandScope::from_storage(storage));
+            let stop_scope = self
+                .storage_client
+                .as_ref()
+                .filter(|_| self.command_stop_allowed)
+                .and_then(|storage| {
+                    crate::engine::resident::BackgroundCommandScope::from_storage(storage)
+                });
             registry.bind_handoff_delivery(
-                self.owner_user_id, &self.task_id, &self.conversation_id, delivery, stop_scope,
+                self.owner_user_id,
+                &self.task_id,
+                &self.conversation_id,
+                delivery,
+                stop_scope,
             );
         }
         #[cfg(not(target_os = "linux"))]
@@ -164,11 +178,18 @@ impl ProductionToolPort {
         let turn = turn_id.clone();
         let client = Arc::clone(client);
         let tenant_id = client.tenant_id();
-        let target = self.task_id.strip_prefix("conversation-attempt:")
-            .filter(|_| tenant_id.is_some() || (client.backend() == StorageBackend::Sqlite
-                && (self.coordinator_report.is_some() || self.managed_owner_guidance)))
+        let target = self
+            .task_id
+            .strip_prefix("conversation-attempt:")
+            .filter(|_| {
+                tenant_id.is_some()
+                    || (client.backend() == StorageBackend::Sqlite
+                        && (self.coordinator_report.is_some() || self.managed_owner_guidance))
+            })
             .map(|attempt| LiveGuidanceTarget {
-                tenant_id, conversation_id: conversation.clone(), turn_id: turn.clone(),
+                tenant_id,
+                conversation_id: conversation.clone(),
+                turn_id: turn.clone(),
                 attempt_id: attempt.to_owned(),
             });
         let waiter = gates

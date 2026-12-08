@@ -156,7 +156,9 @@ impl OAuthTokenRecord {
         let identity = self.identity_headers();
         let mut headers = self.extra_headers.clone();
         headers.retain(|(name, _)| {
-            !identity.iter().any(|(field, _)| name.eq_ignore_ascii_case(field))
+            !identity
+                .iter()
+                .any(|(field, _)| name.eq_ignore_ascii_case(field))
         });
         headers.extend(identity);
         headers

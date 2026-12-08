@@ -2049,8 +2049,7 @@ impl OpenTurnSearchProjection {
         let mut turns = Vec::new();
         for (turn_id, revision) in dirty_turns {
             let item = ScopeItemKey::turn(turn_id);
-            let stored_key =
-                item_key(&transaction, &header.conversation_id, &header.scope, &item)?;
+            let stored_key = item_key(&transaction, &header.conversation_id, &header.scope, &item)?;
             match self.database.entity_get(&mut transaction, &stored_key)? {
                 Some(raw) => {
                     let state = decode_item(&raw)?.state;

@@ -1,9 +1,9 @@
 //! Relay provider events through the OpenAI and Anthropic compatibility routes.
 
+use crate::llm_wire::sse_framer::{SseEvent, SseFramer, MAX_SSE_EVENT_BYTES};
 use bytes::Bytes;
 use http::StatusCode;
 use serde_json::{json, Value};
-use crate::llm_wire::sse_framer::{SseEvent, SseFramer, MAX_SSE_EVENT_BYTES};
 use tokio::sync::mpsc;
 
 use super::{anthropic_error_body, openai_error_body};

@@ -4,13 +4,13 @@ use super::{
     ceiling_tiers, now_seconds, random_hex, read_device_policy_from_store,
     read_node_row_from_store, sha256_hex,
 };
-use crate::routes::RouteStore;
-use serde_json::{json, Value};
-use std::{fmt, io, time::Duration};
 use crate::desktop_domain::{
     state::{NewCommand, PendingPickup},
     DesktopEngine,
 };
+use crate::routes::RouteStore;
+use serde_json::{json, Value};
+use std::{fmt, io, time::Duration};
 use tokio::sync::Notify;
 use tokio::time::{timeout_at, Instant};
 
@@ -82,8 +82,15 @@ impl DesktopCommands {
         node: &str,
         credential: &str,
     ) -> Option<Value> {
-        self.request_adapter(owner, tenant, node, credential, "adapter_status", ADAPTER_STATUS_DEADLINE)
-            .await
+        self.request_adapter(
+            owner,
+            tenant,
+            node,
+            credential,
+            "adapter_status",
+            ADAPTER_STATUS_DEADLINE,
+        )
+        .await
     }
 
     pub(in crate::routes) async fn stop_adapter(
@@ -93,8 +100,15 @@ impl DesktopCommands {
         node: &str,
         credential: &str,
     ) -> Option<Value> {
-        self.request_adapter(owner, tenant, node, credential, "adapter_stop", ADAPTER_STOP_DEADLINE)
-            .await
+        self.request_adapter(
+            owner,
+            tenant,
+            node,
+            credential,
+            "adapter_stop",
+            ADAPTER_STOP_DEADLINE,
+        )
+        .await
     }
 
     async fn request_adapter(
@@ -107,7 +121,11 @@ impl DesktopCommands {
         deadline: Duration,
     ) -> Option<Value> {
         let binding = CommandBinding::new(owner, tenant, node, credential);
-        if self.engine.online_connection(&binding.agent_key, &binding.owner_scope, now_seconds()).is_null() {
+        if self
+            .engine
+            .online_connection(&binding.agent_key, &binding.owner_scope, now_seconds())
+            .is_null()
+        {
             return None;
         }
         let nonce = random_hex(16).ok()?;
@@ -213,13 +231,15 @@ impl DesktopCommands {
 
     #[cfg(target_os = "linux")]
     pub(super) fn workspace_command_services_available(
-        &self, link: &super::super::desktop_workspace::Link,
+        &self,
+        link: &super::super::desktop_workspace::Link,
         minimum_version: u64,
     ) -> bool {
         let binding = CommandBinding::new(link.owner, &link.tenant, &link.node, &link.credential);
         self.engine.agent_snapshot(&binding.agent_key)["protocol_features"]
             [tofu_resource_fabric::native_workspace::EXEC_SERVICES_FEATURE]
-            .as_u64().is_some_and(|version| version >= minimum_version)
+            .as_u64()
+            .is_some_and(|version| version >= minimum_version)
     }
 
     #[cfg(unix)]
@@ -233,10 +253,10 @@ impl DesktopCommands {
             tofu_resource_fabric::native_workspace::feature_for_command(command)
         };
         feature.is_some_and(|feature| {
-                self.engine.agent_snapshot(&binding.agent_key)["protocol_features"][feature]
-                    .as_u64()
-                    .is_some_and(|version| version >= 1)
-            })
+            self.engine.agent_snapshot(&binding.agent_key)["protocol_features"][feature]
+                .as_u64()
+                .is_some_and(|version| version >= 1)
+        })
     }
 
     #[cfg(unix)]
@@ -271,9 +291,15 @@ impl DesktopCommands {
 
     pub(super) fn public_web_stream_available(&self, binding: &CommandBinding) -> bool {
         #[cfg(unix)]
-        return self.workspace_feature_available(binding, tofu_resource_fabric::network::public_page::STREAM_COMMAND);
+        return self.workspace_feature_available(
+            binding,
+            tofu_resource_fabric::network::public_page::STREAM_COMMAND,
+        );
         #[cfg(not(unix))]
-        { let _ = binding; false }
+        {
+            let _ = binding;
+            false
+        }
     }
 
     pub(super) fn public_web_scope_available(
@@ -281,13 +307,14 @@ impl DesktopCommands {
         binding: &CommandBinding,
         scope: tofu_resource_fabric::network::public_page::PublicWebScope,
     ) -> bool {
-
         self.web_feature_available(binding, scope.feature())
     }
 
     pub(super) fn web_feature_available(&self, binding: &CommandBinding, feature: &str) -> bool {
         let agent = self.engine.agent_snapshot(&binding.agent_key);
-        agent["protocol_features"][feature].as_u64().is_some_and(|version| version >= 1)
+        agent["protocol_features"][feature]
+            .as_u64()
+            .is_some_and(|version| version >= 1)
             && agent["capabilities"]["egress"] == true
             && !self
                 .engine
@@ -312,7 +339,8 @@ impl DesktopCommands {
         if delegated {
             params["delegated"] = true.into();
         }
-        let nonce = random_hex(16).map_err(|_| io::Error::other("Could not identify the paired webpage request."))?;
+        let nonce = random_hex(16)
+            .map_err(|_| io::Error::other("Could not identify the paired webpage request."))?;
         let result = self
             .dispatch_command(
                 NewCommand {
@@ -335,11 +363,15 @@ impl DesktopCommands {
             Err(error) => return Err(io::Error::other(error)),
         };
         if reply.get("failure").is_some() {
-            return match serde_json::from_value::<WebRouteFailure>(reply).map_err(io::Error::other)? {
+            return match serde_json::from_value::<WebRouteFailure>(reply)
+                .map_err(io::Error::other)?
+            {
                 WebRouteFailure::ConnectionUnavailable => Ok(None),
             };
         }
-        serde_json::from_value(reply).map(Some).map_err(io::Error::other)
+        serde_json::from_value(reply)
+            .map(Some)
+            .map_err(io::Error::other)
     }
 
     pub(super) async fn probe_delegated_public_web(
@@ -352,20 +384,22 @@ impl DesktopCommands {
             return None;
         }
         let ttl = crate::desktop_domain::config::command_ttl_s();
-        let result = self.run_command(
-            NewCommand {
-                cmd_type: PROBE_COMMAND.into(),
-                params: json!({"target": target}),
-                target_agent_id: Some(binding.agent_key),
-                user_id: binding.owner_scope,
-                cmd_id: format!("{PROBE_COMMAND}:{}", random_hex(16).ok()?),
-                ttl: Some(ttl),
-                stream_limits: None,
-                fire_and_forget: false,
-                now: now_seconds(),
-            },
-            Duration::from_secs_f64(ttl),
-        ).await?;
+        let result = self
+            .run_command(
+                NewCommand {
+                    cmd_type: PROBE_COMMAND.into(),
+                    params: json!({"target": target}),
+                    target_agent_id: Some(binding.agent_key),
+                    user_id: binding.owner_scope,
+                    cmd_id: format!("{PROBE_COMMAND}:{}", random_hex(16).ok()?),
+                    ttl: Some(ttl),
+                    stream_limits: None,
+                    fire_and_forget: false,
+                    now: now_seconds(),
+                },
+                Duration::from_secs_f64(ttl),
+            )
+            .await?;
         let status = u16::try_from(result["status"].as_u64()?).ok()?;
         (200..600).contains(&status).then_some(status)
     }
@@ -374,18 +408,26 @@ impl DesktopCommands {
         self.dispatch_command(command, ttl).await.ok()
     }
 
-    async fn dispatch_command(&self, command: NewCommand, ttl: Duration) -> Result<Value, CommandFailure> {
-        let web_read = matches!(command.cmd_type.as_str(),
+    async fn dispatch_command(
+        &self,
+        command: NewCommand,
+        ttl: Duration,
+    ) -> Result<Value, CommandFailure> {
+        let web_read = matches!(
+            command.cmd_type.as_str(),
             "egress_http" | tofu_resource_fabric::network::public_page::STREAM_COMMAND
         );
-        let completion_owned = matches!(command.cmd_type.as_str(),
+        let completion_owned = matches!(
+            command.cmd_type.as_str(),
             tofu_resource_fabric::native_workspace::EXECUTE
                 | tofu_resource_fabric::native_workspace::UPLOAD_FILE
                 | tofu_resource_fabric::network::public_page::STREAM_COMMAND
         );
         let deadline = Instant::now() + ttl;
         let id = command.cmd_id.clone();
-        self.engine.enqueue_command(command).map_err(|_| CommandFailure::Unavailable)?;
+        self.engine
+            .enqueue_command(command)
+            .map_err(|_| CommandFailure::Unavailable)?;
         let mut pending = PendingCommand {
             engine: &self.engine,
             id,
@@ -402,13 +444,17 @@ impl DesktopCommands {
             let now = Instant::now();
             let pickup_deadline = if web_read && command["claimed_agent_id"].is_null() {
                 let wall_now = now_seconds();
-                match self.engine.pending_pickup(&pending.id, wall_now, now >= deadline) {
+                match self
+                    .engine
+                    .pending_pickup(&pending.id, wall_now, now >= deadline)
+                {
                     PendingPickup::Withdrawn => {
                         pending.id.clear();
                         return Err(CommandFailure::Undelivered);
                     }
                     PendingPickup::WaitUntil(expiry) => {
-                        let remaining = (expiry - wall_now).min(crate::desktop_domain::config::connected_window_s());
+                        let remaining = (expiry - wall_now)
+                            .min(crate::desktop_domain::config::connected_window_s());
                         Some(now + Duration::from_secs_f64(remaining))
                     }
                     PendingPickup::ObserveCompletion => None,
@@ -420,11 +466,14 @@ impl DesktopCommands {
                 return Err(CommandFailure::Unavailable);
             }
             if command["settled"] == true {
-                return command["error"].is_null().then(|| command["result"].take())
+                return command["error"]
+                    .is_null()
+                    .then(|| command["result"].take())
                     .ok_or(CommandFailure::Unavailable);
             }
             let wait_until = if completion_owned && command["delivery_acknowledged"] == true {
-                let window = Duration::from_secs_f64(crate::desktop_domain::config::connected_window_s());
+                let window =
+                    Duration::from_secs_f64(crate::desktop_domain::config::connected_window_s());
                 if self.engine.command_active_by_id(&pending.id, now_seconds()) {
                     inactive_since = None;
                     now + window

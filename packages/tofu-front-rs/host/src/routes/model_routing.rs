@@ -847,8 +847,8 @@ mod tests {
     fn live_authority_projects_and_reprepares() {
         let path = std::env::var("TOFU_LIVE_MODEL_ROUTING")
             .expect("set TOFU_LIVE_MODEL_ROUTING to a model_routing.get JSON row");
-        let root = std::env::var("TOFU_PROJECT_ROOT")
-            .expect("set TOFU_PROJECT_ROOT to the checkout root");
+        let root =
+            std::env::var("TOFU_PROJECT_ROOT").expect("set TOFU_PROJECT_ROOT to the checkout root");
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let document = raw["document"].as_object().unwrap().clone();
         struct EmptyStore;
@@ -886,10 +886,9 @@ mod tests {
         let release_dates = release_dates_for(&document);
         let pricing_rows = pricing_rows_for(&document, &inputs.official_pricing_rows);
         let pricing_model_ids: BTreeSet<String> = pricing_rows.keys().cloned().collect();
-        let retained = tofu_model_routing::subscriptions::retain_private_accounts(
-            &current, &current, false,
-        )
-        .unwrap();
+        let retained =
+            tofu_model_routing::subscriptions::retain_private_accounts(&current, &current, false)
+                .unwrap();
         let retained =
             tofu_oauth::subscriptions::retain_private_tiers(&retained, &current, false).unwrap();
         let mut admitted = tofu_model_routing::registration::prepare_registration_document(
@@ -906,12 +905,7 @@ mod tests {
         .unwrap();
         tofu_model_routing::revocation::record_explicit_revocations(&current, &mut admitted)
             .unwrap();
-        tofu_model_routing::domain::normalize_document(
-            &admitted,
-            Some(321),
-            &inputs.defaults,
-            &[],
-        )
-        .unwrap();
+        tofu_model_routing::domain::normalize_document(&admitted, Some(321), &inputs.defaults, &[])
+            .unwrap();
     }
 }

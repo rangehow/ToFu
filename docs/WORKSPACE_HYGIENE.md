@@ -48,12 +48,11 @@ committed.
 Reconstructible build and cache directories:
 
 - Rust unified `target/` (never per-crate `packages/*/target/` or `Cargo.lock`);
-- `node_modules/` (reinstall from `package-lock.json`);
-- Stray Python-era caches (`__pycache__/`, `.pytest_cache/`, `.ruff_cache/`,
-  `.hypothesis/`, `tofu_agent.egg-info/`).
+- `node_modules/` (reinstall from `package-lock.json`).
 
-`make clean-caches` removes stray Python-era caches only; it never touches the
-live undo store, `data/`, `logs/`, `uploads/`, `output/`, or `target/`.
+Remove either directory manually when you need the disk space. Neither is
+source, and deleting them never touches the live undo store, `data/`, `logs/`,
+`uploads/`, or `output/`.
 
 ## Recurring checks
 

@@ -146,8 +146,15 @@ fn cancel_scheduled_compaction(sqlite: bool) {
     };
     let original = schedule();
     assert_eq!(marker()["version"], 1);
-    let unauthenticated = request(server.address, "DELETE", &format!("{schedule_path}/scheduled/{original}"));
-    assert!(unauthenticated.starts_with("HTTP/1.1 401 "), "{unauthenticated}");
+    let unauthenticated = request(
+        server.address,
+        "DELETE",
+        &format!("{schedule_path}/scheduled/{original}"),
+    );
+    assert!(
+        unauthenticated.starts_with("HTTP/1.1 401 "),
+        "{unauthenticated}"
+    );
     assert_eq!(marker()["value"]["requestId"], original);
     seed(
         "turn.create_pair",
@@ -211,10 +218,14 @@ fn cancel_scheduled_compaction(sqlite: bool) {
     assert!(marker().is_null());
     assert!(!cancel(&replacement));
     assert_eq!(worker_jobs(), workers);
-    seed("record.put", json!({
-        "namespace": NAMESPACE, "key": marker_key, "expected_version": 0,
-        "value": {"owner": owner + 1, "conversationId": conversation, "requestId": "foreign-owner"},
-    }), "seed-conflicting-marker-owner");
+    seed(
+        "record.put",
+        json!({
+            "namespace": NAMESPACE, "key": marker_key, "expected_version": 0,
+            "value": {"owner": owner + 1, "conversationId": conversation, "requestId": "foreign-owner"},
+        }),
+        "seed-conflicting-marker-owner",
+    );
     assert!(!cancel("foreign-owner"));
     assert_eq!(marker()["value"]["owner"], owner + 1);
 
@@ -232,16 +243,25 @@ fn cancel_scheduled_compaction(sqlite: bool) {
         r#"{"commandId":"ordinary-compact-turn","message":"Keep the original","config":{"model":"gpt-4.1"}}"#,
     );
     let admitted = super::knowledge_batch_upload::json_response(&submitted, 200);
-    assert!(admitted["data"]["attempt"]["attemptId"].is_string(), "{admitted}");
+    assert!(
+        admitted["data"]["attempt"]["attemptId"].is_string(),
+        "{admitted}"
+    );
     let read_turns = || {
-        read("turn.list", json!({"conversation_id":ordinary,"user_id":owner}))
+        read(
+            "turn.list",
+            json!({"conversation_id":ordinary,"user_id":owner}),
+        )
     };
     let original_turns = read_turns();
     let original_workers = worker_jobs();
     let compact = || {
         let response = request_with_body(
-            server.address, "POST", &format!("/api/v4/conversations/{ordinary}/compact"),
-            Some(token), "{}",
+            server.address,
+            "POST",
+            &format!("/api/v4/conversations/{ordinary}/compact"),
+            Some(token),
+            "{}",
         );
         super::knowledge_batch_upload::json_response(&response, 200)["data"].clone()
     };
@@ -251,7 +271,10 @@ fn cancel_scheduled_compaction(sqlite: bool) {
     assert!(first["protection"].is_null());
     assert_eq!(first["appliesAt"], "next_reply");
     let marker_key = format!("{owner}:{:x}", Sha256::digest(ordinary.as_bytes()));
-    let stored = read("record.get", json!({"namespace":NAMESPACE,"key":marker_key}));
+    let stored = read(
+        "record.get",
+        json!({"namespace":NAMESPACE,"key":marker_key}),
+    );
     assert_eq!(stored["value"]["requestId"], first["requestId"]);
     assert_eq!(stored["value"]["owner"], owner);
     assert_eq!(stored["value"]["conversationId"], ordinary);
@@ -269,10 +292,16 @@ fn cancel_scheduled_compaction(sqlite: bool) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let claim_next = |id| seed("worker_job.claim_next", json!({
-        "user_id":owner,"worker_id":worker_id,"task_kinds":["conversation-attempt"],
-        "now_ms":now,"lease_ms":60_000,
-    }), id);
+    let claim_next = |id| {
+        seed(
+            "worker_job.claim_next",
+            json!({
+                "user_id":owner,"worker_id":worker_id,"task_kinds":["conversation-attempt"],
+                "now_ms":now,"lease_ms":60_000,
+            }),
+            id,
+        )
+    };
     let first_job = claim_next("claim-active-compaction-worker");
     let job = if first_job["taskId"] == *task {
         first_job
@@ -281,35 +310,63 @@ fn cancel_scheduled_compaction(sqlite: bool) {
     };
     assert_eq!(job["taskId"], *task);
     let proof = json!({"worker_id":worker_id,"fencing_token":job["fencingToken"]});
-    let started = seed("turn.attempt.start", json!({
-        "user_id":owner,"attempt_id":attempt,"task_id":task,"worker_claim":proof,
-    }), "enter-ordinary-compaction-worker");
+    let started = seed(
+        "turn.attempt.start",
+        json!({
+            "user_id":owner,"attempt_id":attempt,"task_id":task,"worker_claim":proof,
+        }),
+        "enter-ordinary-compaction-worker",
+    );
     assert_eq!(started["status"], "running");
-    let claimed = seed("record.put", json!({
-        "namespace":NAMESPACE,"key":marker_key,"conversation_id":ordinary,"user_id":owner,
-        "expected_version":stored["version"],"expected_value":stored["value"],
-        "scheduled_compaction_claim":{"turn_id":turn,"attempt_id":attempt,"worker_claim":proof},
-    }), "claim-ordinary-schedule");
+    let claimed = seed(
+        "record.put",
+        json!({
+            "namespace":NAMESPACE,"key":marker_key,"conversation_id":ordinary,"user_id":owner,
+            "expected_version":stored["version"],"expected_value":stored["value"],
+            "scheduled_compaction_claim":{"turn_id":turn,"attempt_id":attempt,"worker_claim":proof},
+        }),
+        "claim-ordinary-schedule",
+    );
     assert_eq!(claimed["version"], 2);
     let cancel_ordinary = || {
         let response = request_with_token(
             server.address,
             "DELETE",
-            &format!("/api/v4/conversations/{ordinary}/compact/scheduled/{}", first["requestId"].as_str().unwrap()),
+            &format!(
+                "/api/v4/conversations/{ordinary}/compact/scheduled/{}",
+                first["requestId"].as_str().unwrap()
+            ),
             Some(token),
         );
         super::knowledge_batch_upload::json_response(&response, 200)
     };
     let applying = cancel_ordinary();
     assert_eq!(applying["data"], json!({"cancelled":false,"applying":true}));
-    assert_eq!(read("record.get", json!({"namespace":NAMESPACE,"key":marker_key}))["version"], 2);
-    let stopped = seed("worker_job.complete", json!({
-        "user_id":owner,"task_id":task,"worker_id":worker_id,"fencing_token":job["fencingToken"],
-        "now_ms":now,"terminal_status":"failed","result_ref":"","error":{"code":"fixture_failure"},
-    }), "settle-ordinary-compaction-worker");
+    assert_eq!(
+        read(
+            "record.get",
+            json!({"namespace":NAMESPACE,"key":marker_key})
+        )["version"],
+        2
+    );
+    let stopped = seed(
+        "worker_job.complete",
+        json!({
+            "user_id":owner,"task_id":task,"worker_id":worker_id,"fencing_token":job["fencingToken"],
+            "now_ms":now,"terminal_status":"failed","result_ref":"","error":{"code":"fixture_failure"},
+        }),
+        "settle-ordinary-compaction-worker",
+    );
     assert_eq!(stopped["ok"], true);
-    assert_eq!(cancel_ordinary()["data"], json!({"cancelled":true,"applying":false}));
-    assert!(read("record.get", json!({"namespace":NAMESPACE,"key":marker_key})).is_null());
+    assert_eq!(
+        cancel_ordinary()["data"],
+        json!({"cancelled":true,"applying":false})
+    );
+    assert!(read(
+        "record.get",
+        json!({"namespace":NAMESPACE,"key":marker_key})
+    )
+    .is_null());
 
     let seen = authority.seen.lock().unwrap();
     assert!(seen

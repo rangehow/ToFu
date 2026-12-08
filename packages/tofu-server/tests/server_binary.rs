@@ -455,14 +455,23 @@ fn named_python_upstream_is_refused() {
 }
 
 #[cfg(unix)]
-fn provider_round(listener: &std::net::TcpListener, delta: serde_json::Value, finish: &str) -> String {
+fn provider_round(
+    listener: &std::net::TcpListener,
+    delta: serde_json::Value,
+    finish: &str,
+) -> String {
     let (mut stream, _) = listener.accept().expect("provider connection");
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     let mut request = BufReader::new(&mut stream);
     let mut length = None;
     loop {
         let mut line = String::new();
-        assert!(request.read_line(&mut line).unwrap() > 0, "provider request headers");
+        assert!(
+            request.read_line(&mut line).unwrap() > 0,
+            "provider request headers"
+        );
         if line == "\r\n" {
             break;
         }
@@ -546,7 +555,10 @@ fn interrupt_stops_the_current_command_and_the_turn_requests_another_round() {
     assert!(started.starts_with("HTTP/1.1 200"), "{started}");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !readiness.is_file() {
-        assert!(Instant::now() < deadline, "foreground command did not start");
+        assert!(
+            Instant::now() < deadline,
+            "foreground command did not start"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     let interrupted = request(
@@ -554,13 +566,20 @@ fn interrupt_stops_the_current_command_and_the_turn_requests_another_round() {
         "POST /api/v4/chat/interrupt-command/interrupt-task HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     );
     assert!(interrupted.starts_with("HTTP/1.1 200"), "{interrupted}");
-    assert!(interrupted.contains("\"interrupted\":true"), "{interrupted}");
+    assert!(
+        interrupted.contains("\"interrupted\":true"),
+        "{interrupted}"
+    );
     let followup = next_request
         .recv_timeout(Duration::from_secs(10))
         .expect("the Turn requests another round after the command stops");
     let document: serde_json::Value = serde_json::from_str(&followup).unwrap();
-    let response = document["messages"].as_array().unwrap().iter()
-        .find(|message| message["role"] == "tool").unwrap();
+    let response = document["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
     let output = response["content"].as_str().unwrap();
     assert!(output.contains("partial-before-interrupt"), "{output}");
     assert!(output.contains("[Command interrupted by user]"), "{output}");
@@ -616,7 +635,8 @@ fn background_moves_only_the_matching_live_round_and_reports_activity() {
         "prompt": "Run the command",
         "workspace": workspace,
         "provider": {"baseUrl": format!("http://{provider_addr}/v1"), "protocol": "openai"}
-    }).to_string();
+    })
+    .to_string();
     let post = |path: &str, data: &str| {
         request(server.address, &format!(
             "POST {path} HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
@@ -627,14 +647,20 @@ fn background_moves_only_the_matching_live_round_and_reports_activity() {
     assert!(started.starts_with("HTTP/1.1 200"), "{started}");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ready.is_file() {
-        assert!(Instant::now() < deadline, "foreground command did not start");
+        assert!(
+            Instant::now() < deadline,
+            "foreground command did not start"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 
     let path = "/api/v4/chat/background-command/handoff-task";
     let wrong_round = post(path, r#"{"roundNum":2,"toolCallId":"handoff-call"}"#);
     assert!(wrong_round.starts_with("HTTP/1.1 200"), "{wrong_round}");
-    assert!(wrong_round.contains("\"backgrounded\":false"), "{wrong_round}");
+    assert!(
+        wrong_round.contains("\"backgrounded\":false"),
+        "{wrong_round}"
+    );
     assert!(wrong_round.contains("no_active_command"), "{wrong_round}");
     let handed_off = post(path, r#"{"roundNum":1,"toolCallId":"handoff-call"}"#);
     assert!(handed_off.starts_with("HTTP/1.1 200"), "{handed_off}");
@@ -642,25 +668,40 @@ fn background_moves_only_the_matching_live_round_and_reports_activity() {
 
     let followup = next_request.recv_timeout(Duration::from_secs(5)).unwrap();
     let request: serde_json::Value = serde_json::from_str(&followup).unwrap();
-    let result = request["messages"].as_array().unwrap().iter()
-        .find(|message| message["role"] == "tool").unwrap();
+    let result = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
     let output = result["content"].as_str().unwrap();
-    let command_id = output.split_once("[backgrounded: command_id=")
-        .and_then(|(_, value)| value.split_whitespace().next()).expect("tool result carries the handoff handle");
-    assert!(!finished.is_file(), "the Turn continued while the command was still running");
+    let command_id = output
+        .split_once("[backgrounded: command_id=")
+        .and_then(|(_, value)| value.split_whitespace().next())
+        .expect("tool result carries the handoff handle");
+    assert!(
+        !finished.is_file(),
+        "the Turn continued while the command was still running"
+    );
     let activity = get(server.address, "/api/v4/activity/background");
     assert!(activity.starts_with("HTTP/1.1 200"), "{activity}");
-    let activity: serde_json::Value = serde_json::from_str(activity.split_once("\r\n\r\n").unwrap().1)
-        .expect("activity JSON");
+    let activity: serde_json::Value =
+        serde_json::from_str(activity.split_once("\r\n\r\n").unwrap().1).expect("activity JSON");
     let commands = activity["data"]["backgroundCommands"].as_array().unwrap();
-    let command = commands.iter().find(|item| item["command_id"] == command_id).unwrap();
+    let command = commands
+        .iter()
+        .find(|item| item["command_id"] == command_id)
+        .unwrap();
     assert_eq!(command["conv_id"], "handoff-conversation");
     assert_eq!(command["status"], "running");
     assert!(command["elapsed_s"].is_u64());
     std::fs::write(&release, "").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !finished.is_file() {
-        assert!(Instant::now() < deadline, "the detached command did not finish");
+        assert!(
+            Instant::now() < deadline,
+            "the detached command did not finish"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -727,7 +768,10 @@ fn sigterm_exits_within_the_runtime_join_deadline() {
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         if let Some(status) = server.child.try_wait().expect("poll server exit") {
-            assert!(status.success(), "server exited after SIGTERM with {status:?}");
+            assert!(
+                status.success(),
+                "server exited after SIGTERM with {status:?}"
+            );
             break;
         }
         assert!(

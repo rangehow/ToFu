@@ -417,7 +417,8 @@ pub(super) fn finish_manual_compaction(
         "SELECT trigger,receipt_json FROM storage_compaction_archives \
          WHERE archive_id=? AND user_id=? AND conversation_id=? AND archive_scope=''",
         &params![archive_id, user_id, conversation_id],
-    )? else {
+    )?
+    else {
         return fail("database_conflict", unavailable);
     };
     let pending = decoded_receipt(&row)?;

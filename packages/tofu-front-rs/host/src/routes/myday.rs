@@ -605,7 +605,9 @@ async fn handle_list_goals(
         let ib = b.get("id").and_then(Value::as_str).unwrap_or("");
         (ca, ia).cmp(&(cb, ib))
     });
-    let active = routes.myday_decompositions.active_goals(owner_id, &crate::routes::tenant_id_str(principal));
+    let active = routes
+        .myday_decompositions
+        .active_goals(owner_id, &crate::routes::tenant_id_str(principal));
     let busy = if goals.iter().any(goal_is_linked) {
         evidence::busy(routes.route_store(), owner_id).await.ok()
     } else {
@@ -614,7 +616,16 @@ async fn handle_list_goals(
     let mut views = Vec::with_capacity(goals.len());
     for goal in &goals {
         let decomposing = goal["id"].as_str().is_some_and(|id| active.contains(id));
-        views.push(evidence::project_goal(routes.route_store(), owner_id, goal, busy.as_deref(), decomposing).await);
+        views.push(
+            evidence::project_goal(
+                routes.route_store(),
+                owner_id,
+                goal,
+                busy.as_deref(),
+                decomposing,
+            )
+            .await,
+        );
     }
     Some(v4_conditional_read_response(
         method,
@@ -681,7 +692,8 @@ async fn handle_create_goal(
     goal.insert("items".to_owned(), Value::Array(Vec::new()));
     goal.insert("link".to_owned(), Value::Null);
 
-    if let Err(err) = put_goal_row(routes.route_store(), owner_id, &goal_id, goal.clone(), 0).await {
+    if let Err(err) = put_goal_row(routes.route_store(), owner_id, &goal_id, goal.clone(), 0).await
+    {
         return v4_storage_problem(method, &err, path, request_id, false);
     }
     let view = project_unlinked_goal_view(&goal);
@@ -942,20 +954,49 @@ async fn handle_update_item(
     }
 
     if item_id.starts_with("w-") {
-        if text_opt.is_some() || proposal_opt.is_some()
+        if text_opt.is_some()
+            || proposal_opt.is_some()
             || (parsed.contains_key("followEvidence") && (!follow_evidence || parsed.len() != 1))
         {
-            return Some(v4_bad_request(method, "Set a Worker status or follow its evidence", path, request_id));
+            return Some(v4_bad_request(
+                method,
+                "Set a Worker status or follow its evidence",
+                path,
+                request_id,
+            ));
         }
         let store = routes.route_store();
-        let updated = match update_worker_status(store, owner_id, goal_id, item_id, status_opt.as_deref(), follow_evidence).await {
+        let updated = match update_worker_status(
+            store,
+            owner_id,
+            goal_id,
+            item_id,
+            status_opt.as_deref(),
+            follow_evidence,
+        )
+        .await
+        {
             Ok(goal) => goal,
             Err(error) => return error.into_opt_response(method, path, request_id),
         };
         let busy = evidence::busy(store, owner_id).await.ok();
-        let active = routes.myday_decompositions.active_goals(owner_id, &crate::routes::tenant_id_str(principal));
-        let view = evidence::project_goal(store, owner_id, &updated, busy.as_deref(), active.contains(goal_id)).await;
-        return Some(v4_json_response(method, StatusCode::OK, &json!({"goal":view}), request_id));
+        let active = routes
+            .myday_decompositions
+            .active_goals(owner_id, &crate::routes::tenant_id_str(principal));
+        let view = evidence::project_goal(
+            store,
+            owner_id,
+            &updated,
+            busy.as_deref(),
+            active.contains(goal_id),
+        )
+        .await;
+        return Some(v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"goal":view}),
+            request_id,
+        ));
     }
 
     let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
@@ -1070,32 +1111,54 @@ async fn update_worker_status(
 
     let unknown = || GoalError::BadRequest("Unknown Worker item".to_owned());
     let (goal, _) = get_goal_row(store, owner, goal_id).await?;
-    let link = goal.get("link").filter(|link| !link.is_null()).ok_or_else(unknown)?;
-    let (workers, _) = evidence::linked_workers(store, owner, link, &[]).await.map_err(GoalError::Storage)?;
-    let worker = workers.iter().find(|worker| {
-        worker["assignmentId"].as_str().is_some_and(|id| evidence_item_id(id) == item_id)
-    }).ok_or_else(unknown)?;
+    let link = goal
+        .get("link")
+        .filter(|link| !link.is_null())
+        .ok_or_else(unknown)?;
+    let (workers, _) = evidence::linked_workers(store, owner, link, &[])
+        .await
+        .map_err(GoalError::Storage)?;
+    let worker = workers
+        .iter()
+        .find(|worker| {
+            worker["assignmentId"]
+                .as_str()
+                .is_some_and(|id| evidence_item_id(id) == item_id)
+        })
+        .ok_or_else(unknown)?;
     cas_update_goal(store, owner, goal_id, true, |current| {
         if current.get("link") != Some(link) {
             return Err(GoalError::LinkChanged);
         }
-        if let Some(item) = current.get("items").and_then(Value::as_array)
-            .and_then(|items| items.iter().find(|item| item["id"].as_str() == Some(item_id)))
+        if let Some(item) = current
+            .get("items")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["id"].as_str() == Some(item_id))
+            })
         {
             if item["origin"] != "evidence" || item["assignmentId"] != worker["assignmentId"] {
                 return Err(unknown());
             }
         }
-        let mutation = dispatch(&mut MyDayState, "myday_goal_mutate_update_item", &json!({
-            "goal":current, "item_id":item_id, "evidence":worker, "status":status,
-            "follow_evidence":follow_evidence, "now_ms":now_millis(),
-        })).map_err(|error| GoalError::BadRequest(error.message))?;
+        let mutation = dispatch(
+            &mut MyDayState,
+            "myday_goal_mutate_update_item",
+            &json!({
+                "goal":current, "item_id":item_id, "evidence":worker, "status":status,
+                "follow_evidence":follow_evidence, "now_ms":now_millis(),
+            }),
+        )
+        .map_err(|error| GoalError::BadRequest(error.message))?;
         if let Value::Object(next) = mutation {
             *current = next;
             return Ok(true);
         }
         Ok(false)
-    }).await
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1279,26 +1342,55 @@ async fn handle_link(
 
     use tofu_business_domains::myday::{dispatch, MyDayState};
 
-    let cohort = match evidence::cohort(routes.route_store(), owner_id, project_path, source_attempt_id).await {
+    let cohort = match evidence::cohort(
+        routes.route_store(),
+        owner_id,
+        project_path,
+        source_attempt_id,
+    )
+    .await
+    {
         Ok(cohort) => cohort,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let resolved = match dispatch(&mut MyDayState, "myday_evidence_resolve_request", &json!({
-        "rows": cohort.rows, "project_path":project_path, "source_attempt_id":source_attempt_id,
-    })) {
+    let resolved = match dispatch(
+        &mut MyDayState,
+        "myday_evidence_resolve_request",
+        &json!({
+            "rows": cohort.rows, "project_path":project_path, "source_attempt_id":source_attempt_id,
+        }),
+    ) {
         Ok(value) => value,
-        Err(_) => return Some(v4_bad_request(method, "No Worker of this owner belongs to that request", path, request_id)),
+        Err(_) => {
+            return Some(v4_bad_request(
+                method,
+                "No Worker of this owner belongs to that request",
+                path,
+                request_id,
+            ))
+        }
     };
     let mut link = resolved["link"].clone();
     let coordinator = &link["coordinatorId"];
     if coordinator.as_str().is_none_or(str::is_empty)
-        || cohort.rows.iter().any(|row| &row["request"]["coordinatorId"] != coordinator)
+        || cohort
+            .rows
+            .iter()
+            .any(|row| &row["request"]["coordinatorId"] != coordinator)
     {
-        return Some(v4_bad_request(method, "Request lacks one Coordinator", path, request_id));
+        return Some(v4_bad_request(
+            method,
+            "Request lacks one Coordinator",
+            path,
+            request_id,
+        ));
     }
     if resolved["needs_request_text"] == true {
         let request = json!({ "user_id":owner_id, "conversation_id":coordinator, "turn_id":link["requestTurnId"] });
-        if let Ok(Value::Object(turn)) = routes.query("turn.get", request.as_object().unwrap().clone()).await {
+        if let Ok(Value::Object(turn)) = routes
+            .query("turn.get", request.as_object().unwrap().clone())
+            .await
+        {
             let text = authored_text_from_turn(&turn);
             if !text.is_empty() {
                 link["label"] = json!(request_title(&text));
@@ -1306,21 +1398,40 @@ async fn handle_link(
         }
     }
     let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
-        let mutation = dispatch(&mut MyDayState, "myday_goal_mutate_link", &json!({
-            "goal":goal, "link":link, "now_ms":now_millis(),
-        })).map_err(|_| GoalError::BadRequest("Invalid Worker request link".to_owned()))?;
+        let mutation = dispatch(
+            &mut MyDayState,
+            "myday_goal_mutate_link",
+            &json!({
+                "goal":goal, "link":link, "now_ms":now_millis(),
+            }),
+        )
+        .map_err(|_| GoalError::BadRequest("Invalid Worker request link".to_owned()))?;
         if let Value::Object(next) = mutation {
             *goal = next;
             return Ok(true);
         }
         Ok(false)
-    }).await {
+    })
+    .await
+    {
         Ok(goal) => goal,
         Err(error) => return error.into_opt_response(method, path, request_id),
     };
     let busy = evidence::busy(routes.route_store(), owner_id).await.ok();
-    let view = evidence::project_goal(routes.route_store(), owner_id, &updated, busy.as_deref(), false).await;
-    Some(v4_json_response(method, StatusCode::OK, &json!({"goal":view}), request_id))
+    let view = evidence::project_goal(
+        routes.route_store(),
+        owner_id,
+        &updated,
+        busy.as_deref(),
+        false,
+    )
+    .await;
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"goal":view}),
+        request_id,
+    ))
 }
 
 async fn handle_unlink(
@@ -1457,15 +1568,20 @@ async fn load_newest_dispatch_rows(
         );
         list_payload.insert("reverse".to_owned(), Value::Bool(true));
         list_payload.insert("after_key".to_owned(), Value::String(String::new()));
-        list_payload.insert(
-            "limit".to_owned(),
-            Value::from(HISTORY_PAGE_ROWS),
-        );
+        list_payload.insert("limit".to_owned(), Value::from(HISTORY_PAGE_ROWS));
         let page_raw = store.query("project.dispatch.list", list_payload).await?;
-        let entries = page_raw.as_array().filter(|rows| rows.len() <= HISTORY_PAGE_ROWS)
-            .ok_or_else(|| RouteStorageError::new(
-                "database_integrity", "Invalid newest dispatch page", false, None, None,
-            ))?;
+        let entries = page_raw
+            .as_array()
+            .filter(|rows| rows.len() <= HISTORY_PAGE_ROWS)
+            .ok_or_else(|| {
+                RouteStorageError::new(
+                    "database_integrity",
+                    "Invalid newest dispatch page",
+                    false,
+                    None,
+                    None,
+                )
+            })?;
         let mut rows = Vec::with_capacity(entries.len());
         for entry in entries {
             let Some(aid) = entry
@@ -1526,9 +1642,7 @@ async fn load_newest_dispatch_rows(
     else {
         return Ok(Vec::new());
     };
-    let skip = assignments
-        .len()
-        .saturating_sub(HISTORY_PAGE_ROWS);
+    let skip = assignments.len().saturating_sub(HISTORY_PAGE_ROWS);
     Ok(assignments
         .iter()
         .skip(skip)
@@ -1631,7 +1745,11 @@ async fn handle_linkable_requests(
                 Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
                 Ok(_) => {
                     let error = RouteStorageError::new(
-                        "database_integrity", "Invalid Coordinator snapshot", false, None, None,
+                        "database_integrity",
+                        "Invalid Coordinator snapshot",
+                        false,
+                        None,
+                        None,
                     );
                     return v4_storage_problem(method, &error, path, request_id, false);
                 }

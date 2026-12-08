@@ -555,13 +555,16 @@ impl GitHubOutbox {
         while visited.insert(page.clone()) {
             let response = match self.request(account, page.clone(), None) {
                 Ok(response) => response,
-                Err(GitHubRequestError::NotSubmitted { retry_after_ms: Some(delay) }) if delay > 0 => {
+                Err(GitHubRequestError::NotSubmitted {
+                    retry_after_ms: Some(delay),
+                }) if delay > 0 => {
                     // Only the history read was deferred. Keep the prior POST's state
                     // and evidence so the next pass can only reconcile it again.
                     let retry_at = now_ms().saturating_add(delay);
                     let mut waiting = item.clone();
                     waiting["notBeforeMs"] = json!(retry_at);
-                    return Ok(self.compare_put(key, row, waiting)?
+                    return Ok(self
+                        .compare_put(key, row, waiting)?
                         .map_or(Step::Blocked, |_| Step::Deferred(Some(retry_at))));
                 }
                 Err(_) => return Ok(Step::Blocked),
@@ -667,7 +670,8 @@ fn delivery_witness(comment: &Value, item_id: &str, owner_uid: &str) -> Option<S
     if marker != item_id {
         return None;
     }
-    let (external_id, author_uid) = github::comment_reference(comment, issue_comment_kind()).ok()?;
+    let (external_id, author_uid) =
+        github::comment_reference(comment, issue_comment_kind()).ok()?;
     (author_uid == owner_uid && !external_id.is_empty()).then_some(external_id)
 }
 

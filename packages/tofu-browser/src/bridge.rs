@@ -63,13 +63,21 @@ impl CookiePresenceRequest {
             return None;
         }
         let domain = params.get("domain")?.as_str()?.to_owned();
-        let names = params.get("names")?.as_array()?.iter()
-            .map(|name| name.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
+        let names = params
+            .get("names")?
+            .as_array()?
+            .iter()
+            .map(|name| name.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
         let client_id = match params.get("clientId")? {
             Value::Null => None,
             value => Some(wire_text(value, MAX_WIRE_ID)?.to_owned()),
         };
-        Some(Self { domain, names, client_id })
+        Some(Self {
+            domain,
+            names,
+            client_id,
+        })
     }
 
     pub fn to_wire(&self) -> Value {
@@ -92,8 +100,12 @@ impl CookiePresence {
         }
         Some(Self {
             extension: row.get("extension")?.as_bool()?,
-            matched: row.get("matched")?.as_array()?.iter()
-                .map(|name| name.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?,
+            matched: row
+                .get("matched")?
+                .as_array()?
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?,
             has_cookies: row.get("hasCookies")?.as_bool()?,
         })
     }
@@ -455,10 +467,17 @@ impl BridgePort for BrowserBridge {
             .to_string();
         let status = self.status(owner)?;
         let extension = status["clients"].as_array().is_some_and(|clients| {
-            clients.iter().any(|client| request.client_id.as_deref()
-                .is_none_or(|id| client["client_id"].as_str() == Some(id)))
+            clients.iter().any(|client| {
+                request
+                    .client_id
+                    .as_deref()
+                    .is_none_or(|id| client["client_id"].as_str() == Some(id))
+            })
         });
-        let mut presence = CookiePresence { extension, ..CookiePresence::default() };
+        let mut presence = CookiePresence {
+            extension,
+            ..CookiePresence::default()
+        };
         let Ok(device) = self.select_device(owner, request.client_id.as_deref()) else {
             return Ok(presence);
         };
@@ -466,11 +485,17 @@ impl BridgePort for BrowserBridge {
             read_urls: vec![format!("https://{domain}/")],
             ..CommandAccess::default()
         };
-        let observed = self.enqueue(
-            &device, "cookie_presence", "cookie_presence",
-            json!({"domain":domain,"names":request.names}),
-            access, POLL_WAIT, Arc::new(|| false),
-        ).and_then(Ticket::wait);
+        let observed = self
+            .enqueue(
+                &device,
+                "cookie_presence",
+                "cookie_presence",
+                json!({"domain":domain,"names":request.names}),
+                access,
+                POLL_WAIT,
+                Arc::new(|| false),
+            )
+            .and_then(Ticket::wait);
         let Ok(observed) = observed else {
             return Ok(presence);
         };
@@ -480,15 +505,23 @@ impl BridgePort for BrowserBridge {
         let rows = observed.as_array().ok_or(PollError::Invalid)?;
         let mut matched = std::collections::BTreeSet::new();
         for row in rows {
-            let row = row.as_object().filter(|row| row.len() == 2).ok_or(PollError::Invalid)?;
-            let host = row.get("domain").and_then(Value::as_str).ok_or(PollError::Invalid)?;
+            let row = row
+                .as_object()
+                .filter(|row| row.len() == 2)
+                .ok_or(PollError::Invalid)?;
+            let host = row
+                .get("domain")
+                .and_then(Value::as_str)
+                .ok_or(PollError::Invalid)?;
             let name = match row.get("name") {
                 Some(Value::Null) => None,
                 Some(Value::String(name)) => Some(name),
                 _ => return Err(PollError::Invalid),
             };
-            if (host == domain || host.strip_suffix(&domain)
-                .is_some_and(|prefix| prefix.ends_with('.')))
+            if (host == domain
+                || host
+                    .strip_suffix(&domain)
+                    .is_some_and(|prefix| prefix.ends_with('.')))
                 && url::Host::parse(host).is_ok_and(|parsed| parsed.to_string() == host)
                 && is_read_allowed_against(&policy, &format!("https://{host}/"))
             {

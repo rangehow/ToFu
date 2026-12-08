@@ -126,9 +126,7 @@ pub(super) async fn cohort(
         }
     }
     let payload = json!({"namespace":DISPATCH_LEGACY_NAMESPACE, "key":format!("{owner}:{}",seg_key(project)),"user_id":owner});
-    let stored = store
-        .query("record.get", json_map(payload))
-        .await?;
+    let stored = store.query("record.get", json_map(payload)).await?;
     if stored.is_null() {
         return Ok(Cohort {
             rows: Vec::new(),

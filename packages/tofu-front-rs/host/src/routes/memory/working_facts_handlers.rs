@@ -48,13 +48,15 @@ pub(super) async fn handle_read_working_facts(
         Err(error) => return Some(working_fact_record_problem(method, error, path, request_id)),
     };
     let empty_document = Map::new();
-    let (value_obj, revision) = view.map_or((&empty_document, 0), |view| (view.document, view.revision));
+    let (value_obj, revision) =
+        view.map_or((&empty_document, 0), |view| (view.document, view.revision));
     let empty = Map::new();
     let facts_map = value_obj
         .get("facts")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, value_obj, &[]).await {
+    let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, value_obj, &[]).await
+    {
         Ok(sources) => sources,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
@@ -86,9 +88,21 @@ fn working_fact_record_problem(
 ) -> Response<BoxBody> {
     match error {
         RecordError::ScopeMismatch => v4_not_found(method, "not_found", path, request_id),
-        RecordError::InvalidRecord => v4_internal_error(method, "Working facts record is invalid", path, request_id),
-        RecordError::Full => v4_bad_request(method, "Working facts record is full; existing evidence was preserved", path, request_id),
-        RecordError::RevisionExhausted => v4_bad_request(method, "Working facts revision is exhausted", path, request_id),
+        RecordError::InvalidRecord => {
+            v4_internal_error(method, "Working facts record is invalid", path, request_id)
+        }
+        RecordError::Full => v4_bad_request(
+            method,
+            "Working facts record is full; existing evidence was preserved",
+            path,
+            request_id,
+        ),
+        RecordError::RevisionExhausted => v4_bad_request(
+            method,
+            "Working facts revision is exhausted",
+            path,
+            request_id,
+        ),
     }
 }
 
@@ -165,7 +179,11 @@ pub(super) async fn handle_update_working_facts(
     let (expected_revision, committed_revision) = if let Some(proposal) = &proposal {
         (proposal.revision, proposal.next_revision)
     } else {
-        let Some(revision) = parsed.get("revision").and_then(is_strict_int).filter(|r| *r >= 0) else {
+        let Some(revision) = parsed
+            .get("revision")
+            .and_then(is_strict_int)
+            .filter(|r| *r >= 0)
+        else {
             return Some(v4_bad_request(
                 method,
                 "Invalid WorkingFactCommand: revision must be a non-negative integer",
@@ -174,7 +192,12 @@ pub(super) async fn handle_update_working_facts(
             ));
         };
         let Some(next) = revision.checked_add(1) else {
-            return Some(v4_bad_request(method, "Working facts revision is exhausted", path, request_id));
+            return Some(v4_bad_request(
+                method,
+                "Working facts revision is exhausted",
+                path,
+                request_id,
+            ));
         };
         (revision, next)
     };
@@ -290,7 +313,9 @@ pub(super) async fn handle_update_working_facts(
     let subject_id = principal_subject_id(principal, owner_id);
     let now = now_millis();
     let mut facts_map = existing_facts;
-    let proposed = proposal.as_ref().map_or(&[][..], |proposal| proposal.sources);
+    let proposed = proposal
+        .as_ref()
+        .map_or(&[][..], |proposal| proposal.sources);
     let quoted =
         match QuotedSources::load(routes, owner_id, tenant, conv_id, &document, proposed).await {
             Ok(sources) => sources,
@@ -300,7 +325,11 @@ pub(super) async fn handle_update_working_facts(
     let target_id = if let Some(proposal) = proposal {
         match proposal.apply(
             &mut facts_map,
-            ProposalAuthor { subject: &subject_id, task: "", now_ms: now },
+            ProposalAuthor {
+                subject: &subject_id,
+                task: "",
+                now_ms: now,
+            },
             || random_hex(16).map(|hex| format!("wf_{hex}")),
             |source| quoted.state(source),
             |source| quoted.quote(source).is_some(),
@@ -314,16 +343,27 @@ pub(super) async fn handle_update_working_facts(
             }
             Err(ProposalError::Conflict) => {
                 return Some(v4_conflict(
-                    method, "A source changed or is unavailable; acquire its current version", path, request_id,
+                    method,
+                    "A source changed or is unavailable; acquire its current version",
+                    path,
+                    request_id,
                 ));
             }
             Err(ProposalError::Forbidden) => {
                 return Some(v4_forbidden(
-                    method, "An agent cannot overwrite an owner-confirmed, corrected or retracted fact", path, request_id,
+                    method,
+                    "An agent cannot overwrite an owner-confirmed, corrected or retracted fact",
+                    path,
+                    request_id,
                 ));
             }
             Err(ProposalError::InvalidSnapshot) => {
-                return Some(v4_internal_error(method, "Working facts graph is invalid", path, request_id));
+                return Some(v4_internal_error(
+                    method,
+                    "Working facts graph is invalid",
+                    path,
+                    request_id,
+                ));
             }
             Err(ProposalError::AllocationFailed(message)) => {
                 return Some(v4_internal_error(method, &message, path, request_id));
@@ -339,7 +379,11 @@ pub(super) async fn handle_update_working_facts(
                 request_id,
             ));
         };
-        let Some(note) = parsed.get("note").and_then(Value::as_str).map(str::to_owned) else {
+        let Some(note) = parsed
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
             return Some(v4_bad_request(
                 method,
                 "Invalid WorkingFactOwnerDecision: note is required",
@@ -425,10 +469,18 @@ pub(super) async fn handle_update_working_facts(
         Err(error) => return Some(working_fact_record_problem(method, error, path, request_id)),
     };
     let put_payload = std::mem::take(&mut write.request);
-    match routes.command("record.put", put_payload, Some(write.command_id.clone())).await {
+    match routes
+        .command("record.put", put_payload, Some(write.command_id.clone()))
+        .await
+    {
         Ok(receipt) if write.matches_receipt(&receipt) => {}
         Ok(_) => {
-            return Some(v4_internal_error(method, "Working facts write was not acknowledged", path, request_id));
+            return Some(v4_internal_error(
+                method,
+                "Working facts write was not acknowledged",
+                path,
+                request_id,
+            ));
         }
         Err(error) if error.code == "database_conflict" => {
             return Some(v4_conflict(
@@ -492,17 +544,29 @@ pub(crate) async fn project_review_facts(
     let mut document = match scope.into_document(row) {
         Ok((document, _)) => document,
         Err(RecordError::ScopeMismatch) => return Ok(Map::new()),
-        Err(_) => return Err(crate::routes::RouteStorageError::new(
-            "database_internal", "Working facts record is invalid", false, None, None,
-        )),
+        Err(_) => {
+            return Err(crate::routes::RouteStorageError::new(
+                "database_internal",
+                "Working facts record is invalid",
+                false,
+                None,
+                None,
+            ))
+        }
     };
-    let mut available = document.remove("facts")
-        .and_then(|value| match value { Value::Object(map) => Some(map), _ => None })
+    let mut available = document
+        .remove("facts")
+        .and_then(|value| match value {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
         .unwrap_or_default();
     let mut selected = Map::new();
     let mut pending: Vec<_> = ids.into_iter().collect();
     while let Some(id) = pending.pop() {
-        let Some(fact) = available.remove(&id) else { continue };
+        let Some(fact) = available.remove(&id) else {
+            continue;
+        };
         if let Some(sources) = fact["sources"].as_array() {
             pending.extend(sources.iter().filter_map(|source| {
                 if source["kind"] == "fact" {
@@ -519,10 +583,17 @@ pub(crate) async fn project_review_facts(
     let facts = document["facts"].as_object().expect("selected fact graph");
     let view = project_fact_graph(facts, &quoted).ok_or_else(|| {
         crate::routes::RouteStorageError::new(
-            "database_internal", "Working facts graph is invalid", false, None, None,
+            "database_internal",
+            "Working facts graph is invalid",
+            false,
+            None,
+            None,
         )
     })?;
-    Ok(view.into_iter().filter_map(|fact| Some((fact["id"].as_str()?.to_owned(), fact))).collect())
+    Ok(view
+        .into_iter()
+        .filter_map(|fact| Some((fact["id"].as_str()?.to_owned(), fact)))
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -663,7 +734,9 @@ pub(super) async fn handle_read_working_fact_consumers(
             .get("facts")
             .and_then(Value::as_object)
             .unwrap_or(&empty);
-        let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, value_obj, &[]).await {
+        let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, value_obj, &[])
+            .await
+        {
             Ok(sources) => sources,
             Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
         };
@@ -765,7 +838,11 @@ pub(super) async fn handle_read_working_fact_consumers(
                 reasons.push("provider_consumption_not_fully_confirmed");
             }
             let fact = current_map.get(identifier);
-            let (mut status, src_reasons) = tofu_memory::working_facts::assess_dependency(fact.and_then(Value::as_object), p0, p1);
+            let (mut status, src_reasons) = tofu_memory::working_facts::assess_dependency(
+                fact.and_then(Value::as_object),
+                p0,
+                p1,
+            );
             reasons.extend(src_reasons);
             if status == "current" {
                 status = if unconfirmed {

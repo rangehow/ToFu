@@ -659,7 +659,15 @@ pub(super) fn handle_detect_language(
         (script, 1.0, "script")
     } else if force_ft || fasttext_backend_enabled() {
         // No fastText runtime is composed; use the script heuristic.
-        (lang_guess, if lang_guess == "zh" { cjk.min(1.0) } else { latin.min(1.0) }, "heuristic")
+        (
+            lang_guess,
+            if lang_guess == "zh" {
+                cjk.min(1.0)
+            } else {
+                latin.min(1.0)
+            },
+            "heuristic",
+        )
     } else if lang_guess == "zh" {
         ("zh", cjk.min(1.0), "heuristic")
     } else if lang_guess == "en" {

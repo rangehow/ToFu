@@ -15,13 +15,14 @@
 
 use crate::auth::AuthContext;
 use crate::routes::multipart::{extract_zip_entry, parse_zip_directory};
-use crate::routes::review_fact_bindings::{capture_review_facts, review_dependencies_current, ReviewFactScope, ReviewFacts};
+use crate::routes::review_fact_bindings::{
+    capture_review_facts, review_dependencies_current, ReviewFactScope, ReviewFacts,
+};
 use crate::routes::rsa2::base64_decode_strict;
 use crate::routes::turn_review::{
-    is_hex64, is_valid_criterion_id,
-    principal_subject_id, project_criteria, put_review_record, read_review_record,
-    review_error_response, review_record_key, review_status, validate_and_generate_requirements,
-    ReviewError, MAX_REVIEW_REQUEST_BYTES,
+    is_hex64, is_valid_criterion_id, principal_subject_id, project_criteria, put_review_record,
+    read_review_record, review_error_response, review_record_key, review_status,
+    validate_and_generate_requirements, ReviewError, MAX_REVIEW_REQUEST_BYTES,
 };
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, query_param, random_hex,
@@ -128,30 +129,39 @@ async fn render_presentation_page(
 ) -> Response<BoxBody> {
     let Some(page_html) = routes.presentation_page_html.clone() else {
         return v4_problem_with_code(
-            method, StatusCode::CONFLICT, "preview_render_unavailable",
-            "Rendering a presentation page needs the native preview renderer", path, request_id,
+            method,
+            StatusCode::CONFLICT,
+            "preview_render_unavailable",
+            "Rendering a presentation page needs the native preview renderer",
+            path,
+            request_id,
         );
     };
     let root = routes.project_root();
     let (capture, _cancel) = tofu_browser::pdf_print::pdf_print();
     let rendered = tokio::task::spawn_blocking(move || {
-        let executable = tofu_browser::pdf_print::managed_chromium(&root)
-            .ok_or(std::io::ErrorKind::NotFound)?;
+        let executable =
+            tofu_browser::pdf_print::managed_chromium(&root).ok_or(std::io::ErrorKind::NotFound)?;
         let (html, width, height) = page_html(&bytes, index as usize)?;
         let output = capture.capture_slide(&executable, html, width, height)?;
         Ok::<_, std::io::Error>(json!({
             "index": index, "page_count": page_count, "width": width,
             "height": height, "png_b64": output.png_base64, "links": output.links,
         }))
-    }).await;
+    })
+    .await;
     if let Ok(Ok(payload)) = rendered {
         if let Ok(page) = tofu_core_utils::artifacts::preview_page_payload(&payload) {
             return v4_conditional_read_response(method, headers, &page, request_id);
         }
     }
     v4_problem_with_code(
-        method, StatusCode::SERVICE_UNAVAILABLE, "preview_render_failed",
-        "preview_render_failed", path, request_id,
+        method,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "preview_render_failed",
+        "preview_render_failed",
+        path,
+        request_id,
     )
 }
 
@@ -619,8 +629,10 @@ pub(crate) fn parse_pptx_geometry_bytes(data: &[u8]) -> Result<(usize, f64, f64)
             }).count()
         });
     let size = children.find(|child| child.local_name == "sldSz");
-    let coordinate = |name, default| size.and_then(|element| element.attr(name).trim().parse::<i64>().ok())
-        .unwrap_or(default);
+    let coordinate = |name, default| {
+        size.and_then(|element| element.attr(name).trim().parse::<i64>().ok())
+            .unwrap_or(default)
+    };
     let cx = coordinate("cx", 9_144_000);
     let cy = coordinate("cy", 6_858_000);
     let width = ((cx as f64 / EMU_PER_PT) * 100.0).round() / 100.0;
@@ -724,9 +736,12 @@ async fn handle_presentation_pages(
         if idx < 0 || (idx as usize) >= page_count {
             return Some(v4_not_found(method, "not_found", path, request_id));
         }
-        return Some(render_presentation_page(
-            routes, method, headers, path, request_id, bytes, idx, page_count,
-        ).await);
+        return Some(
+            render_presentation_page(
+                routes, method, headers, path, request_id, bytes, idx, page_count,
+            )
+            .await,
+        );
     }
     if page_count < 1 {
         return Some(v4_problem_with_code(
@@ -1109,8 +1124,12 @@ async fn handle_read_review(
         Err(err) => return review_error_response(method, err, path, request_id),
     };
     let scope = ReviewFactScope {
-        owner: owner_id, tenant: tenant_opt,
-        conversation: meta.get("conv_id").and_then(Value::as_str).unwrap_or_default(),
+        owner: owner_id,
+        tenant: tenant_opt,
+        conversation: meta
+            .get("conv_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
     };
     let req_key = review_record_key(
         owner_id,
@@ -1148,7 +1167,16 @@ async fn handle_read_review(
         Ok(v) => v,
         Err(err) => return review_error_response(method, err, path, request_id),
     };
-    match build_artifact_review_view(routes, scope, &meta, &root_id, (&requirements, req_rev), (&decisions, dec_rev)).await {
+    match build_artifact_review_view(
+        routes,
+        scope,
+        &meta,
+        &root_id,
+        (&requirements, req_rev),
+        (&decisions, dec_rev),
+    )
+    .await
+    {
         Ok(view) => Some(v4_conditional_read_response(
             method, headers, &view, request_id,
         )),
@@ -1235,8 +1263,12 @@ async fn handle_update_review(
         Err(err) => return review_error_response(method, err, path, request_id),
     };
     let scope = ReviewFactScope {
-        owner: owner_id, tenant: tenant_opt,
-        conversation: meta.get("conv_id").and_then(Value::as_str).unwrap_or_default(),
+        owner: owner_id,
+        tenant: tenant_opt,
+        conversation: meta
+            .get("conv_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
     };
     let req_key = review_record_key(
         owner_id,
@@ -1275,8 +1307,15 @@ async fn handle_update_review(
         Err(err) => return review_error_response(method, err, path, request_id),
     };
     let current = match build_artifact_review_view(
-        routes, scope, &meta, &root_id, (&requirements, req_rev), (&decisions, dec_rev),
-    ).await {
+        routes,
+        scope,
+        &meta,
+        &root_id,
+        (&requirements, req_rev),
+        (&decisions, dec_rev),
+    )
+    .await
+    {
         Ok(v) => v,
         Err(err) => return review_error_response(method, err, path, request_id),
     };
@@ -1420,8 +1459,13 @@ async fn handle_update_review(
             .cloned()
             .unwrap_or_default();
         let fact_bindings = match capture_review_facts(
-            routes, scope, parsed.get("factBindings"), next_items.get(criterion_id),
-        ).await {
+            routes,
+            scope,
+            parsed.get("factBindings"),
+            next_items.get(criterion_id),
+        )
+        .await
+        {
             Ok(bindings) => bindings,
             Err(error) => return review_error_response(method, error, path, request_id),
         };
@@ -1483,7 +1527,16 @@ async fn handle_update_review(
         Ok(v) => v,
         Err(err) => return review_error_response(method, err, path, request_id),
     };
-    match build_artifact_review_view(routes, scope, &meta, &root_id, (&requirements, req_rev), (&decisions, dec_rev)).await {
+    match build_artifact_review_view(
+        routes,
+        scope,
+        &meta,
+        &root_id,
+        (&requirements, req_rev),
+        (&decisions, dec_rev),
+    )
+    .await
+    {
         Ok(view) => Some(v4_json_response(method, StatusCode::OK, &view, request_id)),
         Err(err) => review_error_response(method, err, path, request_id),
     }

@@ -749,10 +749,18 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 .get("has_port")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let status = item.get("status").and_then(Value::as_str).unwrap_or("pending");
-            let retryable = item.get("retryable").and_then(Value::as_bool).unwrap_or(false);
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending");
+            let retryable = item
+                .get("retryable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let source = item.get("source").and_then(Value::as_str).unwrap_or("");
-            let action = if status == "attached" || (status == "failed" && (!retryable || source.is_empty())) {
+            let action = if status == "attached"
+                || (status == "failed" && (!retryable || source.is_empty()))
+            {
                 "keep"
             } else if !has_port {
                 "no_port"
@@ -792,10 +800,15 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 .get("current")
                 .and_then(Value::as_object)
                 .cloned()
-                .ok_or_else(|| RpcError::channel("event_missing", "Recorded channel event disappeared"))?;
+                .ok_or_else(|| {
+                    RpcError::channel("event_missing", "Recorded channel event disappeared")
+                })?;
             match payload.get("kind").and_then(Value::as_str).unwrap_or("") {
                 "media" => {
-                    rec.insert("media".into(), payload.get("media").cloned().unwrap_or_else(|| json!([])));
+                    rec.insert(
+                        "media".into(),
+                        payload.get("media").cloned().unwrap_or_else(|| json!([])),
+                    );
                 }
                 "delivery" => {
                     let mut del = rec
@@ -811,7 +824,11 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 "routed" => {
                     rec.insert("state".into(), json!("routed"));
                 }
-                other => return Err(RpcError::value(format!("unknown mutate_event kind: {other}"))),
+                other => {
+                    return Err(RpcError::value(format!(
+                        "unknown mutate_event kind: {other}"
+                    )))
+                }
             }
             Ok(json!({ "record": Value::Object(rec) }))
         }
@@ -1025,16 +1042,42 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             Ok(json!({ "units": plan_routing_units(routable, threads, delivered, router_id) }))
         }
         "channels.ingress.echo_classify" => {
-            let owner_uid = payload.get("owner_uid").and_then(Value::as_str).unwrap_or("");
-            let sender_id = payload.get("sender_id").and_then(Value::as_str).unwrap_or("");
-            let marker = payload.get("outbox_marker").and_then(Value::as_str).unwrap_or("");
-            let marker_exists = payload.get("marker_exists").and_then(Value::as_bool).unwrap_or(false);
-            let stored_echo = payload.get("stored_echo").and_then(Value::as_str).unwrap_or("");
-            let host_sent = payload.get("host_sent").and_then(Value::as_bool).unwrap_or(false);
-            let own_connection = payload.get("own_connection").and_then(Value::as_bool).unwrap_or(false);
-            let robot_echo = payload.get("robot_echo").and_then(Value::as_bool).unwrap_or(false);
+            let owner_uid = payload
+                .get("owner_uid")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let sender_id = payload
+                .get("sender_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let marker = payload
+                .get("outbox_marker")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let marker_exists = payload
+                .get("marker_exists")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let stored_echo = payload
+                .get("stored_echo")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let host_sent = payload
+                .get("host_sent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let own_connection = payload
+                .get("own_connection")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let robot_echo = payload
+                .get("robot_echo")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if owner_uid.is_empty() {
-                return Ok(json!({ "echo": Value::Null, "remember_host": false, "log": Value::Null }));
+                return Ok(
+                    json!({ "echo": Value::Null, "remember_host": false, "log": Value::Null }),
+                );
             }
             if sender_id != owner_uid {
                 return Ok(json!({
@@ -1047,7 +1090,9 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 return Ok(json!({ "echo": marker, "remember_host": false, "log": Value::Null }));
             }
             if !stored_echo.is_empty() {
-                return Ok(json!({ "echo": stored_echo, "remember_host": false, "log": Value::Null }));
+                return Ok(
+                    json!({ "echo": stored_echo, "remember_host": false, "log": Value::Null }),
+                );
             }
             if !marker.is_empty() {
                 return Ok(json!({ "echo": "-", "remember_host": false, "log": "unknown_marker" }));
@@ -1081,7 +1126,10 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let delivered = payload.get("delivered").unwrap_or(&Value::Null);
-            let router_id = payload.get("router_id").and_then(Value::as_str).unwrap_or("");
+            let router_id = payload
+                .get("router_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let mut indices = Vec::new();
             for (idx, item) in events.iter().enumerate() {
                 if item.get("disposition").and_then(Value::as_str) != Some("candidate") {
@@ -1287,7 +1335,11 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                     None,
                 ));
             }
-            if let Some(cap) = spec.get("capability").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(cap) = spec
+                .get("capability")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 let mut cur = descriptor;
                 let mut ok = true;
                 for part in cap.split('.') {
@@ -1298,14 +1350,15 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                         break;
                     }
                 }
-                let truthy = ok && match cur {
-                    Value::Null => false,
-                    Value::Bool(b) => *b,
-                    Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
-                    Value::String(s) => !s.is_empty(),
-                    Value::Array(a) => !a.is_empty(),
-                    Value::Object(m) => !m.is_empty(),
-                };
+                let truthy = ok
+                    && match cur {
+                        Value::Null => false,
+                        Value::Bool(b) => *b,
+                        Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0,
+                        Value::String(s) => !s.is_empty(),
+                        Value::Array(a) => !a.is_empty(),
+                        Value::Object(m) => !m.is_empty(),
+                    };
                 if !truthy {
                     return Err(RpcError::protocol(
                         errors["capabilityMissing"].as_i64().unwrap_or(-32004),
@@ -1331,7 +1384,9 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 .unwrap_or("");
             if expected != state {
                 return Err(RpcError::protocol(
-                    proto["x-errors"]["invalidParams"].as_i64().unwrap_or(-32602),
+                    proto["x-errors"]["invalidParams"]
+                        .as_i64()
+                        .unwrap_or(-32602),
                     format!("Health code {code} belongs to {expected}"),
                     None,
                 ));
@@ -1345,20 +1400,29 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             let proto = crate::channels::contracts::protocol_contract();
             if receipt.get("intentId") != intent.get("intentId") {
                 return Err(RpcError::protocol(
-                    proto["x-errors"]["invalidParams"].as_i64().unwrap_or(-32602),
+                    proto["x-errors"]["invalidParams"]
+                        .as_i64()
+                        .unwrap_or(-32602),
                     "The receipt names another intent",
                     None,
                 ));
             }
             let status = receipt.get("status").and_then(Value::as_str).unwrap_or("");
             let code = receipt.get("code").and_then(Value::as_str).unwrap_or("");
-            let retry_missing = receipt.get("retryAfterMs").map(Value::is_null).unwrap_or(true);
+            let retry_missing = receipt
+                .get("retryAfterMs")
+                .map(Value::is_null)
+                .unwrap_or(true);
             if status == "deferred" && code == "rate_limited" && retry_missing {
                 let identity = intent.get("identity").and_then(Value::as_str).unwrap_or("");
                 let window = descriptor
                     .pointer(&format!("/identities/{identity}/rateLimits"))
                     .and_then(Value::as_array)
-                    .and_then(|arr| arr.iter().filter_map(|l| l.get("windowMs").and_then(Value::as_i64)).min());
+                    .and_then(|arr| {
+                        arr.iter()
+                            .filter_map(|l| l.get("windowMs").and_then(Value::as_i64))
+                            .min()
+                    });
                 if let (Some(w), Some(obj)) = (window, receipt.as_object_mut()) {
                     obj.insert("retryAfterMs".into(), json!(w));
                 }
@@ -1369,9 +1433,15 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             let thread = payload.get("thread").and_then(Value::as_str).unwrap_or("");
             let marker = payload.get("marker").and_then(Value::as_str).unwrap_or("");
             let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-            let identity = payload.get("identity").and_then(Value::as_str).unwrap_or("self");
+            let identity = payload
+                .get("identity")
+                .and_then(Value::as_str)
+                .unwrap_or("self");
             let descriptor = payload.get("descriptor").unwrap_or(&Value::Null);
-            let reply_to = payload.get("reply_to").and_then(Value::as_str).unwrap_or("");
+            let reply_to = payload
+                .get("reply_to")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let fmt = descriptor
                 .pointer(&format!("/identities/{identity}/formats/0"))
                 .and_then(Value::as_str)
@@ -1386,7 +1456,10 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             });
             if !reply_to.is_empty() {
                 if let Some(obj) = intent.as_object_mut() {
-                    obj.insert("replyTo".into(), json!({ "messageId": reply_to, "seq": reply_to }));
+                    obj.insert(
+                        "replyTo".into(),
+                        json!({ "messageId": reply_to, "seq": reply_to }),
+                    );
                 }
             }
             Ok(json!({ "intent": intent }))
@@ -1405,12 +1478,21 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             },
         })),
         "channels.autoreply.parse_progress" => {
-            let tool_name = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
-            let has_status = payload.get("status").map(|v| !v.is_null() && v.as_str() != Some("")).unwrap_or(false);
+            let tool_name = payload
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let has_status = payload
+                .get("status")
+                .map(|v| !v.is_null() && v.as_str() != Some(""))
+                .unwrap_or(false);
             if tool_name != "update_task_progress" || has_status {
                 return Ok(json!({ "revision": Value::Null }));
             }
-            let raw = payload.get("tool_content").and_then(Value::as_str).unwrap_or("{}");
+            let raw = payload
+                .get("tool_content")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
             let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
                 return Ok(json!({ "revision": Value::Null }));
             };
@@ -1423,7 +1505,10 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
         "channels.autoreply.classify_terminal" => {
             let cause = payload.get("cause").and_then(Value::as_str).unwrap_or("");
             let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
-            let exec_limit = payload.get("exec_limit").map(|v| !v.is_null() && v != &json!("") && v != &json!(false)).unwrap_or(false);
+            let exec_limit = payload
+                .get("exec_limit")
+                .map(|v| !v.is_null() && v != &json!("") && v != &json!(false))
+                .unwrap_or(false);
             let mut outcome = if matches!(cause, "invocation_stalled" | "invocation_deadline") {
                 "interrupted"
             } else if status == "interrupted" {
@@ -1436,10 +1521,13 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             if outcome == "aborted" && exec_limit {
                 outcome = "error";
             }
-            let empty_stop = payload.get("error").and_then(Value::as_object).is_some_and(|e| {
-                e.get("kind").and_then(Value::as_str) == Some("abnormal_stop")
-                    && py_str_or_empty(e.get("raw")).contains("empty_stop")
-            });
+            let empty_stop = payload
+                .get("error")
+                .and_then(Value::as_object)
+                .is_some_and(|e| {
+                    e.get("kind").and_then(Value::as_str) == Some("abnormal_stop")
+                        && py_str_or_empty(e.get("raw")).contains("empty_stop")
+                });
             let label = match outcome {
                 "done" => "总负责人处理完成。",
                 "aborted" => "总负责人已中止处理。",
@@ -1453,11 +1541,12 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             let origin = source.pointer("/projection/origin").unwrap_or(&Value::Null);
             let channel = origin.get("channel").unwrap_or(&Value::Null);
             let raw_name = channel.get("channel").and_then(Value::as_str).unwrap_or("");
-            let name = if !raw_name.is_empty() && crate::channels::policy::has_command_chat(raw_name)? {
-                raw_name.to_string()
-            } else {
-                "dx".to_string()
-            };
+            let name =
+                if !raw_name.is_empty() && crate::channels::policy::has_command_chat(raw_name)? {
+                    raw_name.to_string()
+                } else {
+                    "dx".to_string()
+                };
             let command_chat = payload
                 .get("command_chat")
                 .and_then(Value::as_str)
@@ -1469,8 +1558,14 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 return Ok(json!({ "enqueue": false }));
             }
             let task = payload.get("task").unwrap_or(&Value::Null);
-            let outcome = payload.get("outcome").and_then(Value::as_str).unwrap_or("error");
-            let recovering = payload.get("recovering").and_then(Value::as_bool).unwrap_or(false);
+            let outcome = payload
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            let recovering = payload
+                .get("recovering")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let reason = notice_failure_reason(task, outcome);
             let suffix = if recovering {
                 " 已自动从断点继续处理这条通知，保留已完成的工具结果，无需重新发送。"
@@ -1505,7 +1600,10 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 idx >= 0
                     && (idx as usize) < arr.len()
                     && arr[idx as usize].get("kind").and_then(Value::as_str) == Some("image")
-                    && arr[idx as usize].get("renditionOf").map(Value::is_null).unwrap_or(true)
+                    && arr[idx as usize]
+                        .get("renditionOf")
+                        .map(Value::is_null)
+                        .unwrap_or(true)
             });
             if !valid {
                 return Err(RpcError::channel(
@@ -1516,12 +1614,15 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             Ok(json!({ "ok": true }))
         }
         "channels.tools.send_result" => {
-            let item = payload.get("item").ok_or_else(|| RpcError::value("item required"))?;
+            let item = payload
+                .get("item")
+                .ok_or_else(|| RpcError::value("item required"))?;
             let channel = payload.get("channel").and_then(Value::as_str).unwrap_or("");
             let note = if channel == "wechat" {
                 wechat_status_note(item)
             } else {
-                "queued/draft is not proof of delivery; read channel_outbox for the outcome".to_string()
+                "queued/draft is not proof of delivery; read channel_outbox for the outcome"
+                    .to_string()
             };
             Ok(json!({ "item": item, "note": note }))
         }

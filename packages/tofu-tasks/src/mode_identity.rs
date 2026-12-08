@@ -73,11 +73,15 @@ mod tests {
             ("assistant", "reply")
         );
         assert_eq!(
-            interaction_mode_generated_turn_identity(Some(&json!({"planMode": true, "activeFlow": "review"}))),
+            interaction_mode_generated_turn_identity(Some(
+                &json!({"planMode": true, "activeFlow": "review"})
+            )),
             ("planner", "plan")
         );
         assert_eq!(
-            interaction_mode_generated_turn_identity(Some(&json!({"planMode": false, "activeFlow": "review"}))),
+            interaction_mode_generated_turn_identity(Some(
+                &json!({"planMode": false, "activeFlow": "review"})
+            )),
             ("assistant", "flow_node")
         );
         assert_eq!(

@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
+use crate::error::RoutingError;
 use crate::inference::{resolve_inference_profile, validate_inference_profile};
 use crate::json_util::{as_plain_object, validate_identifier};
-use crate::error::RoutingError;
 
 pub const OFFICIAL_MODEL_FACTS: &[&str] = &[
     "capabilities",

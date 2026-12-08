@@ -669,9 +669,30 @@ fn is_section_identifier(label: &str) -> bool {
     label.matches('.').count() >= 2
 }
 
+fn term_matches(term: &str, terms: &HashSet<String>) -> bool {
+    if terms.contains(term) {
+        return true;
+    }
+    if term.chars().count() < 3 {
+        return false;
+    }
+    let mut variants = Vec::new();
+    if let Some(singular) = term.strip_suffix('s') {
+        variants.push(singular.to_string());
+    }
+    variants.push(format!("{term}s"));
+    variants.push(format!("{term}es"));
+    variants
+        .into_iter()
+        .any(|variant| variant != term && terms.contains(&variant))
+}
+
 fn facet_supports(facet: &Facet, block_match: &str, block_terms: &HashSet<String>) -> bool {
     match facet.kind {
-        FacetKind::Term => facet.terms.iter().all(|term| block_terms.contains(term)),
+        FacetKind::Term => facet
+            .terms
+            .iter()
+            .all(|term| term_matches(term, block_terms)),
         FacetKind::Quoted => {
             let label = lexical::matching_text(&facet.label);
             !label.is_empty() && block_match.contains(&label)
@@ -1433,6 +1454,15 @@ mod tests {
             &pages,
             8_000
         ));
+    }
+
+    #[test]
+    fn plural_terms_cover_singular_facets() {
+        let pages = [page(
+            "https://www.boe.es/buscar/act.php?id=BOE-A-2015-10565",
+            "Las Administraciones pondrán a disposición los canales de acceso electrónicos necesarios.",
+        )];
+        assert!(coverage_complete("canal electrónico", &pages, 8_000));
     }
 
     #[test]

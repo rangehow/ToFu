@@ -757,7 +757,10 @@ mod native_http_client_tests {
         )
         .await
         .unwrap_err();
-        assert!(!err.timed_out, "truncation should be a network error: {err:?}");
+        assert!(
+            !err.timed_out,
+            "truncation should be a network error: {err:?}"
+        );
         server.await.unwrap();
     }
 
@@ -880,8 +883,15 @@ pub(crate) async fn resolve_owner_provider_target(
     capability: &str,
 ) -> Result<ResolvedProviderTarget, String> {
     resolve_provider_target(
-        routes, owner_user_id, tenant_id, requested_model, preferred_provider, capability, OwnedRouteCatalog::Flat,
-    ).await
+        routes,
+        owner_user_id,
+        tenant_id,
+        requested_model,
+        preferred_provider,
+        capability,
+        OwnedRouteCatalog::Flat,
+    )
+    .await
 }
 
 pub(crate) async fn resolve_owner_chat_target(
@@ -893,8 +903,18 @@ pub(crate) async fn resolve_owner_chat_target(
     structured: Option<&tofu_model_routing::domain::NativeModelSelection>,
 ) -> Result<ResolvedProviderTarget, String> {
     resolve_provider_target(
-        routes, owner_user_id, tenant_id, requested_model, preferred_provider, "chat", OwnedRouteCatalog::Chat { structured, policy: canonical_chat::RoutePolicy::Owned },
-    ).await
+        routes,
+        owner_user_id,
+        tenant_id,
+        requested_model,
+        preferred_provider,
+        "chat",
+        OwnedRouteCatalog::Chat {
+            structured,
+            policy: canonical_chat::RoutePolicy::Owned,
+        },
+    )
+    .await
 }
 
 pub(super) async fn resolve_owner_free_local_chat_selection(
@@ -904,9 +924,18 @@ pub(super) async fn resolve_owner_free_local_chat_selection(
     structured: &tofu_model_routing::domain::NativeModelSelection,
 ) -> Result<ResolvedProviderTarget, String> {
     resolve_provider_target(
-        routes, owner_user_id, tenant_id, None, None, "chat",
-        OwnedRouteCatalog::Chat { structured: Some(structured), policy: canonical_chat::RoutePolicy::ExplicitZeroLocal },
-    ).await
+        routes,
+        owner_user_id,
+        tenant_id,
+        None,
+        None,
+        "chat",
+        OwnedRouteCatalog::Chat {
+            structured: Some(structured),
+            policy: canonical_chat::RoutePolicy::ExplicitZeroLocal,
+        },
+    )
+    .await
 }
 
 pub(super) async fn resolve_owner_direct_chat_target(
@@ -925,7 +954,12 @@ pub(super) async fn resolve_owner_direct_chat_target(
         requested_model,
         preferred_provider,
         "chat",
-        OwnedRouteCatalog::DirectChat { structured, wallet_bound, free_policy: canonical_chat::RoutePolicy::ExplicitZeroLocal, paid_policy: canonical_chat::RoutePolicy::PaidLocal },
+        OwnedRouteCatalog::DirectChat {
+            structured,
+            wallet_bound,
+            free_policy: canonical_chat::RoutePolicy::ExplicitZeroLocal,
+            paid_policy: canonical_chat::RoutePolicy::PaidLocal,
+        },
     )
     .await
 }
@@ -944,9 +978,20 @@ pub(super) async fn resolve_owner_headless_chat_target(
         canonical_chat::RoutePolicy::ExplicitZeroLocal
     };
     resolve_provider_target(
-        routes, owner_user_id, tenant_id, None, None, "chat",
-        OwnedRouteCatalog::DirectChat { structured: Some(structured), wallet_bound, free_policy, paid_policy: canonical_chat::RoutePolicy::PaidHeadlessLocal },
-    ).await
+        routes,
+        owner_user_id,
+        tenant_id,
+        None,
+        None,
+        "chat",
+        OwnedRouteCatalog::DirectChat {
+            structured: Some(structured),
+            wallet_bound,
+            free_policy,
+            paid_policy: canonical_chat::RoutePolicy::PaidHeadlessLocal,
+        },
+    )
+    .await
 }
 
 pub(super) async fn resolve_free_local_owner_chat_target(
@@ -956,8 +1001,18 @@ pub(super) async fn resolve_free_local_owner_chat_target(
     requested_model: Option<&str>,
 ) -> Result<ResolvedProviderTarget, String> {
     resolve_provider_target(
-        routes, owner_user_id, tenant_id, requested_model, None, "chat", OwnedRouteCatalog::Chat { structured: None, policy: canonical_chat::RoutePolicy::FreeLocal },
-    ).await
+        routes,
+        owner_user_id,
+        tenant_id,
+        requested_model,
+        None,
+        "chat",
+        OwnedRouteCatalog::Chat {
+            structured: None,
+            policy: canonical_chat::RoutePolicy::FreeLocal,
+        },
+    )
+    .await
 }
 
 pub(super) async fn resolve_free_local_owner_speech_target(
@@ -966,9 +1021,18 @@ pub(super) async fn resolve_free_local_owner_speech_target(
     tenant_id: &str,
 ) -> Result<ResolvedProviderTarget, String> {
     resolve_provider_target(
-        routes, owner_user_id, tenant_id, None, None, "tts",
-        OwnedRouteCatalog::Chat { structured: None, policy: canonical_chat::RoutePolicy::FreeLocal },
-    ).await
+        routes,
+        owner_user_id,
+        tenant_id,
+        None,
+        None,
+        "tts",
+        OwnedRouteCatalog::Chat {
+            structured: None,
+            policy: canonical_chat::RoutePolicy::FreeLocal,
+        },
+    )
+    .await
 }
 
 enum OwnedRouteCatalog<'a> {
@@ -1011,19 +1075,40 @@ async fn resolve_provider_target(
         ));
     };
 
-    if let OwnedRouteCatalog::DirectChat { structured, wallet_bound, free_policy, paid_policy } = catalog {
+    if let OwnedRouteCatalog::DirectChat {
+        structured,
+        wallet_bound,
+        free_policy,
+        paid_policy,
+    } = catalog
+    {
         if doc.contains_key("contract_version") {
             let free = canonical_chat::resolve(
-                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider,
-                structured, free_policy, capability,
+                routes,
+                &doc_root,
+                owner_user_id,
+                tenant_id,
+                requested_model,
+                preferred_provider,
+                structured,
+                free_policy,
+                capability,
             )
             .await;
-            if free.is_ok() || !wallet_bound || !super::billing::billing_enabled(&routes.data_dir()) {
+            if free.is_ok() || !wallet_bound || !super::billing::billing_enabled(&routes.data_dir())
+            {
                 return free;
             }
             return canonical_chat::resolve(
-                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider,
-                structured, paid_policy, capability,
+                routes,
+                &doc_root,
+                owner_user_id,
+                tenant_id,
+                requested_model,
+                preferred_provider,
+                structured,
+                paid_policy,
+                capability,
             )
             .await;
         }
@@ -1035,8 +1120,17 @@ async fn resolve_provider_target(
     if let OwnedRouteCatalog::Chat { structured, policy } = catalog {
         if doc.contains_key("contract_version") {
             return canonical_chat::resolve(
-                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider, structured, policy, capability,
-            ).await;
+                routes,
+                &doc_root,
+                owner_user_id,
+                tenant_id,
+                requested_model,
+                preferred_provider,
+                structured,
+                policy,
+                capability,
+            )
+            .await;
         }
         if policy != canonical_chat::RoutePolicy::Owned || structured.is_some() {
             return Err("No authorized chat route is configured for this model.".to_owned());
@@ -1200,9 +1294,15 @@ async fn resolve_provider_target(
     let api_key = if let Some(cred) = cred_obj {
         let secret_ref = str_field(cred, "secret_reference");
         if !secret_ref.is_empty() {
-            resolve_secret_plaintext(routes.route_store(), &routes.config_dir(), owner_user_id, tenant_id, secret_ref)
-                .await
-                .unwrap_or_default()
+            resolve_secret_plaintext(
+                routes.route_store(),
+                &routes.config_dir(),
+                owner_user_id,
+                tenant_id,
+                secret_ref,
+            )
+            .await
+            .unwrap_or_default()
         } else {
             String::new()
         }

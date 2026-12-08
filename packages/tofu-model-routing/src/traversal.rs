@@ -10,13 +10,13 @@ use serde_json::{json, Map, Value};
 
 use crate::candidate::{self, AccountRow, QuotaSnapshot, QuotaWindow};
 use crate::domain::{ModelRef, NativeModelSelection};
+use crate::error::RoutingError;
 use crate::health::HealthTable;
 use crate::json_util::{
     as_exact_i64, as_plain_object, json_f64, py_as_float, py_float_or_zero, py_int_or,
     py_text_or_empty, py_truthy,
 };
 use crate::registration::model_registration_ready;
-use crate::error::RoutingError;
 use crate::selection::CompiledAuthority;
 use crate::subscriptions;
 

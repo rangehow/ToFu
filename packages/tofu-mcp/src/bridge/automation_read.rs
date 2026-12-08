@@ -133,8 +133,8 @@ mod tests {
         };
         assert!(require_current(&state, "docs", "read", &read).is_ok());
         assert!(require_current(&state, "other", "read", &read).is_err());
-        state.tool_index.get_mut(name).unwrap()["openai_def"]["function"]["parameters"]["description"] =
-            json!("changed");
+        state.tool_index.get_mut(name).unwrap()["openai_def"]["function"]["parameters"]
+            ["description"] = json!("changed");
         assert!(require_current(&state, "docs", "read", &read).is_err());
         state.tool_index.get_mut(name).unwrap()["openai_def"]["function"]["parameters"] =
             json!({"type":"object"});

@@ -46,12 +46,12 @@ use crate::auth::AuthContext;
 use crate::conversation_sse::{decode_cursor, encode_cursor, is_lineage_value, ReplayPosition};
 mod snapshot_projection;
 use crate::routes::{
-    http_idempotency_command_id, if_none_match_matches, is_strict_int,
-    json_bytes_response, native_error_response, native_storage_error_response, now_millis,
-    optional_bool, optional_str, parse_json_body, percent_decode_segment, random_hex,
-    require_owner_id, sort_json_value, v4_bad_request, v4_conditional_read_response, v4_conflict,
-    v4_envelope_json, v4_forbidden, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    http_idempotency_command_id, if_none_match_matches, is_strict_int, json_bytes_response,
+    native_error_response, native_storage_error_response, now_millis, optional_bool, optional_str,
+    parse_json_body, percent_decode_segment, random_hex, require_owner_id, sort_json_value,
+    v4_bad_request, v4_conditional_read_response, v4_conflict, v4_envelope_json, v4_forbidden,
+    v4_json_response, v4_not_found, v4_problem, v4_problem_with_code, v4_storage_problem,
+    v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -62,39 +62,67 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-mod reference_export;
-mod usage_recovery_preview;
+mod chat_control;
+mod export_markdown;
 mod helpers;
-mod read_list;
 mod history_page;
 mod lifecycle_mutations;
 mod queue_and_branches;
+mod read_list;
+mod reference_export;
 mod settings_resolution;
-mod export_markdown;
+mod sync_projection;
 mod turn_artifacts;
 mod turn_mutations;
-mod sync_projection;
-mod chat_control;
+mod usage_recovery_preview;
 
-use chat_control::{handle_autopilot_arm, handle_autopilot_disarm, handle_autopilot_kick, handle_chat_abort, handle_chat_background_command, handle_chat_flow_trace, handle_chat_human_response, handle_chat_interrupt_command, handle_chat_stdin_response, handle_compact_conversation, handle_usage_recovery_get_v3, handle_usage_recovery_post_v3};
-use export_markdown::{handle_export_conversation};
-pub(crate) use helpers::{decode_standard_base64};
+use chat_control::{
+    handle_autopilot_arm, handle_autopilot_disarm, handle_autopilot_kick, handle_chat_abort,
+    handle_chat_background_command, handle_chat_flow_trace, handle_chat_human_response,
+    handle_chat_interrupt_command, handle_chat_stdin_response, handle_compact_conversation,
+    handle_usage_recovery_get_v3, handle_usage_recovery_post_v3,
+};
+use export_markdown::handle_export_conversation;
+pub(crate) use helpers::decode_standard_base64;
+use helpers::{
+    const_time_eq, delete_receipt_command_id, is_lower_hex_of_len, json_val_truthy, server_boot_id,
+    sha256_hex_bytes, sniff_image_mime, turn_image_owner_scope, value_to_py_str, COMMAND_TOOLS,
+    CONTEXT_EXPERIMENT_BLOCKS, LAZY_READ_TOOLS, MAX_TURN_IMAGES, MAX_TURN_IMAGE_BYTES,
+    MAX_TURN_IMAGE_ENCODED_CHARS, RESERVED_EXECUTION_FIELDS, SCHEDULED_COMPACTION_NAMESPACE,
+    SEARCH_MAX_QUERY_CHARS, SEARCH_MAX_QUERY_TERMS, SEARCH_PAGE_RESULTS,
+    SYNC_HEARTBEAT_INTERVAL_MS, UNSAFE_TOOL_FLAGS, UNSAFE_TOOL_STATUSES,
+};
 pub(super) use helpers::{native_turn_command_error, prepare_public_point_turn, raw_v3_ok};
-use helpers::{COMMAND_TOOLS, CONTEXT_EXPERIMENT_BLOCKS, LAZY_READ_TOOLS, MAX_TURN_IMAGES, MAX_TURN_IMAGE_BYTES, MAX_TURN_IMAGE_ENCODED_CHARS, RESERVED_EXECUTION_FIELDS, SCHEDULED_COMPACTION_NAMESPACE, SEARCH_MAX_QUERY_CHARS, SEARCH_MAX_QUERY_TERMS, SEARCH_PAGE_RESULTS, SYNC_HEARTBEAT_INTERVAL_MS, UNSAFE_TOOL_FLAGS, UNSAFE_TOOL_STATUSES, const_time_eq, delete_receipt_command_id, is_lower_hex_of_len, json_val_truthy, server_boot_id, sha256_hex_bytes, sniff_image_mime, turn_image_owner_scope, value_to_py_str};
-use history_page::{adapt_turn_read, handle_turn_history_page, handle_turn_read, normalize_public_turn};
-pub(super) use lifecycle_mutations::{persist_title};
-use lifecycle_mutations::{conversation_has_active_worker_job, handle_clone_conversation, handle_delete_conversation, handle_patch_settings, handle_rename_conversation, handle_restore_conversation};
-use queue_and_branches::{handle_autopilot_report, handle_cancel_scheduled_compaction, handle_chat_queue_clear, handle_chat_queue_get, handle_chat_queue_remove, handle_chat_tool_state, handle_classify_branch, handle_create_lane_v3, handle_delete_lane_v3, handle_delete_turns_v3, handle_queue_cancel_v3, scheduled_compaction_selector};
-use read_list::{handle_conversation_preview, handle_get_compaction, handle_get_conversation, handle_list_compactions, handle_list_conversations, handle_message_activity, handle_search_conversations, handle_turn_round_directory, py_truthy_str};
-pub(super) use settings_resolution::{normalize_model_ref, resolve_conv_settings_map};
-use settings_resolution::{handle_patch_resolved_settings, handle_resolve_config, handle_resolve_settings};
+use history_page::{
+    adapt_turn_read, handle_turn_history_page, handle_turn_read, normalize_public_turn,
+};
+pub(super) use lifecycle_mutations::persist_title;
+use lifecycle_mutations::{
+    conversation_has_active_worker_job, handle_clone_conversation, handle_delete_conversation,
+    handle_patch_settings, handle_rename_conversation, handle_restore_conversation,
+};
+use queue_and_branches::{
+    handle_autopilot_report, handle_cancel_scheduled_compaction, handle_chat_queue_clear,
+    handle_chat_queue_get, handle_chat_queue_remove, handle_chat_tool_state,
+    handle_classify_branch, handle_create_lane_v3, handle_delete_lane_v3, handle_delete_turns_v3,
+    handle_queue_cancel_v3, scheduled_compaction_selector,
+};
+use read_list::{
+    handle_conversation_preview, handle_get_compaction, handle_get_conversation,
+    handle_list_compactions, handle_list_conversations, handle_message_activity,
+    handle_search_conversations, handle_turn_round_directory, py_truthy_str,
+};
 #[cfg(test)]
 use settings_resolution::resolve_conv_config_map;
-use sync_projection::{handle_sync_snapshot};
+use settings_resolution::{
+    handle_patch_resolved_settings, handle_resolve_config, handle_resolve_settings,
+};
+pub(super) use settings_resolution::{normalize_model_ref, resolve_conv_settings_map};
+use sync_projection::handle_sync_snapshot;
 use turn_artifacts::{handle_turn_image, handle_turn_tool_effect, handle_turn_tool_result};
-use turn_mutations::{handle_append_settled_turn_v3, handle_record_perception_v3, handle_update_turn_v3};
-
-
+use turn_mutations::{
+    handle_append_settled_turn_v3, handle_record_perception_v3, handle_update_turn_v3,
+};
 
 const CONVERSATION_SETTINGS_JSON: &str =
     include_str!("../../../../../contracts/conversation_settings_v1.json");
@@ -368,7 +396,8 @@ pub(crate) async fn handle(
         }
         return handle_chat_stdin_response(
             routes, method, path, headers, body, principal, request_id,
-        ).await;
+        )
+        .await;
     }
     if path == "/api/v4/chat/human-response" {
         if method != Method::POST {
@@ -376,7 +405,8 @@ pub(crate) async fn handle(
         }
         return handle_chat_human_response(
             routes, method, path, headers, body, principal, request_id,
-        ).await;
+        )
+        .await;
     }
     if let Some(rest) = path.strip_prefix("/api/v4/chat/abort/") {
         if !rest.is_empty() && !rest.contains('/') && method == Method::POST {
@@ -388,7 +418,10 @@ pub(crate) async fn handle(
     if let Some(rest) = path.strip_prefix("/api/v4/chat/interrupt-command/") {
         if !rest.is_empty() && !rest.contains('/') && method == Method::POST {
             let task_id = percent_decode_segment(rest)?;
-            return handle_chat_interrupt_command(routes, &task_id, method, path, principal, request_id).await;
+            return handle_chat_interrupt_command(
+                routes, &task_id, method, path, principal, request_id,
+            )
+            .await;
         }
         return None;
     }
@@ -397,7 +430,8 @@ pub(crate) async fn handle(
             let task_id = percent_decode_segment(rest)?;
             return handle_chat_background_command(
                 routes, &task_id, method, path, headers, body, principal, request_id,
-            ).await;
+            )
+            .await;
         }
         return None;
     }
@@ -1297,7 +1331,6 @@ async fn live_busy_conversation_ids(routes: &NativeRoutes, user_id: i64) -> BTre
     }
     busy
 }
-
 
 #[cfg(test)]
 mod tests {

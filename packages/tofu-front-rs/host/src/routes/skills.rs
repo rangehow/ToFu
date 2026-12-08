@@ -1215,9 +1215,7 @@ fn toggle_skill_record(
         .iter()
         .enumerate()
         .skip(1)
-        .find(|(_, line)| {
-            line.trim() == "---" && !line.starts_with(' ') && !line.starts_with('\t')
-        })
+        .find(|(_, line)| line.trim() == "---" && !line.starts_with(' ') && !line.starts_with('\t'))
         .map(|(i, _)| i);
     let Some(closing_idx) = closing else {
         return Err(SkillToggleError::Unavailable);
@@ -1262,7 +1260,10 @@ fn toggle_skill_record(
         filepath,
         scope,
         Path::new(pkg_dir_str),
-        skill.get("id").and_then(Value::as_str).ok_or(SkillToggleError::Unavailable)?,
+        skill
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or(SkillToggleError::Unavailable)?,
         owner_user_id,
         metadata,
     ) else {
@@ -1509,7 +1510,8 @@ async fn handle_files(
             "count": count,
         }))
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to list skill files",
@@ -1618,7 +1620,8 @@ async fn handle_env_list(
             "env": rows,
         }))
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to read skill environment",
@@ -1774,7 +1777,8 @@ async fn handle_env_put(
             Err(crate::routes::fernet::VaultError::Internal(msg)) => Outcome::Internal(msg),
         }
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to update skill environment",
@@ -1848,7 +1852,8 @@ async fn handle_env_delete(
             Err(()) => Outcome::Fallback,
         }
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to delete skill environment binding",
@@ -1946,7 +1951,8 @@ async fn handle_toggle(
             Err(_) => Outcome::Fallback,
         }
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to toggle skill package",
@@ -2034,7 +2040,8 @@ async fn handle_delete(
         clear_skill_vault_env(&data_dir, &sid, owner_user_id);
         Outcome::Deleted
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to delete skill package",
@@ -2207,7 +2214,8 @@ async fn handle_scope(
         updated.remove("package_dir");
         Outcome::Ok(json!({"skill": sort_json_value(&Value::Object(updated))}))
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to update skill package scope",

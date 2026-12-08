@@ -638,11 +638,7 @@ pub fn plan_tool_access_precheck(
     let requires_write = browser_tool_requires_write(fn_name, fn_args);
     if resolved_client.is_empty() {
         if requires_write {
-            return Err(BrowserError::write_auth_required(
-                "unknown-domain",
-                "",
-                "",
-            ));
+            return Err(BrowserError::write_auth_required("unknown-domain", "", ""));
         }
         return Ok(json!({"action": "skip"}));
     }

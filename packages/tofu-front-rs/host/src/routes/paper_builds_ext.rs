@@ -115,7 +115,11 @@ impl ActivePaperBuilds {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone(), Arc::clone(&control));
-        RegisteredPaperBuild { registry: self.clone(), key, control }
+        RegisteredPaperBuild {
+            registry: self.clone(),
+            key,
+            control,
+        }
     }
 
     fn control(&self, owner: i64, task_id: &str) -> Option<Arc<PaperBuildControl>> {
@@ -250,7 +254,9 @@ async fn schedule_build(
         "build_id": Value::Null,
         "error": Value::Null,
     });
-    let registered = routes.active_paper_builds.register(owner, &task_id, expires_at_ms);
+    let registered = routes
+        .active_paper_builds
+        .register(owner, &task_id, expires_at_ms);
     routes
         .command("record.put", task_write(owner, &task_id, 0, initial), None)
         .await
@@ -300,7 +306,8 @@ async fn schedule_build(
                 record["error"] = json!(error.to_string());
                 true
             })
-        }).await;
+        })
+        .await;
         return Err(v4_problem_with_code(
             method,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -958,7 +965,9 @@ pub(crate) async fn handle(
                     if renew {
                         if value["instance"] != instance
                             || !matches!(value["status"].as_str(), Some("queued" | "running"))
-                            || value["expires_at_ms"].as_i64().is_none_or(|expiry| expiry <= now_millis())
+                            || value["expires_at_ms"]
+                                .as_i64()
+                                .is_none_or(|expiry| expiry <= now_millis())
                         {
                             return false;
                         }
@@ -975,13 +984,16 @@ pub(crate) async fn handle(
                     let value = match &result {
                         Ok(Some((value, _))) => Some(value),
                         Err(_) => {
-                            recovered = store.query("record.get", &record_payload(owner, &updated_task)).ok();
+                            recovered = store
+                                .query("record.get", &record_payload(owner, &updated_task))
+                                .ok();
                             recovered.as_ref().and_then(|record| record.get("value"))
                         }
                         Ok(None) => None,
                     };
                     if let Some(value) = value.filter(|value| {
-                        value["instance"] == instance && value["owner_user_id"].as_i64() == Some(owner)
+                        value["instance"] == instance
+                            && value["owner_user_id"].as_i64() == Some(owner)
                             && value["task_id"] == updated_task
                     }) {
                         if let Some(expiry) = value["expires_at_ms"].as_i64() {

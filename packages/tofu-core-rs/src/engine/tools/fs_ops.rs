@@ -18,14 +18,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
-use serde_json::Value;
 use crate::engine::types::ToolRun;
+use serde_json::Value;
+pub use tofu_resource_fabric::workspace_mutation::looks_binary;
 use tofu_resource_fabric::{
     workspace::WORKSPACE_URI_PREFIX,
     workspace_file::FilePrefix,
     workspace_mutation::{FileMutation, TextEdit, WorkspaceMutationRequest},
 };
-pub use tofu_resource_fabric::workspace_mutation::looks_binary;
 
 /// Default line/byte read ceilings matching the bounded `read_file` surface.
 pub const DEFAULT_READ_MAX_LINES: usize = 800;
@@ -550,7 +550,8 @@ pub(super) fn tool_read_file_with(
             return read_prefix(rel, read_cap, &registered_read);
         }
         let resolved = resolve_confined_path(workspace, rel)?;
-        let metadata = fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
+        let metadata =
+            fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
         if metadata.is_dir() {
             return Err(format!("Error reading {rel}: path is a directory"));
         }
@@ -564,7 +565,9 @@ pub(super) fn tool_read_file_with_prefix(
     args: &Value,
     reader: impl Fn(&str, usize) -> Result<FilePrefix, String>,
 ) -> (String, bool) {
-    read_files_with(args, |relative, limit| read_prefix(relative, limit, &reader))
+    read_files_with(args, |relative, limit| {
+        read_prefix(relative, limit, &reader)
+    })
 }
 
 fn read_prefix(
@@ -572,7 +575,8 @@ fn read_prefix(
     limit: usize,
     reader: &impl Fn(&str, usize) -> Result<FilePrefix, String>,
 ) -> Result<(Vec<u8>, bool, u64), String> {
-    let prefix = reader(relative, limit).map_err(|error| format!("Error reading {relative}: {error}"))?;
+    let prefix =
+        reader(relative, limit).map_err(|error| format!("Error reading {relative}: {error}"))?;
     let truncated = prefix.total_bytes > prefix.bytes.len() as u64;
     Ok((prefix.bytes, truncated, prefix.total_bytes))
 }
@@ -586,7 +590,10 @@ fn read_files_with(
     if let Some(entries) = reads.or(paths) {
         let key = if reads.is_some() { "reads" } else { "paths" };
         if entries.is_empty() {
-            return (format!("Error: read_files {key} array must not be empty"), true);
+            return (
+                format!("Error: read_files {key} array must not be empty"),
+                true,
+            );
         }
         let mut sections = Vec::with_capacity(entries.len());
         let mut any_error = false;
@@ -640,7 +647,10 @@ pub fn tool_write_file(
         .or_else(|| args.get("Path"))
         .and_then(Value::as_str)
     else {
-        return ToolRun::Finished { output: "Error: write_file requires path".into(), is_error: true };
+        return ToolRun::Finished {
+            output: "Error: write_file requires path".into(),
+            is_error: true,
+        };
     };
     let content = args
         .get("content")
@@ -661,7 +671,11 @@ pub fn tool_write_file(
     if rel.starts_with(WORKSPACE_URI_PREFIX) {
         return registered_mutate(WorkspaceMutationRequest {
             uri: rel.into(),
-            operation: FileMutation::Write { content: content.into(), append, overwrite },
+            operation: FileMutation::Write {
+                content: content.into(),
+                append,
+                overwrite,
+            },
         });
     }
     let (output, is_error) = write_local_file(workspace, mutex, rel, content, append, overwrite);
@@ -784,9 +798,17 @@ pub fn tool_edit_file(
 ) -> ToolRun {
     let edits = match parse_edits(args) {
         Ok(edits) => edits,
-        Err(error) => return ToolRun::Finished { output: format!("Error: {error}"), is_error: true },
+        Err(error) => {
+            return ToolRun::Finished {
+                output: format!("Error: {error}"),
+                is_error: true,
+            }
+        }
     };
-    if let Some(registered) = edits.iter().find(|edit| edit.rel_path.starts_with(WORKSPACE_URI_PREFIX)) {
+    if let Some(registered) = edits
+        .iter()
+        .find(|edit| edit.rel_path.starts_with(WORKSPACE_URI_PREFIX))
+    {
         let uri = registered.rel_path.clone();
         if edits.iter().any(|edit| edit.rel_path != uri) {
             return ToolRun::RefusedBeforeEntry {
@@ -814,7 +836,10 @@ pub(super) fn parse_edits(args: &Value) -> Result<Vec<ParsedEdit>, String> {
         if batch.is_empty() {
             return Err("edit_file edits array must not be empty".into());
         }
-        batch.iter().map(|item| parse_edit_entry(default_path, item)).collect()
+        batch
+            .iter()
+            .map(|item| parse_edit_entry(default_path, item))
+            .collect()
     } else {
         Ok(vec![parse_edit_entry(default_path, args)?])
     }

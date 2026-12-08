@@ -279,10 +279,7 @@ pub fn sweep_stalled_workers(
         } else {
             node.state = TaskNodeState::Failed {
                 error_code: error_code.into(),
-                error_summary: format!(
-                    "{error_prefix} and exhausted {} retries",
-                    node.max_retries
-                ),
+                error_summary: format!("{error_prefix} and exhausted {} retries", node.max_retries),
                 failed_at_ms: now_ms,
             };
             report

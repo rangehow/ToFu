@@ -376,8 +376,7 @@ pub(super) fn read_versioned_flat_memory_file(
     }
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(|_| Unavailable)?;
-    if text.len() as u64 != revision.len()
-        || !flat_memory_revision_is_current(filepath, &revision)
+    if text.len() as u64 != revision.len() || !flat_memory_revision_is_current(filepath, &revision)
     {
         return Err(Changed);
     }
@@ -665,10 +664,15 @@ pub(super) fn project_flat_memory_file(
             }));
     FlatFileOutcome::Ok {
         record: sort_json_value(&Value::Object(record)),
-        retained_frontmatter: ["metadata", "allow_implicit_invocation", "requires_tools", "homepage"]
-            .into_iter()
-            .filter_map(|key| meta.remove(key).map(|value| (key.to_owned(), value)))
-            .collect(),
+        retained_frontmatter: [
+            "metadata",
+            "allow_implicit_invocation",
+            "requires_tools",
+            "homepage",
+        ]
+        .into_iter()
+        .filter_map(|key| meta.remove(key).map(|value| (key.to_owned(), value)))
+        .collect(),
         unrecognized_nested_frontmatter,
     }
 }
@@ -827,7 +831,8 @@ pub(super) fn stage_memory_write(
     #[cfg(unix)]
     if mode_0600 {
         use std::os::unix::fs::PermissionsExt;
-        file.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     file.write_all(content.as_bytes())?;
     file.as_file().sync_all()?;
@@ -859,7 +864,11 @@ pub(super) fn persist_flat_memory_if_current(
     Ok(true)
 }
 
-pub(super) fn memory_revision_conflict(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+pub(super) fn memory_revision_conflict(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
     crate::routes::v4_problem_with_code(
         method,
         StatusCode::CONFLICT,
@@ -1334,7 +1343,10 @@ pub(super) fn build_write_provenance(
     prov
 }
 
-pub(super) fn edited_provenance(target: &Map<String, Value>, edit: &Map<String, Value>) -> Map<String, Value> {
+pub(super) fn edited_provenance(
+    target: &Map<String, Value>,
+    edit: &Map<String, Value>,
+) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(Value::Object(prov)) = target.get("provenance") {
         for (k, v) in prov {
@@ -1461,9 +1473,18 @@ impl FlatMemoryMergeSource {
     }
 }
 
-pub(super) fn locate_flat_memory(data_dir: &Path, project_path: &Path, memory_id: &str) -> LocatedMemory {
+pub(super) fn locate_flat_memory(
+    data_dir: &Path,
+    project_path: &Path,
+    memory_id: &str,
+) -> LocatedMemory {
     run_storage_migrations(data_dir, project_path);
-    locate_flat_memory_on_disk(data_dir, project_path, memory_id, FlatMemoryLookup::Ordinary)
+    locate_flat_memory_on_disk(
+        data_dir,
+        project_path,
+        memory_id,
+        FlatMemoryLookup::Ordinary,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1525,13 +1546,26 @@ pub(super) fn locate_flat_memory_on_disk(
         };
         return match record {
             // The merge replaces its sources and cannot discard unrecognized fields.
-            FlatFileOutcome::Ok { unrecognized_nested_frontmatter: true, .. }
-                if lookup == FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
-            FlatFileOutcome::Ok { record: Value::Object(record), retained_frontmatter, .. } => {
-                LocatedMemory::Flat { filepath, scope, record, retained_frontmatter, revision }
-            }
+            FlatFileOutcome::Ok {
+                unrecognized_nested_frontmatter: true,
+                ..
+            } if lookup == FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
+            FlatFileOutcome::Ok {
+                record: Value::Object(record),
+                retained_frontmatter,
+                ..
+            } => LocatedMemory::Flat {
+                filepath,
+                scope,
+                record,
+                retained_frontmatter,
+                revision,
+            },
             FlatFileOutcome::Ok { .. } | FlatFileOutcome::Skip
-                if lookup == FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
+                if lookup == FlatMemoryLookup::MergeSource =>
+            {
+                LocatedMemory::Fallback
+            }
             FlatFileOutcome::Ok { .. } | FlatFileOutcome::Skip => LocatedMemory::NotFound,
         };
     }

@@ -696,10 +696,8 @@ fn environment(
     has_explicit_dsn: bool,
 ) -> Result<Environment, String> {
     let allow_override = std::env::var("TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE").as_deref() == Ok("1");
-    let distributed = std::env::var("TOFU_DEPLOYMENT_MODE")
-        .unwrap_or_default()
-        .trim()
-        .eq_ignore_ascii_case("distributed");
+    let distributed =
+        std::env::var("TOFU_DEPLOYMENT_MODE").unwrap_or_default().trim().eq_ignore_ascii_case("distributed");
     let env_backend = std::env::var("TOFU_STORAGE_TEST_BACKEND").unwrap_or_default().trim().to_lowercase();
     let backend = if let Some(b) = cli_backend {
         b
@@ -747,8 +745,7 @@ fn environment(
         let owner = std::env::var("TOFUDB_OWNER_ID").unwrap_or_default();
         let owner_id = match owner.trim() {
             "" => 1,
-            raw => raw.parse::<u64>().ok().filter(|id| *id > 0)
-                .ok_or("TOFUDB_OWNER_ID must be a positive integer")?,
+            raw => raw.parse::<u64>().ok().filter(|id| *id > 0).ok_or("TOFUDB_OWNER_ID must be a positive integer")?,
         };
         let handoff = ConnectionHandoff::acquire(std::path::Path::new(connection_file), owner_id)
             .map_err(|error| format!("Storage connection file: {error}"))?;
@@ -844,7 +841,10 @@ fn serve(
             }
         };
         if environment.read_only_preview && pg_config.allow_schema_migration {
-            startup_error("database_unavailable", "Read-only preview requires PostgreSQL schema migration before startup");
+            startup_error(
+                "database_unavailable",
+                "Read-only preview requires PostgreSQL schema migration before startup",
+            );
             return 2;
         }
         let pg_backend = match PgBackend::start(pg_config) {
@@ -908,7 +908,8 @@ fn serve(
             2
         }
         Ok(_) => {
-            let ready = json!({"type": "storage.ready", "protocol": PROTOCOL_VERSION, "port": port, "backend": ready_backend});
+            let ready =
+                json!({"type": "storage.ready", "protocol": PROTOCOL_VERSION, "port": port, "backend": ready_backend});
             let mut stdout = std::io::stdout();
             let _ = writeln!(stdout, "{ready}");
             let _ = stdout.flush();

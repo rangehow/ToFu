@@ -270,8 +270,13 @@ enum Confirmation {
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
     let interrupt_edit = confirmation == Confirmation::EditInterrupted;
-    let edit = matches!(confirmation, Confirmation::EditUndo | Confirmation::EditCancelled
-        | Confirmation::EditLost | Confirmation::EditInterrupted);
+    let edit = matches!(
+        confirmation,
+        Confirmation::EditUndo
+            | Confirmation::EditCancelled
+            | Confirmation::EditLost
+            | Confirmation::EditInterrupted
+    );
     let lose_ack = matches!(confirmation, Confirmation::Lost | Confirmation::EditLost);
     let legacy = matches!(
         confirmation,
@@ -373,7 +378,9 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     let address = listener.local_addr().unwrap();
     let model_inspector = matches!(
         confirmation,
-        Confirmation::ModelInspectCommitted | Confirmation::ModelInspectUnpublished | Confirmation::EditUndo
+        Confirmation::ModelInspectCommitted
+            | Confirmation::ModelInspectUnpublished
+            | Confirmation::EditUndo
     )
     .then(|| listener.try_clone().unwrap());
     let (proceed, started) = mpsc::channel();
@@ -519,14 +526,14 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                         assert_eq!(record["taskId"], task_id);
                         if interrupt_edit {
                             assert_eq!(
-                                record["original"],
-                                "b3JpZ2luYWwgZml4dHVyZSBsaW5lCg==",
+                                record["original"], "b3JpZ2luYWwgZml4dHVyZSBsaW5lCg==",
                                 "{record}"
                             );
                             assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
                             let stage = workspace.join(record["stageName"].as_str().unwrap());
                             assert_eq!(std::fs::read(stage).unwrap(), b"updated fixture line\n");
-                            interrupted_change = Some(record["changeId"].as_str().unwrap().to_owned());
+                            interrupted_change =
+                                Some(record["changeId"].as_str().unwrap().to_owned());
                             resident.child.kill().unwrap();
                             assert!(!resident.child.wait().unwrap().success());
                             let _ = permit.send(());
@@ -561,8 +568,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         }
         if cancel_before_ack || interrupt_edit {
             if confirmation == Confirmation::EditCancelled || interrupt_edit {
-                assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n",
-                    "An edit became visible before its durable intent was acknowledged");
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    b"original fixture line\n",
+                    "An edit became visible before its durable intent was acknowledged"
+                );
             }
             assert!(
                 Instant::now() < deadline,
@@ -587,20 +597,26 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         } else {
             start_plan_resident(&root, address)
         };
-        let deadline = Instant::now() + Duration::from_millis(WORKER_LEASE_MS) + FIXTURE_STARTUP_TIMEOUT;
+        let deadline =
+            Instant::now() + Duration::from_millis(WORKER_LEASE_MS) + FIXTURE_STARTUP_TIMEOUT;
         loop {
             let attempt = read_attempt(&client, 1, attempt_id, false).unwrap();
             if attempt["status"] == "interrupted" {
                 break;
             }
-            assert!(Instant::now() < deadline && recovered.child.try_wait().unwrap().is_none(),
-                "waiting for actual resident lease recovery: {attempt}\n{}", std::fs::read_to_string(&log).unwrap());
+            assert!(
+                Instant::now() < deadline && recovered.child.try_wait().unwrap().is_none(),
+                "waiting for actual resident lease recovery: {attempt}\n{}",
+                std::fs::read_to_string(&log).unwrap()
+            );
             thread::sleep(Duration::from_millis(50));
         }
         let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
         assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
         let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
-        let matching = rounds.iter().filter(|round| round["executionEffect"]["operationId"] == operation)
+        let matching = rounds
+            .iter()
+            .filter(|round| round["executionEffect"]["operationId"] == operation)
             .collect::<Vec<_>>();
         assert_eq!(matching.len(), 1, "{turn}");
         let effect = matching[0];
@@ -610,11 +626,18 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         assert_eq!(action["code"], "tool_effect_unknown");
         assert_eq!(action["retryable"], false);
         let next = action["nextAction"].as_str().unwrap();
-        assert!(next.contains("inspect_tool_effect") && next.contains(&operation) && next.contains(turn_id));
+        assert!(
+            next.contains("inspect_tool_effect")
+                && next.contains(&operation)
+                && next.contains(turn_id)
+        );
         let inspection = inspect_file_effect(&server, token, conversation, turn_id, &operation);
         assert_eq!(inspection["outcome"], "unknown", "{inspection}");
         assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
-        assert_eq!(std::fs::read_dir(journal.join("records")).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(journal.join("records")).unwrap().count(),
+            0
+        );
         return;
     }
     if cancel_before_ack {
@@ -644,9 +667,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
         return;
     }
-    if lose_ack
-        && std::fs::read(&file).unwrap() != b"updated fixture line\n"
-    {
+    if lose_ack && std::fs::read(&file).unwrap() != b"updated fixture line\n" {
         let events = read_all_task_events(&client, task_id).unwrap();
         let prepared = events
             .iter()
@@ -836,11 +857,18 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
     if edit {
-        assert!(turn["projection"]["toolRounds"].as_array().unwrap().iter().any(|row| {
-            row["toolName"] == "edit_file"
-                && row["executionEffect"]["operationId"] == prepared["changeId"]
-                && row["executionEffect"]["recovery"] == "reconcile"
-        }), "The original edit occurrence must own its publication evidence: {turn}");
+        assert!(
+            turn["projection"]["toolRounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row["toolName"] == "edit_file"
+                        && row["executionEffect"]["operationId"] == prepared["changeId"]
+                        && row["executionEffect"]["recovery"] == "reconcile"
+                }),
+            "The original edit occurrence must own its publication evidence: {turn}"
+        );
     }
     if let Some(listener) = model_inspector {
         let change = prepared["changeId"].as_str().unwrap();
@@ -1162,7 +1190,9 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
 
         if matches!(
             confirmation,
-            Confirmation::Redo | Confirmation::RedoRestart | Confirmation::RedoUpgrade
+            Confirmation::Redo
+                | Confirmation::RedoRestart
+                | Confirmation::RedoUpgrade
                 | Confirmation::EditUndo
         ) {
             let endpoint =
@@ -1256,22 +1286,32 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 elsewhere = task_request.clone();
                 elsewhere["projectPath"] = json!(root);
                 json_response(&post(server.address, project_undo, &elsewhere), 404);
-                let changed = json_response(&post(server.address, project_undo, &task_request), 409);
+                let changed =
+                    json_response(&post(server.address, project_undo, &task_request), 409);
                 assert_eq!(changed["code"], "file_history_image_changed");
-                assert_eq!(std::fs::read(&local_file).unwrap(), b"the next synthetic edit\n");
+                assert_eq!(
+                    std::fs::read(&local_file).unwrap(),
+                    b"the next synthetic edit\n"
+                );
                 std::fs::write(&local_file, b"updated fixture line\n").unwrap();
 
                 let undo = json_response(&post(server.address, project_undo, &task_request), 200);
                 assert_eq!(undo["data"]["undone"], 1, "{undo}");
                 assert_eq!(undo["data"]["idempotentReplay"], false, "{undo}");
-                assert_eq!(std::fs::read(&local_file).unwrap(), b"original fixture line\n");
+                assert_eq!(
+                    std::fs::read(&local_file).unwrap(),
+                    b"original fixture line\n"
+                );
                 let retry = json_response(&post(server.address, project_undo, &task_request), 200);
                 assert_eq!(retry["data"]["idempotentReplay"], true, "{retry}");
 
                 let redo = json_response(&post(server.address, project_redo, &task_request), 200);
                 assert_eq!(redo["data"]["redone"], 1, "{redo}");
                 assert_eq!(redo["data"]["idempotentReplay"], false, "{redo}");
-                assert_eq!(std::fs::read(&local_file).unwrap(), b"updated fixture line\n");
+                assert_eq!(
+                    std::fs::read(&local_file).unwrap(),
+                    b"updated fixture line\n"
+                );
                 let retry = json_response(&post(server.address, project_redo, &task_request), 200);
                 assert_eq!(retry["data"]["idempotentReplay"], true, "{retry}");
             }

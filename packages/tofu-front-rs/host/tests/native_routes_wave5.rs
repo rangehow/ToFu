@@ -288,7 +288,13 @@ impl ApiStoragePort for Wave5MockStore {
             }
             "turn.attempt.get" => {
                 let attempt = payload["attempt_id"].as_str().unwrap_or_default();
-                Ok(self.attempts.lock().unwrap().get(&(owner, attempt.to_owned())).cloned().unwrap_or(Value::Null))
+                Ok(self
+                    .attempts
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, attempt.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
             }
             "turn.image.get" => {
                 let conv_id = payload
@@ -714,7 +720,9 @@ impl ApiStoragePort for Wave5MockStore {
                     if revoked {
                         credentials.remove(id);
                     }
-                    return Ok(json!({"revoked":revoked,"revoked_credentials":if revoked { vec![id] } else { vec![] }}));
+                    return Ok(
+                        json!({"revoked":revoked,"revoked_credentials":if revoked { vec![id] } else { vec![] }}),
+                    );
                 }
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
                 let expected = payload
@@ -1316,22 +1324,36 @@ const ADMIN: (&str, &str) = ("Authorization", "Bearer tofu_admin_root");
 
 #[tokio::test]
 async fn codex_device_login_publishes_only_the_owned_private_credential() {
-    use tofu_front_host::routes::execution::{CodexDeviceRequest, CodexRefreshFuture, TaskExecutionPort};
+    use tofu_front_host::routes::execution::{
+        CodexDeviceRequest, CodexRefreshFuture, TaskExecutionPort,
+    };
 
     const TOKEN: &str =
         "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
     #[derive(Default)]
     struct Provider(AtomicUsize, tokio::sync::Notify);
     impl TaskExecutionPort for Provider {
-        fn start_task(&self, _: i64, _: &Value) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+        fn start_task(
+            &self,
+            _: i64,
+            _: &Value,
+        ) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
             unreachable!("unexpected task request during device sign-in")
         }
 
-        fn abort_task(&self, _: i64, _: &str) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+        fn abort_task(
+            &self,
+            _: i64,
+            _: &str,
+        ) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
             unreachable!("unexpected task cancellation during device sign-in")
         }
 
-        fn codex_device_request(&self, owner: i64, request: CodexDeviceRequest) -> CodexRefreshFuture<'_> {
+        fn codex_device_request(
+            &self,
+            owner: i64,
+            request: CodexDeviceRequest,
+        ) -> CodexRefreshFuture<'_> {
             Box::pin(async move {
                 assert_eq!(owner, 1);
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -1339,7 +1361,10 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
                     CodexDeviceRequest::Start => json!({
                         "user_code":"device-code","device_auth_id":"private-device-id","interval":1,
                     }),
-                    CodexDeviceRequest::Poll { device_auth_id, user_code } => {
+                    CodexDeviceRequest::Poll {
+                        device_auth_id,
+                        user_code,
+                    } => {
                         assert_eq!(device_auth_id, "private-device-id");
                         assert_eq!(user_code, "device-code");
                         self.1.notified().await;
@@ -1347,7 +1372,10 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
                     }
                     CodexDeviceRequest::Exchange { form } => {
                         let fields = url::form_urlencoded::parse(&form).collect::<HashMap<_, _>>();
-                        assert_eq!(fields["redirect_uri"], "https://auth.openai.com/deviceauth/callback");
+                        assert_eq!(
+                            fields["redirect_uri"],
+                            "https://auth.openai.com/deviceauth/callback"
+                        );
                         assert_eq!(fields["grant_type"], "authorization_code");
                         assert_eq!(fields["code"], "fixture-code");
                         assert_eq!(fields["code_verifier"], "fixture-verifier");
@@ -1360,28 +1388,70 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
     }
     let provider = Arc::new(Provider::default());
     let (server, data, _) = start_wave5_server_with_execution(
-        Wave5MockStore::new(), AuthMode::Open, Some(provider.clone()),
-    ).await;
-    let post_headers = [("Content-Type", "application/json"), ("Sec-Fetch-Site", "same-origin")];
+        Wave5MockStore::new(),
+        AuthMode::Open,
+        Some(provider.clone()),
+    )
+    .await;
+    let post_headers = [
+        ("Content-Type", "application/json"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
     let browser = [("Sec-Fetch-Site", "same-origin")];
     let post_path = "/api/v4/oauth/device-login";
     let read_path = "/api/v4/oauth/device-login?provider=codex";
-    let kimi = send_body(server.addr, "POST", post_path, &post_headers, br#"{"provider":"kimi"}"#).await;
+    let kimi = send_body(
+        server.addr,
+        "POST",
+        post_path,
+        &post_headers,
+        br#"{"provider":"kimi"}"#,
+    )
+    .await;
     assert_eq!(kimi.status, 501);
     assert_eq!(kimi.json()["code"], "device_login_unavailable");
-    assert!(kimi.json()["detail"].as_str().unwrap().contains("Kimi Code API key"));
-    let directory = send(server.addr, "GET", "/api/v4/oauth/subscriptions", &[ADMIN]).await.json();
-    let kimi = directory["data"]["subscriptions"].as_array().unwrap().iter()
-        .find(|entry| entry["provider"] == "kimi").unwrap();
+    assert!(kimi.json()["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Kimi Code API key"));
+    let directory = send(server.addr, "GET", "/api/v4/oauth/subscriptions", &[ADMIN])
+        .await
+        .json();
+    let kimi = directory["data"]["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["provider"] == "kimi")
+        .unwrap();
     let methods = kimi["access_methods"].as_array().unwrap();
-    assert!(methods.iter().any(|method| method["method"] == "oauth" && method["availability"] == "planned"));
-    assert!(methods.iter().any(|method| method["method"] == "plan_key" && method["availability"] == "available"));
+    assert!(methods
+        .iter()
+        .any(|method| method["method"] == "oauth" && method["availability"] == "planned"));
+    assert!(methods
+        .iter()
+        .any(|method| method["method"] == "plan_key" && method["availability"] == "available"));
     let body = br#"{"provider":"codex"}"#;
-    let foreign = send_body(server.addr, "POST", post_path, &[post_headers[0], post_headers[1], AUTH2], body).await;
+    let foreign = send_body(
+        server.addr,
+        "POST",
+        post_path,
+        &[post_headers[0], post_headers[1], AUTH2],
+        body,
+    )
+    .await;
     assert_eq!(foreign.status, 403);
-    let tenant = send_body(server.addr, "POST", post_path, &[
-        post_headers[0], post_headers[1], ("Authorization", "Bearer tofu_admin_tenant"),
-    ], body).await;
+    let tenant = send_body(
+        server.addr,
+        "POST",
+        post_path,
+        &[
+            post_headers[0],
+            post_headers[1],
+            ("Authorization", "Bearer tofu_admin_tenant"),
+        ],
+        body,
+    )
+    .await;
     assert_eq!(tenant.status, 403);
     assert_eq!(provider.0.load(Ordering::SeqCst), 0);
     let started = send_body(server.addr, "POST", post_path, &post_headers, body).await;
@@ -1404,17 +1474,33 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-    }).await.expect("Codex device confirmation");
+    })
+    .await
+    .expect("Codex device confirmation");
     let path = data.join("config/oauth/codex.json");
     let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(stored["owner_user_id"], 1);
     assert_eq!(stored["account_id"], "acct-test");
     assert_eq!(stored["access_token"], TOKEN);
     assert_eq!(provider.0.load(Ordering::SeqCst), 3);
-    let status = send_body(server.addr, "GET", "/api/v4/oauth/status?provider=codex", &browser, &[]).await;
+    let status = send_body(
+        server.addr,
+        "GET",
+        "/api/v4/oauth/status?provider=codex",
+        &browser,
+        &[],
+    )
+    .await;
     assert_eq!(status.json()["data"]["authenticated"], true);
     assert!(!status.text().contains(TOKEN));
-    let logout = send_body(server.addr, "POST", "/api/oauth/logout", &post_headers, body).await;
+    let logout = send_body(
+        server.addr,
+        "POST",
+        "/api/oauth/logout",
+        &post_headers,
+        body,
+    )
+    .await;
     assert_eq!(logout.status, 200, "{}", logout.text());
     assert!(!path.exists());
 }
@@ -1521,7 +1607,9 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     let expired = send(server.addr, "GET", path, &[ADMIN]).await.json();
     assert_eq!(expired["data"]["authenticated"], false);
     assert_eq!(expired["data"]["access_token_expired"], true);
-    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await.json();
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN])
+        .await
+        .json();
     assert_eq!(codex_subscription(&directory), (true, 1, 0));
 
     record["expire"] = json!(now + 1800);
@@ -1530,7 +1618,9 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     let foreign = send(server.addr, "GET", path, &[ADMIN]).await.json();
     assert_eq!(foreign["data"]["authenticated"], false);
     assert!(foreign["data"]["email"].is_null());
-    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await.json();
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN])
+        .await
+        .json();
     assert_eq!(codex_subscription(&directory), (false, 0, 0));
 
     record["owner_user_id"] = json!(1);
@@ -1562,7 +1652,9 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
             "document": {"subscription_accounts": [owned_account, cli_account]},
         }),
     );
-    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await.json();
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN])
+        .await
+        .json();
     assert_eq!(directory["data"]["revision"], 9);
     assert_eq!(codex_subscription(&directory), (true, 1, 1));
     assert_eq!(cached_models(&directory), 1);
@@ -1580,7 +1672,10 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     );
     let inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await;
     assert_eq!(inventory.status, 200, "{}", inventory.text());
-    assert_eq!(inventory.json()["data"]["accounts"][0]["account_id"], "oa_fixture");
+    assert_eq!(
+        inventory.json()["data"]["accounts"][0]["account_id"],
+        "oa_fixture"
+    );
     let data = inventory.json();
     let usage = &data["data"]["usage"];
     assert_eq!(usage["conversationsScanned"], 1);
@@ -1599,10 +1694,15 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     .json();
     assert_eq!(tenant["data"]["usage"]["status"], "unavailable");
     assert!(tenant["data"]["usage"]["accounts"].is_null());
-    store.model_routing.lock().unwrap().get_mut(&1).unwrap()["document"]
-        ["subscription_accounts"][0]["expires_at"] = json!(now - 1);
-    let expired_inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await.json();
-    assert_eq!(expired_inventory["data"]["accounts"][0]["status"], "needs_reauth");
+    store.model_routing.lock().unwrap().get_mut(&1).unwrap()["document"]["subscription_accounts"]
+        [0]["expires_at"] = json!(now - 1);
+    let expired_inventory = send(server.addr, "GET", inventory_path, &[ADMIN])
+        .await
+        .json();
+    assert_eq!(
+        expired_inventory["data"]["accounts"][0]["status"],
+        "needs_reauth"
+    );
     let foreign_directory = send(
         server.addr,
         "GET",
@@ -1743,8 +1843,14 @@ async fn oauth_usage_deduplicates_owned_native_conversation_receipts() {
 #[tokio::test]
 async fn oauth_host_configuration_does_not_change_other_admins_directory_reads() {
     for (mode, auth) in [
-        (AuthMode::Private, ("Authorization", "Bearer tofu_admin_other")),
-        (AuthMode::Private, ("Authorization", "Bearer tofu_admin_tenant")),
+        (
+            AuthMode::Private,
+            ("Authorization", "Bearer tofu_admin_other"),
+        ),
+        (
+            AuthMode::Private,
+            ("Authorization", "Bearer tofu_admin_tenant"),
+        ),
         (AuthMode::MultiUser, ADMIN),
     ] {
         let (server, data_dir, _) = start_wave5_server_in_mode(Wave5MockStore::new(), mode).await;
@@ -1783,7 +1889,13 @@ async fn oauth_host_configuration_does_not_change_other_admins_directory_reads()
                 assert_eq!(codex["connected"], false);
             }
         }
-        let status = send(server.addr, "GET", "/api/v4/oauth/status?provider=codex", &[auth]).await;
+        let status = send(
+            server.addr,
+            "GET",
+            "/api/v4/oauth/status?provider=codex",
+            &[auth],
+        )
+        .await;
         assert_eq!(status.status, 200, "{mode:?}: {}", status.text());
         assert_eq!(status.json()["data"]["authenticated"], false);
         assert!(status.json()["data"]["email"].is_null());
@@ -2180,13 +2292,7 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
         }))
         .unwrap())
         .unwrap();
-    let subs = send(
-        server.addr,
-        "GET",
-        "/api/v4/oauth/subscriptions",
-        &[ADMIN],
-    )
-    .await;
+    let subs = send(server.addr, "GET", "/api/v4/oauth/subscriptions", &[ADMIN]).await;
     assert_eq!(subs.status, 200, "{}", subs.text());
     let codex = subs.json()["data"]["subscriptions"]
         .as_array()
@@ -2213,7 +2319,6 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
         let ok = send(server.addr, "GET", ep, &[ADMIN]).await;
         assert_eq!(ok.status, 200, "{ep}: {}", ok.text());
     }
-
 
     // With no resident settings owner, Overleaf saves must stay in Rust.
     let r = send_body(
@@ -2489,7 +2594,6 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_optimizer_co
     )
     .await;
     assert!(r.status == 200 || r.status == 400);
-
 }
 
 #[tokio::test]
@@ -2542,7 +2646,13 @@ async fn wave5_oauth_account_rename_commits_natively() {
     .await;
     assert_eq!(renamed.status, 200, "{}", renamed.text());
     assert_eq!(renamed.json()["data"]["revision"], 3);
-    let stored = store.model_routing.lock().unwrap().get(&1).cloned().unwrap();
+    let stored = store
+        .model_routing
+        .lock()
+        .unwrap()
+        .get(&1)
+        .cloned()
+        .unwrap();
     assert_eq!(
         stored["document"]["subscription_accounts"][0]["alias"],
         "Work"
@@ -2587,7 +2697,9 @@ async fn wave5_provider_template_compile_returns_a_creatable_bundle() {
     assert_eq!(compiled.status, 200, "{}", compiled.text());
     let bundle = compiled.json()["data"]["provider_bundle"].clone();
     assert_eq!(bundle["provider"]["provider_id"], "openai");
-    assert!(bundle["offerings"].as_array().is_some_and(|rows| !rows.is_empty()));
+    assert!(bundle["offerings"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty()));
     assert!(bundle["offerings"]
         .as_array()
         .unwrap()
@@ -2881,7 +2993,6 @@ async fn wave5_expanded_orchestrations_devices_automations_router_tasks_mobile_a
     assert_eq!(denied.status, 403);
     let ok = send(server.addr, "GET", "/api/v4/logs/diagnostics", &[ADMIN]).await;
     assert_eq!(ok.status, 200);
-
 }
 
 #[tokio::test]
@@ -2943,8 +3054,8 @@ async fn logs_diagnostics_replays_legacy_error_rotations_for_admins() {
     assert_eq!(filtered.json()["data"]["incidents"], json!([]));
 
     let journal = logs.join("incident.jsonl");
-    let expired = json!({"timestamp": "2000-01-01T12:00:00+00:00", "fingerprint": "expired"})
-        .to_string();
+    let expired =
+        json!({"timestamp": "2000-01-01T12:00:00+00:00", "fingerprint": "expired"}).to_string();
     std::fs::write(&journal, &expired).unwrap();
     let fallback = send(server.addr, "GET", route, &[ADMIN]).await.json();
     let summary = &fallback["data"]["summary"];
@@ -2972,7 +3083,10 @@ async fn logs_diagnostics_replays_legacy_error_rotations_for_admins() {
     let preferred = &preferred["data"];
     assert_eq!(preferred["summary"]["source"], "incident_journal");
     assert_eq!(preferred["summary"]["occurrences"], 3);
-    assert_eq!(preferred["summary"]["correlation_occurrences"]["request_id"], 3);
+    assert_eq!(
+        preferred["summary"]["correlation_occurrences"]["request_id"],
+        3
+    );
 
     std::fs::write(journal, vec![b'x'; 8 * 1024 * 1024 + 1]).unwrap();
     let bounded = send(server.addr, "GET", route, &[ADMIN]).await.json();
@@ -3581,7 +3695,6 @@ async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     .await;
     assert_eq!(om_miss.status, 404);
 
-
     // ?conversation_id= is served from the stored item (or a clean 404).
     let om_ft = send(
         server.addr,
@@ -3846,7 +3959,6 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
     )
     .await;
     assert_eq!(r2.status, 404);
-
 
     // Text references and refs-segment snapshots both reach the native front host.
     let ft1 = send(
@@ -4185,7 +4297,6 @@ async fn wave5_paper_documents_retained_builds_podcast_status_and_report_export(
     // Owner 2 cannot read Owner 1's retained artifact!
     let a_foreign = send(server.addr, "GET", &art_path, &[AUTH2]).await;
     assert_eq!(a_foreign.status, 404);
-
 
     // HTML report export is native.
     let html_ft = send(
@@ -4540,18 +4651,29 @@ async fn project_assignment_history_keeps_legacy_cursors_and_exact_views() {
     let namespace = "project.dispatch.v1";
     let key = format!("1:{}", sha256_hex(project.as_bytes()));
     let id = repo_command_identity(namespace, &key, "saved-grant").unwrap();
-    let rows: Vec<_> = (1..=33).map(|seq| {
-        let assignment = if seq == 1 { id.clone() } else { format!("assignment-{seq}") };
-        json!({
-            "id":assignment,"execution":null,"review":null,
-            "grant":{"owner":1,"tenant":null,"revision":1,"revoked":false},
-            "request":{"projectPath":project,"recipientId":"recipient","coordinatorId":"lead",
-                "brief":"Review the proposal","budget":{"maxTokens":32}}
+    let rows: Vec<_> = (1..=33)
+        .map(|seq| {
+            let assignment = if seq == 1 {
+                id.clone()
+            } else {
+                format!("assignment-{seq}")
+            };
+            json!({
+                "id":assignment,"execution":null,"review":null,
+                "grant":{"owner":1,"tenant":null,"revision":1,"revoked":false},
+                "request":{"projectPath":project,"recipientId":"recipient","coordinatorId":"lead",
+                    "brief":"Review the proposal","budget":{"maxTokens":32}}
+            })
         })
-    }).collect();
-    store.seed_record(namespace, &key, json!({
-        "format":"tofu.project-dispatch-cutover/v2","original":{"assignments":rows},
-    }), 5);
+        .collect();
+    store.seed_record(
+        namespace,
+        &key,
+        json!({
+            "format":"tofu.project-dispatch-cutover/v2","original":{"assignments":rows},
+        }),
+        5,
+    );
     let (server, _, _) = start_wave5_server(store).await;
     let root = "/api/v4/project/coordination/assignments?path=%2Flegacy-dispatch";
     let latest = send(server.addr, "GET", root, &[AUTH1]).await;
@@ -4562,47 +4684,95 @@ async fn project_assignment_history_keeps_legacy_cursors_and_exact_views() {
     assert_eq!(visible[0]["assignmentId"], "assignment-33");
     assert!(visible[0]["request"]["budget"].is_null());
     let older = latest["data"]["olderCursor"].as_str().unwrap();
-    let page = send(server.addr, "GET", &format!("{root}&cursor={older}"), &[AUTH1]).await;
+    let page = send(
+        server.addr,
+        "GET",
+        &format!("{root}&cursor={older}"),
+        &[AUTH1],
+    )
+    .await;
     assert_eq!(page.status, 200, "{}", page.text());
     let page = page.json();
     assert_eq!(page["data"]["assignments"].as_array().unwrap().len(), 1);
     assert_eq!(page["data"]["assignments"][0]["assignmentId"], id);
     let newer = page["data"]["newerCursor"].as_str().unwrap();
-    let page = send(server.addr, "GET", &format!("{root}&cursor={newer}"), &[AUTH1]).await;
-    assert_eq!(page.json()["data"]["assignments"], latest["data"]["assignments"]);
-    let lookup = send(server.addr, "GET", &format!("{root}&commandId=saved-grant"), &[AUTH1]).await;
+    let page = send(
+        server.addr,
+        "GET",
+        &format!("{root}&cursor={newer}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(
+        page.json()["data"]["assignments"],
+        latest["data"]["assignments"]
+    );
+    let lookup = send(
+        server.addr,
+        "GET",
+        &format!("{root}&commandId=saved-grant"),
+        &[AUTH1],
+    )
+    .await;
     assert_eq!(lookup.status, 200, "{}", lookup.text());
-    assert_eq!(lookup.json()["data"]["assignments"][0]["request"]["budget"]["maxTokens"], 32);
-    let foreign = send(server.addr, "GET", &format!("{root}&cursor={older}"), &[AUTH2]).await;
+    assert_eq!(
+        lookup.json()["data"]["assignments"][0]["request"]["budget"]["maxTokens"],
+        32
+    );
+    let foreign = send(
+        server.addr,
+        "GET",
+        &format!("{root}&cursor={older}"),
+        &[AUTH2],
+    )
+    .await;
     assert_eq!(foreign.status, 400, "{}", foreign.text());
 }
-
 
 #[tokio::test]
 async fn turn_review_follows_the_current_owned_continuation_source() {
     let store = Wave5MockStore::new();
     let conversation = "review-continuation";
     let seed_turn = |id, attempt| {
-        store.seed_turn(1, conversation, id, json!({
-            "turnId":id,"conversationId":conversation,"currentAttemptId":attempt,
-            "actor":"assistant","laneId":"main","status":"completed","projectionRevision":1,
-        }));
+        store.seed_turn(
+            1,
+            conversation,
+            id,
+            json!({
+                "turnId":id,"conversationId":conversation,"currentAttemptId":attempt,
+                "actor":"assistant","laneId":"main","status":"completed","projectionRevision":1,
+            }),
+        );
     };
     let seed_attempt = |turn, attempt: &str, task, config| {
-        store.attempts.lock().unwrap().insert((1, attempt.to_owned()), json!({
-            "attemptId":attempt,"turnId":turn,"conversationId":conversation,
-            "taskId":task,"config":config,
-        }));
+        store.attempts.lock().unwrap().insert(
+            (1, attempt.to_owned()),
+            json!({
+                "attemptId":attempt,"turnId":turn,"conversationId":conversation,
+                "taskId":task,"config":config,
+            }),
+        );
     };
     seed_turn("origin", "origin-attempt");
     seed_turn("continuation", "continuation-attempt");
-    seed_attempt("origin", "origin-attempt", "origin-task", json!({"_turnPrincipalTenantId":""}));
+    seed_attempt(
+        "origin",
+        "origin-attempt",
+        "origin-task",
+        json!({"_turnPrincipalTenantId":""}),
+    );
     let bound = json!({
         "version":1,"owner":1,"tenant":"","conversation":conversation,
         "turn":"origin","attempt":"origin-attempt","task":"origin-task",
     });
-    let continuation_config = |source: &Value| json!({"_turnPrincipalTenantId":"","_turnReviewSource":source});
-    seed_attempt("continuation", "continuation-attempt", "continuation-task", continuation_config(&bound));
+    let continuation_config =
+        |source: &Value| json!({"_turnPrincipalTenantId":"","_turnReviewSource":source});
+    seed_attempt(
+        "continuation",
+        "continuation-attempt",
+        "continuation-task",
+        continuation_config(&bound),
+    );
     let (server, _, _) = start_wave5_server(store.clone()).await;
     let prefix = format!("/api/v4/conversations/{conversation}/turns");
     let origin = format!("{prefix}/origin/review");
@@ -4614,16 +4784,39 @@ async fn turn_review_follows_the_current_owned_continuation_source() {
     let continued = send(server.addr, "GET", &continuation, &[AUTH1]).await;
     assert_eq!(continued.status, 200, "{}", continued.text());
     assert_eq!(continued.json()["data"]["turnId"], "continuation");
-    assert_eq!(continued.json()["data"]["criteria"], saved.json()["data"]["criteria"]);
+    assert_eq!(
+        continued.json()["data"]["criteria"],
+        saved.json()["data"]["criteria"]
+    );
 
     let mut forged = bound.clone();
     forged["owner"] = json!(2);
-    seed_attempt("continuation", "continuation-attempt", "continuation-task", continuation_config(&forged));
-    assert_eq!(send(server.addr, "GET", &continuation, &[AUTH1]).await.status, 404);
+    seed_attempt(
+        "continuation",
+        "continuation-attempt",
+        "continuation-task",
+        continuation_config(&forged),
+    );
+    assert_eq!(
+        send(server.addr, "GET", &continuation, &[AUTH1])
+            .await
+            .status,
+        404
+    );
 
-    seed_attempt("continuation", "continuation-attempt", "continuation-task", continuation_config(&bound));
+    seed_attempt(
+        "continuation",
+        "continuation-attempt",
+        "continuation-task",
+        continuation_config(&bound),
+    );
     seed_turn("origin", "replacement-attempt");
-    assert_eq!(send(server.addr, "GET", &continuation, &[AUTH1]).await.status, 404);
+    assert_eq!(
+        send(server.addr, "GET", &continuation, &[AUTH1])
+            .await
+            .status,
+        404
+    );
 }
 
 #[tokio::test]

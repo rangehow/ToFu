@@ -43,7 +43,9 @@ fn make_tool(name: &str, description: &str, properties: Value, required: Value) 
 pub fn produce_catalog(params: &Value) -> ToolsResult<Value> {
     let mut tools = parse_json(PRODUCE_CATALOG_JSON, "produce")?;
     let Some(obj) = tools.as_object_mut() else {
-        return Err(ToolsError::runtime_error("produce catalog is not an object"));
+        return Err(ToolsError::runtime_error(
+            "produce catalog is not an object",
+        ));
     };
 
     if let Some(research) = obj.get_mut("PRODUCE_RESEARCH_TOOL") {
@@ -53,7 +55,10 @@ pub fn produce_catalog(params: &Value) -> ToolsResult<Value> {
             .and_then(|p| p.get_mut("properties"))
             .and_then(Value::as_object_mut)
         {
-            if let Some(v) = params.get("max_research_direction_chars").and_then(Value::as_i64) {
+            if let Some(v) = params
+                .get("max_research_direction_chars")
+                .and_then(Value::as_i64)
+            {
                 if let Some(d) = props.get_mut("direction").and_then(Value::as_object_mut) {
                     d.insert("maxLength".into(), json!(v));
                 }
@@ -68,8 +73,14 @@ pub fn produce_catalog(params: &Value) -> ToolsResult<Value> {
                     n.insert("maximum".into(), json!(v));
                 }
             }
-            if let Some(v) = params.get("max_research_seed_papers").and_then(Value::as_i64) {
-                if let Some(s) = props.get_mut("seed_arxiv_ids").and_then(Value::as_object_mut) {
+            if let Some(v) = params
+                .get("max_research_seed_papers")
+                .and_then(Value::as_i64)
+            {
+                if let Some(s) = props
+                    .get_mut("seed_arxiv_ids")
+                    .and_then(Value::as_object_mut)
+                {
                     s.insert("maxItems".into(), json!(v));
                 }
             }
@@ -154,7 +165,9 @@ pub fn browser_site_tool(hints: &[String]) -> ToolsResult<Value> {
 pub fn project_catalog(handoff: &str, stop: &str) -> ToolsResult<Value> {
     let mut map = parse_json(PROJECT_CATALOG_JSON, "project")?;
     let Some(obj) = map.as_object_mut() else {
-        return Err(ToolsError::runtime_error("project catalog is not an object"));
+        return Err(ToolsError::runtime_error(
+            "project catalog is not an object",
+        ));
     };
 
     if let Some(rc_desc) = obj
@@ -207,7 +220,9 @@ pub fn project_retired_edit_operation_error(operation: &Value) -> Option<String>
 }
 
 /// Return `[key, refusal]` when `arguments` carries a disallowed start-directory key.
-pub fn project_run_command_directory_error(arguments: &Map<String, Value>) -> Option<(String, String)> {
+pub fn project_run_command_directory_error(
+    arguments: &Map<String, Value>,
+) -> Option<(String, String)> {
     for key in RUN_COMMAND_DIRECTORY_KEYS {
         if arguments.contains_key(*key) {
             return Some((
@@ -238,9 +253,9 @@ pub fn coordinator_catalog(params: &Value) -> ToolsResult<Value> {
     // control_conversation (preserves exact key insertion order!)
     {
         let cc = &data["control_conversation"];
-        let base_props = cc["base_properties"]
-            .as_object()
-            .ok_or_else(|| ToolsError::runtime_error("missing control_conversation base_properties"))?;
+        let base_props = cc["base_properties"].as_object().ok_or_else(|| {
+            ToolsError::runtime_error("missing control_conversation base_properties")
+        })?;
         let mut props = Map::new();
         for key in [
             "conversation_id",
@@ -276,7 +291,9 @@ pub fn coordinator_catalog(params: &Value) -> ToolsResult<Value> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let prefix = cc["attachments_desc_prefix"].as_str().unwrap_or("follow_up only. ");
+        let prefix = cc["attachments_desc_prefix"]
+            .as_str()
+            .unwrap_or("follow_up only. ");
         attachments.insert(
             "description".into(),
             Value::String(format!("{prefix}{att_orig_desc}")),
@@ -379,9 +396,7 @@ pub fn coordinator_catalog(params: &Value) -> ToolsResult<Value> {
     }
 
     // dispatch_defs
-    let dispatch_schemas = params
-        .get("dispatch_schemas")
-        .and_then(Value::as_object);
+    let dispatch_schemas = params.get("dispatch_schemas").and_then(Value::as_object);
     if let Some(defs) = data["dispatch_defs"].as_array() {
         for item in defs {
             if let Some(arr) = item.as_array() {
@@ -396,7 +411,10 @@ pub fn coordinator_catalog(params: &Value) -> ToolsResult<Value> {
                     coord_tools.push(make_tool(
                         name,
                         desc,
-                        schema.get("properties").cloned().unwrap_or_else(|| json!({})),
+                        schema
+                            .get("properties")
+                            .cloned()
+                            .unwrap_or_else(|| json!({})),
                         schema.get("required").cloned().unwrap_or_else(|| json!([])),
                     ));
                 }
@@ -418,7 +436,9 @@ pub fn coordinator_catalog(params: &Value) -> ToolsResult<Value> {
         .unwrap_or_else(|| json!({"properties": {}, "required": []}));
     let await_tool = make_tool(
         "await_project_workers",
-        data["await_project_workers_desc"].as_str().unwrap_or_default(),
+        data["await_project_workers_desc"]
+            .as_str()
+            .unwrap_or_default(),
         await_schema
             .get("properties")
             .cloned()
@@ -456,7 +476,10 @@ pub fn coordinator_catalog(params: &Value) -> ToolsResult<Value> {
         coord_tools.push(make_tool(
             name,
             data[desc_key].as_str().unwrap_or_default(),
-            schema.get("properties").cloned().unwrap_or_else(|| json!({})),
+            schema
+                .get("properties")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
             schema.get("required").cloned().unwrap_or_else(|| json!([])),
         ));
     }
@@ -477,7 +500,10 @@ pub fn coordinator_catalog(params: &Value) -> ToolsResult<Value> {
                     router_tools.push(make_tool(
                         name,
                         desc,
-                        schema.get("properties").cloned().unwrap_or_else(|| json!({})),
+                        schema
+                            .get("properties")
+                            .cloned()
+                            .unwrap_or_else(|| json!({})),
                         schema.get("required").cloned().unwrap_or_else(|| json!([])),
                     ));
                 }
@@ -501,7 +527,10 @@ pub fn coordinator_catalog(params: &Value) -> ToolsResult<Value> {
                     watchdog_tools.push(make_tool(
                         name,
                         desc,
-                        schema.get("properties").cloned().unwrap_or_else(|| json!({})),
+                        schema
+                            .get("properties")
+                            .cloned()
+                            .unwrap_or_else(|| json!({})),
                         schema.get("required").cloned().unwrap_or_else(|| json!([])),
                     ));
                 }
@@ -523,9 +552,8 @@ pub fn search_render_vertical_section(domains: &[Value]) -> String {
     if domains.is_empty() {
         return String::new();
     }
-    let mut lines = vec![
-        "**Explicit vertical**: set `vertical='<domain>'` to force one source.".to_string(),
-    ];
+    let mut lines =
+        vec!["**Explicit vertical**: set `vertical='<domain>'` to force one source.".to_string()];
     for d in domains {
         let domain = d.get("domain").and_then(Value::as_str).unwrap_or_default();
         let raw_purpose = d
@@ -536,10 +564,7 @@ pub fn search_render_vertical_section(domains: &[Value]) -> String {
                 other => other.to_string(),
             })
             .unwrap_or_default();
-        let mut purpose = raw_purpose
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut purpose = raw_purpose.split_whitespace().collect::<Vec<_>>().join(" ");
         let char_count = purpose.chars().count();
         if char_count > VERTICAL_PURPOSE_MAX_CHARS {
             let truncated: String = purpose
@@ -690,9 +715,11 @@ mod tests {
             project_retired_edit_operation_error(&Value::String("replace".into())),
             None
         );
-        assert!(project_retired_edit_operation_error(&Value::String("insert_after".into()))
-            .unwrap()
-            .contains("insert after anchor A"));
+        assert!(
+            project_retired_edit_operation_error(&Value::String("insert_after".into()))
+                .unwrap()
+                .contains("insert after anchor A")
+        );
         let mut args = Map::new();
         args.insert("workdir".into(), json!("/tmp"));
         let err = project_run_command_directory_error(&args).unwrap();

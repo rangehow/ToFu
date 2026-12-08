@@ -1,7 +1,7 @@
 //! Project scope removal uses the grant CAS before attempting delivery effects.
 
 use super::{
-    admission::{CAS_ATTEMPTS, append_document},
+    admission::{append_document, CAS_ATTEMPTS},
     *,
 };
 use std::{collections::HashSet, sync::Arc};
@@ -273,12 +273,10 @@ impl Dispatch<'_> {
                 self.require_owner(document.record())?;
                 identity(&document.record()["request"]["recipientId"])?;
                 let grant = &mut document.record_mut()["grant"];
-                grant["revision"] = json!(
-                    grant["revision"]
-                        .as_i64()
-                        .and_then(|value| value.checked_add(1))
-                        .ok_or_else(invalid)?
-                );
+                grant["revision"] = json!(grant["revision"]
+                    .as_i64()
+                    .and_then(|value| value.checked_add(1))
+                    .ok_or_else(invalid)?);
                 grant["revoked"] = Value::Bool(true);
                 changes.push(json!({
                     "collection":"assignments","id":document.storage_id,

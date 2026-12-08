@@ -299,7 +299,12 @@ pub(crate) fn clear_hints_in_entities(
         if rows.is_empty() {
             break;
         }
-        let last_bytes = rows.last().expect("nonempty hint page").0.key_bytes().to_vec();
+        let last_bytes = rows
+            .last()
+            .expect("nonempty hint page")
+            .0
+            .key_bytes()
+            .to_vec();
         for (key, _) in rows {
             entities.delete(transaction, key)?;
         }

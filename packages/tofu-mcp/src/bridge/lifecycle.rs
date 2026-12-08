@@ -328,7 +328,9 @@ impl Bridge {
         self.resolve_reviewed(name, &config).await;
         if self.lock().shutdowns != shutdowns {
             let _ = tokio::time::timeout(MCP_DISCONNECT_TIMEOUT, connected.session.close()).await;
-            return Err(ConnectError::Handshake("MCP connection completed during shutdown".into()));
+            return Err(ConnectError::Handshake(
+                "MCP connection completed during shutdown".into(),
+            ));
         }
         let tools: Vec<String> = connected
             .tools
@@ -389,7 +391,10 @@ impl Bridge {
         {
             let state = self.lock();
             if let Some(handle) = state.servers.get(name).filter(|handle| {
-                handle.session.as_ref().is_some_and(|session| !session.is_transport_closed())
+                handle
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.is_transport_closed())
             }) {
                 if handle.config != config {
                     return json!({"error":"mcp_connect_config_changed"});
@@ -401,7 +406,10 @@ impl Bridge {
                 return json!({"tools":tools.collect::<Vec<_>>(),"reused":true});
             }
         }
-        match self.connect_server_before_publish(name, config, before_publish).await {
+        match self
+            .connect_server_before_publish(name, config, before_publish)
+            .await
+        {
             Ok(tools) => json!({"tools":tools,"reused":false}),
             Err(ConnectError::Handshake(_)) => json!({"error":"mcp_connect_failed"}),
             Err(ConnectError::Configuration(error)) => json!({"error":error}),
@@ -433,10 +441,16 @@ impl Bridge {
     }
 
     async fn close_saved_server(&self, name: &str) -> bool {
-        let session = self.lock().servers.get(name).and_then(|handle| handle.session.clone());
+        let session = self
+            .lock()
+            .servers
+            .get(name)
+            .and_then(|handle| handle.session.clone());
         if let Some(session) = session {
             if !session.is_transport_closed()
-                && (tokio::time::timeout(MCP_DISCONNECT_TIMEOUT, session.close()).await.is_err()
+                && (tokio::time::timeout(MCP_DISCONNECT_TIMEOUT, session.close())
+                    .await
+                    .is_err()
                     || !session.is_transport_closed())
             {
                 return false;
@@ -511,16 +525,21 @@ impl Bridge {
         }
         {
             let locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
-            names.extend(locks.iter().filter_map(|(name, lock)| {
-                lock.try_lock().is_err().then(|| name.clone())
-            }));
+            names.extend(
+                locks
+                    .iter()
+                    .filter_map(|(name, lock)| lock.try_lock().is_err().then(|| name.clone())),
+            );
         }
         // Each name retains its own close acknowledgement. Await them together
         // so a slow peer cannot delay initiating the other closes.
         futures::future::join_all(names.into_iter().map(|name| async move {
             let disconnected = self.disconnect_saved_server(&name).await;
             (name, disconnected)
-        })).await.into_iter().collect()
+        }))
+        .await
+        .into_iter()
+        .collect()
     }
 
     /// `_disconnect_one`: close one transport (bounded). `forget` drops the
@@ -648,14 +667,20 @@ impl Bridge {
         name: &str,
         stored: Option<Value>,
     ) -> Result<(), String> {
-        let old = self.lock().servers.get(name).and_then(|h| h.session.clone());
+        let old = self
+            .lock()
+            .servers
+            .get(name)
+            .and_then(|h| h.session.clone());
         let lock = self.reconnect_lock(name);
         let _guard = lock.lock().await;
         let (config, current, failing) = {
             let state = self.lock();
             let handle = state.servers.get(name);
             (
-                handle.map(|handle| handle.config.clone()).or_else(|| state.configs.get(name).cloned()),
+                handle
+                    .map(|handle| handle.config.clone())
+                    .or_else(|| state.configs.get(name).cloned()),
                 handle.and_then(|handle| handle.session.clone()),
                 state.breaker.contains_key(name),
             )
@@ -670,13 +695,16 @@ impl Bridge {
             }
         }
         let Some(config) = config else {
-            return Err(format!("MCP server {name} was disconnected while waiting to reconnect"));
+            return Err(format!(
+                "MCP server {name} was disconnected while waiting to reconnect"
+            ));
         };
         // A caller can prepare renewed credentials before the named lock was
         // acquired. Keep the filter already applied by this bridge in that case.
         let mut stored = stored;
         if let (Some(filter), Some(row)) = (
-            config.get("disabled_tools"), stored.as_mut().and_then(Value::as_object_mut),
+            config.get("disabled_tools"),
+            stored.as_mut().and_then(Value::as_object_mut),
         ) {
             row.insert("disabled_tools".into(), filter.clone());
         }

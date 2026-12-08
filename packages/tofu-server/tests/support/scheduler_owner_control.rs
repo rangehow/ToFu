@@ -131,9 +131,21 @@ fn exercise(
         "task_id":"project","user_id":1,"now":later,
         "result":"Review passed","success":true,
     });
-    seed("scheduler.task.record_result", earlier_run, "earlier-project-run");
-    seed("scheduler.task.record_result", later_run.clone(), "later-project-run");
-    seed("scheduler.task.record_result", later_run, "later-project-run");
+    seed(
+        "scheduler.task.record_result",
+        earlier_run,
+        "earlier-project-run",
+    );
+    seed(
+        "scheduler.task.record_result",
+        later_run.clone(),
+        "later-project-run",
+    );
+    seed(
+        "scheduler.task.record_result",
+        later_run,
+        "later-project-run",
+    );
 
     let latest = json!({
         "task_id":"project","user_id":1,"task_name":"project","time":later,
@@ -143,7 +155,10 @@ fn exercise(
         "task_id":"project","user_id":1,"task_name":"project","time":now,
         "success":false,"result":"Review failed",
     });
-    assert_eq!(history("project"), json!([legacy_entry, earlier, latest.clone()]));
+    assert_eq!(
+        history("project"),
+        json!([legacy_entry, earlier, latest.clone()])
+    );
     assert_eq!(history_with_limit("project", "?limit=1"), json!([latest]));
 
     if !foreign {

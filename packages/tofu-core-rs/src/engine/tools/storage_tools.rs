@@ -765,7 +765,10 @@ pub fn tool_timer_manage(
     let parsed = validate_manage_tool(&Value::Object(arguments));
     if parsed["ok"] != true {
         return ToolRun::Finished {
-            output: parsed["error_text"].as_str().unwrap_or("Invalid timer action").to_owned(),
+            output: parsed["error_text"]
+                .as_str()
+                .unwrap_or("Invalid timer action")
+                .to_owned(),
             is_error: true,
         };
     }
@@ -776,18 +779,25 @@ pub fn tool_timer_manage(
     let (operation, payload) = match action {
         "list" => ("timer.list", json!({"user_id":owner,"limit":50})),
         "status" => ("timer.get", json!({"user_id":owner,"timer_id":timer_id})),
-        "log" => ("timer.poll.log", json!({
-            "user_id":owner,"timer_id":timer_id,"limit":parsed["limit"],
-        })),
-        "cancel" => ("timer.cancel", json!({
-            "user_id":owner,"timer_id":timer_id,
-        })),
+        "log" => (
+            "timer.poll.log",
+            json!({
+                "user_id":owner,"timer_id":timer_id,"limit":parsed["limit"],
+            }),
+        ),
+        "cancel" => (
+            "timer.cancel",
+            json!({
+                "user_id":owner,"timer_id":timer_id,
+            }),
+        ),
         _ => unreachable!("validated timer action"),
     };
     let result = if action == "cancel" {
         // The storage transaction sets the clock for a replay-stable request.
         let command = ctx.cmd_id("tool-timer-cancel");
-        ctx.client.command(operation, payload.as_object(), Some(&command), None)
+        ctx.client
+            .command(operation, payload.as_object(), Some(&command), None)
     } else {
         ctx.client.query(operation, payload.as_object(), None, None)
     };
@@ -795,7 +805,11 @@ pub fn tool_timer_manage(
         Ok(result) => result,
         Err(error) => return storage_err_run(operation, error),
     };
-    let data = if action == "cancel" { &result["changed"] } else { &result };
+    let data = if action == "cancel" {
+        &result["changed"]
+    } else {
+        &result
+    };
     let valid = match action {
         "cancel" => data.is_boolean(),
         "list" | "log" => data.is_array(),
@@ -1796,7 +1810,9 @@ pub fn tool_read_artifact(
             is_error: true,
         };
     };
-    let payload = if !ctx.conversation_id.is_empty() && tofu_contracts::tool_archive_records::is_native_id(key) {
+    let payload = if !ctx.conversation_id.is_empty()
+        && tofu_contracts::tool_archive_records::is_native_id(key)
+    {
         tofu_contracts::tool_archive_records::request(ctx.owner_user_id, ctx.conversation_id, key)
     } else {
         Map::from_iter([
@@ -1804,8 +1820,7 @@ pub fn tool_read_artifact(
             ("key".into(), artifact_record_key(ctx, key).into()),
         ])
     };
-    match ctx.client.query("record.get", Some(&payload), None, None)
-    {
+    match ctx.client.query("record.get", Some(&payload), None, None) {
         Ok(row) if row.is_null() => ToolRun::Finished {
             output: format!("Error: artifact {key:?} not found"),
             is_error: true,

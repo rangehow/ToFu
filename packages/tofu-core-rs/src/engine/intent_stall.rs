@@ -533,8 +533,14 @@ mod tests {
 
     #[test]
     fn coordinator_prose_only_plan_is_nudged_when_open_work_requires_action() {
-        let mut inp = inputs(&[], "I will now dispatch the 4 workers to implement the plan.");
-        assert_eq!(should_nudge_intent_stall(&inp), (false, REASON_NO_TOOL_ROUNDS));
+        let mut inp = inputs(
+            &[],
+            "I will now dispatch the 4 workers to implement the plan.",
+        );
+        assert_eq!(
+            should_nudge_intent_stall(&inp),
+            (false, REASON_NO_TOOL_ROUNDS)
+        );
         inp.require_action_on_open_work = true;
         assert_eq!(
             should_nudge_intent_stall(&inp),

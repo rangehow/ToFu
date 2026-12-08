@@ -247,7 +247,10 @@ pub(super) fn load_adopted_checkpoint(
     .map_err(|err| (err.code.as_str().to_owned(), err.detail))
 }
 
-pub(super) fn is_attended_checkpoint_recovery(attempt: &Value, config: &Map<String, Value>) -> bool {
+pub(super) fn is_attended_checkpoint_recovery(
+    attempt: &Value,
+    config: &Map<String, Value>,
+) -> bool {
     let marker = match attempt["operation"].as_str() {
         Some("continue") => "_attendedCheckpointContinue",
         Some("checkpoint_resume") => "_attendedCheckpointRewind",
@@ -325,7 +328,14 @@ fn load_owned_reference(
         client.query("conversation.get", payload.as_object(), None, None)
     }) {
         Ok(reference) => Ok(reference),
-        Err(ReadError::Storage(error)) if matches!(error.code.as_str(), "database_not_found" | "database_forbidden") => Ok(None),
+        Err(ReadError::Storage(error))
+            if matches!(
+                error.code.as_str(),
+                "database_not_found" | "database_forbidden"
+            ) =>
+        {
+            Ok(None)
+        }
         Err(_) => Err("Could not read a consistent owned conversation reference".into()),
     }
 }
@@ -346,10 +356,17 @@ fn load_owned_document(
         // A single page row stays within the existing knowledge response
         // limit even for the largest validated chunk.
         let payload = json!({"user_id":owner_user_id,"document_id":id,"offset":offset,"limit":1});
-        let page = client.query("knowledge.document.content", payload.as_object(), None, None)
+        let page = client
+            .query(
+                "knowledge.document.content",
+                payload.as_object(),
+                None,
+                None,
+            )
             .map_err(|_| invalid())?;
         let document = &page["document"];
-        if document["scope"] == "draft" || document["sha256"] != digest
+        if document["scope"] == "draft"
+            || document["sha256"] != digest
             || document_projection(id, document).is_none()
         {
             return Ok(None);
@@ -391,7 +408,11 @@ pub(super) fn load_initial_messages(
     }
     let mut prefetched: HashMap<String, Value> = HashMap::new();
     if turn.get("laneId").and_then(Value::as_str) == Some("main") {
-        if let Some(target_turn_id) = turn.get("turnId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(target_turn_id) = turn
+            .get("turnId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             let mut after_turn_id: Option<String> = None;
             let mut visited_pages = HashSet::new();
             loop {
@@ -404,7 +425,9 @@ pub(super) fn load_initial_messages(
                 if let Some(cursor_id) = &after_turn_id {
                     payload["after_turn_id"] = json!(cursor_id);
                 }
-                let Ok(context) = client.query("turn.context.read", payload.as_object(), None, None) else {
+                let Ok(context) =
+                    client.query("turn.context.read", payload.as_object(), None, None)
+                else {
                     prefetched.clear();
                     break;
                 };
@@ -424,7 +447,11 @@ pub(super) fn load_initial_messages(
                         }
                     }
                 }
-                match context.get("nextTurnId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                match context
+                    .get("nextTurnId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(next) if visited_pages.insert(next.to_owned()) => {
                         after_turn_id = Some(next.to_owned());
                     }
@@ -437,7 +464,8 @@ pub(super) fn load_initial_messages(
     let mut visited = HashSet::new();
     let mut references = HashMap::new();
     let mut documents = HashMap::new();
-    let load_references = config.get("_loadOwnedConversationReferences") == Some(&Value::Bool(true));
+    let load_references =
+        config.get("_loadOwnedConversationReferences") == Some(&Value::Bool(true));
     let mut cursor = turn
         .get("parentTurnId")
         .and_then(Value::as_str)
@@ -455,8 +483,9 @@ pub(super) fn load_initial_messages(
         steps += 1;
         let parent = match prefetched.remove(&parent_id) {
             Some(row) => row,
-            None => read_turn_record(client, owner_user_id, conversation_id, &parent_id)
-                .map_err(|err| format!("failed reading parent turn {parent_id}: {}", err.message))?,
+            None => read_turn_record(client, owner_user_id, conversation_id, &parent_id).map_err(
+                |err| format!("failed reading parent turn {parent_id}: {}", err.message),
+            )?,
         };
         cursor = parent
             .get("parentTurnId")
@@ -468,13 +497,18 @@ pub(super) fn load_initial_messages(
         }
         let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
         let projection = parent["projection"].as_object();
-        let content = projection.and_then(|p| p.get("content")).and_then(Value::as_str).unwrap_or("");
+        let content = projection
+            .and_then(|p| p.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let mut formatted = content.to_owned();
         if actor == "human" && parent["kind"] == "plan_execution" {
             let handoff = &parent["projection"]["planExecution"];
             formatted = tofu_core_utils::turn_contracts::plan_execution_model_prompt(handoff)
                 .map_err(|error| error.to_string())?;
-            if submitted_parent.as_deref() == Some(parent_id.as_str()) && handoff["contextMode"] == "fresh" {
+            if submitted_parent.as_deref() == Some(parent_id.as_str())
+                && handoff["contextMode"] == "fresh"
+            {
                 cursor = None;
             }
         }
@@ -487,20 +521,31 @@ pub(super) fn load_initial_messages(
             if !content.is_empty() {
                 formatted = format_reply_quotes(projection, content);
             }
-            let ids = projection.get("convRefs").and_then(Value::as_array).filter(|ids| !ids.is_empty());
-            if ids.is_some() && !load_references && submitted_parent.as_deref() == Some(parent_id.as_str()) {
-                return Err("Conversation reference scope is unavailable for the submitted Turn".into());
+            let ids = projection
+                .get("convRefs")
+                .and_then(Value::as_array)
+                .filter(|ids| !ids.is_empty());
+            if ids.is_some()
+                && !load_references
+                && submitted_parent.as_deref() == Some(parent_id.as_str())
+            {
+                return Err(
+                    "Conversation reference scope is unavailable for the submitted Turn".into(),
+                );
             }
             if let Some(ids) = ids.filter(|_| load_references) {
                 let mut selected = Vec::with_capacity(ids.len());
                 for entry in ids {
-                    let id = entry["id"].as_str().filter(|id| !id.is_empty() && *id != conversation_id)
+                    let id = entry["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty() && *id != conversation_id)
                         .ok_or("Invalid owned conversation reference")?;
                     use std::collections::hash_map::Entry;
                     let reference = match references.entry(id.to_owned()) {
                         Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => entry.insert(
-                            load_owned_reference(client, owner_user_id, id)?),
+                        Entry::Vacant(entry) => {
+                            entry.insert(load_owned_reference(client, owner_user_id, id)?)
+                        }
                     };
                     match reference {
                         Some(reference) => selected.push(json!({
@@ -519,15 +564,21 @@ pub(super) fn load_initial_messages(
             if let Some(attachments) = projection.get("attachments").and_then(Value::as_array) {
                 use std::collections::hash_map::Entry;
                 use tofu_contracts::document_attachments::retained_document_digest;
-                for entry in attachments.iter().filter(|entry| entry["kind"] == "document") {
+                for entry in attachments
+                    .iter()
+                    .filter(|entry| entry["kind"] == "document")
+                {
                     let Some(digest) = retained_document_digest(entry) else {
                         continue;
                     };
-                    let id = entry["attachmentId"].as_str().ok_or("Invalid document attachment")?;
+                    let id = entry["attachmentId"]
+                        .as_str()
+                        .ok_or("Invalid document attachment")?;
                     let document = match documents.entry((id.to_owned(), digest.to_owned())) {
                         Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => entry.insert(
-                            load_owned_document(client, owner_user_id, id, digest)?),
+                        Entry::Vacant(entry) => {
+                            entry.insert(load_owned_document(client, owner_user_id, id, digest)?)
+                        }
                     };
                     if !formatted.is_empty() {
                         formatted.push_str("\n\n");
@@ -535,17 +586,21 @@ pub(super) fn load_initial_messages(
                     match document {
                         Some(text) => formatted.push_str(text),
                         None if submitted_parent.as_deref() == Some(parent_id.as_str()) => {
-                            return Err("A submitted document attachment is no longer available".into());
+                            return Err(
+                                "A submitted document attachment is no longer available".into()
+                            );
                         }
-                        None => formatted.push_str("A previously attached document is no longer available."),
+                        None => formatted
+                            .push_str("A previously attached document is no longer available."),
                     }
                 }
             }
             if let Some(entries) = projection.get("images").and_then(Value::as_array) {
                 use tofu_contracts::image_attachments::ImageReference;
-                for entry in entries.iter().filter(|entry| {
-                    entry["kind"] == "image" && entry.get("attachmentId").is_some()
-                }) {
+                for entry in entries
+                    .iter()
+                    .filter(|entry| entry["kind"] == "image" && entry.get("attachmentId").is_some())
+                {
                     let reference = ImageReference::from_projection(entry)
                         .ok_or("Invalid retained image attachment")?;
                     images.push(MessageImage::Reference(reference));
@@ -553,7 +608,10 @@ pub(super) fn load_initial_messages(
             }
             if let Some(entries) = projection.get("videos").and_then(Value::as_array) {
                 use tofu_contracts::video_attachments::VideoReference;
-                for entry in entries.iter().filter(|entry| entry.get("videoDigest").is_some()) {
+                for entry in entries
+                    .iter()
+                    .filter(|entry| entry.get("videoDigest").is_some())
+                {
                     let reference = VideoReference::from_projection(entry)
                         .ok_or("Invalid retained video attachment")?;
                     videos.push(MessageVideo::Reference(reference));
@@ -561,7 +619,11 @@ pub(super) fn load_initial_messages(
             }
         }
         if !formatted.is_empty() || !images.is_empty() || !videos.is_empty() {
-            let role = if matches!(actor, "assistant" | "planner") { Role::Assistant } else { Role::User };
+            let role = if matches!(actor, "assistant" | "planner") {
+                Role::Assistant
+            } else {
+                Role::User
+            };
             let mut message = Message::text(role, formatted);
             message.images = images;
             message.videos = videos;
@@ -660,8 +722,15 @@ pub(super) fn build_provider_from_config(
     conversation_id: &str,
     attempt_id: &str,
 ) -> Result<ResidentStreamingProvider, String> {
-    build_provider_with_context_window(ctx, attempt_config, model, fallback_model, conversation_id, attempt_id)
-        .map(|(provider, _)| provider)
+    build_provider_with_context_window(
+        ctx,
+        attempt_config,
+        model,
+        fallback_model,
+        conversation_id,
+        attempt_id,
+    )
+    .map(|(provider, _)| provider)
 }
 
 #[derive(Default)]
@@ -704,7 +773,10 @@ pub(super) fn build_provider_with_context_window(
     let mut context = ResidentRouteContext::default();
     let known_window = |routes: &[super::super::provider_routing::ResolvedProviderRoute]| {
         routes.iter().try_fold(u64::MAX, |smallest, route| {
-            route.context_window.filter(|window| *window > 0).map(|window| smallest.min(window))
+            route
+                .context_window
+                .filter(|window| *window > 0)
+                .map(|window| smallest.min(window))
         })
     };
 
@@ -773,17 +845,22 @@ pub(super) fn build_provider_with_context_window(
             .filter(|&n| n > 0);
         if let [route] = resolved_list.as_slice() {
             if fallback_model.is_none_or(|fallback| fallback.is_empty() || fallback == model) {
-                let output = config_max.or(route.max_output_tokens).unwrap_or(default_max_tokens);
-                context.scheduled_quote = route.local_zero_price_context(output).and_then(|window| {
-                    let mut budget = ContextBudgetConfig::new(conversation_id, window, output);
-                    budget.tool_schema_tokens = estimate_tool_schemas_tokens(tools.as_deref());
-                    let ceiling = super::super::compaction::AdmissionBudget::resolve(window, output).hard_ceiling;
-                    (budget.tool_schema_tokens < ceiling).then(|| scheduled_compaction::Quote {
-                        budget,
-                        revision: route.revision,
-                        tenant: primary_lookup.tenant_id.clone(),
-                    })
-                });
+                let output = config_max
+                    .or(route.max_output_tokens)
+                    .unwrap_or(default_max_tokens);
+                context.scheduled_quote =
+                    route.local_zero_price_context(output).and_then(|window| {
+                        let mut budget = ContextBudgetConfig::new(conversation_id, window, output);
+                        budget.tool_schema_tokens = estimate_tool_schemas_tokens(tools.as_deref());
+                        let ceiling =
+                            super::super::compaction::AdmissionBudget::resolve(window, output)
+                                .hard_ceiling;
+                        (budget.tool_schema_tokens < ceiling).then(|| scheduled_compaction::Quote {
+                            budget,
+                            revision: route.revision,
+                            tenant: primary_lookup.tenant_id.clone(),
+                        })
+                    });
             }
         }
         let primary_targets: Vec<WireEndpointTarget> = resolved_list
@@ -801,7 +878,10 @@ pub(super) fn build_provider_with_context_window(
             let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
             if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
                 if !fb_list.is_empty() {
-                    context.window = context.window.zip(known_window(&fb_list)).map(|(a, b)| a.min(b));
+                    context.window = context
+                        .window
+                        .zip(known_window(&fb_list))
+                        .map(|(a, b)| a.min(b));
                 }
                 let fb_targets: Vec<WireEndpointTarget> = fb_list
                     .into_iter()
@@ -816,19 +896,22 @@ pub(super) fn build_provider_with_context_window(
         }
     }
 
-    Ok((ResilientStreamingProvider {
-        routes,
-        transport: Arc::clone(&ctx.transport),
-        retry: RetryBackoffConfig::default(),
-        temperature,
-        tools,
-        reasoning,
-        lineage: conversation_id.to_owned(),
-        working_dir: ctx.data_root.to_string_lossy().into_owned(),
-        trace_id: format!("resident-{attempt_id}"),
-        sleep_fn: None,
-        circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
-    }, context))
+    Ok((
+        ResilientStreamingProvider {
+            routes,
+            transport: Arc::clone(&ctx.transport),
+            retry: RetryBackoffConfig::default(),
+            temperature,
+            tools,
+            reasoning,
+            lineage: conversation_id.to_owned(),
+            working_dir: ctx.data_root.to_string_lossy().into_owned(),
+            trace_id: format!("resident-{attempt_id}"),
+            sleep_fn: None,
+            circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
+        },
+        context,
+    ))
 }
 
 pub(super) fn finish_worker_job(
@@ -867,7 +950,10 @@ pub(super) fn finish_worker_job(
 }
 
 pub(super) fn pending_interruption_error(cause: &str) -> Value {
-    if matches!(cause, PROJECT_DISPATCH_RUNTIME_UNAVAILABLE | "external_runtime_admission_required") {
+    if matches!(
+        cause,
+        PROJECT_DISPATCH_RUNTIME_UNAVAILABLE | "external_runtime_admission_required"
+    ) {
         json!({"code": cause})
     } else {
         json!({})
@@ -1026,7 +1112,8 @@ pub(super) fn recover_crashed_running_attempt(
     // needs its original usage and deadline; retain the interrupted head.
     if project_dispatch
         || external_runtime
-        || attended_limits::from_saved_config(&Value::Object(config_map.clone()), ctx.owner_user_id).is_some()
+        || attended_limits::from_saved_config(&Value::Object(config_map.clone()), ctx.owner_user_id)
+            .is_some()
         || is_attended_checkpoint_recovery(attempt, &config_map)
         || worker_cancellation_requested(&closed)
         || ctx.shutdown.load(Ordering::SeqCst)
@@ -1036,11 +1123,17 @@ pub(super) fn recover_crashed_running_attempt(
 
     // The settled owner may have selected a required human answer. A resident
     // takeover cannot synthesize the owner action or reissue its model call.
-    if !read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
-        .is_ok_and(|turn| turn["settlement"]["resumeOptions"].as_array().is_some_and(|options| {
-            options.iter().any(|option| option["operation"] == "continue")
-        }))
-    {
+    if !read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id).is_ok_and(
+        |turn| {
+            turn["settlement"]["resumeOptions"]
+                .as_array()
+                .is_some_and(|options| {
+                    options
+                        .iter()
+                        .any(|option| option["operation"] == "continue")
+                })
+        },
+    ) {
         return;
     }
     let successor_cmd = format!("restart-resume:{attempt_id}");

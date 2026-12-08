@@ -8,11 +8,11 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::error::RoutingError;
 use crate::json_util::{
     as_exact_i64, as_finite_f64, as_plain_object, contains_nonfinite, is_nonfinite_sentinel,
     py_int_or, py_text_or_empty,
 };
-use crate::error::RoutingError;
 
 const RESPONSES_REBINDABLE_DIALECTS: &[&str] = &[
     "",

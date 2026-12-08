@@ -181,7 +181,8 @@ impl InventoryTracker {
         ));
 
         let network_exports = network::exported_services(&node_config);
-        if !self.sent_snapshot || self.resync_needed || self.last_network_exports != network_exports {
+        if !self.sent_snapshot || self.resync_needed || self.last_network_exports != network_exports
+        {
             self.generation += 1;
             let network = json!({
                 "connection_kind": route,
@@ -247,7 +248,8 @@ impl InventoryTracker {
         if changed {
             let base_gen = self.generation;
             self.generation += 1;
-            let observations = network::collect_observations(&node_config, agent_id, now, self.generation);
+            let observations =
+                network::collect_observations(&node_config, agent_id, now, self.generation);
             let mut delta = Map::new();
             delta.insert("schema".into(), json!("tofu.node-manifest-delta/v1"));
             delta.insert("node_id".into(), json!(agent_id));

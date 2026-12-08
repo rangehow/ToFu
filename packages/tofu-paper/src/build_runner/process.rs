@@ -230,7 +230,9 @@ fn run_direct(
             Ok(Some(_)) => break None,
             Ok(None) => {}
             Err(error) => {
-                break Some(Fault::Runtime(format!("Paper process wait failed: {error}")))
+                break Some(Fault::Runtime(format!(
+                    "Paper process wait failed: {error}"
+                )))
             }
         }
         std::thread::sleep(WAIT_SLICE);

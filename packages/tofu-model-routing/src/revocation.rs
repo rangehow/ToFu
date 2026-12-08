@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::json_util::{as_plain_object, py_text_or_empty, py_truthy};
 use crate::error::RoutingError;
+use crate::json_util::{as_plain_object, py_text_or_empty, py_truthy};
 
 const SCOPED_GRANTS: &str = "codex_account_grants";
 

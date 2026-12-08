@@ -56,7 +56,10 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
-fn decode_chunked(mut body: &[u8], max_response_bytes: Option<usize>) -> Result<Vec<u8>, HttpError> {
+fn decode_chunked(
+    mut body: &[u8],
+    max_response_bytes: Option<usize>,
+) -> Result<Vec<u8>, HttpError> {
     let mut out = Vec::new();
     loop {
         let line_end = body
@@ -499,9 +502,16 @@ mod tests {
             let _ = stream.read(&mut req);
             stream.write_all(reply.as_bytes()).unwrap();
         });
-        let resp =
-            request_json_with_headers_unbounded("127.0.0.1", port, "GET", "/inspect", None, &[], 5.0)
-                .unwrap();
+        let resp = request_json_with_headers_unbounded(
+            "127.0.0.1",
+            port,
+            "GET",
+            "/inspect",
+            None,
+            &[],
+            5.0,
+        )
+        .unwrap();
         handle.join().unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.json["ok"], json!(true));

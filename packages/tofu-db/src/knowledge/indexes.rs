@@ -1,8 +1,10 @@
-use std::collections::HashMap;
-use std::collections::HashSet;
-use std::io;
-use serde_json::json;
-use serde_json::Value;
+use super::{
+    document_raw, in_issue_class, in_queue_class, invalid_data, invalid_input, is_scoped,
+    owner_index_entity_key, owner_key, push_text, queue_raw, read_asset_record,
+    read_document_record, read_settings, read_text, scan_prefix, AssetRecord, ChunkRecord,
+    DocumentRecord, SettingsRecord, ValidatedAssetRef, ASSET_LOGICAL_NAMESPACE,
+    DOCUMENT_LOGICAL_NAMESPACE, DOCUMENT_SEQUENCE_KEY,
+};
 use crate::authority::AuthorityDatabase;
 use crate::authority::AuthorityTransaction;
 use crate::generated_tofudb_ir::KNOWLEDGE_ASSET_DOCUMENT_NAMESPACE;
@@ -19,7 +21,11 @@ use crate::generated_tofudb_ir::MAX_KNOWLEDGE_DOCUMENT_BYTES;
 use crate::generated_tofudb_ir::MAX_KNOWLEDGE_OWNER_ASSET_ROWS;
 use crate::generated_tofudb_ir::MAX_KNOWLEDGE_SEARCH_POSTINGS_SCAN;
 use crate::versioned_document;
-use super::{ASSET_LOGICAL_NAMESPACE, AssetRecord, ChunkRecord, DOCUMENT_LOGICAL_NAMESPACE, DOCUMENT_SEQUENCE_KEY, DocumentRecord, SettingsRecord, ValidatedAssetRef, document_raw, in_issue_class, in_queue_class, invalid_data, invalid_input, is_scoped, owner_index_entity_key, owner_key, push_text, queue_raw, read_asset_record, read_document_record, read_settings, read_text, scan_prefix};
+use serde_json::json;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::io;
 
 pub(super) fn next_document_sequence(
     database: &AuthorityDatabase,
@@ -41,7 +47,6 @@ pub(super) fn next_document_sequence(
     database.entity_put(transaction, key, next.to_le_bytes().to_vec())?;
     Ok(current)
 }
-
 
 // ---------------------------------------------------------------------------
 // Derived index maintenance. Every helper preserves the invariant that the
@@ -71,7 +76,6 @@ pub(super) fn queue_insert(
     )
 }
 
-
 pub(super) fn queue_delete(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -89,7 +93,6 @@ pub(super) fn queue_delete(
     )
 }
 
-
 pub(super) fn decode_owner_index(raw: &[u8]) -> io::Result<u64> {
     if raw.len() != 16 {
         return Err(invalid_data(
@@ -100,7 +103,6 @@ pub(super) fn decode_owner_index(raw: &[u8]) -> io::Result<u64> {
         raw[8..16].try_into().expect("length checked"),
     ))
 }
-
 
 pub(super) fn adjust_owner_index(
     database: &AuthorityDatabase,
@@ -140,7 +142,6 @@ pub(super) fn adjust_owner_index(
     Ok(())
 }
 
-
 pub(super) fn resync_owner_index(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -167,7 +168,6 @@ pub(super) fn resync_owner_index(
     }
     Ok(())
 }
-
 
 // ---------------------------------------------------------------------------
 // Enumeration helpers.
@@ -208,7 +208,6 @@ pub(super) fn list_document_records(
     Ok(records)
 }
 
-
 pub(super) fn scoped_document_ids(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -220,7 +219,6 @@ pub(super) fn scoped_document_ids(
         .map(|record| record.id)
         .collect())
 }
-
 
 pub(super) fn list_document_assets(
     database: &AuthorityDatabase,
@@ -251,7 +249,6 @@ pub(super) fn list_document_assets(
     }
     Ok(assets)
 }
-
 
 pub(super) fn scan_owner_assets(
     database: &AuthorityDatabase,
@@ -289,14 +286,12 @@ pub(super) fn scan_owner_assets(
     Ok(assets)
 }
 
-
 #[derive(Default)]
 pub(super) struct AssetCounts {
     pub(super) total: u64,
     pub(super) pending: u64,
     pub(super) issues: u64,
 }
-
 
 pub(super) fn counts_by_document(assets: &[AssetRecord]) -> HashMap<String, AssetCounts> {
     let mut counts: HashMap<String, AssetCounts> = HashMap::new();
@@ -318,7 +313,6 @@ pub(super) fn counts_by_document(assets: &[AssetRecord]) -> HashMap<String, Asse
     }
     counts
 }
-
 
 pub(super) fn document_asset_counts(
     database: &AuthorityDatabase,
@@ -342,7 +336,6 @@ pub(super) fn document_asset_counts(
     }
     Ok(counts)
 }
-
 
 // ---------------------------------------------------------------------------
 // JSON projections (legacy row shapes).
@@ -371,7 +364,6 @@ pub(super) fn metadata_json(record: &DocumentRecord, counts: &AssetCounts) -> Va
     })
 }
 
-
 pub(super) fn asset_json(record: &AssetRecord) -> Value {
     json!({
         "id": record.id,
@@ -397,7 +389,6 @@ pub(super) fn asset_json(record: &AssetRecord) -> Value {
         "updated_at": record.updated_at,
     })
 }
-
 
 pub(super) fn asset_projection_json(record: &AssetRecord, document_name: &str) -> Value {
     json!({
@@ -427,7 +418,6 @@ pub(super) fn asset_projection_json(record: &AssetRecord, document_name: &str) -
     })
 }
 
-
 pub(super) fn chunk_json(record: &ChunkRecord, refs: &[ValidatedAssetRef]) -> Value {
     json!({
         "ordinal": record.ordinal,
@@ -442,7 +432,6 @@ pub(super) fn chunk_json(record: &ChunkRecord, refs: &[ValidatedAssetRef]) -> Va
     })
 }
 
-
 pub(super) fn settings_json(record: Option<&SettingsRecord>) -> Value {
     json!({
         "enabled": record.is_some_and(|settings| settings.enabled),
@@ -450,11 +439,9 @@ pub(super) fn settings_json(record: Option<&SettingsRecord>) -> Value {
     })
 }
 
-
 pub(super) fn encode_response(value: &Value) -> io::Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|_| invalid_data("knowledge response cannot be encoded"))
 }
-
 
 pub(super) fn load_metadata(
     database: &AuthorityDatabase,
@@ -467,7 +454,6 @@ pub(super) fn load_metadata(
     let counts = document_asset_counts(database, transaction, document_id)?;
     Ok(Some(metadata_json(&record, &counts)))
 }
-
 
 pub(super) fn list_chunk_refs(
     database: &AuthorityDatabase,
@@ -501,7 +487,6 @@ pub(super) fn list_chunk_refs(
     Ok(refs)
 }
 
-
 pub(super) fn digest_index_insert(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -524,7 +509,6 @@ pub(super) fn digest_index_insert(
     entries.insert(position, (sequence, document_id.to_owned()));
     database.entity_put(transaction, key, encode_digest_index(&entries)?)
 }
-
 
 pub(super) fn digest_index_remove(
     database: &AuthorityDatabase,
@@ -553,7 +537,6 @@ pub(super) fn digest_index_remove(
     }
 }
 
-
 pub(super) fn decode_digest_index(raw: &[u8]) -> io::Result<Vec<(u64, String)>> {
     let mut entries = Vec::new();
     let mut cursor = 0_usize;
@@ -569,7 +552,6 @@ pub(super) fn decode_digest_index(raw: &[u8]) -> io::Result<Vec<(u64, String)>> 
     }
     Ok(entries)
 }
-
 
 pub(super) fn encode_digest_index(entries: &[(u64, String)]) -> io::Result<Vec<u8>> {
     let mut raw = Vec::new();

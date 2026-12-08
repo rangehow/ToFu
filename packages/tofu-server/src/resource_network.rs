@@ -131,7 +131,11 @@ impl OAuthReachability for ResourceNetwork {
                 }
                 body.extend_from_slice(&chunk);
             }
-            Some(OAuthProbeReply { status, location, body })
+            Some(OAuthProbeReply {
+                status,
+                location,
+                body,
+            })
         })
     }
 }

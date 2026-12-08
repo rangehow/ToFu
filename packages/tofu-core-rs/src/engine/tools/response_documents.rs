@@ -39,7 +39,8 @@ impl PublicationRoot {
         created_at_ms: Option<u64>,
     ) -> Option<Self> {
         if config.get("chatMode").and_then(Value::as_str) != Some("chat")
-            || !ProductionToolPort::permits_resource_execution(config) {
+            || !ProductionToolPort::permits_resource_execution(config)
+        {
             return None;
         }
         Some(Self {
@@ -61,8 +62,10 @@ pub(in crate::engine) fn verified_attended_workspace(
         IdentityContract::from_value(
             &serde_json::from_str(include_str!(
                 "../../../../../contracts/conversation_execution_identity_v1.json"
-            )).expect("execution identity JSON"),
-        ).expect("execution identity contract")
+            ))
+            .expect("execution identity JSON"),
+        )
+        .expect("execution identity contract")
     });
     if owner != client.owner_id() || !config.contains_key(&contract.config_key) {
         return None;
@@ -76,12 +79,18 @@ pub(in crate::engine) fn verified_attended_workspace(
     if principal["kind"] != "user" || principal["tenant_id"].as_str() != tenant.as_deref() {
         return None;
     }
-    let tenant_key = format!("{:x}", Sha256::digest(tenant.as_deref().unwrap_or_default()));
-    let runtime_base = root.canonicalize().ok()?
+    let tenant_key = format!(
+        "{:x}",
+        Sha256::digest(tenant.as_deref().unwrap_or_default())
+    );
+    let runtime_base = root
+        .canonicalize()
+        .ok()?
         .join("conversation-tenants")
         .join(tenant_key);
     verify_workspace_binding(config, runtime_base.to_str()?, conversation, owner, false)
-        .ok().map(PathBuf::from)
+        .ok()
+        .map(PathBuf::from)
 }
 
 pub(in crate::engine) fn specification() -> Value {
@@ -203,10 +212,12 @@ pub(super) fn prepare_report_file(
     let (format, info) = tofu_core_utils::artifacts::response_file_info(&bytes, filename)
         .map_err(|_| refuse("Report file is unsupported or malformed"))?;
     let content = if format == "file" {
-        tofu_core_utils::artifacts::response_file_envelope(&json!({"data_b64": STANDARD.encode(bytes)}))
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .ok_or_else(|| refuse("Report file could not be encoded"))?
+        tofu_core_utils::artifacts::response_file_envelope(
+            &json!({"data_b64": STANDARD.encode(bytes)}),
+        )
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .ok_or_else(|| refuse("Report file could not be encoded"))?
     } else {
         String::from_utf8(bytes).map_err(|_| refuse("Report document is not UTF-8"))?
     };

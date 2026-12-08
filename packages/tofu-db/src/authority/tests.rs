@@ -312,8 +312,7 @@ fn stream_demand_exceeds_former_count_and_byte_quotas_and_reopens_exactly() {
         for (start, end) in [(0, 2500), (2500, 5001)] {
             let events = (start..end)
                 .map(|ordinal| {
-                    StreamEvent::new(ordinal, "updated", vec![(ordinal % 251) as u8; 2048])
-                        .unwrap()
+                    StreamEvent::new(ordinal, "updated", vec![(ordinal % 251) as u8; 2048]).unwrap()
                 })
                 .collect();
             database
@@ -872,9 +871,7 @@ fn automatic_history_compaction_yields_between_launch_sized_slices() {
     database.set_write_overlay_for_test(false);
     database
         .engine_mut_for_test()
-        .set_checkpoint_materialize_batch_bytes(
-            crate::history::HISTORY_SEGMENT_MAX_BYTES as u64,
-        )
+        .set_checkpoint_materialize_batch_bytes(crate::history::HISTORY_SEGMENT_MAX_BYTES as u64)
         .unwrap();
     for index in 0..5_u8 {
         let mut tx = database.begin(7, 11).unwrap();
@@ -964,8 +961,7 @@ fn indexed_history_pruning_retains_pending_and_partial_overlay_transactions() {
     // Crash before a full merge must recover every acknowledged value.
     std::mem::forget(database);
     vfs.crash().unwrap();
-    let mut database =
-        AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    let mut database = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
     let mut read = database.begin(7, 11).unwrap();
     for round in 0..3_u16 {
         for index in 0..512_u16 {
@@ -987,8 +983,7 @@ fn indexed_history_pruning_retains_pending_and_partial_overlay_transactions() {
     assert_eq!(metrics.retired_segments, 2);
     std::mem::forget(database);
     vfs.crash().unwrap();
-    let mut database =
-        AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    let mut database = AuthorityDatabase::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
     let mut read = database.begin(7, 11).unwrap();
     for round in 0..3_u16 {
         for index in 0..512_u16 {
@@ -1716,8 +1711,7 @@ fn every_spill_commit_io_fault_recovers_only_an_atomic_prefix() {
 fn every_outbox_commit_io_fault_recovers_only_an_atomic_prefix() {
     let baseline_vfs = prepared_simulated_vfs();
     let mut baseline =
-        AuthorityDatabase::initialize_with_vfs(Path::new("/data"), baseline_vfs.clone())
-            .unwrap();
+        AuthorityDatabase::initialize_with_vfs(Path::new("/data"), baseline_vfs.clone()).unwrap();
     baseline_vfs.arm_fault(None).unwrap();
     commit_simulated_outbox(&mut baseline).unwrap();
     let trace = baseline_vfs.trace().unwrap();

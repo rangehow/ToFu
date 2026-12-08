@@ -418,7 +418,10 @@ async fn handle_ledger(
         bind_sqlite_billing_read(routes, owner, billing_read_access(query), &mut payload);
     }
 
-    let raw = match routes.query(tofu_contracts::account_read::LEDGER_LIST, payload).await {
+    let raw = match routes
+        .query(tofu_contracts::account_read::LEDGER_LIST, payload)
+        .await
+    {
         Ok(value) => value,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
@@ -502,7 +505,10 @@ fn bind_sqlite_billing_read(
 ) {
     if routes.store.bound_sqlite_owner().is_some() {
         use tofu_contracts::account_read::{AccountReadScope, BILLING_SCOPE_FIELD};
-        let scope = AccountReadScope { owner_user_id: owner as u64, access };
+        let scope = AccountReadScope {
+            owner_user_id: owner as u64,
+            access,
+        };
         payload.insert(BILLING_SCOPE_FIELD.into(), json!(scope));
     }
 }
@@ -625,7 +631,14 @@ async fn handle_payments(
     };
     let user_id = match resolve_target_user(method, path, query, principal, request_id) {
         Ok(id) if !id.is_empty() => id,
-        Ok(_) => return v4_forbidden(method, "An authenticated billing account is required", path, request_id),
+        Ok(_) => {
+            return v4_forbidden(
+                method,
+                "An authenticated billing account is required",
+                path,
+                request_id,
+            )
+        }
         Err(resp) => return *resp,
     };
     let access = billing_read_access(query);

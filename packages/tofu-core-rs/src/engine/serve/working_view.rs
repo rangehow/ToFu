@@ -172,8 +172,10 @@ impl WorkingView {
                 proof: proof.clone(),
                 inherited,
                 model: model.to_owned(),
-                scheduled_request_id: inherited.then(|| previous["scheduledRequestId"].as_str())
-                    .flatten().map(str::to_owned),
+                scheduled_request_id: inherited
+                    .then(|| previous["scheduledRequestId"].as_str())
+                    .flatten()
+                    .map(str::to_owned),
             },
             messages,
         ))

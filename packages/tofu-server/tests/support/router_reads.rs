@@ -205,12 +205,15 @@ fn verify_projects(
     assert_eq!(office["data"]["contract"], "tofu.office-facts/v1");
     assert_eq!(office["data"]["coverage"]["reports"], "unsupported");
     let facts = office["data"]["facts"].as_array().unwrap();
-    assert!(facts.contains(&json!({
-        "fact":"report","key":"report:project-router-conv-1:router-report-turn",
-        "conversationId":"project-router-conv-1","source":"coordinator_report",
-        "projectPath":project,"turnId":"router-report-turn","ordinal":report["turn"]["ordinal"],
-        "reportKind":"decision","unread":true,
-    })), "{office}");
+    assert!(
+        facts.contains(&json!({
+            "fact":"report","key":"report:project-router-conv-1:router-report-turn",
+            "conversationId":"project-router-conv-1","source":"coordinator_report",
+            "projectPath":project,"turnId":"router-report-turn","ordinal":report["turn"]["ordinal"],
+            "reportKind":"decision","unread":true,
+        })),
+        "{office}"
+    );
     assert_eq!(facts.len(), 1, "{office}");
     assert!(!office.to_string().contains("private full report body"));
     assert!(!office.to_string().contains("Project outcome"));
@@ -538,7 +541,10 @@ fn verify_report_read_receipt(
     let state = json_response(&get(address, directory_path), 200);
     assert_eq!(state["data"]["projects"][0]["lastReport"]["unread"], false);
     let office = json_response(&get(address, "/api/v4/router/office"), 200);
-    assert_eq!(office["data"]["facts"][0]["key"], "report:project-router-conv-1:router-report-turn");
+    assert_eq!(
+        office["data"]["facts"][0]["key"],
+        "report:project-router-conv-1:router-report-turn"
+    );
     assert_eq!(office["data"]["facts"][0]["unread"], false, "{office}");
     let head = storage
         .query("record.get", query.as_object(), None, None)

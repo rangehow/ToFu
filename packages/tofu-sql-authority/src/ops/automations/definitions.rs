@@ -294,8 +294,7 @@ fn publish_responsibility(
     let key = format!("{owner}:{}", sha256_hex(project));
     session.lock_key("record", &format!("{COORDINATION_BINDING_NAMESPACE}:{key}"));
     let current = record_get(session, RESPONSIBILITIES_NAMESPACE, &key)?.map(Value::Object);
-    let binding = record_get(session, COORDINATION_BINDING_NAMESPACE, &key)?
-        .map(Value::Object).unwrap_or(Value::Null);
+    let binding = record_get(session, COORDINATION_BINDING_NAMESPACE, &key)?.map(Value::Object).unwrap_or(Value::Null);
     if !publication.binding_matches(&binding, owner as u64) {
         return fail("database_conflict", "Responsibility coordination binding changed");
     }
@@ -314,7 +313,11 @@ fn publish_responsibility(
         return fail("database_integrity", "Invalid responsibility publication time");
     };
     crate::ops::turns::project_birth::validate_participants(
-        session, owner, project, [coordinator, recipient], created,
+        session,
+        owner,
+        project,
+        [coordinator, recipient],
+        created,
     )?;
     let actual = session.fetch_one_for_update(
         "SELECT actor, projection_revision FROM storage_conversation_turns
@@ -322,8 +325,7 @@ fn publish_responsibility(
         &crate::params![coordinator, owner, turn_id],
     )?;
     if !actual.is_some_and(|turn| {
-        turn.text("actor") == "human"
-            && turn.int("projection_revision").ok() == source["projectionRevision"].as_i64()
+        turn.text("actor") == "human" && turn.int("projection_revision").ok() == source["projectionRevision"].as_i64()
     }) {
         return fail("database_conflict", "Responsibility human source Turn changed");
     }
@@ -360,20 +362,23 @@ pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
         due = json!(integer(payload, "first_due_ms", None, Some(1), Some(safe))?);
     }
     let record_value = payload["record"].clone();
-    let responsibility = payload.get("responsibility").map(|value| {
-        serde_json::from_value::<Publication>(value.clone())
-    }).transpose().map_err(|_| crate::error::StorageError::new(
-        "database_protocol_error", "Invalid finite responsibility publication",
-    ))?;
-    let responsibility_control = payload.get("responsibility_control").map(|value| {
-        serde_json::from_value::<Control>(value.clone())
-    }).transpose().map_err(|_| crate::error::StorageError::new(
-        "database_protocol_error", "Invalid responsibility control",
-    ))?;
+    let responsibility = payload
+        .get("responsibility")
+        .map(|value| serde_json::from_value::<Publication>(value.clone()))
+        .transpose()
+        .map_err(|_| {
+            crate::error::StorageError::new("database_protocol_error", "Invalid finite responsibility publication")
+        })?;
+    let responsibility_control = payload
+        .get("responsibility_control")
+        .map(|value| serde_json::from_value::<Control>(value.clone()))
+        .transpose()
+        .map_err(|_| crate::error::StorageError::new("database_protocol_error", "Invalid responsibility control"))?;
     if responsibility_control.as_ref().is_some_and(|control| payload["mode"] != "pause" || !control.valid()) {
         return protocol("Responsibility control requires an inactive automation update");
     }
-    let has_responsibility_action = record_value["definition"]["steps"].as_array()
+    let has_responsibility_action = record_value["definition"]["steps"]
+        .as_array()
         .is_some_and(|steps| steps.iter().any(|step| step["action"] == "project.responsibility.run"));
     if responsibility.is_some() != has_responsibility_action
         || (responsibility.is_some() && payload["mode"] != "publish")
@@ -459,16 +464,21 @@ pub fn definition_update(session: &Session<'_>, payload: &Payload) -> OpResult<V
             return fail("database_not_found", "Automation definition does not exist");
         };
         let rule = &current["value"]["definition"];
-        let protected = rule["steps"].as_array().is_some_and(|steps| steps.iter().any(|step| step["action"] == "project.responsibility.run"));
+        let protected = rule["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|step| step["action"] == "project.responsibility.run"));
         if protected != responsibility_control.is_some() {
             return fail("database_conflict", "Manage the responsibility through its project");
         }
         if let Some(control) = responsibility_control {
             let key = format!("{owner}:{}", sha256_hex(&control.project_path));
             session.lock_key("record", &format!("{RESPONSIBILITIES_NAMESPACE}:{key}"));
-            let record = record_get(session, RESPONSIBILITIES_NAMESPACE, &key)?.map(Value::Object)
-                .ok_or_else(|| crate::error::StorageError::new("database_conflict", "Responsibility grant is missing"))?;
-            let changed = control.apply(&record, rule, owner as u64, &tenant)
+            let record =
+                record_get(session, RESPONSIBILITIES_NAMESPACE, &key)?.map(Value::Object).ok_or_else(|| {
+                    crate::error::StorageError::new("database_conflict", "Responsibility grant is missing")
+                })?;
+            let changed = control
+                .apply(&record, rule, owner as u64, &tenant)
                 .map_err(|message| crate::error::StorageError::new("database_conflict", message))?;
             if let Some(next) = changed {
                 record_put_owned(session, RESPONSIBILITIES_NAMESPACE, &key, &next, control.expected_version as i64)?;

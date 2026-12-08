@@ -506,7 +506,12 @@ fn delete_segmented_chunks(
         if page.is_empty() {
             break;
         }
-        let last_bytes = page.last().expect("nonempty chunk page").0.key_bytes().to_vec();
+        let last_bytes = page
+            .last()
+            .expect("nonempty chunk page")
+            .0
+            .key_bytes()
+            .to_vec();
         for (chunk_key, _) in page {
             database.entity_delete(transaction, chunk_key)?;
         }
@@ -714,7 +719,12 @@ fn hydrate_head(
                     if page.is_empty() {
                         break;
                     }
-                    let last_bytes = page.last().expect("nonempty delta page").0.key_bytes().to_vec();
+                    let last_bytes = page
+                        .last()
+                        .expect("nonempty delta page")
+                        .0
+                        .key_bytes()
+                        .to_vec();
                     for (d_key, d_stored) in page {
                         let d_logical = std::str::from_utf8(d_key.key_bytes())
                             .map_err(|_| invalid_data("model continuation delta key malformed"))?;
@@ -900,7 +910,14 @@ fn write_segmented_base(
     // Store the base document in canonical versioned-document format at `key`
     // (`CONTINUATION_NAMESPACE`) so large continuations remain blob-backed at
     // their canonical key, and pure tail appends never rewrite `key` again.
-    write_record(database, transaction, key, frontier, projection, updated_at_ms)?;
+    write_record(
+        database,
+        transaction,
+        key,
+        frontier,
+        projection,
+        updated_at_ms,
+    )?;
     write_segmented_head(
         database,
         transaction,
@@ -1615,7 +1632,18 @@ mod tests {
             serde_json::json!({"role": "assistant", "content": "hello"}),
         ];
         let p1 = make_proj(m1.clone(), "t1");
-        assert!(put_frontier(&database, &mut tx, key.clone(), &raw_key, 2, &p1, 100, conv, lane).unwrap());
+        assert!(put_frontier(
+            &database,
+            &mut tx,
+            key.clone(),
+            &raw_key,
+            2,
+            &p1,
+            100,
+            conv,
+            lane
+        )
+        .unwrap());
         let base1_before = database
             .entity_get(&mut tx, &key)
             .unwrap()
@@ -1627,12 +1655,26 @@ mod tests {
         m2.push(serde_json::json!({"role": "user", "content": "next"}));
         m2.push(serde_json::json!({"role": "assistant", "content": "reply 2"}));
         let p2 = make_proj(m2.clone(), "t2");
-        assert!(put_frontier(&database, &mut tx, key.clone(), &raw_key, 4, &p2, 200, conv, lane).unwrap());
+        assert!(put_frontier(
+            &database,
+            &mut tx,
+            key.clone(),
+            &raw_key,
+            4,
+            &p2,
+            200,
+            conv,
+            lane
+        )
+        .unwrap());
         let base1_after = database
             .entity_get(&mut tx, &key)
             .unwrap()
             .expect("base 1 retained");
-        assert_eq!(base1_before, base1_after, "pure append must not rewrite base");
+        assert_eq!(
+            base1_before, base1_after,
+            "pure append must not rewrite base"
+        );
         assert!(database.entity_get(&mut tx, &d1).unwrap().is_some());
         assert!(database.entity_get(&mut tx, &h_key).unwrap().is_some());
 
@@ -1640,8 +1682,30 @@ mod tests {
         let (frontier, hydrated) = read_record(&database, &mut tx, &key).unwrap().unwrap();
         assert_eq!(frontier, 4);
         assert_eq!(hydrated, p2);
-        assert!(put_frontier(&database, &mut tx, key.clone(), &raw_key, 4, &p2, 200, conv, lane).unwrap());
-        assert!(!put_frontier(&database, &mut tx, key.clone(), &raw_key, 3, &p1, 150, conv, lane).unwrap());
+        assert!(put_frontier(
+            &database,
+            &mut tx,
+            key.clone(),
+            &raw_key,
+            4,
+            &p2,
+            200,
+            conv,
+            lane
+        )
+        .unwrap());
+        assert!(!put_frontier(
+            &database,
+            &mut tx,
+            key.clone(),
+            &raw_key,
+            3,
+            &p1,
+            150,
+            conv,
+            lane
+        )
+        .unwrap());
 
         // Prefix rewrite (compaction) deletes delta 1 and replaces base at `key` with base 2.
         let m3 = vec![
@@ -1649,9 +1713,23 @@ mod tests {
             serde_json::json!({"role": "assistant", "content": "reply 3"}),
         ];
         let p3 = make_proj(m3, "t3");
-        assert!(put_frontier(&database, &mut tx, key.clone(), &raw_key, 6, &p3, 300, conv, lane).unwrap());
+        assert!(put_frontier(
+            &database,
+            &mut tx,
+            key.clone(),
+            &raw_key,
+            6,
+            &p3,
+            300,
+            conv,
+            lane
+        )
+        .unwrap());
         assert!(database.entity_get(&mut tx, &d1).unwrap().is_none());
-        let base2 = database.entity_get(&mut tx, &key).unwrap().expect("base 2 written");
+        let base2 = database
+            .entity_get(&mut tx, &key)
+            .unwrap()
+            .expect("base 2 written");
         assert_ne!(base1_before, base2);
         let (frontier3, hydrated3) = read_record(&database, &mut tx, &key).unwrap().unwrap();
         assert_eq!(frontier3, 6);

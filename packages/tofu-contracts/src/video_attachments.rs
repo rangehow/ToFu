@@ -8,18 +8,25 @@ pub fn submitted_video_ids(videos: &Value) -> Result<Vec<&str>, &'static str> {
     if videos.is_null() {
         return Ok(Vec::new());
     }
-    videos.as_array().ok_or("videos must be an array")?
-        .iter().map(|video| {
+    videos
+        .as_array()
+        .ok_or("videos must be an array")?
+        .iter()
+        .map(|video| {
             if video["kind"] != "video" {
                 return Err("Only owned video references are supported");
             }
             attachment_identity(video).ok_or("Invalid video attachment identity")
-        }).collect()
+        })
+        .collect()
 }
 
 pub fn valid_retained_videos(videos: &Value) -> bool {
     videos.as_array().is_some_and(|entries| {
-        !entries.is_empty() && entries.iter().all(|entry| VideoReference::from_projection(entry).is_some())
+        !entries.is_empty()
+            && entries
+                .iter()
+                .all(|entry| VideoReference::from_projection(entry).is_some())
     })
 }
 
@@ -33,7 +40,8 @@ pub fn sniff_video_container(head: &[u8]) -> Option<&'static str> {
             return Some("avi");
         }
     }
-    head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]).then_some("webm")
+    head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+        .then_some("webm")
 }
 
 pub fn video_container_for_mime(mime: &str) -> Option<&'static str> {
@@ -50,7 +58,10 @@ pub fn video_projection(id: &str, document: &Value) -> Option<Value> {
     if document["id"] != id
         || media["media_kind"] != "video"
         || media["status"] != "ready"
-        || !matches!(document["scope"].as_str()?, "draft" | "attachment" | "library" | "shared")
+        || !matches!(
+            document["scope"].as_str()?,
+            "draft" | "attachment" | "library" | "shared"
+        )
         || document["size_bytes"].as_u64()? == 0
     {
         return None;

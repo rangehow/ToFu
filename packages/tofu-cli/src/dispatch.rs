@@ -30,7 +30,8 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         subcommand: Some("manager"),
         package: "packages/tofu-manager",
         build_hint: "cargo build --release -p tofu-manager",
-        description: "Lifecycle supervisor & manager HTTP door (runs in-process via `tofu manager`)",
+        description:
+            "Lifecycle supervisor & manager HTTP door (runs in-process via `tofu manager`)",
         in_process_via_tofu: true,
     },
     BinarySpec {
@@ -38,7 +39,8 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         subcommand: Some("serve"),
         package: "packages/tofu-server",
         build_hint: "cargo build --release -p tofu-server",
-        description: "Rust HTTP/API server composition (front host, storage-backed routes, native execution)",
+        description:
+            "Rust HTTP/API server composition (front host, storage-backed routes, native execution)",
         in_process_via_tofu: false,
     },
     BinarySpec {

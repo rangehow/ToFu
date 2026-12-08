@@ -16,12 +16,12 @@ use tofu_front_host::storage_auth::{AuthError, AuthGate, CredentialValidator};
 use tofu_front_host::{serve, Config, FrontHost};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+#[path = "native_routes_wave7/adapter_status.rs"]
+mod adapter_status;
 #[path = "support/colab_allocation.rs"]
 mod colab_allocation;
 #[path = "native_routes_wave7/desktop_presence.rs"]
 mod desktop_presence;
-#[path = "native_routes_wave7/adapter_status.rs"]
-mod adapter_status;
 #[cfg(target_os = "linux")]
 #[path = "native_routes_wave7/public_page.rs"]
 mod public_page;
@@ -103,7 +103,10 @@ impl ApiStoragePort for Wave7MockStore {
                     let after_key = payload["after_key"].as_str().unwrap_or_default();
                     items.retain(|item| item["key"].as_str().is_some_and(|key| key > after_key));
                     items.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
-                    if let Some(limit) = payload["limit"].as_u64().and_then(|value| usize::try_from(value).ok()) {
+                    if let Some(limit) = payload["limit"]
+                        .as_u64()
+                        .and_then(|value| usize::try_from(value).ok())
+                    {
                         items.truncate(limit);
                     }
                     return Ok(json!(items));
@@ -121,9 +124,16 @@ impl ApiStoragePort for Wave7MockStore {
                 }
                 Ok(json!({ "items": items, "next_cursor": null }))
             }
-            "model_routing.get" => Ok(self.model_routing.lock().unwrap()
-                .get(&(owner, payload["tenant_id"].as_str().unwrap_or_default().into()))
-                .cloned().unwrap_or(Value::Null)),
+            "model_routing.get" => Ok(self
+                .model_routing
+                .lock()
+                .unwrap()
+                .get(&(
+                    owner,
+                    payload["tenant_id"].as_str().unwrap_or_default().into(),
+                ))
+                .cloned()
+                .unwrap_or(Value::Null)),
             "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
             "tenant_user.list" => Ok(json!({ "users": [] })),
             "billing.wallet.get" => Ok(json!({
@@ -199,7 +209,10 @@ impl ApiStoragePort for Wave7MockStore {
                 let command = command_id.expect("model cutover command receipt");
                 let mut receipts = self.resource_receipts.lock().unwrap();
                 if let Some((prior, reply)) = receipts.get(command) {
-                    assert_eq!(prior, payload, "model route replay uses the same reviewed payload");
+                    assert_eq!(
+                        prior, payload,
+                        "model route replay uses the same reviewed payload"
+                    );
                     return Ok(reply.clone());
                 }
                 let key = (owner, payload["tenant_id"].as_str().unwrap().into());
@@ -207,16 +220,29 @@ impl ApiStoragePort for Wave7MockStore {
                 let current = authority.get(&key).expect("tested routing exists");
                 let revision = current["revision"].as_i64().unwrap();
                 if payload["expected_revision"] != revision {
-                    return Err(RouteStorageError::new("database_conflict",
-                        "model routing revision changed", false, None, None));
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "model routing revision changed",
+                        false,
+                        None,
+                        None,
+                    ));
                 }
                 assert_eq!(payload["document"]["revision"], revision + 1);
                 let reply = json!({"revision":revision + 1});
-                authority.insert(key, json!({"revision":revision + 1,"document":payload["document"]}));
+                authority.insert(
+                    key,
+                    json!({"revision":revision + 1,"document":payload["document"]}),
+                );
                 receipts.insert(command.into(), (payload.clone(), reply.clone()));
                 if self.lose_resource_receipt.swap(false, Ordering::SeqCst) {
-                    return Err(RouteStorageError::new("database_timeout",
-                        "Simulated lost model cutover reply", true, None, None));
+                    return Err(RouteStorageError::new(
+                        "database_timeout",
+                        "Simulated lost model cutover reply",
+                        true,
+                        None,
+                        None,
+                    ));
                 }
                 Ok(reply)
             }
@@ -234,25 +260,43 @@ impl ApiStoragePort for Wave7MockStore {
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
                 if ns == "resource_fabric.workspace_write.v1"
                     && val["pending"].is_null()
-                    && self.lose_workspace_write_clear.swap(false, Ordering::SeqCst)
+                    && self
+                        .lose_workspace_write_clear
+                        .swap(false, Ordering::SeqCst)
                 {
                     return Err(RouteStorageError::new(
-                        "database_timeout", "Simulated lost workspace write cleanup", true, None, None,
+                        "database_timeout",
+                        "Simulated lost workspace write cleanup",
+                        true,
+                        None,
+                        None,
                     ));
                 }
-                let resource_apply = command_id.filter(|id| id.starts_with("resource-change-apply:"));
+                let resource_apply =
+                    command_id.filter(|id| id.starts_with("resource-change-apply:"));
                 let mut receipts = self.resource_receipts.lock().unwrap();
                 if let Some((prior, receipt)) = resource_apply.and_then(|id| receipts.get(id)) {
-                    assert_eq!(prior, payload, "the replay must preserve the approved payload");
+                    assert_eq!(
+                        prior, payload,
+                        "the replay must preserve the approved payload"
+                    );
                     return Ok(receipt.clone());
                 }
                 let mut guard = self.records.lock().unwrap();
                 let current = guard
                     .get(&(ns.clone(), key.clone()))
                     .map_or(0, |(_, version)| *version);
-                if payload.get("expected_version").and_then(Value::as_i64).is_some_and(|expected| expected != current) {
+                if payload
+                    .get("expected_version")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|expected| expected != current)
+                {
                     return Err(RouteStorageError::new(
-                        "database_conflict", "Storage record version conflict", false, None, None,
+                        "database_conflict",
+                        "Storage record version conflict",
+                        false,
+                        None,
+                        None,
                     ));
                 }
                 let next_ver = current + 1;
@@ -261,7 +305,13 @@ impl ApiStoragePort for Wave7MockStore {
                 if let Some(id) = resource_apply {
                     receipts.insert(id.into(), (payload.clone(), receipt.clone()));
                     if self.lose_resource_receipt.swap(false, Ordering::SeqCst) {
-                        return Err(RouteStorageError::new("database_timeout", "Simulated lost apply reply", true, None, None));
+                        return Err(RouteStorageError::new(
+                            "database_timeout",
+                            "Simulated lost apply reply",
+                            true,
+                            None,
+                            None,
+                        ));
                     }
                 }
                 Ok(receipt)
@@ -587,7 +637,9 @@ fn audit_mock_accepts_an_unversioned_document_write() {
     request.insert("value".into(), json!({"document":"persisted"}));
     let receipt = store.command("record.put", &request, None).unwrap();
     assert_eq!(receipt["version"], 1);
-    let stored = store.query("record.get", identity.as_object().unwrap()).unwrap();
+    let stored = store
+        .query("record.get", identity.as_object().unwrap())
+        .unwrap();
     assert_eq!(stored["value"], request["value"]);
 }
 
@@ -596,7 +648,9 @@ async fn audit_mock_lists_desktop_waits_in_the_native_array_shape() {
     let store = Wave7MockStore::new();
     let generic = json!({"namespace":"audit.test","prefix":"1:"});
     assert_eq!(
-        store.query("record.list", generic.as_object().unwrap()).unwrap(),
+        store
+            .query("record.list", generic.as_object().unwrap())
+            .unwrap(),
         json!({"items":[],"next_cursor":null})
     );
     let routes = NativeRoutes::with_store(store);
@@ -674,7 +728,10 @@ async fn audit_mock_uses_native_billing_account_response_shapes() {
 async fn audit_mock_lists_automation_records_in_the_native_array_shape() {
     let routes = NativeRoutes::with_store(Wave7MockStore::new());
     let admin = make_principal(1, "audit-key", &["admin"], false);
-    for path in ["/api/v4/automations/definitions", "/api/v4/automations/projects"] {
+    for path in [
+        "/api/v4/automations/definitions",
+        "/api/v4/automations/projects",
+    ] {
         let response = routes
             .handle(
                 &Method::GET,
@@ -695,10 +752,18 @@ async fn audit_mock_lists_automation_records_in_the_native_array_shape() {
 async fn task_abort_refuses_a_replay_record_without_status() {
     let routes = NativeRoutes::with_store(Wave7MockStore::new());
     let admin = make_principal(1, "audit-key", &["admin"], false);
-    let response = routes.handle(
-        &Method::POST, "/api/v4/tasks/missing-status/abort", None, &HeaderMap::new(),
-        bytes::Bytes::new(), Some(&admin), "missing-status",
-    ).await.expect("task abort belongs to native routes");
+    let response = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/tasks/missing-status/abort",
+            None,
+            &HeaderMap::new(),
+            bytes::Bytes::new(),
+            Some(&admin),
+            "missing-status",
+        )
+        .await
+        .expect("task abort belongs to native routes");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
@@ -837,7 +902,10 @@ async fn audit_endpoint_coverage_inventory() {
     for (method, path, status) in server_error_responses {
         eprintln!("    {method:6} {path} [{status} with the inventory fixture]");
     }
-    assert_eq!(observed_statuses.values().sum::<usize>() + streamed_reads, native_total);
+    assert_eq!(
+        observed_statuses.values().sum::<usize>() + streamed_reads,
+        native_total
+    );
     for (owner, list) in &unmigrated_by_owner {
         eprintln!("  {owner} ({}):", list.len());
         for (m, p, h) in list {
@@ -1168,10 +1236,13 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     );
     store.records.lock().unwrap().insert(
         ("desktop.node.v1".into(), "1:gpu-01".into()),
-        (json!({
-            "version": 1, "owner": 1, "nodeId": "gpu-01", "state": "active",
-            "credentialId": "bridge-1", "name": "GPU"
-        }), 1),
+        (
+            json!({
+                "version": 1, "owner": 1, "nodeId": "gpu-01", "state": "active",
+                "credentialId": "bridge-1", "name": "GPU"
+            }),
+            1,
+        ),
     );
 
     // The zero-upstream assertion must not depend on what the developer has
@@ -1246,9 +1317,13 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         front_addr,
         "POST",
         "/api/desktop/poll",
-        &[("X-Bridge-Secret", "tok-bridge"), ("Content-Type", "application/json")],
+        &[
+            ("X-Bridge-Secret", "tok-bridge"),
+            ("Content-Type", "application/json"),
+        ],
         &desktop_poll,
-    ).await;
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(reply["protocol_version"], 3);
     assert_eq!(reply["commands"], json!([]));
@@ -1326,14 +1401,7 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         assert_eq!(st, 200, "GET {get_path} failed with status {st}");
     }
 
-    let (st, _, body) = send_raw(
-        front_addr,
-        "GET",
-        "/api/v4/server-config",
-        &admin_hdr,
-        b"",
-    )
-    .await;
+    let (st, _, body) = send_raw(front_addr, "GET", "/api/v4/server-config", &admin_hdr, b"").await;
     assert_eq!(st, 200);
     let data = &body["data"];
     assert_eq!(data["feishu"]["app_id_masked"], "***1234");
@@ -1398,7 +1466,10 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     assert_eq!(data["search"]["gateway"]["id"], "custom");
     assert_eq!(data["search"]["gateway"]["has_key"], true);
     assert_eq!(data["network"]["proxy_pool"][0]["id"], "proxy-2");
-    assert_eq!(data["network"]["proxy_pool"][0]["url"], "http://127.0.0.1:7891");
+    assert_eq!(
+        data["network"]["proxy_pool"][0]["url"],
+        "http://127.0.0.1:7891"
+    );
     assert_eq!(data["feishu"]["app_id_masked"], "***5678");
     assert_eq!(data["feishu"]["allowed_users"], json!(["ou_saved"]));
 
@@ -1652,27 +1723,61 @@ async fn resource_routes_publish_owner_scoped_graph_and_reject_stale_configurati
         }]
     });
     let body = bytes::Bytes::from(serde_json::to_vec(&configuration).unwrap());
-    let change = |principal| routes.handle(
-        &Method::PUT, "/api/v4/devices/fabric/config", None, &headers, body.clone(),
-        Some(principal), "resource-write",
-    );
+    let change = |principal| {
+        routes.handle(
+            &Method::PUT,
+            "/api/v4/devices/fabric/config",
+            None,
+            &headers,
+            body.clone(),
+            Some(principal),
+            "resource-write",
+        )
+    };
     let ok = change(&admin).await.unwrap();
     assert_eq!(ok.status(), StatusCode::OK);
-    let view = |principal| routes.handle(
-        &Method::GET, "/api/v4/resources", None, &headers, bytes::Bytes::new(),
-        Some(principal), "resource-read",
-    );
-    let first = view(&admin).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let view = |principal| {
+        routes.handle(
+            &Method::GET,
+            "/api/v4/resources",
+            None,
+            &headers,
+            bytes::Bytes::new(),
+            Some(principal),
+            "resource-read",
+        )
+    };
+    let first = view(&admin)
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     let first: Value = serde_json::from_slice(&first).unwrap();
     assert_eq!(first["data"]["rev"], 1);
     assert!(first["data"].get("config").is_none());
-    assert_eq!(first["data"]["resource_center"]["nodes"][0]["resources"][0]["id"], "project-files");
-    let other = view(&another).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        first["data"]["resource_center"]["nodes"][0]["resources"][0]["id"],
+        "project-files"
+    );
+    let other = view(&another)
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     let other: Value = serde_json::from_slice(&other).unwrap();
     assert_eq!(other["data"]["rev"], 0);
     assert_eq!(other["data"]["resource_center"]["counts"]["resources"], 0);
     assert_eq!(change(&admin).await.unwrap().status(), StatusCode::CONFLICT);
-    assert_eq!(change(&bridge).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        change(&bridge).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
@@ -1701,16 +1806,27 @@ async fn scoped_resource_observations_preserve_owner_and_selector() {
     let another = make_principal(2, "owner-2", &["capabilities"], false);
     let bridge = make_principal(1, "bridge-1", &["agents:bridge"], false);
     let headers = HeaderMap::new();
-    let list = routes.handle(
-        &Method::GET, "/api/v4/resources", None, &headers, bytes::Bytes::new(),
-        Some(&owner), "list",
-    ).await.unwrap();
+    let list = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/resources",
+            None,
+            &headers,
+            bytes::Bytes::new(),
+            Some(&owner),
+            "list",
+        )
+        .await
+        .unwrap();
     assert_eq!(list.status(), StatusCode::OK);
     let bytes = list.into_body().collect().await.unwrap().to_bytes();
     let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
-    let home = snapshot["data"]["resource_center"]["nodes"][0]["id"].as_str().unwrap();
+    let home = snapshot["data"]["resource_center"]["nodes"][0]["id"]
+        .as_str()
+        .unwrap();
     let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("node", home).finish();
+        .append_pair("node", home)
+        .finish();
     let get = async |method: &Method, query: Option<&str>, principal: &AuthContext| {
         routes
             .handle(
@@ -1745,24 +1861,51 @@ async fn scoped_resource_observations_preserve_owner_and_selector() {
 
     let head = get(&Method::HEAD, Some(&query), &owner).await;
     assert_eq!(head.status(), StatusCode::OK);
-    assert!(head.into_body().collect().await.unwrap().to_bytes().is_empty());
-    assert_eq!(get(&Method::GET, Some(&query), &bridge).await.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(get(&Method::GET, Some("workspace=never-registered"), &owner).await.status(), StatusCode::NOT_FOUND);
-    for invalid in [None, Some("node="), Some("node=a&node=b"), Some("node=a&workspace=b")] {
-        assert_eq!(get(&Method::GET, invalid, &owner).await.status(), StatusCode::BAD_REQUEST);
+    assert!(head
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .is_empty());
+    assert_eq!(
+        get(&Method::GET, Some(&query), &bridge).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&Method::GET, Some("workspace=never-registered"), &owner)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for invalid in [
+        None,
+        Some("node="),
+        Some("node=a&node=b"),
+        Some("node=a&workspace=b"),
+    ] {
+        assert_eq!(
+            get(&Method::GET, invalid, &owner).await.status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     let workspace = snapshot["data"]["resource_center"]["workspaces"][0]["bindings"][0]["uri"]
-        .as_str().unwrap();
+        .as_str()
+        .unwrap();
     let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("workspace", workspace).finish();
+        .append_pair("workspace", workspace)
+        .finish();
     let binding = get(&Method::GET, Some(&query), &owner).await;
     assert_eq!(binding.status(), StatusCode::OK);
     let bytes = binding.into_body().collect().await.unwrap().to_bytes();
     let result: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(result["data"]["workspace"], workspace);
     assert_eq!(result["data"]["nodes"][0]["node_id"], home);
-    assert_eq!(get(&Method::GET, Some(&query), &another).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(&Method::GET, Some(&query), &another).await.status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
@@ -1773,13 +1916,19 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
     let store = Wave7MockStore::new();
     store.records.lock().unwrap().insert(
         ("desktop.node.v1".into(), "1:gpu-01".into()),
-        (json!({
-            "version": 1, "owner": 1, "nodeId": "gpu-01", "state": "active",
-            "credentialId": "bridge-1", "name": "GPU"
-        }), 1),
+        (
+            json!({
+                "version": 1, "owner": 1, "nodeId": "gpu-01", "state": "active",
+                "credentialId": "bridge-1", "name": "GPU"
+            }),
+            1,
+        ),
     );
     let routes = NativeRoutes::with_store(store);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
     let admin = make_principal(1, "admin", &["admin"], false);
     let attached = make_principal(1, "bridge-1", &["agents:bridge"], false);
     let unrelated = make_principal(1, "bridge-2", &["agents:bridge"], false);
@@ -1802,36 +1951,81 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
             "compute": { "cpu_cores": 32, "accelerators": [] }
         }
     });
-    let poll = |principal, frame: Value| routes.handle(
-        &Method::POST, "/api/desktop/poll", None, &headers,
-        bytes::Bytes::from(serde_json::to_vec(&frame).unwrap()), Some(principal), "resource-poll",
-    );
+    let poll = |principal, frame: Value| {
+        routes.handle(
+            &Method::POST,
+            "/api/desktop/poll",
+            None,
+            &headers,
+            bytes::Bytes::from(serde_json::to_vec(&frame).unwrap()),
+            Some(principal),
+            "resource-poll",
+        )
+    };
     let envelope = |agent: Value| json!({"agent":agent,"results":[],"streams":[]});
-    assert_eq!(poll(&unrelated, envelope(frame.clone())).await.unwrap().status(), StatusCode::OK);
-    let view = || routes.handle(
-        &Method::GET, "/api/v4/resources", None, &headers, bytes::Bytes::new(),
-        Some(&admin), "resource-read",
+    assert_eq!(
+        poll(&unrelated, envelope(frame.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
     );
-    let response = view().await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let view = || {
+        routes.handle(
+            &Method::GET,
+            "/api/v4/resources",
+            None,
+            &headers,
+            bytes::Bytes::new(),
+            Some(&admin),
+            "resource-read",
+        )
+    };
+    let response = view()
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     let response: Value = serde_json::from_slice(&response).unwrap();
-    let nodes = response["data"]["resource_center"]["nodes"].as_array().unwrap();
+    let nodes = response["data"]["resource_center"]["nodes"]
+        .as_array()
+        .unwrap();
     let gpu = nodes.iter().find(|node| node["id"] == "gpu-01").unwrap();
     assert_eq!(gpu["online"], false);
     assert!(gpu["compute"].is_null());
 
     let mut invalid = frame.clone();
     invalid["protocol_version"] = json!(999);
-    assert_eq!(poll(&attached, envelope(invalid)).await.unwrap().status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(
+        poll(&attached, envelope(invalid)).await.unwrap().status(),
+        StatusCode::UPGRADE_REQUIRED
+    );
     let mut invalid = frame.clone();
     invalid["execution_slots"] = json!(-1);
-    assert_eq!(poll(&attached, envelope(invalid)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        poll(&attached, envelope(invalid)).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
     let mut invalid = frame.clone();
     invalid["active_command_ids"] = json!([null]);
-    assert_eq!(poll(&attached, envelope(invalid)).await.unwrap().status(), StatusCode::BAD_REQUEST);
-    assert_eq!(poll(&attached, envelope(Value::Null)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        poll(&attached, envelope(invalid)).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        poll(&attached, envelope(Value::Null))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     let response = poll(&attached, envelope(frame.clone())).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let response: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let response: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(response["protocol_version"], 3);
     assert_eq!(response.as_object().unwrap().len(), 4);
     assert!(response["server_time"].as_f64().unwrap() >= now);
@@ -1842,12 +2036,28 @@ async fn resource_manifest_poll_checks_binding_and_preserves_directed_evidence()
         "schema": "tofu.node-manifest-delta/v1", "node_id": "gpu-01", "boot_id": "boot-1",
         "base_generation": 3, "generation": 4, "ttl_seconds": 300, "collected_at": now,
     });
-    let result = poll(&attached, envelope(frame)).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let result = poll(&attached, envelope(frame))
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     let result: Value = serde_json::from_slice(&result).unwrap();
     assert_eq!(result["manifest_resync_required"], true);
-    let response = view().await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let response = view()
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     let response: Value = serde_json::from_slice(&response).unwrap();
-    let nodes = response["data"]["resource_center"]["nodes"].as_array().unwrap();
+    let nodes = response["data"]["resource_center"]["nodes"]
+        .as_array()
+        .unwrap();
     let gpu = nodes.iter().find(|node| node["id"] == "gpu-01").unwrap();
     assert_eq!(gpu["online"], true);
     assert_eq!(gpu["compute"]["cpu_cores"], 32);
@@ -1995,14 +2205,27 @@ async fn browser_restart_requires_one_approval_and_reports_the_supervisor_result
 }
 
 async fn resource_change_request(
-    routes: &NativeRoutes, method: Method, path: &str, principal: &AuthContext, body: Value,
+    routes: &NativeRoutes,
+    method: Method,
+    path: &str,
+    principal: &AuthContext,
+    body: Value,
 ) -> (StatusCode, Value) {
     use http_body_util::BodyExt;
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
-    let result = routes.handle(
-        &method, path, None, &headers, bytes::Bytes::from(body.to_string()), Some(principal), "resource-change",
-    ).await.expect("native resource change route");
+    let result = routes
+        .handle(
+            &method,
+            path,
+            None,
+            &headers,
+            bytes::Bytes::from(body.to_string()),
+            Some(principal),
+            "resource-change",
+        )
+        .await
+        .expect("native resource change route");
     let status = result.status();
     let bytes = result.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap())
@@ -2022,27 +2245,52 @@ async fn resource_change_requires_owner_approval_and_recovers_a_lost_apply_reply
     assert_eq!(status, StatusCode::CREATED, "{result}");
     assert_eq!(result["data"]["state"], "awaiting_confirmation");
     assert_eq!(result["data"]["can_confirm"], false);
-    assert!(store.records.lock().unwrap().get(&("resource_fabric_config".into(), "1".into())).is_none());
+    assert!(store
+        .records
+        .lock()
+        .unwrap()
+        .get(&("resource_fabric_config".into(), "1".into()))
+        .is_none());
     let id = result["data"]["id"].as_str().unwrap();
     let review = format!("/api/v4/resources/changes/{id}");
     let confirm = format!("{review}/confirm");
-    assert_eq!(resource_change_request(&routes, Method::GET, &review, &other, json!(null)).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &author, json!({})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        resource_change_request(&routes, Method::GET, &review, &other, json!(null))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &author, json!({}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
     store.lose_resource_receipt.store(true, Ordering::SeqCst);
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({}))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     drop(routes);
     let restarted = NativeRoutes::with_store(store.clone());
-    let (_, pending) = resource_change_request(&restarted, Method::GET, &review, &admin, json!(null)).await;
+    let (_, pending) =
+        resource_change_request(&restarted, Method::GET, &review, &admin, json!(null)).await;
     assert_eq!(pending["data"]["state"], "applying");
     assert!(pending["data"].get("config").is_none());
-    let (status, receipt) = resource_change_request(&restarted, Method::POST, &confirm, &admin, json!({})).await;
+    let (status, receipt) =
+        resource_change_request(&restarted, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(receipt["data"]["state"], "applied");
     assert_eq!(receipt["data"]["revision"], 1);
-    let (_, replay) = resource_change_request(&restarted, Method::POST, &confirm, &admin, json!({})).await;
+    let (_, replay) =
+        resource_change_request(&restarted, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(replay["data"], receipt["data"]);
     let guard = store.records.lock().unwrap();
-    let (config, revision) = guard.get(&("resource_fabric_config".into(), "1".into())).unwrap();
+    let (config, revision) = guard
+        .get(&("resource_fabric_config".into(), "1".into()))
+        .unwrap();
     assert_eq!(*revision, 1);
     assert_eq!(config["service_nodes"].as_array().unwrap().len(), 1);
     assert_eq!(config["grants"], json!([]));
@@ -2060,49 +2308,89 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
     let author = make_principal(1, "chat", &["capabilities"], false);
     let admin = make_principal(1, "owner", &["admin"], false);
     let collection = "/api/v4/resources/changes";
-    let (status, bad) = resource_change_request(&routes, Method::POST, collection, &author,
-        json!({"operation":"register_workspace","name":"Storage","workspace_root":data})).await;
+    let (status, bad) = resource_change_request(
+        &routes,
+        Method::POST,
+        collection,
+        &author,
+        json!({"operation":"register_workspace","name":"Storage","workspace_root":data}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{bad}");
-    let bad = format!("{collection}/{}/confirm", bad["data"]["id"].as_str().unwrap());
-    let (status, refused) = resource_change_request(&routes, Method::POST, &bad, &admin, json!({})).await;
+    let bad = format!(
+        "{collection}/{}/confirm",
+        bad["data"]["id"].as_str().unwrap()
+    );
+    let (status, refused) =
+        resource_change_request(&routes, Method::POST, &bad, &admin, json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     let (status, draft) = resource_change_request(&routes, Method::POST, collection, &author,
         json!({"operation":"register_workspace","name":"Project","workspace_root":root,"workspace_write":true})).await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
-    assert!(store.records.lock().unwrap().get(&("resource_fabric_config".into(), "1".into())).is_none());
+    assert!(store
+        .records
+        .lock()
+        .unwrap()
+        .get(&("resource_fabric_config".into(), "1".into()))
+        .is_none());
     let preview = &draft["data"]["preview"];
     let id = draft["data"]["id"].as_str().unwrap();
     let confirm = format!("{collection}/{id}/confirm");
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &author, json!({})).await.0, StatusCode::FORBIDDEN);
-    let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &author, json!({}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, applied) =
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{applied}");
     assert_eq!(applied["data"]["state"], "applied");
     let records = store.records.lock().unwrap();
     let config = &records[&("resource_fabric_config".into(), "1".into())].0;
-    assert_eq!(config["home_roots"][0]["resource_id"], preview["resource_id"]);
+    assert_eq!(
+        config["home_roots"][0]["resource_id"],
+        preview["resource_id"]
+    );
     assert_eq!(config["home_roots"][0]["read_only"], false);
     assert_eq!(config["workspaces"][0]["id"], preview["workspace_id"]);
     assert_eq!(config["workspaces"][0]["bindings"][0]["mode"], "read_write");
-    assert_eq!(config["grants"][0]["capabilities"], json!(["workspace.read","workspace.search","workspace.write"]));
-    let bytes = records[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
+    assert_eq!(
+        config["grants"][0]["capabilities"],
+        json!(["workspace.read", "workspace.search", "workspace.write"])
+    );
+    let bytes = records[&("resource_fabric.change.v1".into(), format!("1:{id}"))]
+        .0
+        .to_string()
+        .len();
     eprintln!("Settled Home workspace registration: {bytes} JSON bytes");
     drop(records);
 
     #[cfg(target_os = "linux")]
     {
-        use tofu_resource_fabric::{network::relay_socket::WorkspaceDispatch, workspace_execution::WorkspaceExecReply};
+        use tofu_resource_fabric::{
+            network::relay_socket::WorkspaceDispatch, workspace_execution::WorkspaceExecReply,
+        };
         let _relay = tofu_front_host::resource_egress::Listener::bind(&data, 1, routes, |pid| {
             pid == std::process::id()
-        }).unwrap();
+        })
+        .unwrap();
         let observation_data = data.clone();
         let profile = tokio::task::spawn_blocking(move || {
             use tofu_resource_fabric::network::relay_socket;
             let request = serde_json::from_value(json!({
                 "workspace":"Project", "dimensions":["compute","storage","runtime"],
-            })).unwrap();
-            let stream = relay_socket::connect(&observation_data, std::time::Duration::from_secs(5)).unwrap();
-            relay_socket::request_resource_observations(stream, 1, &request).unwrap().unwrap()
-        }).await.unwrap();
+            }))
+            .unwrap();
+            let stream =
+                relay_socket::connect(&observation_data, std::time::Duration::from_secs(5))
+                    .unwrap();
+            relay_socket::request_resource_observations(stream, 1, &request)
+                .unwrap()
+                .unwrap()
+        })
+        .await
+        .unwrap();
         assert_eq!(profile["workspace"], preview["address"]);
         let home = &profile["nodes"][0];
         assert_eq!(home["node_id"], "home");
@@ -2113,17 +2401,30 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         assert_eq!(home["runtimes"]["git"]["available"], true);
         assert!(home["compute"].is_object());
         assert!(home.get("network").is_none());
-        eprintln!("Home accelerator observations: {}", home["compute"]["accelerators"]);
+        eprintln!(
+            "Home accelerator observations: {}",
+            home["compute"]["accelerators"]
+        );
         assert!(!profile.to_string().contains(root.to_str().unwrap()));
         let subdirectory = root.join("subdirectory");
         std::fs::create_dir(&subdirectory).unwrap();
         std::os::unix::fs::symlink(scratch.path(), root.join("link")).unwrap();
-        assert!(tcp_forward::workspace_placement(&data, json!({
-            "workspace":format!("{}link", preview["address"].as_str().unwrap()), "execute":true,
-        })).await.is_err());
-        let no_runtime = tcp_forward::workspace_placement(&data, json!({
-            "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
-        })).await.unwrap_err();
+        assert!(tcp_forward::workspace_placement(
+            &data,
+            json!({
+                "workspace":format!("{}link", preview["address"].as_str().unwrap()), "execute":true,
+            })
+        )
+        .await
+        .is_err());
+        let no_runtime = tcp_forward::workspace_placement(
+            &data,
+            json!({
+                "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
+            }),
+        )
+        .await
+        .unwrap_err();
         assert!(no_runtime.message.contains("absent-fixture-toolchain"));
         let page = "https://example.com/file";
         let plan = tcp_forward::workspace_placement(&data, json!({
@@ -2131,32 +2432,66 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         })).await.unwrap();
         let execution = &plan["execution"];
         assert_eq!(execution["state"], "approval_required");
-        assert_eq!(execution["review_request"], json!({"operation":"enable_workspace_execution","workspace":preview["address"]}));
+        assert_eq!(
+            execution["review_request"],
+            json!({"operation":"enable_workspace_execution","workspace":preview["address"]})
+        );
         assert!(execution.get("run_command").is_none());
         let routes = execution["service_reviews"].as_array().unwrap();
         assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0]["review_request"], json!({"operation":"share_public_page","endpoint":page,"follow_delegated_providers":true}));
-        let refused = tcp_forward::workspace_command(&data, &json!({
-            "workspace":"Project", "services":{"FILE_URL":page, "COPY_URL":page},
-        }), "touch should-not-run").await;
-        let WorkspaceExecReply::Refused { approval: Some(approval), service_reviews, .. } = refused else {
+        assert_eq!(
+            routes[0]["review_request"],
+            json!({"operation":"share_public_page","endpoint":page,"follow_delegated_providers":true})
+        );
+        let refused = tcp_forward::workspace_command(
+            &data,
+            &json!({
+                "workspace":"Project", "services":{"FILE_URL":page, "COPY_URL":page},
+            }),
+            "touch should-not-run",
+        )
+        .await;
+        let WorkspaceExecReply::Refused {
+            approval: Some(approval),
+            service_reviews,
+            ..
+        } = refused
+        else {
             panic!("Expected the workspace and page reviews before the Home command starts.");
         };
-        assert_eq!(approval.refusal()["review_request"], execution["review_request"]);
-        assert_eq!(service_reviews.iter().map(|review| review.advice()).collect::<Vec<_>>(), *routes);
+        assert_eq!(
+            approval.refusal()["review_request"],
+            execution["review_request"]
+        );
+        assert_eq!(
+            service_reviews
+                .iter()
+                .map(|review| review.advice())
+                .collect::<Vec<_>>(),
+            *routes
+        );
         assert!(!root.join("should-not-run").exists());
         let local = data.clone();
         let review = tokio::task::spawn_blocking(move || {
-            use tofu_resource_fabric::{command_services::CommandServices, network::relay_socket,
-                workspace_execution::CommandServiceReviews};
-            let mut stream = relay_socket::connect(&local, std::time::Duration::from_secs(10)).unwrap();
+            use tofu_resource_fabric::{
+                command_services::CommandServices, network::relay_socket,
+                workspace_execution::CommandServiceReviews,
+            };
+            let mut stream =
+                relay_socket::connect(&local, std::time::Duration::from_secs(10)).unwrap();
             let services = CommandServices::from_tool(Some(&json!({"FILE_URL":page}))).unwrap();
-            let Err(error) = relay_socket::request_command_network(&mut stream, 1, &services) else {
+            let Err(error) = relay_socket::request_command_network(&mut stream, 1, &services)
+            else {
                 panic!("The Home returned listener ports for an unapproved page.");
             };
-            let reviews = error.get_ref().and_then(|source| source.downcast_ref::<CommandServiceReviews>()).unwrap();
+            let reviews = error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<CommandServiceReviews>())
+                .unwrap();
             reviews.refusal()
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(review["service_reviews"], json!(routes));
         let plan = tcp_forward::workspace_placement(&data, json!({
             "workspace":format!("{}subdirectory", preview["address"].as_str().unwrap()), "execute":true,
@@ -2164,35 +2499,78 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         assert_eq!(plan["execution"]["state"], "approval_required");
         assert!(plan["execution"].get("run_command").is_none());
         let request = &plan["execution"]["review_request"];
-        assert_eq!(request, &json!({"operation":"enable_workspace_execution","workspace":preview["address"]}));
-        assert!(matches!(request_home_workspace_fixture(&data, "Project", Some("link")).await,
-            WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { approval: None, .. })));
-        let WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { approval: Some(approval), .. }) =
-            request_home_workspace_fixture(&data, "Project", Some("subdirectory")).await
-        else { panic!("Expected an execution review for the writable binding."); };
+        assert_eq!(
+            request,
+            &json!({"operation":"enable_workspace_execution","workspace":preview["address"]})
+        );
+        assert!(matches!(
+            request_home_workspace_fixture(&data, "Project", Some("link")).await,
+            WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { approval: None, .. })
+        ));
+        let WorkspaceDispatch::Remote(WorkspaceExecReply::Refused {
+            approval: Some(approval),
+            ..
+        }) = request_home_workspace_fixture(&data, "Project", Some("subdirectory")).await
+        else {
+            panic!("Expected an execution review for the writable binding.");
+        };
         assert_eq!(&approval.refusal()["review_request"], request);
-        assert_eq!(store.records.lock().unwrap().keys().filter(|(namespace, _)| namespace == "resource_fabric.change.v1").count(), 2);
+        assert_eq!(
+            store
+                .records
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(namespace, _)| namespace == "resource_fabric.change.v1")
+                .count(),
+            2
+        );
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data.clone());
-        let (status, upgrade) = resource_change_request(&routes, Method::POST, collection, &author, request.clone()).await;
+        let (status, upgrade) =
+            resource_change_request(&routes, Method::POST, collection, &author, request.clone())
+                .await;
         assert_eq!(status, StatusCode::CREATED, "{upgrade}");
-        assert_eq!(upgrade["data"]["preview"]["workspace_id"], preview["workspace_id"]);
-        let confirm = format!("{collection}/{}/confirm", upgrade["data"]["id"].as_str().unwrap());
-        let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+        assert_eq!(
+            upgrade["data"]["preview"]["workspace_id"],
+            preview["workspace_id"]
+        );
+        let confirm = format!(
+            "{collection}/{}/confirm",
+            upgrade["data"]["id"].as_str().unwrap()
+        );
+        let (status, applied) =
+            resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
-        let plan = tcp_forward::workspace_placement(&data, json!({
-            "workspace":"Project", "execute":true, "runtimes":["git"]
-        })).await.unwrap();
+        let plan = tcp_forward::workspace_placement(
+            &data,
+            json!({
+                "workspace":"Project", "execute":true, "runtimes":["git"]
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(plan["execution"]["node"], "home");
         assert_eq!(plan["execution"]["run_command"]["cwd"], preview["address"]);
         assert_eq!(plan["execution"]["run_command"]["runtimes"], json!(["git"]));
-        let (status, draft) = resource_change_request(&routes, Method::POST, collection, &admin, json!({
-            "operation":"set_workspace_requirements",
-            "workspace":"Project",
-            "workspace_requirements":{"runtimes":["git"]},
-        })).await;
+        let (status, draft) = resource_change_request(
+            &routes,
+            Method::POST,
+            collection,
+            &admin,
+            json!({
+                "operation":"set_workspace_requirements",
+                "workspace":"Project",
+                "workspace_requirements":{"runtimes":["git"]},
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::CREATED, "{draft}");
-        let confirm = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
-        let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+        let confirm = format!(
+            "{collection}/{}/confirm",
+            draft["data"]["id"].as_str().unwrap()
+        );
+        let (status, applied) =
+            resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         assert_eq!(applied["data"]["state"], "applied");
         let custom_bin = root.join("fixture-bin");
@@ -2205,63 +2583,97 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         let approved_address = preview["address"].as_str().unwrap().to_owned();
         let bad_address = format!("{approved_address}link");
         let chosen = tokio::task::spawn_blocking(move || {
-            use tofu_resource_fabric::{network::relay_socket, placement_advice::WorkspaceCandidates,
-                workspace_execution::{WorkspaceExecRequest, WorkspaceRequirementInheritance}};
+            use tofu_resource_fabric::{
+                network::relay_socket,
+                placement_advice::WorkspaceCandidates,
+                workspace_execution::{WorkspaceExecRequest, WorkspaceRequirementInheritance},
+            };
             let request = WorkspaceExecRequest {
                 uri: String::new(),
                 selection: None,
-                workspace_candidates: Some(WorkspaceCandidates::Explicit(vec![bad_address, "Project".into()])),
+                workspace_candidates: Some(WorkspaceCandidates::Explicit(vec![
+                    bad_address,
+                    "Project".into(),
+                ])),
                 home_runtime_path: Some("./fixture-bin".into()),
                 runtimes: Default::default(),
-                inherit: WorkspaceRequirementInheritance { runtimes: true, services: false },
+                inherit: WorkspaceRequirementInheritance {
+                    runtimes: true,
+                    services: false,
+                },
                 command: "pwd".into(),
                 timeout_seconds: Some(15.0),
                 home_only: true,
                 services: Default::default(),
             };
-            let mut socket = relay_socket::connect(&local_data, std::time::Duration::from_secs(10)).unwrap();
+            let mut socket =
+                relay_socket::connect(&local_data, std::time::Duration::from_secs(10)).unwrap();
             relay_socket::send_workspace_exec(&mut socket, 1, &request).unwrap();
             relay_socket::receive_workspace_dispatch(socket).unwrap()
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let WorkspaceDispatch::Local(chosen) = chosen else {
             panic!("The Home did not return the selected directory");
         };
         assert_eq!(chosen.workspace_address(), Some(approved_address.as_str()));
         assert_eq!(chosen.directory_path().canonicalize().unwrap(), root);
-        assert_eq!(chosen.inherited_requirements().runtimes, ["git".to_owned()].into());
+        assert_eq!(
+            chosen.inherited_requirements().runtimes,
+            ["git".to_owned()].into()
+        );
         drop(chosen);
-        let unavailable = tcp_forward::workspace_placement(&data, json!({
-            "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
-        })).await.unwrap_err();
+        let unavailable = tcp_forward::workspace_placement(
+            &data,
+            json!({
+                "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
+            }),
+        )
+        .await
+        .unwrap_err();
         assert!(unavailable.message.contains("absent-fixture-toolchain"));
-        assert!(matches!(request_home_workspace_fixture(&data, "Project", Some("link")).await,
-            WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { .. })));
+        assert!(matches!(
+            request_home_workspace_fixture(&data, "Project", Some("link")).await,
+            WorkspaceDispatch::Remote(WorkspaceExecReply::Refused { .. })
+        ));
         let WorkspaceDispatch::Local(command) =
             request_home_workspace_fixture(&data, "Project", Some("subdirectory")).await
-        else { panic!("The Home did not hand the approved directory to the runner."); };
-        assert_eq!(command.directory_path().canonicalize().unwrap(), subdirectory);
+        else {
+            panic!("The Home did not hand the approved directory to the runner.");
+        };
+        assert_eq!(
+            command.directory_path().canonicalize().unwrap(),
+            subdirectory
+        );
         assert!(command.inherited_requirements().is_empty());
         let records = store.records.lock().unwrap();
         let config = &records[&("resource_fabric_config".into(), "1".into())].0;
         assert_eq!(config["home_roots"].as_array().unwrap().len(), 1);
         assert_eq!(config["workspaces"].as_array().unwrap().len(), 1);
-        assert!(config["grants"][0]["capabilities"].as_array().unwrap().contains(&json!("workspace.exec")));
+        assert!(config["grants"][0]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("workspace.exec")));
     }
 }
 
 #[cfg(target_os = "linux")]
 async fn request_home_workspace_fixture(
-    data: &std::path::Path, workspace: &str, cwd: Option<&str>,
+    data: &std::path::Path,
+    workspace: &str,
+    cwd: Option<&str>,
 ) -> tofu_resource_fabric::network::relay_socket::WorkspaceDispatch {
     use tofu_resource_fabric::{
-        network::relay_socket,
-        workspace::WorkspaceSelector,
+        network::relay_socket, workspace::WorkspaceSelector,
         workspace_execution::WorkspaceExecRequest,
     };
     let data = data.to_path_buf();
     let request = WorkspaceExecRequest {
         uri: String::new(),
-        selection: Some(WorkspaceSelector { workspace: workspace.into(), path: cwd.map(str::to_owned) }),
+        selection: Some(WorkspaceSelector {
+            workspace: workspace.into(),
+            path: cwd.map(str::to_owned),
+        }),
         workspace_candidates: None,
         home_runtime_path: None,
         runtimes: Default::default(),
@@ -2275,7 +2687,9 @@ async fn request_home_workspace_fixture(
         let mut control = relay_socket::connect(&data, std::time::Duration::from_secs(15)).unwrap();
         relay_socket::send_workspace_exec(&mut control, 1, &request).unwrap();
         relay_socket::receive_workspace_dispatch(control).unwrap()
-    }).await.unwrap()
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -2292,51 +2706,103 @@ async fn resource_change_refuses_a_stale_review_and_keeps_observation_separate()
     assert_eq!(status, StatusCode::CREATED, "{draft}");
     let old = draft["data"]["id"].as_str().unwrap();
     let (status, response) = resource_change_request(
-        &routes, Method::PUT, "/api/v4/devices/fabric/config", &admin, json!({"expected_version":0,"ssh_hosts":[]}),
-    ).await;
+        &routes,
+        Method::PUT,
+        "/api/v4/devices/fabric/config",
+        &admin,
+        json!({"expected_version":0,"ssh_hosts":[]}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let (_, stale) = resource_change_request(
-        &routes, Method::POST, &format!("/api/v4/resources/changes/{old}/confirm"), &admin, json!({}),
-    ).await;
+        &routes,
+        Method::POST,
+        &format!("/api/v4/resources/changes/{old}/confirm"),
+        &admin,
+        json!({}),
+    )
+    .await;
     assert_eq!(stale["data"]["state"], "revision_changed");
     assert_eq!(stale["data"]["revision"], 1);
     assert!(store.resource_receipts.lock().unwrap().is_empty());
     let (status, fresh) = resource_change_request(
-        &routes, Method::POST, "/api/v4/resources/changes", &admin,
+        &routes,
+        Method::POST,
+        "/api/v4/resources/changes",
+        &admin,
         draft["data"]["preview"]["intent"].clone(),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{fresh}");
     let fresh = fresh["data"]["id"].as_str().unwrap();
     let (_, approved) = resource_change_request(
-        &routes, Method::POST, &format!("/api/v4/resources/changes/{fresh}/confirm"), &admin, json!({}),
-    ).await;
+        &routes,
+        Method::POST,
+        &format!("/api/v4/resources/changes/{fresh}/confirm"),
+        &admin,
+        json!({}),
+    )
+    .await;
     assert_eq!(approved["data"]["state"], "applied");
-    let config = &store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0.clone();
+    let config = &store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())]
+        .0
+        .clone();
     assert_eq!(config["ssh_hosts"][0]["roots"][0]["read_only"], true);
-    assert_eq!(config["grants"][0]["capabilities"], json!(["workspace.read", "workspace.search"]));
+    assert_eq!(
+        config["grants"][0]["capabilities"],
+        json!(["workspace.read", "workspace.search"])
+    );
     assert_eq!(config["ssh_manifests"], json!([]));
     let mut writable = draft["data"]["preview"]["intent"].clone();
     writable["host"] = json!("storage.example.test");
     writable["workspace_write"] = json!(true);
     let (status, writable) = resource_change_request(
-        &routes, Method::POST, "/api/v4/resources/changes", &admin, writable,
-    ).await;
+        &routes,
+        Method::POST,
+        "/api/v4/resources/changes",
+        &admin,
+        writable,
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{writable}");
-    assert_eq!(writable["data"]["preview"]["intent"]["workspace_write"], true);
-    assert_eq!(store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        writable["data"]["preview"]["intent"]["workspace_write"],
+        true
+    );
+    assert_eq!(
+        store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0["grants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let writable_id = writable["data"]["id"].as_str().unwrap();
     let (_, approved) = resource_change_request(
-        &routes, Method::POST, &format!("/api/v4/resources/changes/{writable_id}/confirm"), &admin, json!({}),
-    ).await;
+        &routes,
+        Method::POST,
+        &format!("/api/v4/resources/changes/{writable_id}/confirm"),
+        &admin,
+        json!({}),
+    )
+    .await;
     assert_eq!(approved["data"]["state"], "applied");
-    let config = &store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0.clone();
+    let config = &store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())]
+        .0
+        .clone();
     assert_eq!(config["ssh_hosts"][1]["roots"][0]["read_only"], false);
-    assert_eq!(config["grants"][1]["capabilities"], json!(["workspace.read", "workspace.search", "workspace.write"]));
+    assert_eq!(
+        config["grants"][1]["capabilities"],
+        json!(["workspace.read", "workspace.search", "workspace.write"])
+    );
     let (status, error) = resource_change_request(
-        &routes, Method::POST, "/api/v4/resources/changes", &admin,
+        &routes,
+        Method::POST,
+        "/api/v4/resources/changes",
+        &admin,
         json!({"operation":"register_service","name":"Unauthorized credential",
             "endpoint":"https://person:credential@service.example.test"}),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(!error.to_string().contains("person:credential"));
 }
@@ -2563,34 +3029,70 @@ async fn ssh_resource_refresh_preserves_the_approved_configuration_revision() {
     let root = tempfile::tempdir().unwrap();
     let store = Wave7MockStore::new();
     let key = ("resource_fabric_config".into(), "1".into());
-    store.records.lock().unwrap().insert(key.clone(), (json!({
-        "ssh_hosts":[{"node_id":"ssh-fixture","name":"SSH fixture","ssh":ssh,"online":false,
-            "roots":[{"resource_id":"ssh-root","name":"SSD","path":root.path()}]}]
-    }), 5));
+    store.records.lock().unwrap().insert(
+        key.clone(),
+        (
+            json!({
+                "ssh_hosts":[{"node_id":"ssh-fixture","name":"SSH fixture","ssh":ssh,"online":false,
+                    "roots":[{"resource_id":"ssh-root","name":"SSD","path":root.path()}]}]
+            }),
+            5,
+        ),
+    );
     let routes = NativeRoutes::with_store(store.clone());
     let admin = make_principal(1, "ssh-admin", &["admin"], false);
     let collection = "/api/v4/resources/changes";
     let (status, draft) = resource_change_request(&routes, Method::POST, collection, &admin,
         json!({"operation":"register_service","name":"Status","endpoint":"https://status.example.test"})).await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
-    let (status, response) = resource_change_request(&routes, Method::POST,
-        "/api/v4/devices/fabric/ssh-hosts/ssh-fixture/discover", &admin, json!({})).await;
+    let (status, response) = resource_change_request(
+        &routes,
+        Method::POST,
+        "/api/v4/devices/fabric/ssh-hosts/ssh-fixture/discover",
+        &admin,
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["data"]["rev"], 5);
-    assert_eq!(response["data"]["manifest"]["storage"]["roots"][0]["id"], "ssh-root");
+    assert_eq!(
+        response["data"]["manifest"]["storage"]["roots"][0]["id"],
+        "ssh-root"
+    );
     assert_eq!(store.records.lock().unwrap()[&key].1, 5);
-    let size = store.records.lock().unwrap()[&("resource_fabric.ssh_observation.v1".into(), "1:ssh-fixture".into())].0.to_string().len();
+    let size = store.records.lock().unwrap()[&(
+        "resource_fabric.ssh_observation.v1".into(),
+        "1:ssh-fixture".into(),
+    )]
+        .0
+        .to_string()
+        .len();
     eprintln!("Settled SSH observation: {size} JSON bytes");
 
-    let (status, snapshot) = resource_change_request(&routes, Method::GET, "/api/v4/resources", &admin, json!(null)).await;
+    let (status, snapshot) = resource_change_request(
+        &routes,
+        Method::GET,
+        "/api/v4/resources",
+        &admin,
+        json!(null),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{snapshot}");
-    let node = snapshot["data"]["resource_center"]["nodes"].as_array().unwrap().iter()
-        .find(|node| node["id"] == "ssh-fixture").unwrap();
+    let node = snapshot["data"]["resource_center"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == "ssh-fixture")
+        .unwrap();
     assert_eq!(node["online"], true);
     assert!(node["storage"]["disk_total_gib"].as_f64().is_some());
 
-    let confirm = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
-    let (status, receipt) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    let confirm = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (status, receipt) =
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
     assert_eq!(receipt["data"]["revision"], 6);
@@ -2637,8 +3139,14 @@ async fn list_workspace_paths(
         let prefix = relay_socket::request_workspace_read(socket, owner, &request)?;
         let listing = DirectoryListing::decode(prefix, options)?;
         assert!(!listing.truncated);
-        Ok(listing.entries.into_iter().map(|entry| entry.path).collect())
-    }).await.unwrap()
+        Ok(listing
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect())
+    })
+    .await
+    .unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -2654,9 +3162,15 @@ async fn mutate_fixture_file(
     let uri = uri.to_owned();
     tokio::task::spawn_blocking(move || {
         let socket = relay_socket::connect(&data, std::time::Duration::from_secs(25)).unwrap();
-        relay_socket::request_workspace_mutation(socket, 1, &WorkspaceMutationRequest { uri, operation })
-            .expect("Home delivered a workspace write receipt")
-    }).await.unwrap()
+        relay_socket::request_workspace_mutation(
+            socket,
+            1,
+            &WorkspaceMutationRequest { uri, operation },
+        )
+        .expect("Home delivered a workspace write receipt")
+    })
+    .await
+    .unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -2673,16 +3187,27 @@ async fn verify_workspace_upload(data: &std::path::Path, uri: &str, path: &std::
         let upload = |body: &[u8], bytes, overwrite| {
             let stream = relay_socket::connect(&data, std::time::Duration::from_secs(25)).unwrap();
             relay_socket::upload_workspace_file(
-                stream, 1, &WorkspaceUploadRequest { uri: uri.clone(), file: FileUpload { bytes, overwrite } },
+                stream,
+                1,
+                &WorkspaceUploadRequest {
+                    uri: uri.clone(),
+                    file: FileUpload { bytes, overwrite },
+                },
                 body,
-            ).expect("Home returned the upload receipt")
+            )
+            .expect("Home returned the upload receipt")
         };
         let description = upload(&payload, payload.len() as u64, false).unwrap();
-        assert_eq!(description, format!("wrote {} bytes to {uri}", payload.len()));
+        assert_eq!(
+            description,
+            format!("wrote {} bytes to {uri}", payload.len())
+        );
         assert!(upload(b"incomplete", 100, true).is_err());
         assert!(std::fs::read(&path).unwrap() == payload);
         std::fs::remove_file(path).unwrap();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(unix)]
@@ -2712,19 +3237,29 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
             {"alias":"files","node_id":"home","resource_id":"source","mode":"read_write","primary":true}
         ]}]
     });
-    let destination_name = if ssh.is_some() { "SSH fixture" } else { "Tofu Home" };
+    let destination_name = if ssh.is_some() {
+        "SSH fixture"
+    } else {
+        "Tofu Home"
+    };
     #[cfg(target_os = "linux")]
     if home_target {
         for grant in config["grants"].as_array_mut().unwrap() {
-            grant["capabilities"].as_array_mut().unwrap().push(json!("workspace.exec"));
+            grant["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("workspace.exec"));
         }
     }
     if let Some(access) = ssh {
         assert_eq!(access.host, "127.0.0.1");
         let node = tofu_resource_fabric::NodeId::parse("ssh-fixture").unwrap();
         let manifest = tofu_resource_fabric::adapters::ssh::discover_host(
-            access.clone(), node.clone(), "SSH fixture",
-        ).unwrap();
+            access.clone(),
+            node.clone(),
+            "SSH fixture",
+        )
+        .unwrap();
         let target_root = config["home_roots"].as_array_mut().unwrap().pop().unwrap();
         config["grants"][1]["node_id"] = json!(node);
         config["ssh_manifests"] = json!([manifest]);
@@ -2733,95 +3268,154 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
             "roots": [target_root], "read_write": true
         }]);
     }
-    store.records.lock().unwrap().insert(config_key.clone(), (config, 1));
+    store
+        .records
+        .lock()
+        .unwrap()
+        .insert(config_key.clone(), (config, 1));
     let admin = make_principal(1, "admin", &["admin"], false);
     let reader = make_principal(1, "chat", &["capabilities"], false);
     let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data);
     let collection = "/api/v4/resources/changes";
-    let (status, draft) = resource_change_request(&routes, Method::POST, collection, &reader, json!({
-        "operation":"move_workspace","selection":{
-            "workspace":"Sample project","destination_node":destination_name
-        }
-    })).await;
+    let (status, draft) = resource_change_request(
+        &routes,
+        Method::POST,
+        collection,
+        &reader,
+        json!({
+            "operation":"move_workspace","selection":{
+                "workspace":"Sample project","destination_node":destination_name
+            }
+        }),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
     let preview = &draft["data"]["workspace_move_review"];
     assert_eq!(preview["address"], "tofu://workspace/project/files/");
     assert_eq!(preview["source"]["path"], json!(source));
     assert_eq!(preview["destination"]["name"], destination_name);
     assert_eq!(preview["destination"]["path"], json!(target));
-    assert_eq!(draft["data"]["preview"]["intent"]["target_resource_id"], "target");
+    assert_eq!(
+        draft["data"]["preview"]["intent"]["target_resource_id"],
+        "target"
+    );
     let id = draft["data"]["id"].as_str().unwrap();
     let confirm = format!("{collection}/{id}/confirm");
     assert!(!target.join("payload.bin").exists());
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &reader, json!({})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &reader, json!({}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
     #[cfg(target_os = "linux")]
     let _workspace_relay = tofu_front_host::resource_egress::Listener::bind(
-        &data, 1, NativeRoutes::with_store(store.clone()).with_data_dir(&data),
+        &data,
+        1,
+        NativeRoutes::with_store(store.clone()).with_data_dir(&data),
         |pid| pid == std::process::id(),
-    ).unwrap();
+    )
+    .unwrap();
     #[cfg(target_os = "linux")]
     if home_target {
         use tofu_resource_fabric::network::relay_socket::WorkspaceDispatch;
-        let WorkspaceDispatch::Local(running) = request_home_workspace_fixture(&data, "Sample project", None).await
-        else { panic!("The Home did not lease the active workspace."); };
+        let WorkspaceDispatch::Local(running) =
+            request_home_workspace_fixture(&data, "Sample project", None).await
+        else {
+            panic!("The Home did not lease the active workspace.");
+        };
         assert_eq!(running.directory_path().canonicalize().unwrap(), source);
-        let (status, refusal) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+        let (status, refusal) =
+            resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
         assert!(!target.join("payload.bin").exists());
         drop(running);
     }
     store.lose_resource_receipt.store(true, Ordering::SeqCst);
-    let (status, receipt) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    let (status, receipt) =
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{receipt}");
-    assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
-    assert_eq!(std::fs::read(source.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
+    assert_eq!(
+        std::fs::read(target.join("payload.bin")).unwrap(),
+        [0, 0x80, 0xff]
+    );
+    assert_eq!(
+        std::fs::read(source.join("payload.bin")).unwrap(),
+        [0, 0x80, 0xff]
+    );
     drop(routes);
     let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data);
-    let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    let (status, applied) =
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{applied}");
     assert_eq!(applied["data"]["state"], "applied", "{applied}");
-    assert_eq!(applied["data"]["workspace_migration"]["version"]["bytes"], 3);
-    let size = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
+    assert_eq!(
+        applied["data"]["workspace_migration"]["version"]["bytes"],
+        3
+    );
+    let size = store.records.lock().unwrap()
+        [&("resource_fabric.change.v1".into(), format!("1:{id}"))]
+        .0
+        .to_string()
+        .len();
     eprintln!("Settled workspace migration record: {size} JSON bytes");
-    let lease = std::fs::read_dir(data.join("resource-workspace-leases")).unwrap().next().unwrap().unwrap();
+    let lease = std::fs::read_dir(data.join("resource-workspace-leases"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
     assert_eq!(lease.metadata().unwrap().len(), 0);
 
-    assert_eq!(store.records.lock().unwrap()[&config_key].0["workspaces"][0]["bindings"][0]["resource_id"], "target");
+    assert_eq!(
+        store.records.lock().unwrap()[&config_key].0["workspaces"][0]["bindings"][0]["resource_id"],
+        "target"
+    );
     assert_eq!(store.records.lock().unwrap()[&config_key].1, 2);
     #[cfg(target_os = "linux")]
     if home_target {
         use tofu_resource_fabric::network::relay_socket::WorkspaceDispatch;
-        let WorkspaceDispatch::Local(moved) = request_home_workspace_fixture(&data, "Sample project", None).await
-        else { panic!("The workspace name stopped resolving after migration."); };
+        let WorkspaceDispatch::Local(moved) =
+            request_home_workspace_fixture(&data, "Sample project", None).await
+        else {
+            panic!("The workspace name stopped resolving after migration.");
+        };
         assert_eq!(moved.directory_path().canonicalize().unwrap(), target);
     }
     #[cfg(target_os = "linux")]
     {
-        use tofu_resource_fabric::{
-            network::relay_socket,
-            workspace_file::WorkspaceFileRequest,
-        };
+        use tofu_resource_fabric::{network::relay_socket, workspace_file::WorkspaceFileRequest};
         let dir = data.clone();
         std::fs::remove_file(source.join("payload.bin")).unwrap();
         assert_eq!(
-            list_workspace_paths(&data, 1, "tofu://workspace/project/files/").await.unwrap(),
+            list_workspace_paths(&data, 1, "tofu://workspace/project/files/")
+                .await
+                .unwrap(),
             ["payload.bin"],
         );
         let result = tokio::task::spawn_blocking(move || {
             let socket = relay_socket::connect(&dir, std::time::Duration::from_secs(15))?;
-            relay_socket::request_workspace_file(socket, 1, &WorkspaceFileRequest {
-                uri: "tofu://workspace/project/files/payload.bin".into(),
-                max_bytes: 2,
-            })
-        }).await.unwrap();
+            relay_socket::request_workspace_file(
+                socket,
+                1,
+                &WorkspaceFileRequest {
+                    uri: "tofu://workspace/project/files/payload.bin".into(),
+                    max_bytes: 2,
+                },
+            )
+        })
+        .await
+        .unwrap();
         std::fs::write(source.join("payload.bin"), [0, 0x80, 0xff]).unwrap();
         let prefix = result.unwrap();
         assert_eq!(prefix.total_bytes, 3);
         assert_eq!(prefix.bytes, [0, 0x80]);
 
         verify_workspace_upload(
-            &data, "tofu://workspace/project/files/download.bin", &target.join("download.bin"),
-        ).await;
+            &data,
+            "tofu://workspace/project/files/download.bin",
+            &target.join("download.bin"),
+        )
+        .await;
         if home_target {
             use rustix::fs::{flock, FlockOperation};
             use tofu_resource_fabric::workspace_mutation::{
@@ -2831,20 +3425,32 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
             let mutate = |operation| {
                 let dir = data.clone();
                 tokio::task::spawn_blocking(move || {
-                    let socket = relay_socket::connect(&dir, std::time::Duration::from_secs(15)).unwrap();
-                    relay_socket::request_workspace_mutation(socket, 1, &WorkspaceMutationRequest {
-                        uri: uri.into(),
-                        operation,
-                    }).unwrap()
+                    let socket =
+                        relay_socket::connect(&dir, std::time::Duration::from_secs(15)).unwrap();
+                    relay_socket::request_workspace_mutation(
+                        socket,
+                        1,
+                        &WorkspaceMutationRequest {
+                            uri: uri.into(),
+                            operation,
+                        },
+                    )
+                    .unwrap()
                 })
             };
             let large_text = "alpha".repeat(16 * 1024);
             let write = || FileMutation::Write {
-                content: large_text.clone(), append: false, overwrite: false,
+                content: large_text.clone(),
+                append: false,
+                overwrite: false,
             };
             let exclusive = std::fs::File::open(lease.path()).unwrap();
             flock(&exclusive, FlockOperation::NonBlockingLockExclusive).unwrap();
-            assert!(mutate(write()).await.unwrap().unwrap_err().contains("migration in progress"));
+            assert!(mutate(write())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("migration in progress"));
             drop(exclusive);
             assert!(!target.join("notes.txt").exists());
 
@@ -2852,42 +3458,102 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
             {
                 let mut records = store.records.lock().unwrap();
                 let (settings, _) = records.get_mut(&config_key).unwrap();
-                settings["grants"][1]["capabilities"] = json!(["workspace.read", "workspace.search"]);
+                settings["grants"][1]["capabilities"] =
+                    json!(["workspace.read", "workspace.search"]);
             }
-            assert!(mutate(write()).await.unwrap().unwrap_err().contains("workspace.write"));
+            assert!(mutate(write())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("workspace.write"));
             {
                 let mut records = store.records.lock().unwrap();
                 let (settings, _) = records.get_mut(&config_key).unwrap();
                 *settings = approved.clone();
                 settings["workspaces"][0]["bindings"][0]["mode"] = json!("read_only");
             }
-            assert!(mutate(write()).await.unwrap().unwrap_err().contains("read-only"));
-            store.records.lock().unwrap().get_mut(&config_key).unwrap().0 = approved;
+            assert!(mutate(write())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("read-only"));
+            store
+                .records
+                .lock()
+                .unwrap()
+                .get_mut(&config_key)
+                .unwrap()
+                .0 = approved;
             assert!(!target.join("notes.txt").exists());
 
-            assert_eq!(mutate(write()).await.unwrap().unwrap(), format!("wrote {} bytes to {uri}", large_text.len()));
-            assert_eq!(std::fs::read_to_string(target.join("notes.txt")).unwrap(), large_text);
+            assert_eq!(
+                mutate(write()).await.unwrap().unwrap(),
+                format!("wrote {} bytes to {uri}", large_text.len())
+            );
+            assert_eq!(
+                std::fs::read_to_string(target.join("notes.txt")).unwrap(),
+                large_text
+            );
             assert!(!source.join("notes.txt").exists());
-            mutate(FileMutation::Edit { edits: vec![TextEdit {
-                target: "alpha".into(), replacement: "beta".into(), replace_all: true,
-            }]}).await.unwrap().unwrap();
-            assert_eq!(std::fs::read_to_string(target.join("notes.txt")).unwrap(), "beta".repeat(16 * 1024));
+            mutate(FileMutation::Edit {
+                edits: vec![TextEdit {
+                    target: "alpha".into(),
+                    replacement: "beta".into(),
+                    replace_all: true,
+                }],
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(target.join("notes.txt")).unwrap(),
+                "beta".repeat(16 * 1024)
+            );
             std::fs::remove_file(target.join("notes.txt")).unwrap();
         } else {
             use tofu_resource_fabric::workspace_mutation::{FileMutation, TextEdit};
             let uri = "tofu://workspace/project/files/notes.txt";
             let text = "before".repeat(16 * 1024);
-            assert_eq!(mutate_fixture_file(&data, uri, FileMutation::Write {
-                content: text.clone(), append: false, overwrite: false,
-            }).await.unwrap(), format!("wrote {} bytes to {uri}", text.len()));
+            assert_eq!(
+                mutate_fixture_file(
+                    &data,
+                    uri,
+                    FileMutation::Write {
+                        content: text.clone(),
+                        append: false,
+                        overwrite: false,
+                    }
+                )
+                .await
+                .unwrap(),
+                format!("wrote {} bytes to {uri}", text.len())
+            );
             assert!(!source.join("notes.txt").exists());
-            store.lose_workspace_write_clear.store(true, Ordering::SeqCst);
-            mutate_fixture_file(&data, uri, FileMutation::Edit { edits: vec![TextEdit {
-                target: "before".into(), replacement: "after".into(), replace_all: true,
-            }]}).await.unwrap();
-            assert_eq!(std::fs::read_to_string(target.join("notes.txt")).unwrap(), "after".repeat(16 * 1024));
+            store
+                .lose_workspace_write_clear
+                .store(true, Ordering::SeqCst);
+            mutate_fixture_file(
+                &data,
+                uri,
+                FileMutation::Edit {
+                    edits: vec![TextEdit {
+                        target: "before".into(),
+                        replacement: "after".into(),
+                        replace_all: true,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(target.join("notes.txt")).unwrap(),
+                "after".repeat(16 * 1024)
+            );
             let records = store.records.lock().unwrap();
-            let (stream, _) = &records[&("resource_fabric.workspace_write.v1".into(), "1:project:files".into())];
+            let (stream, _) = &records[&(
+                "resource_fabric.workspace_write.v1".into(),
+                "1:project:files".into(),
+            )];
             assert_eq!(stream["pending"]["transport"], "ssh");
             assert_eq!(stream["sequence"], 4);
             drop(records);
@@ -2895,24 +3561,53 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
         }
     }
 
-    let (_, draft) = resource_change_request(&routes, Method::POST, collection, &reader,
-        json!({"operation":"rollback_workspace","change_id":id})).await;
-    let rollback = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+    let (_, draft) = resource_change_request(
+        &routes,
+        Method::POST,
+        collection,
+        &reader,
+        json!({"operation":"rollback_workspace","change_id":id}),
+    )
+    .await;
+    let rollback = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
     std::fs::write(target.join("later"), b"newer work").unwrap();
-    let (_, conflict) = resource_change_request(&routes, Method::POST, &rollback, &admin, json!({})).await;
-    assert_eq!(conflict["data"]["state"], "needs_reconciliation", "{conflict}");
+    let (_, conflict) =
+        resource_change_request(&routes, Method::POST, &rollback, &admin, json!({})).await;
+    assert_eq!(
+        conflict["data"]["state"], "needs_reconciliation",
+        "{conflict}"
+    );
     assert_eq!(store.records.lock().unwrap()[&config_key].1, 2);
     assert_eq!(std::fs::read(target.join("later")).unwrap(), b"newer work");
 
     std::fs::remove_file(target.join("later")).unwrap();
-    let (_, draft) = resource_change_request(&routes, Method::POST, collection, &reader,
-        json!({"operation":"rollback_workspace","change_id":id})).await;
-    let rollback = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
-    let (_, rolled_back) = resource_change_request(&routes, Method::POST, &rollback, &admin, json!({})).await;
+    let (_, draft) = resource_change_request(
+        &routes,
+        Method::POST,
+        collection,
+        &reader,
+        json!({"operation":"rollback_workspace","change_id":id}),
+    )
+    .await;
+    let rollback = format!(
+        "{collection}/{}/confirm",
+        draft["data"]["id"].as_str().unwrap()
+    );
+    let (_, rolled_back) =
+        resource_change_request(&routes, Method::POST, &rollback, &admin, json!({})).await;
     assert_eq!(rolled_back["data"]["state"], "applied", "{rolled_back}");
-    assert_eq!(store.records.lock().unwrap()[&config_key].0["workspaces"][0]["bindings"][0]["resource_id"], "source");
+    assert_eq!(
+        store.records.lock().unwrap()[&config_key].0["workspaces"][0]["bindings"][0]["resource_id"],
+        "source"
+    );
     assert_eq!(store.records.lock().unwrap()[&config_key].1, 3);
-    assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), [0, 0x80, 0xff]);
+    assert_eq!(
+        std::fs::read(target.join("payload.bin")).unwrap(),
+        [0, 0x80, 0xff]
+    );
 }
 
 #[tokio::test]
@@ -2929,9 +3624,13 @@ async fn service_endpoint_cutover_checks_readiness_preserves_identity_and_rolls_
             &'a self,
             owner: u64,
             url: &'a str,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<
-            Output = Result<StatusCode, ResourceEndpointNetworkError>,
-        > + Send + 'a>> {
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<StatusCode, ResourceEndpointNetworkError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async move {
                 self.calls.lock().unwrap().push((owner, url.to_owned()));
                 Ok(StatusCode::from_u16(self.status.load(Ordering::SeqCst) as u16).unwrap())
@@ -2939,8 +3638,12 @@ async fn service_endpoint_cutover_checks_readiness_preserves_identity_and_rolls_
         }
     }
     let store = Wave7MockStore::new();
-    let probe = Arc::new(Probe { status: AtomicUsize::new(302), calls: Mutex::new(Vec::new()) });
-    let routes = NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(probe.clone());
+    let probe = Arc::new(Probe {
+        status: AtomicUsize::new(302),
+        calls: Mutex::new(Vec::new()),
+    });
+    let routes =
+        NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(probe.clone());
     let reader = make_principal(1, "chat", &["capabilities"], false);
     let admin = make_principal(1, "admin", &["admin"], false);
     let outsider = make_principal(2, "outside", &["admin"], false);
@@ -2948,12 +3651,34 @@ async fn service_endpoint_cutover_checks_readiness_preserves_identity_and_rolls_
     let old = "https://old.example.test/v1";
     let new = "https://ready.example.test/v1";
     let ready = "https://ready.example.test/health";
-    let (status, registration) = resource_change_request(&routes, Method::POST, collection, &reader,
-        json!({"operation":"register_service", "name":"Metrics", "endpoint":old})).await;
+    let (status, registration) = resource_change_request(
+        &routes,
+        Method::POST,
+        collection,
+        &reader,
+        json!({"operation":"register_service", "name":"Metrics", "endpoint":old}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{registration}");
-    let service = registration["data"]["preview"]["resource_id"].as_str().unwrap();
-    let registration_confirm = format!("{collection}/{}/confirm", registration["data"]["id"].as_str().unwrap());
-    assert_eq!(resource_change_request(&routes, Method::POST, &registration_confirm, &admin, json!({})).await.0, StatusCode::OK);
+    let service = registration["data"]["preview"]["resource_id"]
+        .as_str()
+        .unwrap();
+    let registration_confirm = format!(
+        "{collection}/{}/confirm",
+        registration["data"]["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        resource_change_request(
+            &routes,
+            Method::POST,
+            &registration_confirm,
+            &admin,
+            json!({})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
 
     let (status, _) = resource_change_request(&routes, Method::POST, collection, &reader,
         json!({"operation":"move_service", "service_id":service, "endpoint":new, "health_endpoint":"https://other.example.test/health"})).await;
@@ -2963,40 +3688,85 @@ async fn service_endpoint_cutover_checks_readiness_preserves_identity_and_rolls_
     assert_eq!(status, StatusCode::CREATED, "{move_draft}");
     let move_id = move_draft["data"]["id"].as_str().unwrap();
     let confirm = format!("{collection}/{move_id}/confirm");
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &reader, json!({})).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &outsider, json!({})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &reader, json!({}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &outsider, json!({}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
     assert!(probe.calls.lock().unwrap().is_empty());
 
-    let (status, _) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    let (status, _) =
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT);
     let key = ("resource_fabric_config".to_owned(), "1".to_owned());
-    assert_eq!(store.records.lock().unwrap()[&key].0["service_nodes"][0]["services"][0]["endpoint_ref"], old);
+    assert_eq!(
+        store.records.lock().unwrap()[&key].0["service_nodes"][0]["services"][0]["endpoint_ref"],
+        old
+    );
     probe.status.store(204, Ordering::SeqCst);
     store.lose_resource_receipt.store(true, Ordering::SeqCst);
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({}))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert_eq!(store.records.lock().unwrap()[&key].1, 2);
     drop(routes);
 
-    let routes = NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(probe.clone());
-    let (_, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    let routes =
+        NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(probe.clone());
+    let (_, applied) =
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(applied["data"]["state"], "applied", "{applied}");
     assert_eq!(applied["data"]["service_endpoint"]["target"], new);
-    assert_eq!(probe.calls.lock().unwrap().as_slice(), &[(1, ready.into()), (1, ready.into())]);
-    let published = store.records.lock().unwrap()[&key].0["service_nodes"][0]["services"][0].clone();
+    assert_eq!(
+        probe.calls.lock().unwrap().as_slice(),
+        &[(1, ready.into()), (1, ready.into())]
+    );
+    let published =
+        store.records.lock().unwrap()[&key].0["service_nodes"][0]["services"][0].clone();
     assert_eq!(published["endpoint_ref"], new);
     assert_eq!(published["service_id"], service);
     assert_eq!(published["resource_id"], service);
 
     let old_readiness = "https://old.example.test/ready";
-    let (_, rollback) = resource_change_request(&routes, Method::POST, collection, &reader,
-        json!({"operation":"rollback_service","change_id":move_id,"health_endpoint":old_readiness})).await;
-    let rollback = format!("{collection}/{}/confirm", rollback["data"]["id"].as_str().unwrap());
-    let (_, restored) = resource_change_request(&routes, Method::POST, &rollback, &admin, json!({})).await;
+    let (_, rollback) = resource_change_request(
+        &routes,
+        Method::POST,
+        collection,
+        &reader,
+        json!({"operation":"rollback_service","change_id":move_id,"health_endpoint":old_readiness}),
+    )
+    .await;
+    let rollback = format!(
+        "{collection}/{}/confirm",
+        rollback["data"]["id"].as_str().unwrap()
+    );
+    let (_, restored) =
+        resource_change_request(&routes, Method::POST, &rollback, &admin, json!({})).await;
     assert_eq!(restored["data"]["state"], "applied", "{restored}");
-    assert_eq!(probe.calls.lock().unwrap().last(), Some(&(1, old_readiness.into())));
-    assert_eq!(store.records.lock().unwrap()[&key].0["service_nodes"][0]["services"][0]["endpoint_ref"], old);
+    assert_eq!(
+        probe.calls.lock().unwrap().last(),
+        Some(&(1, old_readiness.into()))
+    );
+    assert_eq!(
+        store.records.lock().unwrap()[&key].0["service_nodes"][0]["services"][0]["endpoint_ref"],
+        old
+    );
     assert_eq!(store.records.lock().unwrap()[&key].1, 3);
-    let size = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{move_id}"))].0.to_string().len();
+    let size = store.records.lock().unwrap()
+        [&("resource_fabric.change.v1".into(), format!("1:{move_id}"))]
+        .0
+        .to_string()
+        .len();
     eprintln!("Settled service cutover record: {size} JSON bytes");
 }
 
@@ -3010,15 +3780,30 @@ async fn model_endpoint_review_pins_grants_and_revision_then_recovers_cutover_an
         urls: Mutex<Vec<String>>,
     }
     impl ResourceEndpointProbe for Catalog {
-        fn status<'a>(&'a self, _: u64, _: &'a str) -> std::pin::Pin<Box<
-            dyn std::future::Future<Output=Result<StatusCode, ResourceEndpointNetworkError>> + Send + 'a,
-        >> {
+        fn status<'a>(
+            &'a self,
+            _: u64,
+            _: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<StatusCode, ResourceEndpointNetworkError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async { panic!("a model needs catalog identity evidence") })
         }
 
-        fn has_model<'a>(&'a self, request: ModelCatalogProbe<'a>) -> std::pin::Pin<Box<
-            dyn std::future::Future<Output=Result<bool, ResourceEndpointNetworkError>> + Send + 'a,
-        >> {
+        fn has_model<'a>(
+            &'a self,
+            request: ModelCatalogProbe<'a>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<bool, ResourceEndpointNetworkError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async move {
                 assert_eq!(request.owner, 1);
                 assert_eq!(request.wire_models, &["local-model-wire"]);
@@ -3052,9 +3837,17 @@ async fn model_endpoint_review_pins_grants_and_revision_then_recovers_cutover_an
     });
     let store = Wave7MockStore::new();
     let key = (1, "default".to_owned());
-    store.model_routing.lock().unwrap().insert(key.clone(), json!({"revision":1,"document":doc}));
-    let catalog = Arc::new(Catalog { ready: AtomicBool::new(false), urls: Mutex::new(Vec::new()) });
-    let routes = NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(catalog.clone());
+    store
+        .model_routing
+        .lock()
+        .unwrap()
+        .insert(key.clone(), json!({"revision":1,"document":doc}));
+    let catalog = Arc::new(Catalog {
+        ready: AtomicBool::new(false),
+        urls: Mutex::new(Vec::new()),
+    });
+    let routes =
+        NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(catalog.clone());
     let reader = make_principal(1, "chat", &["capabilities"], false);
     let admin = make_principal(1, "admin", &["admin"], false);
     let mut other_tenant = make_principal(1, "same-owner-other-tenant", &["admin"], false);
@@ -3067,45 +3860,114 @@ async fn model_endpoint_review_pins_grants_and_revision_then_recovers_cutover_an
     let id = draft["data"]["id"].as_str().unwrap();
     let review = format!("{collection}/{id}");
     let confirm = format!("{review}/confirm");
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
     assert!(catalog.urls.lock().unwrap().is_empty());
-    let (status, prepared) = resource_change_request(&routes, Method::POST, &format!("{review}/prepare"), &admin, json!({})).await;
+    let (status, prepared) = resource_change_request(
+        &routes,
+        Method::POST,
+        &format!("{review}/prepare"),
+        &admin,
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{prepared}");
     assert_eq!(prepared["data"]["state"], "model_endpoint_reviewed");
-    assert_eq!(prepared["data"]["model_endpoint"]["after"]["target"]["endpoint"], "http://127.0.0.1:8011/v1");
-    assert_eq!(resource_change_request(&routes, Method::GET, &review, &other_tenant, json!(null)).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        prepared["data"]["model_endpoint"]["after"]["target"]["endpoint"],
+        "http://127.0.0.1:8011/v1"
+    );
+    assert_eq!(
+        resource_change_request(&routes, Method::GET, &review, &other_tenant, json!(null))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
     assert_eq!(store.model_routing.lock().unwrap()[&key]["revision"], 1);
 
     catalog.ready.store(true, Ordering::SeqCst);
     store.lose_resource_receipt.store(true, Ordering::SeqCst);
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({}))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     drop(routes);
-    let routes = NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(catalog.clone());
-    let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    let routes =
+        NativeRoutes::with_store(store.clone()).with_resource_endpoint_probe(catalog.clone());
+    let (status, applied) =
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{applied}");
     assert_eq!(applied["data"]["state"], "applied", "{applied}");
     assert_eq!(catalog.urls.lock().unwrap().len(), 2);
-    let bytes = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
+    let bytes = store.records.lock().unwrap()
+        [&("resource_fabric.change.v1".into(), format!("1:{id}"))]
+        .0
+        .to_string()
+        .len();
     eprintln!("Settled model endpoint record: {bytes} JSON bytes");
     let changed = store.model_routing.lock().unwrap()[&key].clone();
-    assert_eq!(changed["document"]["deployments"][0]["connection_id"], "new");
-    assert_eq!(changed["document"]["deployments"][0]["deployment_id"], "local-deployment");
+    assert_eq!(
+        changed["document"]["deployments"][0]["connection_id"],
+        "new"
+    );
+    assert_eq!(
+        changed["document"]["deployments"][0]["deployment_id"],
+        "local-deployment"
+    );
     assert_eq!(changed["document"]["credentials"], doc["credentials"]);
     assert_eq!(changed["document"]["models"], doc["models"]);
     assert_eq!(changed["revision"], 2);
 
-    let (_, rollback) = resource_change_request(&routes, Method::POST, collection, &reader, json!({
-        "operation":"rollback_model_endpoint","change_id":id
-    })).await;
+    let (_, rollback) = resource_change_request(
+        &routes,
+        Method::POST,
+        collection,
+        &reader,
+        json!({
+            "operation":"rollback_model_endpoint","change_id":id
+        }),
+    )
+    .await;
     let rollback = format!("{collection}/{}", rollback["data"]["id"].as_str().unwrap());
-    let (status, prepared) = resource_change_request(&routes, Method::POST, &format!("{rollback}/prepare"), &admin, json!({})).await;
+    let (status, prepared) = resource_change_request(
+        &routes,
+        Method::POST,
+        &format!("{rollback}/prepare"),
+        &admin,
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{prepared}");
-    let (_, restored) = resource_change_request(&routes, Method::POST, &format!("{rollback}/confirm"), &admin, json!({})).await;
+    let (_, restored) = resource_change_request(
+        &routes,
+        Method::POST,
+        &format!("{rollback}/confirm"),
+        &admin,
+        json!({}),
+    )
+    .await;
     assert_eq!(restored["data"]["state"], "applied", "{restored}");
-    assert_eq!(catalog.urls.lock().unwrap().last().map(String::as_str), Some("http://127.0.0.1:8010/v1/models"));
+    assert_eq!(
+        catalog.urls.lock().unwrap().last().map(String::as_str),
+        Some("http://127.0.0.1:8010/v1/models")
+    );
     let restored = store.model_routing.lock().unwrap()[&key].clone();
-    assert_eq!(restored["document"]["deployments"][0]["connection_id"], "old");
+    assert_eq!(
+        restored["document"]["deployments"][0]["connection_id"],
+        "old"
+    );
     assert_eq!(restored["revision"], 3);
     let mut no_grant = restored;
     no_grant["revision"] = json!(4);
@@ -3115,10 +3977,17 @@ async fn model_endpoint_review_pins_grants_and_revision_then_recovers_cutover_an
     let (_, missing_grant) = resource_change_request(&routes, Method::POST, collection, &reader, json!({
         "operation":"move_model_endpoint","deployment_id":"local-deployment","target_connection_id":"new"
     })).await;
-    let denied = format!("{collection}/{}/prepare", missing_grant["data"]["id"].as_str().unwrap());
-    let (status, problem) = resource_change_request(&routes, Method::POST, &denied, &admin, json!({})).await;
+    let denied = format!(
+        "{collection}/{}/prepare",
+        missing_grant["data"]["id"].as_str().unwrap()
+    );
+    let (status, problem) =
+        resource_change_request(&routes, Method::POST, &denied, &admin, json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
-    assert!(problem["detail"].as_str().unwrap().contains("existing model grant"));
+    assert!(problem["detail"]
+        .as_str()
+        .unwrap()
+        .contains("existing model grant"));
     assert_eq!(catalog.urls.lock().unwrap().len(), 3);
 }
 
@@ -3130,73 +3999,145 @@ async fn oci_service_starts_after_confirmation_and_registers_only_when_ready() {
     };
     use tofu_resource_fabric::oci_service::{OciService, OciServiceSpec};
 
-    struct Runtime { calls: Mutex<Vec<String>>, ready: AtomicBool }
+    struct Runtime {
+        calls: Mutex<Vec<String>>,
+        ready: AtomicBool,
+    }
     impl OciRuntime for Runtime {
         fn ensure<'a>(
-            &'a self, owner: u64, change: &'a str, spec: &'a OciServiceSpec,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output=Result<OciService, OciRuntimeFailure>> + Send + 'a>> {
+            &'a self,
+            owner: u64,
+            change: &'a str,
+            spec: &'a OciServiceSpec,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<OciService, OciRuntimeFailure>> + Send + 'a,
+            >,
+        > {
             Box::pin(async move {
                 assert_eq!(owner, 1);
                 assert_eq!(spec.readiness_path, "/health");
                 assert_eq!(spec.container_port, 8080);
                 assert!(spec.image.ends_with(&"b".repeat(64)));
                 self.calls.lock().unwrap().push(change.into());
-                Ok(OciService { container_id: "a".repeat(64), host_port: 41001 })
+                Ok(OciService {
+                    container_id: "a".repeat(64),
+                    host_port: 41001,
+                })
             })
         }
     }
     impl ResourceEndpointProbe for Runtime {
         fn status<'a>(
-            &'a self, owner: u64, url: &'a str,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output=Result<StatusCode, ResourceEndpointNetworkError>> + Send + 'a>> {
+            &'a self,
+            owner: u64,
+            url: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<StatusCode, ResourceEndpointNetworkError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async move {
                 assert_eq!(owner, 1);
                 assert_eq!(url, "http://127.0.0.1:41001/health");
-                Ok(if self.ready.load(Ordering::SeqCst) { StatusCode::NO_CONTENT } else { StatusCode::SERVICE_UNAVAILABLE })
+                Ok(if self.ready.load(Ordering::SeqCst) {
+                    StatusCode::NO_CONTENT
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                })
             })
         }
     }
 
     let store = Wave7MockStore::new();
-    let runtime = Arc::new(Runtime { calls: Mutex::new(Vec::new()), ready: AtomicBool::new(false) });
+    let runtime = Arc::new(Runtime {
+        calls: Mutex::new(Vec::new()),
+        ready: AtomicBool::new(false),
+    });
     let routes = NativeRoutes::with_store(store.clone())
-        .with_resource_oci_runtime(runtime.clone()).with_resource_endpoint_probe(runtime.clone());
+        .with_resource_oci_runtime(runtime.clone())
+        .with_resource_endpoint_probe(runtime.clone());
     let admin = make_principal(1, "admin", &["admin"], false);
     let reader = make_principal(1, "chat", &["capabilities"], false);
     let collection = "/api/v4/resources/changes";
-    let make = |image: String| json!({"operation":"deploy_oci_service","spec":{
-        "name":"Metrics","image":image,"container_port":8080,"readiness_path":"/health",
-    }});
-    let (status, _) = resource_change_request(&routes, Method::POST, collection, &reader,
-        make("registry.example.test/metrics:latest".into())).await;
+    let make = |image: String| {
+        json!({"operation":"deploy_oci_service","spec":{
+            "name":"Metrics","image":image,"container_port":8080,"readiness_path":"/health",
+        }})
+    };
+    let (status, _) = resource_change_request(
+        &routes,
+        Method::POST,
+        collection,
+        &reader,
+        make("registry.example.test/metrics:latest".into()),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, draft) = resource_change_request(&routes, Method::POST, collection, &reader,
-        make(format!("registry.example.test/metrics@sha256:{}", "b".repeat(64)))).await;
+    let (status, draft) = resource_change_request(
+        &routes,
+        Method::POST,
+        collection,
+        &reader,
+        make(format!(
+            "registry.example.test/metrics@sha256:{}",
+            "b".repeat(64)
+        )),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
     let id = draft["data"]["id"].as_str().unwrap();
     let confirm = format!("{collection}/{id}/confirm");
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &reader, json!({})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &reader, json!({}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
     assert!(runtime.calls.lock().unwrap().is_empty());
 
-    let (_, running) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+    let (_, running) =
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(running["data"]["state"], "applying", "{running}");
     let key = ("resource_fabric_config".into(), "1".into());
     assert!(!store.records.lock().unwrap().contains_key(&key));
     runtime.ready.store(true, Ordering::SeqCst);
     store.lose_resource_receipt.store(true, Ordering::SeqCst);
-    assert_eq!(resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({}))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     drop(routes);
     let routes = NativeRoutes::with_store(store.clone())
-        .with_resource_oci_runtime(runtime.clone()).with_resource_endpoint_probe(runtime.clone());
-    let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+        .with_resource_oci_runtime(runtime.clone())
+        .with_resource_endpoint_probe(runtime.clone());
+    let (status, applied) =
+        resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{applied}");
     assert_eq!(applied["data"]["state"], "applied");
-    assert_eq!(applied["data"]["oci_service"]["endpoint"], "http://127.0.0.1:41001");
-    assert_eq!(runtime.calls.lock().unwrap().as_slice(), &[id.to_owned(), id.to_owned()]);
+    assert_eq!(
+        applied["data"]["oci_service"]["endpoint"],
+        "http://127.0.0.1:41001"
+    );
+    assert_eq!(
+        runtime.calls.lock().unwrap().as_slice(),
+        &[id.to_owned(), id.to_owned()]
+    );
     let stored = store.records.lock().unwrap()[&key].clone();
     assert_eq!(stored.1, 1);
-    assert_eq!(stored.0["service_nodes"][0]["services"][0]["health"], "healthy");
-    let bytes = store.records.lock().unwrap()[&("resource_fabric.change.v1".into(), format!("1:{id}"))].0.to_string().len();
+    assert_eq!(
+        stored.0["service_nodes"][0]["services"][0]["health"],
+        "healthy"
+    );
+    let bytes = store.records.lock().unwrap()
+        [&("resource_fabric.change.v1".into(), format!("1:{id}"))]
+        .0
+        .to_string()
+        .len();
     eprintln!("Settled OCI service record: {bytes} JSON bytes");
 }
 

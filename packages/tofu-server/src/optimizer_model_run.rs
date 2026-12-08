@@ -1,5 +1,8 @@
 //! Execute the Optimizer's tool-free model call once and retain billing evidence.
 
+use crate::execution_host::direct_billing::{
+    DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
+};
 use crate::{direct_model_price::DirectModelPrice, metered_text};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -19,9 +22,6 @@ use tofu_core_rs::engine::{
     provider_routing::{ModelRoutingStore, RouteLookup, StorageProviderResolver},
     provider_wire::StreamingTransportPort,
     types::{Message, ProviderOutcome, Role},
-};
-use crate::execution_host::direct_billing::{
-    DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
 };
 use tofu_front_host::routes::execution::{OptimizerRunRequest, TaskExecutionFailure};
 use tofu_storage_client::{StorageError, StorageV2Client};

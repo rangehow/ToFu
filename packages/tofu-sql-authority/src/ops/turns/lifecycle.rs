@@ -228,7 +228,8 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         return Ok(json!({"applied": false, "conversationRevision": actual_revision}));
     }
     let manual_archive = if let Some(archive) = payload.get("manual_archive") {
-        let Some(id) = summary_projection.get("compaction")
+        let Some(id) = summary_projection
+            .get("compaction")
             .filter(|marker| marker["trigger"] == "manual")
             .and_then(|marker| marker.get("archiveId"))
             .and_then(Value::as_str)
@@ -404,7 +405,12 @@ pub fn turn_compact(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     upsert_turn_search_row(session, &summary_row, None)?;
     if let Some((archive_id, archive)) = manual_archive {
         crate::ops::archives::finish_manual_compaction(
-            session, user_id, &conv_id, &archive_id, expected_revision, archive,
+            session,
+            user_id,
+            &conv_id,
+            &archive_id,
+            expected_revision,
+            archive,
         )?;
     }
     Ok(json!({

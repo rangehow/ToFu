@@ -8,12 +8,7 @@ use crate::error::{fail, OpResult};
 use crate::params;
 use crate::session::Session;
 
-pub(super) fn list(
-    session: &Session<'_>,
-    owner: i64,
-    task_id: &str,
-    limit: i64,
-) -> OpResult<Vec<Value>> {
+pub(super) fn list(session: &Session<'_>, owner: i64, task_id: &str, limit: i64) -> OpResult<Vec<Value>> {
     session
         .fetch_all(
             "SELECT entry_json FROM storage_scheduled_task_run_history
@@ -33,12 +28,9 @@ pub(super) fn record_result(
     success: bool,
     result: &str,
 ) -> OpResult<()> {
-    let (Some(owner), Some(task_id), Some(name), Some(previous)) = (
-        task["user_id"].as_i64(),
-        task["id"].as_str(),
-        task["name"].as_str(),
-        task["run_count"].as_i64(),
-    ) else {
+    let (Some(owner), Some(task_id), Some(name), Some(previous)) =
+        (task["user_id"].as_i64(), task["id"].as_str(), task["name"].as_str(), task["run_count"].as_i64())
+    else {
         return fail("database_integrity", "Scheduled run has no task witness");
     };
     if owner <= 0 || previous < 0 {
@@ -58,13 +50,7 @@ pub(super) fn record_completed_attempt(session: &Session<'_>, task: &Value) -> O
     Ok(())
 }
 
-fn append(
-    session: &Session<'_>,
-    task: &Value,
-    owner: i64,
-    task_id: &str,
-    entry: &Value,
-) -> OpResult<()> {
+fn append(session: &Session<'_>, task: &Value, owner: i64, task_id: &str, entry: &Value) -> OpResult<()> {
     let newest = session.fetch_one(
         "SELECT run_number FROM storage_scheduled_task_run_history
          WHERE user_id=? AND task_id=? ORDER BY run_number DESC LIMIT 1",
@@ -86,13 +72,7 @@ fn append(
     write_entry(session, owner, task_id, next, entry)
 }
 
-fn write_entry(
-    session: &Session<'_>,
-    owner: i64,
-    task_id: &str,
-    number: i64,
-    entry: &Value,
-) -> OpResult<()> {
+fn write_entry(session: &Session<'_>, owner: i64, task_id: &str, number: i64, entry: &Value) -> OpResult<()> {
     session.execute(
         "INSERT INTO storage_scheduled_task_run_history(user_id, task_id, run_number, entry_json)
          VALUES (?, ?, ?, ?)",

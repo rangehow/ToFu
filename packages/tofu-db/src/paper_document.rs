@@ -544,11 +544,19 @@ pub fn execute(
                     json!({"generation":row.generation,"request_key":row.request_key})
                 }
                 Operation::Finish => {
-                    if let Some(task_id) = p.get(paper_build_viewer::TASK_ID_FIELD).and_then(Value::as_str) {
+                    if let Some(task_id) = p
+                        .get(paper_build_viewer::TASK_ID_FIELD)
+                        .and_then(Value::as_str)
+                    {
                         let lease_key = paper_build_viewer::task_key(owner, task_id);
                         let lease = get(db, tx, paper_build_viewer::TASK_NAMESPACE, &lease_key)?;
-                        if !lease.is_some_and(|lease| paper_build_viewer::is_attached(&lease, owner, task_id, now)) {
-                            return Ok(Some(encode_bounded(&paper_build_viewer::revoked_result(), MAX_LEGACY_DOCUMENT_BYTES)?));
+                        if !lease.is_some_and(|lease| {
+                            paper_build_viewer::is_attached(&lease, owner, task_id, now)
+                        }) {
+                            return Ok(Some(encode_bounded(
+                                &paper_build_viewer::revoked_result(),
+                                MAX_LEGACY_DOCUMENT_BYTES,
+                            )?));
                         }
                     }
                     finish(db, tx, p, key, row, now)?

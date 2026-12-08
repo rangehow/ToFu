@@ -7,7 +7,9 @@ pub fn submitted_document_ids(attachments: &Value) -> Result<Vec<&str>, &'static
     if attachments.is_null() {
         return Ok(Vec::new());
     }
-    let entries = attachments.as_array().ok_or("attachments must be an array")?;
+    let entries = attachments
+        .as_array()
+        .ok_or("attachments must be an array")?;
     let mut seen = std::collections::BTreeSet::new();
     entries
         .iter()
@@ -25,7 +27,9 @@ pub(crate) fn attachment_identity(entry: &Value) -> Option<&str> {
     entry["attachmentId"].as_str().filter(|id| {
         !id.is_empty()
             && id.len() <= 128
-            && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     })
 }
 
@@ -105,15 +109,22 @@ pub fn references_document(
                     }
             })
         });
-    document || [
-        ("images", "image", "imageDigest"),
-        ("videos", "video", "videoDigest"),
-    ].into_iter().any(|(field, kind, digest_field)| {
-        projection.get(field).and_then(Value::as_array).is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry["kind"] == kind && entry["attachmentId"] == document_id
-                    && retained_digest(entry, digest_field) == Some(digest)
-            })
+    document
+        || [
+            ("images", "image", "imageDigest"),
+            ("videos", "video", "videoDigest"),
+        ]
+        .into_iter()
+        .any(|(field, kind, digest_field)| {
+            projection
+                .get(field)
+                .and_then(Value::as_array)
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry["kind"] == kind
+                            && entry["attachmentId"] == document_id
+                            && retained_digest(entry, digest_field) == Some(digest)
+                    })
+                })
         })
-    })
 }

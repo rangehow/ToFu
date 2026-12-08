@@ -4,7 +4,9 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::util::{as_int_like, format_commas_usize, is_truthy, opt_val_to_py_str, value_to_py_str};
+use crate::util::{
+    as_int_like, format_commas_usize, is_truthy, opt_val_to_py_str, value_to_py_str,
+};
 
 const SOURCE_FIELDS: &[&str] = &[
     "_turnId",
@@ -806,7 +808,10 @@ mod tests {
 
     #[test]
     fn formats_quotes_and_conversation_references() {
-        let mo = json!({"replyQuotes": ["q1", "q2"]}).as_object().unwrap().clone();
+        let mo = json!({"replyQuotes": ["q1", "q2"]})
+            .as_object()
+            .unwrap()
+            .clone();
         assert_eq!(
             format_reply_quotes(&mo, "body"),
             "[引用1]\nq1\n[/引用1]\n\n[引用2]\nq2\n[/引用2]\n\nbody"
@@ -815,7 +820,9 @@ mod tests {
             &[json!({"title": "Spec", "id": "c1", "text": "hello"})],
             "question",
         );
-        assert!(formatted.contains("[REFERENCED_CONVERSATION title=\"Spec\" id=\"c1\"]\nhello\n[/REFERENCED_CONVERSATION]"));
+        assert!(formatted.contains(
+            "[REFERENCED_CONVERSATION title=\"Spec\" id=\"c1\"]\nhello\n[/REFERENCED_CONVERSATION]"
+        ));
         assert!(formatted.ends_with("\n\n---\n\nquestion"));
     }
 

@@ -8,11 +8,15 @@ use tofu_contracts::scheduled_compaction::{MarkerClaim, CLAIM, NAMESPACE};
 use tofu_storage_client::StorageV2Client;
 use tofu_turn_lifecycle::diagnostic::scheduled_compaction_key;
 
-use crate::engine::context::{can_schedule_summary, ContextBudgetConfig, ScheduledSummary, ScheduledSummarySource};
+use crate::engine::context::{
+    can_schedule_summary, ContextBudgetConfig, ScheduledSummary, ScheduledSummarySource,
+};
 use crate::engine::ports::ProviderPort;
 use crate::engine::provider_routing::ModelRoutingStore;
 use crate::engine::resident::ActiveTurnRegistry;
-use crate::engine::storage_v2::{read_turn_record, verify_worker_claim_state, StorageIdentity, WorkerClaim};
+use crate::engine::storage_v2::{
+    read_turn_record, verify_worker_claim_state, StorageIdentity, WorkerClaim,
+};
 use crate::engine::types::Message;
 
 pub(super) struct Quote {
@@ -62,19 +66,32 @@ impl<'a> Scope<'a> {
 
 impl ScheduledSummarySource for Scope<'_> {
     fn begin_reply_retry(&self, messages: &[Message]) {
-        let Some((quote, _)) = self.summary else { return };
-        if self.claimed.lock().unwrap_or_else(|poison| poison.into_inner()).is_none()
+        let Some((quote, _)) = self.summary else {
+            return;
+        };
+        if self
+            .claimed
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_none()
             && can_schedule_summary(&quote.budget, messages)
         {
             self.registry.begin_compaction_retry(
-                self.identity, self.worker, &quote.tenant, quote.revision,
+                self.identity,
+                self.worker,
+                &quote.tenant,
+                quote.revision,
             );
         }
     }
 
     fn end_reply_retry(&self) {
-        *self.next_hint.lock().unwrap_or_else(|poison| poison.into_inner()) = self
-            .registry.end_compaction_retry(&self.identity.task_id, &self.identity.attempt_id);
+        *self
+            .next_hint
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = self
+            .registry
+            .end_compaction_retry(&self.identity.task_id, &self.identity.attempt_id);
     }
 
     fn claim(&self) -> Option<ScheduledSummary<'_>> {
@@ -85,7 +102,11 @@ impl ScheduledSummarySource for Scope<'_> {
         if current.is_some() {
             return None;
         }
-        let hint = self.next_hint.lock().unwrap_or_else(|poison| poison.into_inner()).take();
+        let hint = self
+            .next_hint
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
         let marker = Marker::read(self.client, self.identity)?;
         if hint.is_some_and(|target| target != marker.request_id) {
             return None;
@@ -210,16 +231,24 @@ pub(in crate::engine) fn verify_hint(
     marker: &str,
     catalog_revision: u64,
 ) -> bool {
-    Marker::read(client, identity).is_some_and(|record| {
-        record.request_id == marker && record.value[CLAIM].is_null()
-    }) && client.get_authority(identity.owner_user_id, tenant).ok().flatten()
-        .is_some_and(|catalog| catalog["revision"].as_u64() == Some(catalog_revision))
-        && read_turn_record(client, identity.owner_user_id, &identity.conversation_id, &identity.turn_id)
-            .is_ok_and(|turn| {
-                turn["currentAttemptId"] == identity.attempt_id
-                    && turn["laneId"] == "main"
-                    && turn["status"] == "running"
-            })
+    Marker::read(client, identity)
+        .is_some_and(|record| record.request_id == marker && record.value[CLAIM].is_null())
+        && client
+            .get_authority(identity.owner_user_id, tenant)
+            .ok()
+            .flatten()
+            .is_some_and(|catalog| catalog["revision"].as_u64() == Some(catalog_revision))
+        && read_turn_record(
+            client,
+            identity.owner_user_id,
+            &identity.conversation_id,
+            &identity.turn_id,
+        )
+        .is_ok_and(|turn| {
+            turn["currentAttemptId"] == identity.attempt_id
+                && turn["laneId"] == "main"
+                && turn["status"] == "running"
+        })
         && verify_worker_claim_state(client, &identity.task_id, worker, super::now_unix_ms())
             .is_ok_and(|state| state["ok"] == true && !super::worker_cancellation_requested(&state))
 }

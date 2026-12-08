@@ -15,10 +15,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use http::{Method, StatusCode};
-use serde_json::{json, Value};
-use sha2::Digest as _;
-use tofu_core_rs::engine::provider_wire::StreamingTransportPort;
 use crate::execution_host::engine::{
     ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
 };
@@ -26,11 +22,15 @@ use crate::execution_host::{
     AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, ReasoningBlock, Role,
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
+use http::{Method, StatusCode};
+use serde_json::{json, Value};
+use sha2::Digest as _;
+use tofu_core_rs::engine::provider_wire::StreamingTransportPort;
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::McpToolInventory;
 use tofu_front_host::routes::execution::{
-    CompactionBilling, DurableJobAvailability, DurableOrchestrationRole,
-    PaperBuildControl, LocalPaperBuildExecutionRequest, LiveGuidanceCommand, PaperBuildExecutionRequest,
+    CompactionBilling, DurableJobAvailability, DurableOrchestrationRole, LiveGuidanceCommand,
+    LocalPaperBuildExecutionRequest, PaperBuildControl, PaperBuildExecutionRequest,
     TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
@@ -60,15 +60,21 @@ struct StoragePaperStore<'a> {
 
 impl PaperBuildStore for StoragePaperStore<'_> {
     fn command(&self, operation: &str, payload: &Value) -> Result<Value, String> {
-        let command = |payload: &Value| self.client.command(operation, payload.as_object(), None, None)
-            .map_err(|error| format!("{error:?}"));
+        let command = |payload: &Value| {
+            self.client
+                .command(operation, payload.as_object(), None, None)
+                .map_err(|error| format!("{error:?}"))
+        };
         if operation == "paper.document.finish" {
             let mut payload = payload.clone();
-            payload[tofu_contracts::paper_build_viewer::TASK_ID_FIELD] = json!(self.control.task_id);
-            self.control.finish(|| -> Result<Option<Value>, String> {
-                let outcome = command(&payload)?;
-                Ok((outcome["viewer_cancelled"] != true).then_some(outcome))
-            })?.ok_or_else(|| "Paper build cancelled".into())
+            payload[tofu_contracts::paper_build_viewer::TASK_ID_FIELD] =
+                json!(self.control.task_id);
+            self.control
+                .finish(|| -> Result<Option<Value>, String> {
+                    let outcome = command(&payload)?;
+                    Ok((outcome["viewer_cancelled"] != true).then_some(outcome))
+                })?
+                .ok_or_else(|| "Paper build cancelled".into())
         } else if self.control.cancelled() {
             Err("Paper build cancelled".into())
         } else {
@@ -110,7 +116,9 @@ impl NativeExecution {
 
     pub(crate) fn compaction_transport(&self) -> Option<Arc<dyn StreamingTransportPort>> {
         let runtime = tokio::runtime::Handle::try_current().ok()?;
-        Some(Arc::new(self.outbound_network()?.provider_transport(runtime, None)))
+        Some(Arc::new(
+            self.outbound_network()?.provider_transport(runtime, None),
+        ))
     }
 
     fn outbound_network(&self) -> Option<Arc<NativeNetworkBinding>> {
@@ -123,7 +131,8 @@ impl NativeExecution {
                 config_dir.clone(),
                 runtime.clone(),
                 None,
-            ).ok();
+            )
+            .ok();
         }
         binding.clone()
     }
@@ -137,23 +146,36 @@ impl NativeExecution {
     ) -> Result<(StatusCode, Value), StatusCode> {
         use tofu_front_host::routes::execution::MAX_AUXILIARY_RESPONSE_BYTES;
 
-        let (storage, _) = self.compaction_storage.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let (storage, _) = self
+            .compaction_storage
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         if u64::try_from(owner).ok() != Some(storage.owner_id()) {
             return Err(StatusCode::FORBIDDEN);
         }
-        let client = self.outbound_network().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        let client = self
+            .outbound_network()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
             .exact_client(Some("subscription".into()));
         // The Codex authorization endpoints use the existing 30-second request deadline.
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let mut response = client.send(endpoint, |client| {
-                client.post(endpoint)
-                    .header("Content-Type", content_type)
-                    .header("Accept", "application/json")
-                    .body(body.clone())
-            }).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let mut response = client
+                .send(endpoint, |client| {
+                    client
+                        .post(endpoint)
+                        .header("Content-Type", content_type)
+                        .header("Accept", "application/json")
+                        .body(body.clone())
+                })
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
             let status = response.status();
             let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?
+            {
                 if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
                     return Err(StatusCode::BAD_GATEWAY);
                 }
@@ -161,7 +183,9 @@ impl NativeExecution {
             }
             let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             Ok((status, payload))
-        }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        })
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
     }
 
     pub(crate) fn with_resident_control(mut self, path: PathBuf) -> Self {
@@ -170,7 +194,9 @@ impl NativeExecution {
     }
 
     fn mcp_storage_scope(&self, principal: &AuthContext) -> Option<(u64, Option<u64>)> {
-        let owner = u64::try_from(principal.owner_user_id?).ok().filter(|owner| *owner > 0)?;
+        let owner = u64::try_from(principal.owner_user_id?)
+            .ok()
+            .filter(|owner| *owner > 0)?;
         let (storage, _) = self.compaction_storage.as_ref()?;
         if owner != storage.owner_id() {
             return None;
@@ -189,7 +215,8 @@ impl NativeExecution {
 
     fn mcp_control(&self, principal: &AuthContext) -> Option<(ControlEndpoint, u64, Option<u64>)> {
         let (owner, tenant) = self.mcp_storage_scope(principal)?;
-        let endpoint = ControlEndpoint::from_current_service_state(self.resident_control.as_ref()?).ok()?;
+        let endpoint =
+            ControlEndpoint::from_current_service_state(self.resident_control.as_ref()?).ok()?;
         Some((endpoint, owner, tenant))
     }
 
@@ -204,14 +231,17 @@ impl NativeExecution {
         let Some(path) = &self.resident_control else {
             return Ok(None);
         };
-        let unavailable = || TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "execution_host_unavailable",
-            "Execution host unavailable",
-            "The resident execution owner did not confirm the request.",
-        );
+        let unavailable = || {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "Execution host unavailable",
+                "The resident execution owner did not confirm the request.",
+            )
+        };
         let scoped_guidance = method == "guidance_answer" && params.get("liveCommand").is_some();
-        let endpoint = ControlEndpoint::from_current_service_state(path).map_err(|_| unavailable())?;
+        let endpoint =
+            ControlEndpoint::from_current_service_state(path).map_err(|_| unavailable())?;
         let result = CommandControlClient::call(&endpoint, method, task_id, owner, params, None)
             .map_err(|error| {
                 if method == "guidance_answer" {
@@ -224,28 +254,43 @@ impl NativeExecution {
             return Ok(None);
         }
         let valid = match (result_flag, result[result_flag].as_bool()) {
-            ("resolved", Some(true)) if scoped_guidance => result.as_object().is_some_and(|row| row.len() == 2)
-                && result["acceptance"].as_object().is_some_and(|receipt| receipt.len() == 2)
-                && result["acceptance"]["conversationRevision"].is_u64()
-                && result["acceptance"]["idempotentReplay"].is_boolean(),
+            ("resolved", Some(true)) if scoped_guidance => {
+                result.as_object().is_some_and(|row| row.len() == 2)
+                    && result["acceptance"]
+                        .as_object()
+                        .is_some_and(|receipt| receipt.len() == 2)
+                    && result["acceptance"]["conversationRevision"].is_u64()
+                    && result["acceptance"]["idempotentReplay"].is_boolean()
+            }
             ("resolved", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
             ("aborted", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
-            ("known", Some(true)) if method == "swarm_status" => {
-                Self::valid_swarm_status(&result)
-            }
+            ("known", Some(true)) if method == "swarm_status" => Self::valid_swarm_status(&result),
             ("stopped", Some(true)) => result["status"] == "stopped",
-            ("stopped", Some(false)) => result["reason"] == "not_running"
-                && result["status"].as_str().is_some_and(|status| !status.is_empty()),
+            ("stopped", Some(false)) => {
+                result["reason"] == "not_running"
+                    && result["status"]
+                        .as_str()
+                        .is_some_and(|status| !status.is_empty())
+            }
             ("interrupted", Some(true)) => result["pid"].as_u64().is_some_and(|pid| pid > 0),
-            ("backgrounded", Some(true)) => result["commandId"].as_str().is_some_and(|id| !id.is_empty()),
+            ("backgrounded", Some(true)) => result["commandId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
             ("interrupted" | "backgrounded", Some(false)) => result["reason"].is_string(),
             _ => false,
         };
-        if valid { Ok(Some(result)) } else { Err(unavailable()) }
+        if valid {
+            Ok(Some(result))
+        } else {
+            Err(unavailable())
+        }
     }
 
     fn deliver_client_tool(
-        &self, owner: u64, task: &str, body: &Value,
+        &self,
+        owner: u64,
+        task: &str,
+        body: &Value,
     ) -> Result<Value, TaskExecutionFailure> {
         let params = ActiveTurnRegistry::client_tool_callback_params(task, body).ok_or_else(|| {
             TaskExecutionFailure::new(
@@ -255,17 +300,34 @@ impl NativeExecution {
                 "Expected call_id, content, and optional boolean is_error within the callback limits.",
             )
         })?;
-        let call_id = params["call_id"].as_str().expect("validated call ID").to_owned();
-        let local = self.commands.as_ref()
+        let call_id = params["call_id"]
+            .as_str()
+            .expect("validated call ID")
+            .to_owned();
+        let local = self
+            .commands
+            .as_ref()
             .is_some_and(|registry| registry.resolve_client_tool(owner, task, &params));
         // Scoped standalone headless tasks start in this API host. A missed
         // callback is a replay or belongs to another task, never the resident.
-        let local_headless = tofu_core_rs::engine::storage_v2::is_scoped_headless_tool_task_id(task);
-        if !local && (local_headless || self.remote_control(
-            "client_tool_result", owner, task, Value::Object(params), "resolved",
-        )?.is_none()) {
+        let local_headless =
+            tofu_core_rs::engine::storage_v2::is_scoped_headless_tool_task_id(task);
+        if !local
+            && (local_headless
+                || self
+                    .remote_control(
+                        "client_tool_result",
+                        owner,
+                        task,
+                        Value::Object(params),
+                        "resolved",
+                    )?
+                    .is_none())
+        {
             return Err(TaskExecutionFailure::new(
-                StatusCode::NOT_FOUND, "task_not_found", "Pending client tool not found",
+                StatusCode::NOT_FOUND,
+                "task_not_found",
+                "Pending client tool not found",
                 "No live client tool call with this ID belongs to this task.",
             ));
         }
@@ -278,12 +340,14 @@ impl NativeExecution {
             "database_invalid_payload" => StatusCode::BAD_REQUEST,
             "database_conflict" | "turn_projection_stale" => StatusCode::CONFLICT,
             "database_forbidden" => StatusCode::FORBIDDEN,
-            "control_unavailable" | "control_refused" => return TaskExecutionFailure::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "execution_host_unavailable",
-                "Execution host unavailable",
-                "The resident execution owner did not confirm the guidance response.",
-            ),
+            "control_unavailable" | "control_refused" => {
+                return TaskExecutionFailure::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "execution_host_unavailable",
+                    "Execution host unavailable",
+                    "The resident execution owner did not confirm the guidance response.",
+                )
+            }
             _ => StatusCode::SERVICE_UNAVAILABLE,
         };
         TaskExecutionFailure::new(status, code, "Guidance response rejected", detail)
@@ -305,18 +369,29 @@ impl NativeExecution {
         response: &str,
         command: Option<&LiveGuidanceCommand>,
     ) -> Result<Value, TaskExecutionFailure> {
-        if guidance_id.trim().is_empty() || guidance_id.chars().count() > MAX_HUMAN_GATE_REQUEST_ID_LENGTH
-            || response.trim().is_empty() || response.chars().count() > MAX_HUMAN_GATE_RESPONSE_LENGTH {
+        if guidance_id.trim().is_empty()
+            || guidance_id.chars().count() > MAX_HUMAN_GATE_REQUEST_ID_LENGTH
+            || response.trim().is_empty()
+            || response.chars().count() > MAX_HUMAN_GATE_RESPONSE_LENGTH
+        {
             return Err(TaskExecutionFailure::new(
-                StatusCode::BAD_REQUEST, "invalid_request", "Invalid guidance response",
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid guidance response",
                 "A valid guidanceId and non-empty response are required.",
             ));
         }
-        let gates = self.human_gates.as_ref()
-            .ok_or_else(|| Self::unsupported("human-response", "no human guidance registry is composed"))?;
-        let missing = || TaskExecutionFailure::new(
-            StatusCode::NOT_FOUND, "not_found", "Not found", "Guidance request not found or expired",
-        );
+        let gates = self.human_gates.as_ref().ok_or_else(|| {
+            Self::unsupported("human-response", "no human guidance registry is composed")
+        })?;
+        let missing = || {
+            TaskExecutionFailure::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Not found",
+                "Guidance request not found or expired",
+            )
+        };
         let local = match command {
             Some(command) => gates.answer_attended(owner, guidance_id, response, command),
             None => gates.answer_owned(owner, guidance_id, response),
@@ -334,7 +409,11 @@ impl NativeExecution {
             Err(error) if error.code == "database_not_found" => return Err(missing()),
             Err(error) => return Err(Self::guidance_storage_failure(&error.code, &error.message)),
         };
-        Ok(if command.is_some() { receipt["acceptance"].clone() } else { json!({"guidanceId": guidance_id}) })
+        Ok(if command.is_some() {
+            receipt["acceptance"].clone()
+        } else {
+            json!({"guidanceId": guidance_id})
+        })
     }
 
     pub fn host(&self) -> &Arc<NativeExecutionHost> {
@@ -342,22 +421,39 @@ impl NativeExecution {
     }
 
     fn send_stdin(
-        &self, owner: u64, stdin_id: &str, line: Option<&str>,
+        &self,
+        owner: u64,
+        stdin_id: &str,
+        line: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
-        if stdin_id.is_empty() || stdin_id.chars().count() > MAX_HUMAN_GATE_REQUEST_ID_LENGTH
-            || line.is_some_and(|line| line.chars().count() > MAX_HUMAN_GATE_RESPONSE_LENGTH) {
-            return Err(invalid("stdinId/input", "empty stdinId or an oversized field"));
+        if stdin_id.is_empty()
+            || stdin_id.chars().count() > MAX_HUMAN_GATE_REQUEST_ID_LENGTH
+            || line.is_some_and(|line| line.chars().count() > MAX_HUMAN_GATE_RESPONSE_LENGTH)
+        {
+            return Err(invalid(
+                "stdinId/input",
+                "empty stdinId or an oversized field",
+            ));
         }
-        let commands = self.commands.as_ref().ok_or_else(|| Self::unsupported(
-            "stdin-response", "no command registry is composed",
-        ))?;
+        let commands = self.commands.as_ref().ok_or_else(|| {
+            Self::unsupported("stdin-response", "no command registry is composed")
+        })?;
         if !commands.respond_to_command_stdin(owner, stdin_id, line)
-            && self.remote_control(
-                "stdin_response", owner, stdin_id, json!({"input": line}), "resolved",
-            )?.is_none()
+            && self
+                .remote_control(
+                    "stdin_response",
+                    owner,
+                    stdin_id,
+                    json!({"input": line}),
+                    "resolved",
+                )?
+                .is_none()
         {
             return Err(TaskExecutionFailure::new(
-                StatusCode::NOT_FOUND, "not_found", "Not found", "Stdin request not found or expired",
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Not found",
+                "Stdin request not found or expired",
             ));
         }
         Ok(json!({"stdinId": stdin_id}))
@@ -368,25 +464,33 @@ impl NativeExecution {
         owner_user_id: u64,
         task_id: &str,
     ) -> Result<Value, TaskExecutionFailure> {
-        let commands = self.commands.as_ref().ok_or_else(|| Self::unsupported(
-            "interrupt-command", "no command registry is composed",
-        ))?;
-        if let Some(local) = commands.interrupt_owned(owner_user_id, task_id, "user_command_interrupt") {
+        let commands = self.commands.as_ref().ok_or_else(|| {
+            Self::unsupported("interrupt-command", "no command registry is composed")
+        })?;
+        if let Some(local) =
+            commands.interrupt_owned(owner_user_id, task_id, "user_command_interrupt")
+        {
             return Ok(local);
         }
-        self.remote_control("interrupt", owner_user_id, task_id, json!({}), "interrupted")?
-            .or_else(|| {
-                // A known task can be admitted or settled with no live command.
-                self.host.status(owner_user_id, task_id).ok().map(|task| {
-                    let reason = if task.status == "running" {
-                        "no_active_command"
-                    } else {
-                        "task_not_running"
-                    };
-                    json!({"interrupted": false, "reason": reason})
-                })
+        self.remote_control(
+            "interrupt",
+            owner_user_id,
+            task_id,
+            json!({}),
+            "interrupted",
+        )?
+        .or_else(|| {
+            // A known task can be admitted or settled with no live command.
+            self.host.status(owner_user_id, task_id).ok().map(|task| {
+                let reason = if task.status == "running" {
+                    "no_active_command"
+                } else {
+                    "task_not_running"
+                };
+                json!({"interrupted": false, "reason": reason})
             })
-            .ok_or_else(|| TaskExecutionFailure::not_found(task_id))
+        })
+        .ok_or_else(|| TaskExecutionFailure::not_found(task_id))
     }
 
     fn background_command(
@@ -396,20 +500,30 @@ impl NativeExecution {
         round: u32,
         call: &str,
     ) -> Result<Value, TaskExecutionFailure> {
-        let registry = self.commands.as_ref()
-            .ok_or_else(|| Self::unsupported("background-command", "no command registry is composed"))?;
+        let registry = self.commands.as_ref().ok_or_else(|| {
+            Self::unsupported("background-command", "no command registry is composed")
+        })?;
         if let Some(local) = registry.background_command(owner, task_id, round, call) {
             return Ok(local);
         }
         self.remote_control(
-            "background", owner, task_id,
-            json!({"round_num": round, "tool_call_id": call}), "backgrounded",
+            "background",
+            owner,
+            task_id,
+            json!({"round_num": round, "tool_call_id": call}),
+            "backgrounded",
         )?
-            .or_else(|| self.host.status(owner, task_id).ok().map(|task| {
-                let reason = if task.status == "running" { "no_active_command" } else { "task_not_running" };
+        .or_else(|| {
+            self.host.status(owner, task_id).ok().map(|task| {
+                let reason = if task.status == "running" {
+                    "no_active_command"
+                } else {
+                    "task_not_running"
+                };
                 json!({"backgrounded": false, "reason": reason})
-            }))
-            .ok_or_else(|| TaskExecutionFailure::not_found(task_id))
+            })
+        })
+        .ok_or_else(|| TaskExecutionFailure::not_found(task_id))
     }
 
     fn failure(error: HostError) -> TaskExecutionFailure {
@@ -518,8 +632,14 @@ impl ExecutionPort for NativeExecution {
             });
         }
         if request.path == "/api/v4/chat/stdin-response" {
-            let (id, line) = request.body.as_ref().and_then(Value::as_object)
-                .filter(|p| p.keys().all(|key| matches!(key.as_str(), "stdinId" | "input" | "eof")))
+            let (id, line) = request
+                .body
+                .as_ref()
+                .and_then(Value::as_object)
+                .filter(|p| {
+                    p.keys()
+                        .all(|key| matches!(key.as_str(), "stdinId" | "input" | "eof"))
+                })
                 .and_then(|p| {
                     let id = p.get("stdinId")?.as_str()?.trim();
                     let input = match p.get("input") {
@@ -533,49 +653,94 @@ impl ExecutionPort for NativeExecution {
                     Some((id, (!eof).then_some(input)))
                 })
                 .ok_or_else(|| ExecutionError::NativeRefusal {
-                    endpoint: endpoint.clone(), status: StatusCode::BAD_REQUEST,
-                    code: "invalid_request".into(), detail: "Invalid command input".into(),
+                    endpoint: endpoint.clone(),
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_request".into(),
+                    detail: "Invalid command input".into(),
                 })?;
-            self.send_stdin(owner_user_id, id, line).map_err(|failure| ExecutionError::NativeRefusal {
-                endpoint, status: failure.status, code: failure.code, detail: failure.detail,
-            })?;
-            return Ok(ExecutionReceipt { task_id: id.to_owned(), accepted: true });
+            self.send_stdin(owner_user_id, id, line)
+                .map_err(|failure| ExecutionError::NativeRefusal {
+                    endpoint,
+                    status: failure.status,
+                    code: failure.code,
+                    detail: failure.detail,
+                })?;
+            return Ok(ExecutionReceipt {
+                task_id: id.to_owned(),
+                accepted: true,
+            });
         }
         if request.path == "/api/v4/chat/human-response" {
-            let params = request.body.as_ref().and_then(Value::as_object)
+            let params = request
+                .body
+                .as_ref()
+                .and_then(Value::as_object)
                 .filter(|params| params.len() == 2)
-                .and_then(|params| Some((params.get("guidanceId")?.as_str()?, params.get("response")?.as_str()?)))
+                .and_then(|params| {
+                    Some((
+                        params.get("guidanceId")?.as_str()?,
+                        params.get("response")?.as_str()?,
+                    ))
+                })
                 .ok_or_else(|| ExecutionError::NativeRefusal {
-                    endpoint: endpoint.clone(), status: StatusCode::BAD_REQUEST,
+                    endpoint: endpoint.clone(),
+                    status: StatusCode::BAD_REQUEST,
                     code: "invalid_request".to_owned(),
                     detail: "human-response requires guidanceId and response.".to_owned(),
                 })?;
             self.answer_guidance(owner_user_id, params.0.trim(), params.1)
                 .map_err(|failure| ExecutionError::NativeRefusal {
-                    endpoint, status: failure.status, code: failure.code, detail: failure.detail,
+                    endpoint,
+                    status: failure.status,
+                    code: failure.code,
+                    detail: failure.detail,
                 })?;
-            return Ok(ExecutionReceipt { task_id: params.0.trim().to_owned(), accepted: true });
+            return Ok(ExecutionReceipt {
+                task_id: params.0.trim().to_owned(),
+                accepted: true,
+            });
         }
         if let Some((swarm, agent)) = swarm_control_target(&request.path) {
-            self.send_swarm_control(owner_user_id, swarm, agent).map_err(|failure| {
-                ExecutionError::NativeRefusal {
-                    endpoint, status: failure.status, code: failure.code, detail: failure.detail,
-                }
-            })?;
-            return Ok(ExecutionReceipt { task_id: swarm.to_owned(), accepted: true });
+            self.send_swarm_control(owner_user_id, swarm, agent)
+                .map_err(|failure| ExecutionError::NativeRefusal {
+                    endpoint,
+                    status: failure.status,
+                    code: failure.code,
+                    detail: failure.detail,
+                })?;
+            return Ok(ExecutionReceipt {
+                task_id: swarm.to_owned(),
+                accepted: true,
+            });
         }
         if let Some(task_id) = task_segment(&request.path, "/tool_result") {
-            self.deliver_client_tool(owner_user_id, &task_id, request.body.as_ref().unwrap_or(&Value::Null))
-                .map_err(|failure| ExecutionError::NativeRefusal {
-                    endpoint, status: failure.status, code: failure.code, detail: failure.detail,
-                })?;
-            return Ok(ExecutionReceipt { task_id, accepted: true });
+            self.deliver_client_tool(
+                owner_user_id,
+                &task_id,
+                request.body.as_ref().unwrap_or(&Value::Null),
+            )
+            .map_err(|failure| ExecutionError::NativeRefusal {
+                endpoint,
+                status: failure.status,
+                code: failure.code,
+                detail: failure.detail,
+            })?;
+            return Ok(ExecutionReceipt {
+                task_id,
+                accepted: true,
+            });
         }
         if let Some(task_id) = chat_background_task_id(&request.path) {
-            let params = request.body.as_ref().and_then(Value::as_object)
+            let params = request
+                .body
+                .as_ref()
+                .and_then(Value::as_object)
                 .filter(|params| params.len() == 2)
                 .and_then(|params| {
-                    let round = params.get("roundNum")?.as_u64().and_then(|round| u32::try_from(round).ok())
+                    let round = params
+                        .get("roundNum")?
+                        .as_u64()
+                        .and_then(|round| u32::try_from(round).ok())
                         .filter(|round| *round > 0)?;
                     let call = params.get("toolCallId")?.as_str()?.trim();
                     (!call.is_empty() && call.chars().count() <= 256).then_some((round, call))
@@ -584,9 +749,11 @@ impl ExecutionPort for NativeExecution {
                     endpoint: endpoint.clone(),
                     status: StatusCode::BAD_REQUEST,
                     code: "invalid_request".to_owned(),
-                    detail: "background-command requires a positive roundNum and a toolCallId".to_owned(),
+                    detail: "background-command requires a positive roundNum and a toolCallId"
+                        .to_owned(),
                 })?;
-            let data = self.background_command(owner_user_id, task_id, params.0, params.1)
+            let data = self
+                .background_command(owner_user_id, task_id, params.0, params.1)
                 .map_err(|failure| ExecutionError::NativeRefusal {
                     endpoint: endpoint.clone(),
                     status: failure.status,
@@ -599,14 +766,14 @@ impl ExecutionPort for NativeExecution {
             });
         }
         if let Some(task_id) = chat_interrupt_task_id(&request.path) {
-            let data = self.interrupt_command(owner_user_id, task_id).map_err(|failure| {
-                ExecutionError::NativeRefusal {
+            let data = self
+                .interrupt_command(owner_user_id, task_id)
+                .map_err(|failure| ExecutionError::NativeRefusal {
                     endpoint: endpoint.clone(),
                     status: failure.status,
                     code: failure.code,
                     detail: failure.detail,
-                }
-            })?;
+                })?;
             return Ok(ExecutionReceipt {
                 task_id: task_id.to_owned(),
                 accepted: data["interrupted"] == true,
@@ -666,7 +833,9 @@ impl NativeExecution {
         };
         let mut ids = std::collections::HashSet::new();
         agents.iter().all(|agent| {
-            agent["agent_id"].as_str().is_some_and(|id| !id.is_empty() && ids.insert(id))
+            agent["agent_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && ids.insert(id))
                 && agent["role"].is_string()
                 && nonempty(&agent["status"])
                 && agent["aborted"].is_boolean()
@@ -674,12 +843,17 @@ impl NativeExecution {
     }
 
     fn send_swarm_control(
-        &self, owner: u64, swarm: &str, agent: Option<&str>,
+        &self,
+        owner: u64,
+        swarm: &str,
+        agent: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
         if self.resident_control.is_none() {
             return Err(TaskExecutionFailure::new(
-                StatusCode::SERVICE_UNAVAILABLE, "execution_host_unavailable",
-                "Execution host unavailable", "The swarm execution owner is unavailable.",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "Execution host unavailable",
+                "The swarm execution owner is unavailable.",
             ));
         }
         let mut params = json!({});
@@ -688,26 +862,40 @@ impl NativeExecution {
         }
         match agent {
             None => {
-                if self.remote_control("swarm_abort", owner, swarm, params, "aborted")?.is_none() {
+                if self
+                    .remote_control("swarm_abort", owner, swarm, params, "aborted")?
+                    .is_none()
+                {
                     return Err(TaskExecutionFailure::new(
-                        StatusCode::NOT_FOUND, "not_found", "Swarm not found", "Swarm not found",
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        "Swarm not found",
+                        "Swarm not found",
                     ));
                 }
                 Ok(json!({"message": "Swarm abort requested"}))
             }
             Some(agent) => {
                 params["agent_id"] = json!(agent);
-                let result = self.remote_control(
-                    "swarm_agent_stop", owner, swarm, params, "stopped",
-                )?.ok_or_else(|| TaskExecutionFailure::new(
-                    StatusCode::NOT_FOUND, "swarm_agent_not_found", "Swarm agent not found",
-                    "No live swarm agent with this run and agent ID",
-                ))?;
+                let result = self
+                    .remote_control("swarm_agent_stop", owner, swarm, params, "stopped")?
+                    .ok_or_else(|| {
+                        TaskExecutionFailure::new(
+                            StatusCode::NOT_FOUND,
+                            "swarm_agent_not_found",
+                            "Swarm agent not found",
+                            "No live swarm agent with this run and agent ID",
+                        )
+                    })?;
                 if result["stopped"] == false {
                     return Err(TaskExecutionFailure::new(
-                        StatusCode::CONFLICT, "swarm_agent_not_running", "Swarm agent not running",
-                        format!("Agent {agent:?} has no live invocation to stop (status: {})",
-                            result["status"].as_str().unwrap_or("")),
+                        StatusCode::CONFLICT,
+                        "swarm_agent_not_running",
+                        "Swarm agent not running",
+                        format!(
+                            "Agent {agent:?} has no live invocation to stop (status: {})",
+                            result["status"].as_str().unwrap_or("")
+                        ),
                     ));
                 }
                 Ok(json!({"stopped":true, "swarmId":swarm, "agentId":agent}))
@@ -717,8 +905,18 @@ impl NativeExecution {
 }
 
 impl NativeExecution {
-    fn supports_orchestration_jobs(&self, owner: i64, expected: &str, capability: Option<&str>) -> bool {
-        self.orchestration_job_availability(owner, expected, capability, DurableJobAvailability::ProbeUnavailable) == DurableJobAvailability::Available
+    fn supports_orchestration_jobs(
+        &self,
+        owner: i64,
+        expected: &str,
+        capability: Option<&str>,
+    ) -> bool {
+        self.orchestration_job_availability(
+            owner,
+            expected,
+            capability,
+            DurableJobAvailability::ProbeUnavailable,
+        ) == DurableJobAvailability::Available
     }
 
     fn orchestration_job_availability(
@@ -728,10 +926,12 @@ impl NativeExecution {
         capability: Option<&str>,
         gone: DurableJobAvailability,
     ) -> DurableJobAvailability {
-        use DurableJobAvailability::{Available, ProbeUnavailable, Unsupported};
         use tofu_storage_client::StorageBackend;
+        use DurableJobAvailability::{Available, ProbeUnavailable, Unsupported};
         let (Some((client, _)), Some(path), Ok(owner)) = (
-            &self.compaction_storage, &self.resident_control, u64::try_from(owner),
+            &self.compaction_storage,
+            &self.resident_control,
+            u64::try_from(owner),
         ) else {
             return Unsupported;
         };
@@ -740,7 +940,9 @@ impl NativeExecution {
         }
         let capability = match (client.backend(), capability) {
             (StorageBackend::TofuDb, capability) => capability,
-            (StorageBackend::Sqlite, capability) => capability.or(Some("ownerScopedOrchestrationRoleExecution")),
+            (StorageBackend::Sqlite, capability) => {
+                capability.or(Some("ownerScopedOrchestrationRoleExecution"))
+            }
             (StorageBackend::Postgres, _) => return Unsupported,
         };
         let endpoint = match ControlEndpoint::probe_current_service_state(path) {
@@ -751,10 +953,16 @@ impl NativeExecution {
         if let Some(capability) = capability {
             let health = client.health(None);
             if health[capability] != 1 {
-                return if health["ready"] == true { Unsupported } else { ProbeUnavailable };
+                return if health["ready"] == true {
+                    Unsupported
+                } else {
+                    ProbeUnavailable
+                };
             }
         }
-        let Ok(report) = CommandControlClient::call(&endpoint, "health", "", owner, json!({}), None) else {
+        let Ok(report) =
+            CommandControlClient::call(&endpoint, "health", "", owner, json!({}), None)
+        else {
             return ProbeUnavailable;
         };
         if report["state"] != "ready" {
@@ -764,7 +972,9 @@ impl NativeExecution {
         let jobs = &report["durableJobs"];
         if jobs["storageEndpoint"] == json!([host, port])
             && jobs["storageTenantId"] == json!(client.tenant_id())
-            && jobs["kinds"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == expected))
+            && jobs["kinds"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == expected))
         {
             Available
         } else {
@@ -775,7 +985,8 @@ impl NativeExecution {
 
 impl TaskExecutionPort for NativeExecution {
     fn antigravity_turn_ready(&self) -> bool {
-        let (Some(path), Some((storage, _))) = (&self.resident_control, &self.compaction_storage) else {
+        let (Some(path), Some((storage, _))) = (&self.resident_control, &self.compaction_storage)
+        else {
             return false;
         };
         let Some(endpoint) = ControlEndpoint::current_service_with_capability(
@@ -785,7 +996,12 @@ impl TaskExecutionPort for NativeExecution {
             return false;
         };
         let Ok(health) = CommandControlClient::call(
-            &endpoint, "health", "", storage.owner_id(), json!({}), None,
+            &endpoint,
+            "health",
+            "",
+            storage.owner_id(),
+            json!({}),
+            None,
         ) else {
             return false;
         };
@@ -808,19 +1024,19 @@ impl TaskExecutionPort for NativeExecution {
                 "The local paper compiler is unavailable.",
             )
         };
-        let cancelled = || TaskExecutionFailure::new(
-            StatusCode::CONFLICT,
-            "paper_build_cancelled",
-            "Paper build cancelled",
-            "The paper build no longer has an active viewer.",
-        );
+        let cancelled = || {
+            TaskExecutionFailure::new(
+                StatusCode::CONFLICT,
+                "paper_build_cancelled",
+                "Paper build cancelled",
+                "The paper build no longer has an active viewer.",
+            )
+        };
         if control.cancelled() {
             return Err(cancelled());
         }
         let (storage, _) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
-        if request.owner_user_id <= 0
-            || storage.owner_id() != request.owner_user_id as u64
-        {
+        if request.owner_user_id <= 0 || storage.owner_id() != request.owner_user_id as u64 {
             return Err(TaskExecutionFailure::new(
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -863,7 +1079,11 @@ impl TaskExecutionPort for NativeExecution {
         let request_key = format!(
             "{:x}",
             sha2::Sha256::digest(
-                format!("{}:{}:{}", request.conversation_id, document_id, control.task_id).as_bytes()
+                format!(
+                    "{}:{}:{}",
+                    request.conversation_id, document_id, control.task_id
+                )
+                .as_bytes()
             )
         );
         let requested = client
@@ -977,9 +1197,7 @@ impl TaskExecutionPort for NativeExecution {
             )
         };
         let (storage, _) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
-        if request.owner_user_id <= 0
-            || storage.owner_id() != request.owner_user_id as u64
-        {
+        if request.owner_user_id <= 0 || storage.owner_id() != request.owner_user_id as u64 {
             return Err(TaskExecutionFailure::new(
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -988,8 +1206,8 @@ impl TaskExecutionPort for NativeExecution {
             ));
         }
         let path = self.resident_control.as_ref().ok_or_else(unavailable)?;
-        let endpoint = ControlEndpoint::from_current_service_state(path)
-            .map_err(|_| unavailable())?;
+        let endpoint =
+            ControlEndpoint::from_current_service_state(path).map_err(|_| unavailable())?;
         let cancel = tofu_core_rs::engine::cancel::CancelToken::new();
         let result = std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -1016,8 +1234,7 @@ impl TaskExecutionPort for NativeExecution {
             control.close_wait();
             response.map_err(|_| unavailable())
         })?;
-        result
-        .map_err(|error| {
+        result.map_err(|error| {
             if error.code == tofu_contracts::paper_build_viewer::CANCELLED_CODE {
                 return TaskExecutionFailure::new(
                     StatusCode::CONFLICT,
@@ -1038,9 +1255,14 @@ impl TaskExecutionPort for NativeExecution {
     fn admit_direct_chat(
         &self,
         request: tofu_front_host::routes::execution::DirectChatAdmission,
-    ) -> Result<Box<dyn tofu_front_host::routes::execution::DirectChatSettlement>, TaskExecutionFailure> {
+    ) -> Result<
+        Box<dyn tofu_front_host::routes::execution::DirectChatSettlement>,
+        TaskExecutionFailure,
+    > {
         crate::direct_chat_billing::admit(
-            self.compaction_storage.as_ref().map(|(storage, _)| Arc::clone(storage)),
+            self.compaction_storage
+                .as_ref()
+                .map(|(storage, _)| Arc::clone(storage)),
             request,
         )
     }
@@ -1049,17 +1271,25 @@ impl TaskExecutionPort for NativeExecution {
         &self,
         request: tofu_front_host::routes::execution::OptimizerRunRequest,
     ) -> Result<Value, TaskExecutionFailure> {
-        crate::optimizer_model_run::execute(self.compaction_storage.as_ref(), request, self.compaction_transport())
+        crate::optimizer_model_run::execute(
+            self.compaction_storage.as_ref(),
+            request,
+            self.compaction_transport(),
+        )
     }
 
     fn check_paid_timer(
         &self,
         request: tofu_front_host::routes::execution::PaidTimerCheckRequest,
     ) -> Result<Value, TaskExecutionFailure> {
-        let unavailable = || TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "timer_readiness_unavailable",
-            "Timer readiness unavailable", "The owned model transport is unavailable.",
-        );
+        let unavailable = || {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "timer_readiness_unavailable",
+                "Timer readiness unavailable",
+                "The owned model transport is unavailable.",
+            )
+        };
         let (storage, config_dir) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
         let transport = self.compaction_transport().ok_or_else(unavailable)?;
         crate::timer_model_check::check(storage, config_dir, request, transport)
@@ -1072,7 +1302,12 @@ impl TaskExecutionPort for NativeExecution {
     ) -> tofu_front_host::routes::execution::CodexRefreshFuture<'_> {
         use tofu_oauth::providers::CODEX_TOKEN_URL;
 
-        Box::pin(self.post_codex_authorization(owner, CODEX_TOKEN_URL, "application/x-www-form-urlencoded", form))
+        Box::pin(self.post_codex_authorization(
+            owner,
+            CODEX_TOKEN_URL,
+            "application/x-www-form-urlencoded",
+            form,
+        ))
     }
 
     fn codex_device_request(
@@ -1081,16 +1316,31 @@ impl TaskExecutionPort for NativeExecution {
         request: tofu_front_host::routes::execution::CodexDeviceRequest,
     ) -> tofu_front_host::routes::execution::CodexRefreshFuture<'_> {
         use tofu_front_host::routes::execution::CodexDeviceRequest;
-        use tofu_oauth::providers::{CODEX_CLIENT_ID, CODEX_DEVICE_TOKEN_URL, CODEX_DEVICE_USERCODE_URL, CODEX_TOKEN_URL};
+        use tofu_oauth::providers::{
+            CODEX_CLIENT_ID, CODEX_DEVICE_TOKEN_URL, CODEX_DEVICE_USERCODE_URL, CODEX_TOKEN_URL,
+        };
 
         let (endpoint, content_type, body) = match request {
             CodexDeviceRequest::Start => (
-                CODEX_DEVICE_USERCODE_URL, "application/json", json!({"client_id":CODEX_CLIENT_ID}).to_string().into_bytes(),
+                CODEX_DEVICE_USERCODE_URL,
+                "application/json",
+                json!({"client_id":CODEX_CLIENT_ID})
+                    .to_string()
+                    .into_bytes(),
             ),
-            CodexDeviceRequest::Poll { device_auth_id, user_code } => (
-                CODEX_DEVICE_TOKEN_URL, "application/json", json!({"device_auth_id":device_auth_id,"user_code":user_code}).to_string().into_bytes(),
+            CodexDeviceRequest::Poll {
+                device_auth_id,
+                user_code,
+            } => (
+                CODEX_DEVICE_TOKEN_URL,
+                "application/json",
+                json!({"device_auth_id":device_auth_id,"user_code":user_code})
+                    .to_string()
+                    .into_bytes(),
             ),
-            CodexDeviceRequest::Exchange { form } => (CODEX_TOKEN_URL, "application/x-www-form-urlencoded", form),
+            CodexDeviceRequest::Exchange { form } => {
+                (CODEX_TOKEN_URL, "application/x-www-form-urlencoded", form)
+            }
         };
         Box::pin(self.post_codex_authorization(owner, endpoint, content_type, body))
     }
@@ -1099,45 +1349,71 @@ impl TaskExecutionPort for NativeExecution {
         &self,
         request: tofu_front_host::routes::execution::CodexTextRequest,
     ) -> tofu_front_host::routes::execution::CodexTextFuture<'_> {
-        use tofu_front_host::routes::execution::{AUXILIARY_TIMEOUT_SECS, MAX_AUXILIARY_RESPONSE_BYTES};
+        use tofu_front_host::routes::execution::{
+            AUXILIARY_TIMEOUT_SECS, MAX_AUXILIARY_RESPONSE_BYTES,
+        };
         use tofu_mcp::network::NetworkError;
 
         Box::pin(async move {
-            let (storage, _) = self.compaction_storage.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let (storage, _) = self
+                .compaction_storage
+                .as_ref()
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
             if u64::try_from(request.owner).ok() != Some(storage.owner_id()) {
                 return Err(StatusCode::FORBIDDEN);
             }
-            let client = self.outbound_network().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            let client = self
+                .outbound_network()
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
                 .exact_client(Some("subscription".into()));
-            tokio::time::timeout(std::time::Duration::from_secs(AUXILIARY_TIMEOUT_SECS), async {
-                let mut response = client.send_authorized(
-                    &request.endpoint,
-                    || async {
-                        (request.authorize)().await.ok_or_else(|| {
-                            NetworkError::Authority("Codex account authorization changed".into())
-                        })
-                    },
-                    |client, headers| client.post(&request.endpoint).headers(headers).body(request.payload.clone()),
-                ).await.map_err(|error| match error {
-                    NetworkError::Authority(_) => StatusCode::SERVICE_UNAVAILABLE,
-                    _ => StatusCode::BAD_GATEWAY,
-                })?;
-                match response.status().as_u16() {
-                    200..=299 => {}
-                    401 => return Err(StatusCode::UNAUTHORIZED),
-                    402 => return Err(StatusCode::PAYMENT_REQUIRED),
-                    429 => return Err(StatusCode::TOO_MANY_REQUESTS),
-                    _ => return Err(StatusCode::BAD_GATEWAY),
-                }
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
-                    if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
-                        return Err(StatusCode::BAD_GATEWAY);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(AUXILIARY_TIMEOUT_SECS),
+                async {
+                    let mut response = client
+                        .send_authorized(
+                            &request.endpoint,
+                            || async {
+                                (request.authorize)().await.ok_or_else(|| {
+                                    NetworkError::Authority(
+                                        "Codex account authorization changed".into(),
+                                    )
+                                })
+                            },
+                            |client, headers| {
+                                client
+                                    .post(&request.endpoint)
+                                    .headers(headers)
+                                    .body(request.payload.clone())
+                            },
+                        )
+                        .await
+                        .map_err(|error| match error {
+                            NetworkError::Authority(_) => StatusCode::SERVICE_UNAVAILABLE,
+                            _ => StatusCode::BAD_GATEWAY,
+                        })?;
+                    match response.status().as_u16() {
+                        200..=299 => {}
+                        401 => return Err(StatusCode::UNAUTHORIZED),
+                        402 => return Err(StatusCode::PAYMENT_REQUIRED),
+                        429 => return Err(StatusCode::TOO_MANY_REQUESTS),
+                        _ => return Err(StatusCode::BAD_GATEWAY),
                     }
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(bytes)
-            }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = response
+                        .chunk()
+                        .await
+                        .map_err(|_| StatusCode::BAD_GATEWAY)?
+                    {
+                        if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
+                            return Err(StatusCode::BAD_GATEWAY);
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(bytes)
+                },
+            )
+            .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         })
     }
 
@@ -1152,25 +1428,43 @@ impl TaskExecutionPort for NativeExecution {
             DurableOrchestrationRole::FirstEdgeBranch => {
                 Some("ownerScopedOrchestrationFirstEdgeBranch")
             }
-            DurableOrchestrationRole::Checklist => {
-                Some("ownerScopedOrchestrationChecklistRole")
-            }
+            DurableOrchestrationRole::Checklist => Some("ownerScopedOrchestrationChecklistRole"),
             DurableOrchestrationRole::FirstEdgeChecklist => {
                 Some("ownerScopedOrchestrationFirstEdgeChecklist")
             }
         };
-        self.orchestration_job_availability(owner, role.worker_kind(), capability, DurableJobAvailability::ProbeUnavailable)
+        self.orchestration_job_availability(
+            owner,
+            role.worker_kind(),
+            capability,
+            DurableJobAvailability::ProbeUnavailable,
+        )
     }
 
-    fn draft_research_protocol(&self, owner: i64, request: tofu_front_host::routes::execution::ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {
-        crate::research_protocol_draft::execute(self.compaction_storage.as_ref(), owner, request, self.compaction_transport())
+    fn draft_research_protocol(
+        &self,
+        owner: i64,
+        request: tofu_front_host::routes::execution::ResearchDraftRequest,
+    ) -> Result<String, TaskExecutionFailure> {
+        crate::research_protocol_draft::execute(
+            self.compaction_storage.as_ref(),
+            owner,
+            request,
+            self.compaction_transport(),
+        )
     }
 
     fn mcp_catalog_snapshot(&self, principal: &AuthContext) -> Option<Vec<Value>> {
         let (endpoint, owner, tenant) = self.mcp_control(principal)?;
         let value = CommandControlClient::call(
-            &endpoint, "mcp_catalog_snapshot", "", owner, json!({"tenantId": tenant}), None,
-        ).ok()?;
+            &endpoint,
+            "mcp_catalog_snapshot",
+            "",
+            owner,
+            json!({"tenantId": tenant}),
+            None,
+        )
+        .ok()?;
         match value {
             Value::Array(rows) if rows.iter().all(Value::is_object) => Some(rows),
             _ => None,
@@ -1180,60 +1474,114 @@ impl TaskExecutionPort for NativeExecution {
     fn mcp_tool_inventory(&self, principal: &AuthContext) -> Option<McpToolInventory> {
         let (endpoint, owner, tenant) = self.mcp_control(principal)?;
         let value = CommandControlClient::call(
-            &endpoint, "mcp_catalog_snapshot", "", owner,
-            json!({"tenantId": tenant, "view": "management"}), None,
-        ).ok()?;
+            &endpoint,
+            "mcp_catalog_snapshot",
+            "",
+            owner,
+            json!({"tenantId": tenant, "view": "management"}),
+            None,
+        )
+        .ok()?;
         serde_json::from_value(value).ok()
     }
 
-    fn mcp_settings_snapshot(&self, principal: &AuthContext) -> Result<Option<tofu_front_host::routes::execution::McpSettingsSnapshot>, TaskExecutionFailure> {
-        let (owner, tenant) = self.mcp_storage_scope(principal).ok_or_else(|| TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable", "MCP runtime unavailable",
-            "The Settings request does not match the selected MCP owner and tenant.",
-        ))?;
-        let Some(endpoint) = self.resident_control.as_ref()
+    fn mcp_settings_snapshot(
+        &self,
+        principal: &AuthContext,
+    ) -> Result<Option<tofu_front_host::routes::execution::McpSettingsSnapshot>, TaskExecutionFailure>
+    {
+        let (owner, tenant) = self.mcp_storage_scope(principal).ok_or_else(|| {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mcp_runtime_unavailable",
+                "MCP runtime unavailable",
+                "The Settings request does not match the selected MCP owner and tenant.",
+            )
+        })?;
+        let Some(endpoint) = self
+            .resident_control
+            .as_ref()
             .and_then(|path| ControlEndpoint::from_current_service_state(path).ok())
         else {
             return Ok(None);
         };
         let value = CommandControlClient::call(
-            &endpoint, "mcp_catalog_snapshot", "", owner,
-            json!({"tenantId": tenant, "view": "settings"}), None,
-        ).ok();
+            &endpoint,
+            "mcp_catalog_snapshot",
+            "",
+            owner,
+            json!({"tenantId": tenant, "view": "settings"}),
+            None,
+        )
+        .ok();
         Ok(value.and_then(|value| serde_json::from_value(value).ok()))
     }
 
-    fn connect_configured_mcp(&self, principal: &AuthContext, server: Option<&str>) -> Result<Value, TaskExecutionFailure> {
+    fn connect_configured_mcp(
+        &self,
+        principal: &AuthContext,
+        server: Option<&str>,
+    ) -> Result<Value, TaskExecutionFailure> {
         #[derive(serde::Deserialize)]
         struct ConnectionReceipt {
             tools: Vec<String>,
             reused: bool,
         }
-        let unavailable = || TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable", "MCP runtime unavailable",
-            "The resident MCP owner could not confirm a connection.",
-        );
+        let unavailable = || {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mcp_runtime_unavailable",
+                "MCP runtime unavailable",
+                "The resident MCP owner could not confirm a connection.",
+            )
+        };
         let (endpoint, owner, tenant) = self.mcp_control(principal).ok_or_else(unavailable)?;
         let params = match server {
             Some(server) => json!({"tenantId": tenant, "server": server}),
             None => json!({"tenantId": tenant}),
         };
         let result = CommandControlClient::call(
-            &endpoint, "mcp_connect_configured", "", owner, params, None,
-        ).map_err(|_| unavailable())?;
+            &endpoint,
+            "mcp_connect_configured",
+            "",
+            owner,
+            params,
+            None,
+        )
+        .map_err(|_| unavailable())?;
         if let Some(error) = result["error"].as_str() {
             let (status, detail) = match error {
-                "mcp_server_not_found" => (StatusCode::NOT_FOUND, "The server is absent from the owner's MCP settings."),
-                "mcp_server_disabled" => (StatusCode::CONFLICT, "The saved MCP server is disabled."),
-                "mcp_connect_config_changed" => (StatusCode::CONFLICT, "The live server uses a different configuration."),
-                "mcp_config_unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "The saved MCP configuration is unavailable."),
-                "mcp_connect_failed" => (StatusCode::BAD_GATEWAY, "The MCP connector could not establish a session."),
+                "mcp_server_not_found" => (
+                    StatusCode::NOT_FOUND,
+                    "The server is absent from the owner's MCP settings.",
+                ),
+                "mcp_server_disabled" => {
+                    (StatusCode::CONFLICT, "The saved MCP server is disabled.")
+                }
+                "mcp_connect_config_changed" => (
+                    StatusCode::CONFLICT,
+                    "The live server uses a different configuration.",
+                ),
+                "mcp_config_unavailable" => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The saved MCP configuration is unavailable.",
+                ),
+                "mcp_connect_failed" => (
+                    StatusCode::BAD_GATEWAY,
+                    "The MCP connector could not establish a session.",
+                ),
                 _ => return Err(unavailable()),
             };
-            return Err(TaskExecutionFailure::new(status, error, "MCP connection unavailable", detail));
+            return Err(TaskExecutionFailure::new(
+                status,
+                error,
+                "MCP connection unavailable",
+                detail,
+            ));
         }
         if let Some(server) = server {
-            let receipt: ConnectionReceipt = serde_json::from_value(result).map_err(|_| unavailable())?;
+            let receipt: ConnectionReceipt =
+                serde_json::from_value(result).map_err(|_| unavailable())?;
             return Ok(json!({
                 "server": server, "tools_count": receipt.tools.len(), "tool_names": receipt.tools,
                 "execution": {"state": "connected", "reused": receipt.reused},
@@ -1241,29 +1589,49 @@ impl TaskExecutionPort for NativeExecution {
         }
         let connections: std::collections::BTreeMap<String, ConnectionReceipt> =
             serde_json::from_value(result["connections"].clone()).map_err(|_| unavailable())?;
-        let total_tools: usize = connections.values().map(|receipt| receipt.tools.len()).sum();
+        let total_tools: usize = connections
+            .values()
+            .map(|receipt| receipt.tools.len())
+            .sum();
         let mut servers = serde_json::Map::new();
         let mut execution = serde_json::Map::new();
         for (name, receipt) in connections {
-            execution.insert(name.clone(), json!({"state":"connected","reused":receipt.reused}));
+            execution.insert(
+                name.clone(),
+                json!({"state":"connected","reused":receipt.reused}),
+            );
             servers.insert(name, json!({"tools":receipt.tools}));
         }
         Ok(json!({"servers":servers,"total_tools":total_tools,"execution":execution}))
     }
 
-    fn disconnect_configured_mcp(&self, principal: &AuthContext, server: Option<&str>) -> Result<Value, TaskExecutionFailure> {
-        let unavailable = || TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-            "MCP runtime unavailable", "The resident MCP owner could not confirm disconnection.",
-        );
+    fn disconnect_configured_mcp(
+        &self,
+        principal: &AuthContext,
+        server: Option<&str>,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mcp_runtime_unavailable",
+                "MCP runtime unavailable",
+                "The resident MCP owner could not confirm disconnection.",
+            )
+        };
         let (endpoint, owner, tenant) = self.mcp_control(principal).ok_or_else(unavailable)?;
         let params = match server {
             Some(server) => json!({"tenantId":tenant,"server":server}),
             None => json!({"tenantId":tenant}),
         };
         let result = CommandControlClient::call(
-            &endpoint, "mcp_disconnect_configured", "", owner, params, None,
-        ).map_err(|_| unavailable())?;
+            &endpoint,
+            "mcp_disconnect_configured",
+            "",
+            owner,
+            params,
+            None,
+        )
+        .map_err(|_| unavailable())?;
         if let Some(server) = server {
             if result["disconnected"] != Value::Bool(true) {
                 return Err(unavailable());
@@ -1275,22 +1643,34 @@ impl TaskExecutionPort for NativeExecution {
         }
         if result["error"] == "mcp_config_unavailable" {
             return Err(TaskExecutionFailure::new(
-                StatusCode::SERVICE_UNAVAILABLE, "mcp_config_unavailable",
-                "MCP settings unavailable", "The owner's saved MCP servers could not be read.",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mcp_config_unavailable",
+                "MCP settings unavailable",
+                "The owner's saved MCP servers could not be read.",
             ));
         }
         let settled: std::collections::BTreeMap<String, bool> =
             serde_json::from_value(result["disconnections"].clone()).map_err(|_| unavailable())?;
         let saved_settings_unavailable = result["saved_settings"] == "unavailable";
-        let message = match (settled.values().all(|closed| *closed), saved_settings_unavailable) {
+        let message = match (
+            settled.values().all(|closed| *closed),
+            saved_settings_unavailable,
+        ) {
             (true, false) => "All MCP servers disconnected",
             (true, true) => "MCP sessions disconnected. The saved Settings list is unavailable.",
             (false, _) => "Some MCP sessions could not be confirmed closed",
         };
-        let execution: serde_json::Map<_, _> = settled.into_iter().map(|(name, closed)| {
-            let state = if closed { "disconnected" } else { "unavailable" };
-            (name, json!({"state":state}))
-        }).collect();
+        let execution: serde_json::Map<_, _> = settled
+            .into_iter()
+            .map(|(name, closed)| {
+                let state = if closed {
+                    "disconnected"
+                } else {
+                    "unavailable"
+                };
+                (name, json!({"state":state}))
+            })
+            .collect();
         let mut receipt = json!({
             "message": message, "execution": execution,
         });
@@ -1306,26 +1686,47 @@ impl TaskExecutionPort for NativeExecution {
         server: &str,
         disabled_tools: &[String],
     ) -> Result<Value, TaskExecutionFailure> {
-        let unavailable = || TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-            "MCP runtime unavailable", "The resident MCP owner could not confirm the tool filter.",
-        );
+        let unavailable = || {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mcp_runtime_unavailable",
+                "MCP runtime unavailable",
+                "The resident MCP owner could not confirm the tool filter.",
+            )
+        };
         let (endpoint, owner, tenant) = self.mcp_control(principal).ok_or_else(unavailable)?;
         let result = CommandControlClient::call(
-            &endpoint, "mcp_replace_tool_filter", "", owner,
-            json!({"tenantId":tenant,"server":server,"disabled_tools":disabled_tools}), None,
-        ).map_err(|_| unavailable())?;
+            &endpoint,
+            "mcp_replace_tool_filter",
+            "",
+            owner,
+            json!({"tenantId":tenant,"server":server,"disabled_tools":disabled_tools}),
+            None,
+        )
+        .map_err(|_| unavailable())?;
         if let Some(code) = result["error"].as_str() {
             let (status, detail) = match code {
-                "mcp_server_not_found" => (StatusCode::NOT_FOUND, "The server is absent from the owner's MCP settings."),
-                "mcp_config_unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "The saved MCP settings could not be updated. The request can be retried."),
+                "mcp_server_not_found" => (
+                    StatusCode::NOT_FOUND,
+                    "The server is absent from the owner's MCP settings.",
+                ),
+                "mcp_config_unavailable" => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The saved MCP settings could not be updated. The request can be retried.",
+                ),
                 _ => return Err(unavailable()),
             };
-            return Err(TaskExecutionFailure::new(status, code, "MCP tool filter unavailable", detail));
+            return Err(TaskExecutionFailure::new(
+                status,
+                code,
+                "MCP tool filter unavailable",
+                detail,
+            ));
         }
         let applied = result["applied"].as_bool().ok_or_else(unavailable)?;
         let summary: tofu_front_host::routes::execution::McpSettingsSummary =
-            serde_json::from_value(result["mcp_tool_summary"].clone()).map_err(|_| unavailable())?;
+            serde_json::from_value(result["mcp_tool_summary"].clone())
+                .map_err(|_| unavailable())?;
         Ok(json!({
             "server":server,
             "disabled_tools":disabled_tools,
@@ -1334,24 +1735,51 @@ impl TaskExecutionPort for NativeExecution {
         }))
     }
 
-    fn remove_mcp_server(&self, principal: &AuthContext, server: &str) -> Result<Value, TaskExecutionFailure> {
-        let unavailable = || TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-            "MCP runtime unavailable", "The resident MCP owner could not confirm server removal.",
-        );
+    fn remove_mcp_server(
+        &self,
+        principal: &AuthContext,
+        server: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mcp_runtime_unavailable",
+                "MCP runtime unavailable",
+                "The resident MCP owner could not confirm server removal.",
+            )
+        };
         let (endpoint, owner, tenant) = self.mcp_control(principal).ok_or_else(unavailable)?;
         let result = CommandControlClient::call(
-            &endpoint, "mcp_remove_configured", "", owner,
-            json!({"tenantId":tenant,"server":server}), None,
-        ).map_err(|_| unavailable())?;
+            &endpoint,
+            "mcp_remove_configured",
+            "",
+            owner,
+            json!({"tenantId":tenant,"server":server}),
+            None,
+        )
+        .map_err(|_| unavailable())?;
         if let Some(code) = result["error"].as_str() {
             let (status, detail) = match code {
-                "mcp_connect_config_changed" => (StatusCode::CONFLICT, "The saved server changed during removal."),
-                "mcp_config_unavailable" => (StatusCode::SERVICE_UNAVAILABLE, "The saved settings could not be updated. The request can be retried."),
-                "mcp_disconnect_unconfirmed" => (StatusCode::SERVICE_UNAVAILABLE, "The server transport did not confirm shutdown. The request can be retried."),
+                "mcp_connect_config_changed" => (
+                    StatusCode::CONFLICT,
+                    "The saved server changed during removal.",
+                ),
+                "mcp_config_unavailable" => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The saved settings could not be updated. The request can be retried.",
+                ),
+                "mcp_disconnect_unconfirmed" => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The server transport did not confirm shutdown. The request can be retried.",
+                ),
                 _ => return Err(unavailable()),
             };
-            return Err(TaskExecutionFailure::new(status, code, "MCP server removal unavailable", detail));
+            return Err(TaskExecutionFailure::new(
+                status,
+                code,
+                "MCP server removal unavailable",
+                detail,
+            ));
         }
         if result["removed"].as_bool() != Some(true) {
             return Err(unavailable());
@@ -1363,34 +1791,57 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn trading_replay_worker_availability(&self, owner: i64) -> DurableJobAvailability {
-        let capability = self.compaction_storage.as_ref()
+        let capability = self
+            .compaction_storage
+            .as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
             .map(|_| "ownerScopedWorkerClaims");
         self.orchestration_job_availability(
-            owner, tofu_storage_client::trading_replay_job::kind(), capability, DurableJobAvailability::Unsupported,
+            owner,
+            tofu_storage_client::trading_replay_job::kind(),
+            capability,
+            DurableJobAvailability::Unsupported,
         )
     }
 
     fn research_review_worker_availability(&self, owner: i64) -> DurableJobAvailability {
-        let capability = self.compaction_storage.as_ref()
+        let capability = self
+            .compaction_storage
+            .as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
             .map(|_| "ownerScopedWorkerClaims");
-        self.orchestration_job_availability(owner, tofu_front_host::RESEARCH_REVIEW_JOB_KIND, capability,
-            DurableJobAvailability::ProbeUnavailable)
+        self.orchestration_job_availability(
+            owner,
+            tofu_front_host::RESEARCH_REVIEW_JOB_KIND,
+            capability,
+            DurableJobAvailability::ProbeUnavailable,
+        )
     }
 
     fn survey_worker_availability(&self, owner: i64, job_kind: &str) -> DurableJobAvailability {
-        let capability = self.compaction_storage.as_ref()
+        let capability = self
+            .compaction_storage
+            .as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
             .map(|_| "ownerScopedWorkerClaims");
-        self.orchestration_job_availability(owner, job_kind, capability, DurableJobAvailability::Unsupported)
+        self.orchestration_job_availability(
+            owner,
+            job_kind,
+            capability,
+            DurableJobAvailability::Unsupported,
+        )
     }
 
     fn run_project_checker(
-        &self, owner: i64, project: &std::path::Path, definition: &Value,
+        &self,
+        owner: i64,
+        project: &std::path::Path,
+        definition: &Value,
     ) -> Result<Value, TaskExecutionFailure> {
         let authenticated = u64::try_from(owner).is_ok_and(|owner| {
-            self.compaction_storage.as_ref().is_some_and(|(client, _)| client.owner_id() == owner)
+            self.compaction_storage
+                .as_ref()
+                .is_some_and(|(client, _)| client.owner_id() == owner)
         });
         if !authenticated {
             return Err(Self::failure(HostError::UnauthorizedOwner));
@@ -1399,10 +1850,16 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn integration_worker_available(&self, owner: i64) -> bool {
-        let capability = self.compaction_storage.as_ref()
+        let capability = self
+            .compaction_storage
+            .as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
             .map(|_| "ownerScopedProjectIntegration");
-        self.supports_orchestration_jobs(owner, tofu_front_host::PROJECT_INTEGRATION_JOB_KIND, capability)
+        self.supports_orchestration_jobs(
+            owner,
+            tofu_front_host::PROJECT_INTEGRATION_JOB_KIND,
+            capability,
+        )
     }
 
     fn update_project_integration_refs(
@@ -1417,29 +1874,59 @@ impl TaskExecutionPort for NativeExecution {
         use tofu_project::error::ProjectError;
         use tofu_project::git_lanes_engine::update_integration_refs;
 
-        let Some((client, _)) = self.compaction_storage.as_ref().filter(|(client, _)| {
-            u64::try_from(owner).ok() == Some(client.owner_id())
-        }) else {
+        let Some((client, _)) = self
+            .compaction_storage
+            .as_ref()
+            .filter(|(client, _)| u64::try_from(owner).ok() == Some(client.owner_id()))
+        else {
             return Err(Self::failure(HostError::UnauthorizedOwner));
         };
         let cancel = CancelToken::new();
-        update_integration_refs(project, action, || {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default().as_millis().try_into().unwrap_or(u64::MAX)
-        }, |transaction, base, target, command| {
-            let (paths, retained) = transaction.change_inventory(base, target)?;
-            let checkers = if matches!(action, tofu_project::git_lanes_engine::IntegrationRefAction::Promote { .. }) {
-                let project_key = transaction.project_root().to_str()
-                    .ok_or_else(|| ProjectError::value("Invalid project path"))?;
-                Some(ProjectCheckers::load(client, project_key, "", "release")?)
-            } else {
-                None
-            };
-            verify_project_integration_gate(transaction, base, target, &paths, &retained, command, checkers.as_ref(), &cancel)
-        }).map_err(|error| TaskExecutionFailure::new(
-            StatusCode::CONFLICT, "integration_ref_update_refused",
-            "Integration ref update refused", error.to_string(),
-        ))
+        update_integration_refs(
+            project,
+            action,
+            || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .try_into()
+                    .unwrap_or(u64::MAX)
+            },
+            |transaction, base, target, command| {
+                let (paths, retained) = transaction.change_inventory(base, target)?;
+                let checkers = if matches!(
+                    action,
+                    tofu_project::git_lanes_engine::IntegrationRefAction::Promote { .. }
+                ) {
+                    let project_key = transaction
+                        .project_root()
+                        .to_str()
+                        .ok_or_else(|| ProjectError::value("Invalid project path"))?;
+                    Some(ProjectCheckers::load(client, project_key, "", "release")?)
+                } else {
+                    None
+                };
+                verify_project_integration_gate(
+                    transaction,
+                    base,
+                    target,
+                    &paths,
+                    &retained,
+                    command,
+                    checkers.as_ref(),
+                    &cancel,
+                )
+            },
+        )
+        .map_err(|error| {
+            TaskExecutionFailure::new(
+                StatusCode::CONFLICT,
+                "integration_ref_update_refused",
+                "Integration ref update refused",
+                error.to_string(),
+            )
+        })
     }
 
     fn compact_idle_conversation(
@@ -1461,17 +1948,35 @@ impl TaskExecutionPort for NativeExecution {
         )
     }
 
-    fn hint_scheduled_compaction(&self, owner: i64, tenant: &str, conversation: &str, request: &str) -> bool {
-        let Ok(owner) = u64::try_from(owner) else { return false };
-        let Some(state) = self.resident_control.as_ref() else { return false };
-        let Ok(endpoint) = ControlEndpoint::from_current_service_state(state) else { return false };
+    fn hint_scheduled_compaction(
+        &self,
+        owner: i64,
+        tenant: &str,
+        conversation: &str,
+        request: &str,
+    ) -> bool {
+        let Ok(owner) = u64::try_from(owner) else {
+            return false;
+        };
+        let Some(state) = self.resident_control.as_ref() else {
+            return false;
+        };
+        let Ok(endpoint) = ControlEndpoint::from_current_service_state(state) else {
+            return false;
+        };
         CommandControlClient::call(
-            &endpoint, "scheduled_compaction_hint", "", owner,
+            &endpoint,
+            "scheduled_compaction_hint",
+            "",
+            owner,
             json!({"tenantId": tenant, "conversationId": conversation, "requestId": request}),
             None,
-        ).is_ok_and(|receipt| {
+        )
+        .is_ok_and(|receipt| {
             receipt["requestId"] == request
-                && receipt["attemptId"].as_str().is_some_and(|id| !id.is_empty())
+                && receipt["attemptId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
         })
     }
 
@@ -1483,7 +1988,9 @@ impl TaskExecutionPort for NativeExecution {
         if self.resident_control.is_none() {
             return Ok(None);
         }
-        let owner = principal.owner_user_id.and_then(|owner| u64::try_from(owner).ok())
+        let owner = principal
+            .owner_user_id
+            .and_then(|owner| u64::try_from(owner).ok())
             .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
         let (storage, _) = self.compaction_storage.as_ref().ok_or_else(|| {
@@ -1502,57 +2009,105 @@ impl TaskExecutionPort for NativeExecution {
                 "Swarm not found in the current tenant",
             ));
         }
-        self.remote_control("swarm_status", owner, task_id, json!({"tenantId":storage.tenant_id()}), "known")
+        self.remote_control(
+            "swarm_status",
+            owner,
+            task_id,
+            json!({"tenantId":storage.tenant_id()}),
+            "known",
+        )
     }
 
     fn control_swarm(
-        &self, principal: &AuthContext, swarm: &str, agent: Option<&str>,
+        &self,
+        principal: &AuthContext,
+        swarm: &str,
+        agent: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
-        let owner = principal.owner_user_id.and_then(|owner| u64::try_from(owner).ok())
+        let owner = principal
+            .owner_user_id
+            .and_then(|owner| u64::try_from(owner).ok())
             .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
-        let tenant = self.compaction_storage.as_ref().and_then(|(storage, _)| storage.tenant_id());
+        let tenant = self
+            .compaction_storage
+            .as_ref()
+            .and_then(|(storage, _)| storage.tenant_id());
         if !Self::control_tenant_matches(principal, tenant) {
             let (code, title, detail) = if agent.is_some() {
-                ("swarm_agent_not_found", "Swarm agent not found", "No live swarm agent with this run and agent ID")
+                (
+                    "swarm_agent_not_found",
+                    "Swarm agent not found",
+                    "No live swarm agent with this run and agent ID",
+                )
             } else {
                 ("not_found", "Swarm not found", "Swarm not found")
             };
-            return Err(TaskExecutionFailure::new(StatusCode::NOT_FOUND, code, title, detail));
+            return Err(TaskExecutionFailure::new(
+                StatusCode::NOT_FOUND,
+                code,
+                title,
+                detail,
+            ));
         }
         self.send_swarm_control(owner, swarm, agent)
     }
 
-    fn start_headless_client_task(&self, owner: i64, request: &Value) -> Result<(), TaskExecutionFailure> {
-        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+    fn start_headless_client_task(
+        &self,
+        owner: i64,
+        request: &Value,
+    ) -> Result<(), TaskExecutionFailure> {
+        let owner = u64::try_from(owner)
+            .ok()
+            .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
         let mut route = request.clone();
         let paid_scope = tofu_core_rs::engine::storage_v2::PAID_CONTEXT;
-        let paid = route.as_object_mut().and_then(|fields| fields.remove(paid_scope));
+        let paid = route
+            .as_object_mut()
+            .and_then(|fields| fields.remove(paid_scope));
         let mut task = to_start_request(owner, &route)?;
         if let Some(paid) = paid {
             task.context[paid_scope] = paid;
             task.auto_turn_retry_max = 0;
         }
-        let checkpoint = request.get("checkpoint").filter(|value| value.is_object())
-            .ok_or_else(|| invalid("checkpoint", "Expected the accepted headless task checkpoint."))?;
+        let checkpoint = request
+            .get("checkpoint")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| {
+                invalid(
+                    "checkpoint",
+                    "Expected the accepted headless task checkpoint.",
+                )
+            })?;
         task.context["headlessCheckpoint"] = checkpoint.clone();
         self.host.start(task).map_err(Self::failure)?;
         Ok(())
     }
 
     fn answer_client_tool(
-        &self, owner: i64, task: &str, body: &Value,
+        &self,
+        owner: i64,
+        task: &str,
+        body: &Value,
     ) -> Result<Value, TaskExecutionFailure> {
-        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+        let owner = u64::try_from(owner)
+            .ok()
+            .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
         self.deliver_client_tool(owner, task, body)
     }
 
     fn answer_command_stdin(
-        &self, owner: i64, stdin_id: &str, line: Option<&str>,
+        &self,
+        owner: i64,
+        stdin_id: &str,
+        line: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
-        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+        let owner = u64::try_from(owner)
+            .ok()
+            .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
         self.send_stdin(owner, stdin_id, line)
     }
@@ -1563,7 +2118,9 @@ impl TaskExecutionPort for NativeExecution {
         guidance_id: &str,
         response: &str,
     ) -> Result<Value, TaskExecutionFailure> {
-        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+        let owner = u64::try_from(owner)
+            .ok()
+            .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
         self.answer_guidance(owner, guidance_id, response)
     }
@@ -1575,7 +2132,9 @@ impl TaskExecutionPort for NativeExecution {
         response: &str,
         command: &LiveGuidanceCommand,
     ) -> Result<Value, TaskExecutionFailure> {
-        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+        let owner = u64::try_from(owner)
+            .ok()
+            .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
         self.deliver_guidance(owner, guidance_id, response, Some(command))
     }
@@ -1587,7 +2146,9 @@ impl TaskExecutionPort for NativeExecution {
         round: u32,
         call: &str,
     ) -> Result<Value, TaskExecutionFailure> {
-        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+        let owner = u64::try_from(owner)
+            .ok()
+            .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
         let mut result = self.background_command(owner, task_id, round, call)?;
         // The handle is published in the tool result after the command transfer.
@@ -1602,27 +2163,45 @@ impl TaskExecutionPort for NativeExecution {
             .ok()
             .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
-        let mut local_commands = self.commands.as_ref()
+        let mut local_commands = self
+            .commands
+            .as_ref()
             .map(|commands| commands.list_background_commands_owned(owner))
             .unwrap_or_default();
         let Some(path) = &self.resident_control else {
             return Ok(json!({"swarms": [], "backgroundCommands": local_commands}));
         };
-        let unavailable = || TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE, "execution_host_unavailable",
-            "Execution host unavailable", "The resident execution owner did not confirm background activity.",
-        );
-        let endpoint = ControlEndpoint::from_current_service_state(path).map_err(|_| unavailable())?;
+        let unavailable = || {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "Execution host unavailable",
+                "The resident execution owner did not confirm background activity.",
+            )
+        };
+        let endpoint =
+            ControlEndpoint::from_current_service_state(path).map_err(|_| unavailable())?;
         let snapshot = CommandControlClient::call(
-            &endpoint, "background_activity", "", owner, json!({}), None,
-        ).map_err(|_| unavailable())?;
+            &endpoint,
+            "background_activity",
+            "",
+            owner,
+            json!({}),
+            None,
+        )
+        .map_err(|_| unavailable())?;
         let swarms = snapshot["swarms"].as_array().ok_or_else(unavailable)?;
-        let remote_commands = snapshot["backgroundCommands"].as_array().ok_or_else(unavailable)?;
-        let mut known: HashSet<String> = local_commands.iter()
+        let remote_commands = snapshot["backgroundCommands"]
+            .as_array()
+            .ok_or_else(unavailable)?;
+        let mut known: HashSet<String> = local_commands
+            .iter()
             .filter_map(|row| row["command_id"].as_str().map(str::to_owned))
             .collect();
         for command in remote_commands {
-            let id = command["command_id"].as_str().filter(|id| !id.is_empty())
+            let id = command["command_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
                 .ok_or_else(unavailable)?;
             if known.insert(id.to_owned()) {
                 local_commands.push(command.clone());
@@ -1697,12 +2276,18 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn wake_channel_outbox(&self, owner: i64) -> bool {
-        let Ok(owner) = u64::try_from(owner) else { return false };
+        let Ok(owner) = u64::try_from(owner) else {
+            return false;
+        };
         if owner == 0 {
             return false;
         }
-        let Some(path) = &self.resident_control else { return false };
-        let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else { return false };
+        let Some(path) = &self.resident_control else {
+            return false;
+        };
+        let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {
+            return false;
+        };
         CommandControlClient::call(&endpoint, "channel_outbox_wake", "", owner, json!({}), None)
             .is_ok_and(|response| response["woken"] == true)
     }
@@ -1716,7 +2301,8 @@ impl TaskExecutionPort for NativeExecution {
         let Ok(owner_user_id) = u64::try_from(owner_user_id) else {
             return 0;
         };
-        self.host.abort_conversation_before(owner_user_id, conversation_id, stop_at)
+        self.host
+            .abort_conversation_before(owner_user_id, conversation_id, stop_at)
     }
 
     fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure> {
@@ -1756,9 +2342,13 @@ impl TaskExecutionPort for NativeExecution {
         self.host.snapshot_owned(owner_user_id)
     }
 
-    fn remove_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure> {
-        let owner = u64::try_from(owner_user_id)
-            .map_err(|_| TaskExecutionFailure::not_found(task_id))?;
+    fn remove_task(
+        &self,
+        owner_user_id: i64,
+        task_id: &str,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let owner =
+            u64::try_from(owner_user_id).map_err(|_| TaskExecutionFailure::not_found(task_id))?;
         match self.host.remove_owned_task(owner, task_id) {
             TaskRemoval::Removed => Ok(json!({"taskId": task_id, "status": "deleted"})),
             TaskRemoval::Missing => Err(TaskExecutionFailure::not_found(task_id)),
@@ -1779,14 +2369,17 @@ impl TaskExecutionPort for NativeExecution {
 }
 
 fn swarm_control_target(path: &str) -> Option<(&str, Option<&str>)> {
-    if let Some(id) = path.strip_prefix("/api/v4/swarm/abort/")
+    if let Some(id) = path
+        .strip_prefix("/api/v4/swarm/abort/")
         .or_else(|| path.strip_prefix("/api/v4/agents/swarm/abort/"))
     {
         return (!id.is_empty() && !id.contains('/')).then_some((id, None));
     }
     let tail = path.strip_prefix("/api/v4/swarm/runs/")?;
     let (swarm, agent) = tail.strip_suffix("/stop")?.split_once("/agents/")?;
-    [swarm, agent].into_iter().all(|id| !id.is_empty() && !id.contains('/'))
+    [swarm, agent]
+        .into_iter()
+        .all(|id| !id.is_empty() && !id.contains('/'))
         .then_some((swarm, Some(agent)))
 }
 
@@ -1822,8 +2415,14 @@ fn to_start_request(
     body: &Value,
 ) -> Result<StartRequest, TaskExecutionFailure> {
     if body.get("headlessCheckpoint").is_some()
-        || body.get(tofu_core_rs::engine::storage_v2::PAID_CONTEXT).is_some() {
-        return Err(invalid("headlessCheckpoint", "Only the agent route can admit a headless task."));
+        || body
+            .get(tofu_core_rs::engine::storage_v2::PAID_CONTEXT)
+            .is_some()
+    {
+        return Err(invalid(
+            "headlessCheckpoint",
+            "Only the agent route can admit a headless task.",
+        ));
     }
     let kind = body
         .get("kind")
@@ -2058,11 +2657,11 @@ mod headless_test;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use crate::execution_host::{
         CancelToken, EventSink, HostError, NativeExecutionHost, SessionLauncher, SessionReport,
         StartRequest, TaskControl,
     };
+    use std::sync::Arc;
 
     async fn wait_paper_task(
         routes: &tofu_front_host::routes::NativeRoutes,
@@ -2073,7 +2672,10 @@ mod tests {
         use http::{HeaderMap, Method};
         use http_body_util::BodyExt;
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, http::header::HeaderValue::from_static("application/json"));
+        headers.insert(
+            CONTENT_TYPE,
+            http::header::HeaderValue::from_static("application/json"),
+        );
         // This canary launches the installed compiler and waits for durable
         // settlement, including a cold toolchain and filesystem reads.
         let settlements = routes.paper_build_settlements();
@@ -2097,7 +2699,10 @@ mod tests {
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(status, http::StatusCode::OK, "paper task {task_id}: {body}");
-            if matches!(body["data"]["status"].as_str(), Some("done" | "error" | "aborted")) {
+            if matches!(
+                body["data"]["status"].as_str(),
+                Some("done" | "error" | "aborted")
+            ) {
                 return body["data"].clone();
             }
             // The durable record is the deadline-free settlement signal; this
@@ -2168,15 +2773,20 @@ mod tests {
 
         let host = Arc::new(NativeExecutionHost::new(Arc::new(CancellableLauncher)));
         let execution = Arc::new(NativeExecution::new(Arc::clone(&host)));
-        execution.start_task(7, &json!({
-            "kind": "native-turn",
-            "taskId": "remove-me",
-            "conversationId": "conv-7",
-            "turnId": "turn-7",
-            "attemptId": "attempt-7",
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "hello"}]
-        })).unwrap();
+        execution
+            .start_task(
+                7,
+                &json!({
+                    "kind": "native-turn",
+                    "taskId": "remove-me",
+                    "conversationId": "conv-7",
+                    "turnId": "turn-7",
+                    "attemptId": "attempt-7",
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+            )
+            .unwrap();
         let routes = NativeRoutes::with_store(Arc::new(crate::storage::UnconfiguredStorage))
             .with_task_execution(execution);
         let delete = |owner, scope| {
@@ -2192,20 +2802,35 @@ mod tests {
                     owner_user_id: Some(owner),
                     account_user_id: String::new(),
                     tenant_id: None,
-                }.validate().unwrap();
-                routes.handle(
-                    &Method::DELETE, "/api/v4/tasks/remove-me", None,
-                    &http::HeaderMap::new(), Default::default(),
-                    Some(&principal), "remove-request",
-                ).await.unwrap().status()
+                }
+                .validate()
+                .unwrap();
+                routes
+                    .handle(
+                        &Method::DELETE,
+                        "/api/v4/tasks/remove-me",
+                        None,
+                        &http::HeaderMap::new(),
+                        Default::default(),
+                        Some(&principal),
+                        "remove-request",
+                    )
+                    .await
+                    .unwrap()
+                    .status()
             }
         };
         assert_eq!(delete(8, "admin").await, StatusCode::NOT_FOUND);
         assert_eq!(delete(7, "tasks").await, StatusCode::FORBIDDEN);
         assert_eq!(delete(7, "admin").await, StatusCode::CONFLICT);
         let report = crate::execution_host::wait_for_terminal(
-            host.as_ref(), 7, "remove-me", Duration::from_secs(5),
-        ).unwrap().unwrap();
+            host.as_ref(),
+            7,
+            "remove-me",
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(report.terminal, "aborted");
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2216,8 +2841,13 @@ mod tests {
                 assert_eq!(status, StatusCode::CONFLICT);
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
-        assert!(matches!(host.status(7, "remove-me"), Err(HostError::TaskNotFound { .. })));
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            host.status(7, "remove-me"),
+            Err(HostError::TaskNotFound { .. })
+        ));
         assert_eq!(delete(7, "admin").await, StatusCode::NOT_FOUND);
     }
 
@@ -2274,8 +2904,8 @@ mod tests {
 
     #[tokio::test]
     async fn human_response_route_delivers_only_the_authenticated_owners_reply() {
-        use std::time::Duration;
         use http::{header::CONTENT_TYPE, HeaderMap};
+        use std::time::Duration;
         use tofu_front_host::auth::AuthContext;
         use tofu_front_host::routes::NativeRoutes;
 
@@ -2290,11 +2920,15 @@ mod tests {
                 owner_user_id: Some(owner),
                 account_user_id: String::new(),
                 tenant_id: None,
-            }.validate().unwrap()
+            }
+            .validate()
+            .unwrap()
         }
 
         let gates = PendingHumanGateRegistry::new();
-        let waiter = gates.open_gate(7, "question-1", &CancelToken::new()).unwrap();
+        let waiter = gates
+            .open_gate(7, "question-1", &CancelToken::new())
+            .unwrap();
         let execution = Arc::new(execution().with_human_gates(gates));
         let routes = NativeRoutes::with_store(Arc::new(crate::storage::UnconfiguredStorage))
             .with_task_execution(execution);
@@ -2309,23 +2943,36 @@ mod tests {
             (Some(&owner), StatusCode::OK),
             (Some(&owner), StatusCode::NOT_FOUND),
         ] {
-            let response = routes.handle(
-                &Method::POST, "/api/v4/chat/human-response", None, &headers,
-                request.as_slice().into(), principal, "guidance-test",
-            ).await.expect("native guidance route");
+            let response = routes
+                .handle(
+                    &Method::POST,
+                    "/api/v4/chat/human-response",
+                    None,
+                    &headers,
+                    request.as_slice().into(),
+                    principal,
+                    "guidance-test",
+                )
+                .await
+                .expect("native guidance route");
             assert_eq!(response.status(), expected);
         }
-        assert_eq!(waiter.wait_timeout(Duration::ZERO).as_deref(), Some(" Keep the spaces. "));
+        assert_eq!(
+            waiter.wait_timeout(Duration::ZERO).as_deref(),
+            Some(" Keep the spaces. ")
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn native_stdin_route_resumes_the_command_and_model() {
+        use crate::execution_host::{
+            CoreSessionLauncher, EnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory,
+        };
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         use std::sync::mpsc;
         use std::time::Duration;
-        use crate::execution_host::{CoreSessionLauncher, EnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory};
         use tofu_front_host::{auth::AuthContext, routes::NativeRoutes};
 
         struct Capture(mpsc::Sender<Value>);
@@ -2366,7 +3013,9 @@ mod tests {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                model.send(serde_json::from_slice::<Value>(&body).unwrap()).unwrap();
+                model
+                    .send(serde_json::from_slice::<Value>(&body).unwrap())
+                    .unwrap();
                 let body = format!("data: {response}\n\ndata: [DONE]\n\n");
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
             }
@@ -2381,17 +3030,26 @@ mod tests {
         let commands = Arc::clone(factory.command_registry().unwrap());
         let (events, observed) = mpsc::channel();
         let host = Arc::new(NativeExecutionHost::with_event_sink(
-            Arc::new(CoreSessionLauncher::new(factory)), Arc::new(Capture(events)),
+            Arc::new(CoreSessionLauncher::new(factory)),
+            Arc::new(Capture(events)),
         ));
-        let execution = Arc::new(NativeExecution::new(Arc::clone(&host)).with_command_registry(commands));
+        let execution =
+            Arc::new(NativeExecution::new(Arc::clone(&host)).with_command_registry(commands));
         let routes = NativeRoutes::with_store(Arc::new(crate::storage::UnconfiguredStorage))
             .with_task_execution(execution.clone());
         let owner = AuthContext {
-            key_id:"k-7".into(), name:"test owner".into(),
-            scopes:["chat"].into_iter().map(str::to_owned).collect(),
-            rate_limit_rpm:0, rate_limit_tpd:0, via_open_mode:false,
-            owner_user_id:Some(7), account_user_id:String::new(), tenant_id:None,
-        }.validate().unwrap();
+            key_id: "k-7".into(),
+            name: "test owner".into(),
+            scopes: ["chat"].into_iter().map(str::to_owned).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+        .validate()
+        .unwrap();
 
         let task = json!({
             "kind":"native-turn", "taskId":"t-stdin", "conversationId":"c-stdin",
@@ -2402,7 +3060,9 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let deadline = std::time::Instant::now() + timeout;
         let stdin_id = loop {
-            let event = observed.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
+            let event = observed
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
             if event["type"] == "stdin_request" {
                 assert_eq!(event["toolCallId"], "read-1");
                 assert_eq!(event["roundNum"], 1);
@@ -2410,21 +3070,42 @@ mod tests {
             }
         };
         let mut headers = http::HeaderMap::new();
-        headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
-        let response = routes.handle(
-            &Method::POST, "/api/v4/chat/stdin-response", None, &headers,
-            json!({"stdinId":stdin_id,"input":"  native pipe  "}).to_string().into(),
-            Some(&owner), "stdin-test",
-        ).await.unwrap();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let response = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/chat/stdin-response",
+                None,
+                &headers,
+                json!({"stdinId":stdin_id,"input":"  native pipe  "})
+                    .to_string()
+                    .into(),
+                Some(&owner),
+                "stdin-test",
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         seen_by_model.recv_timeout(timeout).unwrap();
         let resumed = seen_by_model.recv_timeout(timeout).unwrap();
-        assert!(resumed["messages"].as_array().unwrap().iter().any(|message| {
-            message["role"] == "tool" && message["content"].as_str().is_some_and(|text| text.contains("[  native pipe  ]"))
-        }));
+        assert!(resumed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "tool"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("[  native pipe  ]"))
+            }));
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let event = observed.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
+            let event = observed
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
             if event["type"] == "done" {
                 break;
             }
@@ -2456,21 +3137,111 @@ mod tests {
         std::fs::write(&state, record.to_string()).unwrap();
         let peer = std::thread::spawn(move || {
             for (method, id, owner, params, result) in [
-                ("channel_outbox_wake", "", 7, json!({}), json!({"woken":true})),
-                ("guidance_answer", "remote-guidance", 7, json!({"response":" answer "}), json!({"resolved":true})),
-                ("stdin_response", "remote-input", 7, json!({"input":" line "}), json!({"resolved":true})),
-                ("stdin_response", "remote-eof", 7, json!({"input":null}), json!({"resolved":true})),
-                ("stdin_response", "remote-input", 9, json!({"input":"foreign"}), Value::Null),
-                ("interrupt", "resident-task", 7, json!({}), json!({"interrupted":true,"pid":42})),
-                ("background", "resident-task", 7, json!({"round_num":2,"tool_call_id":"cmd"}), json!({"backgrounded":true,"commandId":"bg-42"})),
-                ("stdin_response", "uncertain", 7, json!({"input":null}), json!({"resolved":false})),
-                ("client_tool_result", "resident-task", 9, json!({"call_id":"ctool","content":"foreign","is_error":false}), Value::Null),
-                ("client_tool_result", "resident-task", 7, json!({"call_id":"ctool","content":"client reply","is_error":false}), json!({"resolved":true})),
-                ("swarm_agent_stop", "swarm-exact", 9, json!({"agent_id":"member"}), Value::Null),
-                ("swarm_agent_stop", "swarm-exact", 7, json!({"agent_id":"member"}), json!({"stopped":true,"status":"stopped"})),
-                ("swarm_agent_stop", "swarm-exact", 7, json!({"agent_id":"member"}), json!({"stopped":false,"reason":"not_running","status":"stopped"})),
-                ("swarm_abort", "parent-task", 7, json!({}), json!({"aborted":true})),
-                ("swarm_abort", "parent-task", 7, json!({}), json!({"aborted":false})),
+                (
+                    "channel_outbox_wake",
+                    "",
+                    7,
+                    json!({}),
+                    json!({"woken":true}),
+                ),
+                (
+                    "guidance_answer",
+                    "remote-guidance",
+                    7,
+                    json!({"response":" answer "}),
+                    json!({"resolved":true}),
+                ),
+                (
+                    "stdin_response",
+                    "remote-input",
+                    7,
+                    json!({"input":" line "}),
+                    json!({"resolved":true}),
+                ),
+                (
+                    "stdin_response",
+                    "remote-eof",
+                    7,
+                    json!({"input":null}),
+                    json!({"resolved":true}),
+                ),
+                (
+                    "stdin_response",
+                    "remote-input",
+                    9,
+                    json!({"input":"foreign"}),
+                    Value::Null,
+                ),
+                (
+                    "interrupt",
+                    "resident-task",
+                    7,
+                    json!({}),
+                    json!({"interrupted":true,"pid":42}),
+                ),
+                (
+                    "background",
+                    "resident-task",
+                    7,
+                    json!({"round_num":2,"tool_call_id":"cmd"}),
+                    json!({"backgrounded":true,"commandId":"bg-42"}),
+                ),
+                (
+                    "stdin_response",
+                    "uncertain",
+                    7,
+                    json!({"input":null}),
+                    json!({"resolved":false}),
+                ),
+                (
+                    "client_tool_result",
+                    "resident-task",
+                    9,
+                    json!({"call_id":"ctool","content":"foreign","is_error":false}),
+                    Value::Null,
+                ),
+                (
+                    "client_tool_result",
+                    "resident-task",
+                    7,
+                    json!({"call_id":"ctool","content":"client reply","is_error":false}),
+                    json!({"resolved":true}),
+                ),
+                (
+                    "swarm_agent_stop",
+                    "swarm-exact",
+                    9,
+                    json!({"agent_id":"member"}),
+                    Value::Null,
+                ),
+                (
+                    "swarm_agent_stop",
+                    "swarm-exact",
+                    7,
+                    json!({"agent_id":"member"}),
+                    json!({"stopped":true,"status":"stopped"}),
+                ),
+                (
+                    "swarm_agent_stop",
+                    "swarm-exact",
+                    7,
+                    json!({"agent_id":"member"}),
+                    json!({"stopped":false,"reason":"not_running","status":"stopped"}),
+                ),
+                (
+                    "swarm_abort",
+                    "parent-task",
+                    7,
+                    json!({}),
+                    json!({"aborted":true}),
+                ),
+                (
+                    "swarm_abort",
+                    "parent-task",
+                    7,
+                    json!({}),
+                    json!({"aborted":false}),
+                ),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut header = [0; 4];
@@ -2484,67 +3255,158 @@ mod tests {
                 assert_eq!(request["params"], params);
                 assert_eq!(request["token"], "test-control-token");
                 let body = json!({"format":format,"requestId":request["requestId"],"result":result,"error":null}).to_string();
-                stream.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+                stream
+                    .write_all(&(body.len() as u32).to_be_bytes())
+                    .unwrap();
                 stream.write_all(body.as_bytes()).unwrap();
             }
         });
         let gates = PendingHumanGateRegistry::new();
-        let waiter = gates.open_gate(7,"local-guidance",&CancelToken::new()).unwrap();
-        let execution = execution().with_command_registry(ActiveTurnRegistry::new())
-            .with_human_gates(gates).with_resident_control(state.clone());
-        assert_eq!(execution.answer_guidance(7,"local-guidance","local").unwrap(), json!({"guidanceId":"local-guidance"}));
-        assert_eq!(waiter.wait_timeout(std::time::Duration::ZERO).as_deref(), Some("local"));
+        let waiter = gates
+            .open_gate(7, "local-guidance", &CancelToken::new())
+            .unwrap();
+        let execution = execution()
+            .with_command_registry(ActiveTurnRegistry::new())
+            .with_human_gates(gates)
+            .with_resident_control(state.clone());
+        assert_eq!(
+            execution
+                .answer_guidance(7, "local-guidance", "local")
+                .unwrap(),
+            json!({"guidanceId":"local-guidance"})
+        );
+        assert_eq!(
+            waiter.wait_timeout(std::time::Duration::ZERO).as_deref(),
+            Some("local")
+        );
         assert!(execution.wake_channel_outbox(7));
-        assert_eq!(execution.answer_guidance(7,"remote-guidance"," answer ").unwrap(), json!({"guidanceId":"remote-guidance"}));
-        assert_eq!(execution.send_stdin(7,"remote-input",Some(" line ")).unwrap(), json!({"stdinId":"remote-input"}));
-        assert!(execution.send_stdin(7,"remote-eof",None).is_ok());
-        assert_eq!(execution.send_stdin(9,"remote-input",Some("foreign")).unwrap_err().status, StatusCode::NOT_FOUND);
-        assert_eq!(execution.interrupt_command(7,"resident-task").unwrap()["pid"], 42);
-        assert_eq!(execution.background_command(7,"resident-task",2,"cmd").unwrap()["commandId"], "bg-42");
-        assert_eq!(execution.send_stdin(7,"uncertain",None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            execution
+                .answer_guidance(7, "remote-guidance", " answer ")
+                .unwrap(),
+            json!({"guidanceId":"remote-guidance"})
+        );
+        assert_eq!(
+            execution
+                .send_stdin(7, "remote-input", Some(" line "))
+                .unwrap(),
+            json!({"stdinId":"remote-input"})
+        );
+        assert!(execution.send_stdin(7, "remote-eof", None).is_ok());
+        assert_eq!(
+            execution
+                .send_stdin(9, "remote-input", Some("foreign"))
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            execution.interrupt_command(7, "resident-task").unwrap()["pid"],
+            42
+        );
+        assert_eq!(
+            execution
+                .background_command(7, "resident-task", 2, "cmd")
+                .unwrap()["commandId"],
+            "bg-42"
+        );
+        assert_eq!(
+            execution
+                .send_stdin(7, "uncertain", None)
+                .unwrap_err()
+                .status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         let execution = Arc::new(execution);
-        let routes = tofu_front_host::routes::NativeRoutes::with_store(
-            Arc::new(crate::storage::UnconfiguredStorage),
-        ).with_task_execution(execution.clone());
+        let routes = tofu_front_host::routes::NativeRoutes::with_store(Arc::new(
+            crate::storage::UnconfiguredStorage,
+        ))
+        .with_task_execution(execution.clone());
         let mut headers = http::HeaderMap::new();
-        headers.insert(http::header::CONTENT_TYPE, "application/json".parse().unwrap());
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
         for (owner, content, expected) in [
             (9, "foreign", StatusCode::NOT_FOUND),
             (7, "client reply", StatusCode::OK),
         ] {
             let principal = tofu_front_host::auth::AuthContext {
-                key_id: format!("k-{owner}"), name: "client tool".into(),
+                key_id: format!("k-{owner}"),
+                name: "client tool".into(),
                 scopes: ["tasks"].into_iter().map(str::to_owned).collect(),
-                rate_limit_rpm: 0, rate_limit_tpd: 0, via_open_mode: false,
-                owner_user_id: Some(owner), account_user_id: String::new(), tenant_id: None,
-            }.validate().unwrap();
+                rate_limit_rpm: 0,
+                rate_limit_tpd: 0,
+                via_open_mode: false,
+                owner_user_id: Some(owner),
+                account_user_id: String::new(),
+                tenant_id: None,
+            }
+            .validate()
+            .unwrap();
             let body = json!({"call_id": "ctool", "content": content}).to_string();
-            let response = routes.handle(
-                &Method::POST, "/api/v4/tasks/resident-task/tool_result", None,
-                &headers, body.into_bytes().into(), Some(&principal), "tool-result-test",
-            ).await.expect("native client tool result route");
+            let response = routes
+                .handle(
+                    &Method::POST,
+                    "/api/v4/tasks/resident-task/tool_result",
+                    None,
+                    &headers,
+                    body.into_bytes().into(),
+                    Some(&principal),
+                    "tool-result-test",
+                )
+                .await
+                .expect("native client tool result route");
             assert_eq!(response.status(), expected);
         }
         let stop_path = "/api/v4/swarm/runs/swarm-exact/agents/member/stop";
         let public_abort_path = "/api/v4/agents/swarm/abort/parent-task";
         for (path, owner, tenant, scope, expected) in [
             (stop_path, 7, None, "chat", StatusCode::FORBIDDEN),
-            (stop_path, 7, Some("19"), "agents:swarm", StatusCode::NOT_FOUND),
+            (
+                stop_path,
+                7,
+                Some("19"),
+                "agents:swarm",
+                StatusCode::NOT_FOUND,
+            ),
             (stop_path, 9, None, "agents:swarm", StatusCode::NOT_FOUND),
             (stop_path, 7, None, "agents:swarm", StatusCode::OK),
             (stop_path, 7, None, "agents:swarm", StatusCode::CONFLICT),
             (public_abort_path, 7, None, "agents:swarm", StatusCode::OK),
-            ("/api/v4/swarm/abort/parent-task", 7, None, "agents:swarm", StatusCode::SERVICE_UNAVAILABLE),
+            (
+                "/api/v4/swarm/abort/parent-task",
+                7,
+                None,
+                "agents:swarm",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
         ] {
             let principal = tofu_front_host::auth::AuthContext {
-                key_id: format!("k-{owner}"), name: "swarm control".into(),
+                key_id: format!("k-{owner}"),
+                name: "swarm control".into(),
                 scopes: [scope].into_iter().map(str::to_owned).collect(),
-                rate_limit_rpm: 0, rate_limit_tpd: 0, via_open_mode: false,
-                owner_user_id: Some(owner), account_user_id: String::new(), tenant_id: tenant.map(str::to_owned),
-            }.validate().unwrap();
-            let response = routes.handle(
-                &Method::POST, path, None, &headers, Default::default(), Some(&principal), "swarm-test",
-            ).await.expect("native swarm control");
+                rate_limit_rpm: 0,
+                rate_limit_tpd: 0,
+                via_open_mode: false,
+                owner_user_id: Some(owner),
+                account_user_id: String::new(),
+                tenant_id: tenant.map(str::to_owned),
+            }
+            .validate()
+            .unwrap();
+            let response = routes
+                .handle(
+                    &Method::POST,
+                    path,
+                    None,
+                    &headers,
+                    Default::default(),
+                    Some(&principal),
+                    "swarm-test",
+                )
+                .await
+                .expect("native swarm control");
             assert_eq!(response.status(), expected, "{path}");
         }
 
@@ -2553,8 +3415,16 @@ mod tests {
         let mut stale = record;
         stale["processStartTime"] = json!(start + 1);
         std::fs::write(&state, stale.to_string()).unwrap();
-        assert!(ControlEndpoint::from_current_service_state(&state).unwrap_err().contains("no longer current"));
-        assert_eq!(execution.send_stdin(7,"uncertain",None).unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(ControlEndpoint::from_current_service_state(&state)
+            .unwrap_err()
+            .contains("no longer current"));
+        assert_eq!(
+            execution
+                .send_stdin(7, "uncertain", None)
+                .unwrap_err()
+                .status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2607,7 +3477,10 @@ mod tests {
     fn native_message_ingress_keeps_reasoning_metadata() {
         let input = json!({"messages":[{"role":"assistant","content":"hello", "reasoning_blocks":[{"signature":"must-survive"}]}]});
         let messages = parse_messages(&input).unwrap();
-        assert_eq!(messages[0].reasoning_blocks[0].signature.as_deref(), Some("must-survive"));
+        assert_eq!(
+            messages[0].reasoning_blocks[0].signature.as_deref(),
+            Some("must-survive")
+        );
     }
 
     #[test]
@@ -2644,13 +3517,13 @@ mod tests {
     }
     #[tokio::test]
     async fn paper_build_route_retains_receipt_through_resident_control_and_tofudb() {
-        use std::io::{BufRead, BufReader};
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixStream;
         use http::header::{HeaderValue, CONTENT_TYPE};
         use http::{HeaderMap, Method, StatusCode};
         use http_body_util::BodyExt;
         use sha2::{Digest, Sha256};
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
         use tofu_core_rs::engine::resident::{CommandControlServer, ResidentControlHandler};
         use tofu_core_rs::engine::tools::McpHostClient;
         use tofu_db::daemon::{serve_supervised, DaemonConfig};
@@ -2674,14 +3547,7 @@ mod tests {
         let readiness: Value = serde_json::from_str(&line).unwrap();
         let port = readiness["port"].as_u64().unwrap() as u16;
         let client = Arc::new(
-            StorageV2Client::new(ClientConfig::new(
-                "127.0.0.1",
-                port,
-                SECRET,
-                7,
-                Some(1),
-            ))
-            .unwrap(),
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, 7, Some(1))).unwrap(),
         );
         client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
 
@@ -2833,38 +3699,50 @@ done
             while !ready_marker.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await;
+        })
+        .await;
         if started.is_err() {
             mcp.close();
             panic!("the second build never entered its artifact read");
         }
-        let detach = routes.handle(
-            &Method::POST,
-            &format!("/api/v4/paper/builds/tasks/{stopped_id}/detach"), None, &headers,
-            bytes::Bytes::from_static(br#"{"subscriber_id":"sub-detach"}"#),
-            Some(&principal), "paper-e2e-detach",
-        ).await;
+        let detach = routes
+            .handle(
+                &Method::POST,
+                &format!("/api/v4/paper/builds/tasks/{stopped_id}/detach"),
+                None,
+                &headers,
+                bytes::Bytes::from_static(br#"{"subscriber_id":"sub-detach"}"#),
+                Some(&principal),
+                "paper-e2e-detach",
+            )
+            .await;
         let cancelled = root.path().join("overleaf-read-cancelled");
         let stopped_transfer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while !cancelled.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-        }).await;
+        })
+        .await;
         if stopped_transfer.is_err() {
             mcp.close();
             panic!("detachment did not cancel the exact pending artifact read");
         }
         let detach = detach.unwrap();
         assert_eq!(detach.status(), StatusCode::OK);
-        let detached: Value = serde_json::from_slice(
-            &detach.into_body().collect().await.unwrap().to_bytes(),
-        ).unwrap();
+        let detached: Value =
+            serde_json::from_slice(&detach.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
         assert_eq!(detached["data"]["detached"], true);
         let stopped = wait_paper_task(&routes, &principal, &stopped_id).await;
         assert_eq!(stopped["status"], "aborted", "{stopped}");
         assert!(stopped["receipt"].is_null(), "{stopped}");
-        assert!(released.exists(), "the resident must release the verified exporter lease");
-        let retained = client.query("paper.document.get", Some(&payload), None, None).unwrap();
+        assert!(
+            released.exists(),
+            "the resident must release the verified exporter lease"
+        );
+        let retained = client
+            .query("paper.document.get", Some(&payload), None, None)
+            .unwrap();
         assert_eq!(retained["receipt"]["build_id"], task["build_id"]);
 
         control.close();
@@ -2876,11 +3754,11 @@ done
 
     #[tokio::test]
     async fn local_paper_build_route_compiles_and_retains_through_tofudb() {
-        use std::io::{BufRead, BufReader};
-        use std::os::unix::net::UnixStream;
         use http::header::{HeaderValue, CONTENT_TYPE};
         use http::{HeaderMap, Method, StatusCode};
         use http_body_util::BodyExt;
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
         use tofu_db::daemon::{serve_supervised, DaemonConfig};
         use tofu_db::engine::Engine;
         use tofu_front_host::auth::AuthContext;
@@ -2909,14 +3787,7 @@ done
         let readiness: Value = serde_json::from_str(&line).unwrap();
         let port = readiness["port"].as_u64().unwrap() as u16;
         let client = Arc::new(
-            StorageV2Client::new(ClientConfig::new(
-                "127.0.0.1",
-                port,
-                SECRET,
-                7,
-                Some(1),
-            ))
-            .unwrap(),
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, 7, Some(1))).unwrap(),
         );
         client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
         client
@@ -3002,5 +3873,4 @@ done
         drop(lease);
         worker.join().unwrap();
     }
-
 }

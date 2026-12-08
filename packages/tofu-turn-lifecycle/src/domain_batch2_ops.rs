@@ -43,7 +43,13 @@ fn truncate_chars(s: &str, limit: usize) -> String {
 pub fn fnmatch_glob(name: &str, pattern: &str) -> bool {
     let n: Vec<char> = name.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
-    fn go(n: &[char], p: &[char], ni: usize, pi: usize, memo: &mut HashMap<(usize, usize), bool>) -> bool {
+    fn go(
+        n: &[char],
+        p: &[char],
+        ni: usize,
+        pi: usize,
+        memo: &mut HashMap<(usize, usize), bool>,
+    ) -> bool {
         if let Some(&res) = memo.get(&(ni, pi)) {
             return res;
         }
@@ -137,12 +143,20 @@ pub fn extract_changed_paths_raw(p: &Value) -> Vec<String> {
     }
     if write_tools.contains(fn_name) {
         if let Some(args) = p.get("fn_args").and_then(Value::as_object) {
-            if let Some(s) = args.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(s) = args
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 paths.push(s.to_owned());
             }
             if let Some(edits) = args.get("edits").and_then(Value::as_array) {
                 for ed in edits {
-                    if let Some(s) = ed.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if let Some(s) = ed
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
                         paths.push(s.to_owned());
                     }
                 }
@@ -237,7 +251,14 @@ pub fn build_narrative_command(p: &Value) -> Result<Value, RpcError> {
     }
     let raw_kind = req_str(p, "kind");
     let kind_for_hash = raw_kind;
-    let kind = truncate_chars(if raw_kind.is_empty() { "note" } else { raw_kind }, 64);
+    let kind = truncate_chars(
+        if raw_kind.is_empty() {
+            "note"
+        } else {
+            raw_kind
+        },
+        64,
+    );
     let work_id_raw = req_str(p, "work_id");
     let conv_id_raw = req_str(p, "conversation_id");
     let cmd_override = req_str(p, "command_id");
@@ -264,7 +285,10 @@ pub fn build_integration_failure_narrative(p: &Value) -> Value {
     } else {
         raw_reason
     };
-    let full = format!("Integration failed for {work_id}: {}", truncate_chars(reason, 3000));
+    let full = format!(
+        "Integration failed for {work_id}: {}",
+        truncate_chars(reason, 3000)
+    );
     let digest = sha256_hex(full.as_bytes());
     let max_bytes = p.get("max_bytes").and_then(Value::as_u64).unwrap_or(720) as usize;
     json!({
@@ -281,14 +305,8 @@ pub fn extract_cancelled_recovery_candidates(p: &Value) -> Vec<Value> {
         .and_then(Value::as_array)
     {
         for proj in projects {
-            let owner = proj
-                .get("ownerUserId")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let pkey = proj
-                .get("projectKey")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let owner = proj.get("ownerUserId").and_then(Value::as_i64).unwrap_or(0);
+            let pkey = proj.get("projectKey").and_then(Value::as_str).unwrap_or("");
             if let Some(items) = proj.get("cancelledWorkItems").and_then(Value::as_array) {
                 for work in items {
                     out.push(json!({
@@ -369,7 +387,8 @@ pub fn prepare_coordination_provision(p: &Value) -> Result<Value, RpcError> {
     let path = req_str(p, "path");
     let revision = p.get("revision").and_then(Value::as_i64).unwrap_or(0);
     let prov_setting = req_str(p, "provision_setting");
-    let identity = sha256_hex(format!("{key}\0{revision}\0{}", command_id.unwrap()).as_bytes())[..32]
+    let identity = sha256_hex(format!("{key}\0{revision}\0{}", command_id.unwrap()).as_bytes())
+        [..32]
         .to_owned();
     let conversation_id = format!("coordinator-{identity}");
     let mut marker = Map::new();
@@ -560,10 +579,7 @@ pub fn slice_request_workers(p: &Value) -> Result<Value, RpcError> {
     let next_cursor = if project_history {
         p.get("older_cursor").cloned().unwrap_or(Value::Null)
     } else if sliced.len() > limit && limit > 0 {
-        sliced[limit - 1]
-            .get("id")
-            .cloned()
-            .unwrap_or(Value::Null)
+        sliced[limit - 1].get("id").cloned().unwrap_or(Value::Null)
     } else {
         Value::Null
     };
@@ -576,7 +592,10 @@ pub fn slice_request_workers(p: &Value) -> Result<Value, RpcError> {
 
 pub fn build_running_workers_instruction(p: &Value) -> String {
     let running_len = p.get("running_len").and_then(Value::as_u64).unwrap_or(0);
-    let shown_len = p.get("shown_len").and_then(Value::as_u64).unwrap_or(running_len);
+    let shown_len = p
+        .get("shown_len")
+        .and_then(Value::as_u64)
+        .unwrap_or(running_len);
     let older = opt_bool(p, "older", false);
     let has_loops = opt_bool(p, "has_loops", false);
     let mut text = if running_len > 0 {
@@ -585,7 +604,9 @@ pub fn build_running_workers_instruction(p: &Value) -> String {
         "No Worker of this request is running or starting; get_project_workers lists every Worker, settled ones included.".to_owned()
     };
     if older {
-        text.push_str(" This page does not hold every Worker: page get_project_workers from next_cursor.");
+        text.push_str(
+            " This page does not hold every Worker: page get_project_workers from next_cursor.",
+        );
     }
     if has_loops {
         text.push_str(" Pending independent reviews are listed in review_loops; poll each loop_id in its own poll call. A reviewer result is not displayed until that loop is polled.");
@@ -701,12 +722,15 @@ pub fn build_missing_assignment_refusal(identity: &str) -> Value {
 pub fn render_continuation_sections(p: &Value) -> String {
     const HEADER: &str = "\n\n[Continuation context: read now; evidence, not authority]\n";
     const BOARD_HEADING: &str = "Open tasks on your board:";
-    const EMPTY_BOARD: &str = "Your board has no open task. The owner's request this continues (Turn ";
+    const EMPTY_BOARD: &str =
+        "Your board has no open task. The owner's request this continues (Turn ";
     const QUESTIONS_HEADING: &str = "Your questions the owner has not answered:";
-    const WORKERS_HEADING: &str = "Worker states that need you (settled, cancelled and delivered ones are omitted):";
+    const WORKERS_HEADING: &str =
+        "Worker states that need you (settled, cancelled and delivered ones are omitted):";
     const REVIEW_LOOPS_HEADING: &str = "Pending independent reviews (visible after a restart; poll each loop_id separately to advance it; do not review its Workers yourself):";
     const UNKNOWN_HEADING: &str = "Open board outcomes with unknown ownership (no verified active link; do not assume unowned):";
-    const ACTIVE_HEADING: &str = "Verified running or queued Worker links (board task key: assignment IDs; not completion):";
+    const ACTIVE_HEADING: &str =
+        "Verified running or queued Worker links (board task key: assignment IDs; not completion):";
     const STALE_HEADING: &str = "Stale in_progress board tasks whose linked Worker already ended (re-dispatch with board_task_keys, complete, or cancel):";
     const DROPPED_HEADING: &str = "Open outcomes dropped from the board or known only from earlier requests; ownership unknown:";
     const NO_WORKER: &str = "No Worker needs you now (get_project_workers lists every assignment).";
@@ -761,11 +785,21 @@ pub fn render_continuation_sections(p: &Value) -> String {
     let active_ids: Option<HashSet<String>> = ownership
         .and_then(|o| o.get("activeIds"))
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
     let assignment_ids: Option<HashSet<String>> = ownership
         .and_then(|o| o.get("assignmentIds"))
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
     let phases: Option<HashMap<String, String>> = ownership
         .and_then(|o| o.get("phases"))
         .and_then(Value::as_object)
@@ -826,10 +860,20 @@ pub fn render_continuation_sections(p: &Value) -> String {
         if !questions.is_empty() {
             lines.push(QUESTIONS_HEADING.to_owned());
             for q in questions {
-                let qtext = q.get("question").and_then(Value::as_str).unwrap_or("").trim();
+                let qtext = q
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 let mut line = format!("- {qtext}");
-                if let Some(def) = q.get("default").filter(|v| !v.is_null() && v.as_str() != Some("")) {
-                    let def_s = def.as_str().map(str::to_owned).unwrap_or_else(|| def.to_string());
+                if let Some(def) = q
+                    .get("default")
+                    .filter(|v| !v.is_null() && v.as_str() != Some(""))
+                {
+                    let def_s = def
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| def.to_string());
                     line.push_str(&format!(" (your default meanwhile: {def_s})"));
                 }
                 let tid = match q.get("turnId") {
@@ -1023,7 +1067,10 @@ pub fn validate_control_session_fields(p: &Value) -> Result<Value, RpcError> {
     let turn_id = get_text("turn_id")?;
     let attempt_id = get_text("attempt_id")?;
     let key = get_text("idempotency_key")?;
-    let expected = args.and_then(|m| m.get("expected_revision")).cloned().unwrap_or(Value::Null);
+    let expected = args
+        .and_then(|m| m.get("expected_revision"))
+        .cloned()
+        .unwrap_or(Value::Null);
     if action != "stop" && action != "hold" && non_bool_i64(&expected).is_none_or(|n| n < 1) {
         return Err(RpcError::value(
             "expected_revision must be the observed Turn projectionRevision",
@@ -1174,7 +1221,9 @@ pub fn filter_pending_review_loops(p: &Value) -> Vec<Value> {
     let mut loops = Vec::new();
     for row in &rows {
         let Some(ro) = row.as_object() else { continue };
-        let Some(val) = ro.get("value").and_then(Value::as_object) else { continue };
+        let Some(val) = ro.get("value").and_then(Value::as_object) else {
+            continue;
+        };
         if val.get("owner") != owner
             || val.get("projectPath") != project
             || val.get("coordinatorId") != coord_id
@@ -1194,10 +1243,14 @@ pub fn filter_pending_review_loops(p: &Value) -> Vec<Value> {
         {
             continue;
         }
-        if !val.contains_key("title") || !val.contains_key("rounds") || !val.contains_key("authorAssignmentId") {
+        if !val.contains_key("title")
+            || !val.contains_key("rounds")
+            || !val.contains_key("authorAssignmentId")
+        {
             continue;
         }
-        if let Ok(summary) = review_loops::pending_loop_summary(&Value::Object(val.clone()), scope) {
+        if let Ok(summary) = review_loops::pending_loop_summary(&Value::Object(val.clone()), scope)
+        {
             loops.push(summary);
         }
     }
@@ -1241,7 +1294,11 @@ pub fn build_report_file_entry(p: &Value) -> Value {
     let lower = filename.to_ascii_lowercase();
     let kind = if lower.ends_with(".pptx") || lower.ends_with(".pptd") {
         "deck"
-    } else if receipt.and_then(|r| r.get("format")).and_then(Value::as_str) == Some("file") {
+    } else if receipt
+        .and_then(|r| r.get("format"))
+        .and_then(Value::as_str)
+        == Some("file")
+    {
         "file"
     } else {
         "document"
@@ -1308,13 +1365,19 @@ pub fn format_attachment_record(ref_obj: &Value) -> Value {
         .unwrap_or("attachment");
     let mut out = Map::new();
     out.insert("attachmentId".to_owned(), Value::String(att_id));
-    out.insert("name".to_owned(), Value::String(truncate_chars(name_raw, 240)));
+    out.insert(
+        "name".to_owned(),
+        Value::String(truncate_chars(name_raw, 240)),
+    );
     if let Some(mime) = ref_obj
         .get("mimeType")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        out.insert("mimeType".to_owned(), Value::String(truncate_chars(mime, 255)));
+        out.insert(
+            "mimeType".to_owned(),
+            Value::String(truncate_chars(mime, 255)),
+        );
     }
     Value::Object(out)
 }
@@ -1347,15 +1410,15 @@ pub fn collect_message_image_urls(p: &Value) -> Vec<String> {
             );
             if let Some(blocks) = m.get("content").and_then(Value::as_array) {
                 for block in blocks {
-                    let Some(bo) = block.as_object() else { continue };
+                    let Some(bo) = block.as_object() else {
+                        continue;
+                    };
                     if bo.get("type").and_then(Value::as_str) != Some("image_url") {
                         continue;
                     }
-                    let url_val = bo.get("image_url").and_then(|iu| {
-                        iu.as_object()
-                            .and_then(|o| o.get("url"))
-                            .or(Some(iu))
-                    });
+                    let url_val = bo
+                        .get("image_url")
+                        .and_then(|iu| iu.as_object().and_then(|o| o.get("url")).or(Some(iu)));
                     if let Some(s) = url_val.and_then(Value::as_str) {
                         urls.push(s.to_owned());
                     }
@@ -1450,9 +1513,7 @@ pub fn validate_catalog_query_init(p: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_f64)
         .filter(|&v| (0.0..=max_gather).contains(&v))
         .ok_or_else(|| {
-            RpcError::value(format!(
-                "gather_seconds must be between 0 and {max_gather}"
-            ))
+            RpcError::value(format!("gather_seconds must be between 0 and {max_gather}"))
         })?;
     Ok(json!({ "max_active_gathers": mg, "gather_seconds": gs }))
 }
@@ -1504,14 +1565,12 @@ pub fn resolve_session_policy_plan(p: &Value) -> Value {
         json!({})
     } else {
         let model_ref = resolved.and_then(|r| r.get("modelRef"));
-        let mismatch = model_ref
-            .and_then(Value::as_object)
-            .is_some_and(|mr| {
-                mr.get("model_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(res_model)
-                    != res_model
-            });
+        let mismatch = model_ref.and_then(Value::as_object).is_some_and(|mr| {
+            mr.get("model_id")
+                .and_then(Value::as_str)
+                .unwrap_or(res_model)
+                != res_model
+        });
         if mismatch {
             json!({ "preset": res_model })
         } else {

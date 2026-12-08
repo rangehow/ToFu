@@ -49,11 +49,10 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, now_millis, now_seconds, parse_json_body, parse_query_pairs, query_param,
-    random_hex, require_owner_id, require_principal, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
-    v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
-    v4_native_runtime_unavailable, v4_not_found, v4_problem_with_code, v4_storage_problem,
-    v4_unauthorized, NativeRoutes,
-    RouteStorageError,
+    random_hex, require_owner_id, require_principal, sha256_hex, sort_json_value, tenant_id_str,
+    v4_bad_request, v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error,
+    v4_json_response, v4_native_runtime_unavailable, v4_not_found, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -65,28 +64,67 @@ mod lead_deliverables;
 pub(super) mod scope_change_history;
 mod shared_files;
 
-mod dispatch_dag;
 mod brain;
-mod coordination_read;
 mod coordination_mutations;
+mod coordination_read;
+mod dispatch_dag;
 mod history_and_continuity;
 mod shared_files_handlers;
 
-use dispatch_dag::{DAG_ADMISSION_PATH, DAG_VERIFICATION_PATH, LIFECYCLE_PATH, claims_dispatch_dag_mutation, handle_dispatch_dag_endpoints};
 pub(super) use brain::{brain_command, read_brain_projection};
-use brain::{handle_brain_board, handle_brain_charter, handle_brain_checkers, handle_brain_feed, handle_brain_status, handle_brain_summary, handle_brain_watch, handle_brain_watch_add, handle_brain_watch_delete, handle_brain_watch_update, handle_checker_register, handle_decision_promote};
-pub(crate) use coordination_read::{coordinator_conversation_id};
-pub(super) use coordination_read::{coordinator_report_metadata, coordinator_report_summary, coordinator_turn_scope, project_compaction_protection};
-use coordination_read::{CoordinationBinding, MailboxHead, coordination_identity, handle_coordination, handle_coordination_budget, handle_coordination_messages, handle_coordination_reports, locate_mailbox_message, mailbox_key, read_coordination_binding, read_coordinator_reports, read_mailbox_head, read_mailbox_segment, read_mailbox_tail, report_head_key};
+use brain::{
+    handle_brain_board, handle_brain_charter, handle_brain_checkers, handle_brain_feed,
+    handle_brain_status, handle_brain_summary, handle_brain_watch, handle_brain_watch_add,
+    handle_brain_watch_delete, handle_brain_watch_update, handle_checker_register,
+    handle_decision_promote,
+};
+#[cfg(test)]
+use coordination_mutations::is_forbidden_create_path;
+use coordination_mutations::{
+    handle_browse, handle_coordination_bind, handle_coordination_create,
+    handle_coordination_reports_read, handle_git_root_hint, handle_mkdir, handle_recent,
+    handle_recent_delete, handle_recent_post, handle_recent_relink, require_body_path,
+    require_scope_owner, truncate_chars, value_as_string,
+};
 pub(crate) use coordination_mutations::{parse_browse_request, start_browse_directory};
-use coordination_mutations::{handle_browse, handle_coordination_bind, handle_coordination_create, handle_coordination_reports_read, handle_git_root_hint, handle_mkdir, handle_recent, handle_recent_delete, handle_recent_post, handle_recent_relink, require_body_path, require_scope_owner, truncate_chars, value_as_string};
-#[cfg(test)]
-use coordination_mutations::{is_forbidden_create_path};
+pub(crate) use coordination_read::coordinator_conversation_id;
+use coordination_read::{
+    coordination_identity, handle_coordination, handle_coordination_budget,
+    handle_coordination_messages, handle_coordination_reports, locate_mailbox_message, mailbox_key,
+    read_coordination_binding, read_coordinator_reports, read_mailbox_head, read_mailbox_segment,
+    read_mailbox_tail, report_head_key, CoordinationBinding, MailboxHead,
+};
+pub(super) use coordination_read::{
+    coordinator_report_metadata, coordinator_report_summary, coordinator_turn_scope,
+    project_compaction_protection,
+};
+use dispatch_dag::{
+    claims_dispatch_dag_mutation, handle_dispatch_dag_endpoints, DAG_ADMISSION_PATH,
+    DAG_VERIFICATION_PATH, LIFECYCLE_PATH,
+};
 pub(super) use history_and_continuity::{coordinator_progress_summary, read_progress_head};
-use history_and_continuity::{dispatch_project_key, handle_coordination_assignments, handle_coordination_batches, handle_coordination_conversations, handle_coordination_deliverables, handle_coordination_progress, handle_coordination_progress_history, handle_coordination_report_links, handle_coordination_responsibilities, handle_coordination_responsibilities_read, handle_coordination_scope_changes, load_committed_history_entries, parse_continuity_query, report_links_prefix, responsibility_record};
+use history_and_continuity::{
+    dispatch_project_key, handle_coordination_assignments, handle_coordination_batches,
+    handle_coordination_conversations, handle_coordination_deliverables,
+    handle_coordination_progress, handle_coordination_progress_history,
+    handle_coordination_report_links, handle_coordination_responsibilities,
+    handle_coordination_responsibilities_read, handle_coordination_scope_changes,
+    load_committed_history_entries, parse_continuity_query, report_links_prefix,
+    responsibility_record,
+};
 #[cfg(test)]
-use history_and_continuity::{progress_head_key, project_conv_decode_cursor, project_conv_encode_cursor, project_conv_scope_key};
-use shared_files_handlers::{SHARED_FILES_MAX_CONTENT_BYTES, SHARED_FILES_MAX_ENTRIES, SHARED_FILES_MAX_PATH_BYTES, SHARED_FILES_MAX_PURPOSE_BYTES, SHARED_FILES_MAX_RECORD_BYTES, canonical_abs_project_path, handle_coordination_responsibilities_control, handle_coordination_shared_files_read, handle_coordination_shared_files_refresh, handle_coordination_shared_files_register, is_lower_hex_64, is_valid_continuity_id, validate_auth_source, verify_plain_human_source};
+use history_and_continuity::{
+    progress_head_key, project_conv_decode_cursor, project_conv_encode_cursor,
+    project_conv_scope_key,
+};
+use shared_files_handlers::{
+    canonical_abs_project_path, handle_coordination_responsibilities_control,
+    handle_coordination_shared_files_read, handle_coordination_shared_files_refresh,
+    handle_coordination_shared_files_register, is_lower_hex_64, is_valid_continuity_id,
+    validate_auth_source, verify_plain_human_source, SHARED_FILES_MAX_CONTENT_BYTES,
+    SHARED_FILES_MAX_ENTRIES, SHARED_FILES_MAX_PATH_BYTES, SHARED_FILES_MAX_PURPOSE_BYTES,
+    SHARED_FILES_MAX_RECORD_BYTES,
+};
 
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
 
@@ -307,7 +345,11 @@ fn match_route(path: &str) -> Option<ProjectsRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    (*method == Method::POST && matches!(path, LIFECYCLE_PATH | DAG_ADMISSION_PATH | DAG_VERIFICATION_PATH))
+    (*method == Method::POST
+        && matches!(
+            path,
+            LIFECYCLE_PATH | DAG_ADMISSION_PATH | DAG_VERIFICATION_PATH
+        ))
         || claims_dispatch_dag_mutation(method, path)
         || matches!(
             (method, path),
@@ -528,7 +570,14 @@ pub(crate) async fn handle(
         }
         (&Method::POST, ProjectsRoute::CoordinationResponsibilitiesReconcile) => {
             handle_coordination_responsibilities_control(
-                routes, "reconcile", method, path, headers, body, principal, request_id,
+                routes,
+                "reconcile",
+                method,
+                path,
+                headers,
+                body,
+                principal,
+                request_id,
             )
             .await
         }

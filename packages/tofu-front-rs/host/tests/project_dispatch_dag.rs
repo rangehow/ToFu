@@ -1588,7 +1588,10 @@ async fn reconcile_flag_extends_running_dag_and_wait_failed_upstream_unblocks_ne
             {"nodeId": "leaf", "title": "Leaf", "promptSpec": "Do leaf", "model": "fixture", "dependsOn": ["root"], "allowBarrierDep": true}
         ],
     });
-    assert_eq!(call(&routes, Method::POST, dag, query, &plan1).await.status, StatusCode::OK);
+    assert_eq!(
+        call(&routes, Method::POST, dag, query, &plan1).await.status,
+        StatusCode::OK
+    );
 
     let plan_reconcile = json!({
         "expectedDagRevision": 1,
@@ -1601,7 +1604,11 @@ async fn reconcile_flag_extends_running_dag_and_wait_failed_upstream_unblocks_ne
     });
     let res = call(&routes, Method::POST, dag, query, &plan_reconcile).await;
     assert_eq!(res.status, StatusCode::OK);
-    let spawns: Vec<_> = port.calls().into_iter().filter(|(k, _)| k == "spawn").collect();
+    let spawns: Vec<_> = port
+        .calls()
+        .into_iter()
+        .filter(|(k, _)| k == "spawn")
+        .collect();
     assert_eq!(spawns.len(), 2);
 
     let (root_doc, _) = store.doc(7, PROJECT, "task_nodes", "root");
@@ -1645,5 +1652,8 @@ async fn reconcile_flag_extends_running_dag_and_wait_failed_upstream_unblocks_ne
             {"nodeId": "retry_root", "title": "Retry", "promptSpec": "Fixed approach", "model": "fixture"}
         ],
     });
-    assert_eq!(call(&routes, Method::POST, dag, query, &fresh).await.status, StatusCode::OK);
+    assert_eq!(
+        call(&routes, Method::POST, dag, query, &fresh).await.status,
+        StatusCode::OK
+    );
 }

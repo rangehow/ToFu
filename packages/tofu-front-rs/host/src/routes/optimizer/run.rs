@@ -74,7 +74,13 @@ pub(super) fn scope(
 
 pub(super) fn scheduled_scope(owner: u64, local_date: &str) -> Option<RunScope> {
     run_scope(
-        owner, String::new(), String::new(), "scheduler", local_date, DEFAULT_WINDOW_HOURS, false,
+        owner,
+        String::new(),
+        String::new(),
+        "scheduler",
+        local_date,
+        DEFAULT_WINDOW_HOURS,
+        false,
     )
 }
 
@@ -185,8 +191,8 @@ async fn select_model(
     ]);
     let mut current = routes.query("model_routing.get", payload).await?;
     let document = current["document"].take();
-    let authority = CompiledAuthority::from_normalized(document)
-        .map_err(|_| Failure::ModelUnavailable)?;
+    let authority =
+        CompiledAuthority::from_normalized(document).map_err(|_| Failure::ModelUnavailable)?;
     let choices = capability_routes_for_authority(
         &authority,
         "cheap",

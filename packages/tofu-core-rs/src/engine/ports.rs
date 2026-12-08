@@ -47,7 +47,6 @@ pub enum StreamItem {
     ToolCall(super::types::ToolCall),
 }
 
-
 /// Evidence for one physical metered request. Entering transport means
 /// ambiguous failures may have spent funds even when usage is unavailable.
 #[derive(Default)]
@@ -98,7 +97,9 @@ pub trait ProviderPort: Send + Sync {
         _authorize: &mut dyn FnMut() -> Result<(), String>,
     ) -> (ProviderOutcome, MeteredChatEvidence) {
         (
-            ProviderOutcome::Internal { detail: "The metered provider is unavailable".into() },
+            ProviderOutcome::Internal {
+                detail: "The metered provider is unavailable".into(),
+            },
             MeteredChatEvidence::default(),
         )
     }
@@ -112,7 +113,9 @@ pub trait ProviderPort: Send + Sync {
         _authorize: &mut dyn FnMut() -> Result<(), String>,
     ) -> (ProviderOutcome, MeteredChatEvidence) {
         (
-            ProviderOutcome::Internal { detail: "The metered provider is unavailable".into() },
+            ProviderOutcome::Internal {
+                detail: "The metered provider is unavailable".into(),
+            },
             MeteredChatEvidence::default(),
         )
     }
@@ -150,7 +153,11 @@ pub trait ToolPort: Send + Sync {
         None
     }
 
-    fn select_working_fact_input(&self, _tokens: u64, _cancel: &CancelToken) -> Option<WorkingFactInput> {
+    fn select_working_fact_input(
+        &self,
+        _tokens: u64,
+        _cancel: &CancelToken,
+    ) -> Option<WorkingFactInput> {
         None
     }
 
@@ -196,8 +203,14 @@ pub trait ToolPort: Send + Sync {
 
     /// Bind an existing invocation to a durably offloaded body and its exact preview.
     fn stage_offloaded_result(
-        &self, _round: u32, _call: &ToolCall, _artifact: &str, _body: &str, _preview: &str,
-    ) {}
+        &self,
+        _round: u32,
+        _call: &ToolCall,
+        _artifact: &str,
+        _body: &str,
+        _preview: &str,
+    ) {
+    }
 
     /// Notify the tool host after the canonical completion event has committed.
     fn committed_result(&self, _event: &Value, _sequence: Option<u64>, _cancel: &CancelToken) {}
@@ -345,11 +358,8 @@ pub trait ContextLedgerPort: Send + Sync {
     /// Align watermarks before a genuinely resumed/recovered attempt.
     /// `resume_token` scopes the idempotency key per recovery attempt so a
     /// second crash recovery executes instead of replaying the first receipt.
-    fn settle_cold_resume(
-        &self,
-        frame: &LedgerFrame,
-        resume_token: &str,
-    ) -> Result<(), StoreError>;
+    fn settle_cold_resume(&self, frame: &LedgerFrame, resume_token: &str)
+        -> Result<(), StoreError>;
     /// Append one atomic `TurnGroup` (an assistant round plus its tool
     /// results, a user turn, or a steer receipt).
     fn append_round_group(

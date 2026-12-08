@@ -271,12 +271,9 @@ impl LogicalOutboxPipeline {
         );
         if self.policy.mode == "required" {
             let state = lock_unpoisoned(&self.state);
-            let (state, _) = wait_timeout_while_unpoisoned(
-                &self.condition,
-                state,
-                Duration::from_secs(5),
-                |state| !state.startup_done,
-            );
+            let (state, _) = wait_timeout_while_unpoisoned(&self.condition, state, Duration::from_secs(5), |state| {
+                !state.startup_done
+            });
             let ready = state.startup_done
                 && ["ready", "standby"].contains(&state.status["state"].as_str().unwrap_or_default());
             drop(state);
@@ -380,8 +377,7 @@ impl LogicalOutboxPipeline {
     }
     fn wait(&self, duration: Duration) {
         let state = lock_unpoisoned(&self.state);
-        let (mut state, _) =
-            wait_timeout_while_unpoisoned(&self.condition, state, duration, |s| !s.stop && !s.wake);
+        let (mut state, _) = wait_timeout_while_unpoisoned(&self.condition, state, duration, |s| !s.stop && !s.wake);
         state.wake = false;
     }
     fn run(&self) {

@@ -42,7 +42,9 @@ pub struct VerifiedImage {
 
 impl std::fmt::Debug for MessageImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MessageImage").field("reference", self.reference()).finish()
+        f.debug_struct("MessageImage")
+            .field("reference", self.reference())
+            .finish()
     }
 }
 
@@ -55,15 +57,21 @@ impl MessageImage {
     }
 
     pub(super) fn verified(reference: ImageReference, mime: &'static str, bytes: Vec<u8>) -> Self {
-        Self::Verified(VerifiedImage { reference, mime, bytes: bytes.into() })
+        Self::Verified(VerifiedImage {
+            reference,
+            mime,
+            bytes: bytes.into(),
+        })
     }
 
     pub(super) fn data_uri(&self) -> Option<String> {
         match self {
             Self::Reference(_) => None,
-            Self::Verified(image) => {
-                Some(format!("data:{};base64,{}", image.mime, STANDARD.encode(&image.bytes)))
-            }
+            Self::Verified(image) => Some(format!(
+                "data:{};base64,{}",
+                image.mime,
+                STANDARD.encode(&image.bytes)
+            )),
         }
     }
 }
@@ -83,7 +91,9 @@ pub struct VerifiedVideo {
 
 impl std::fmt::Debug for MessageVideo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MessageVideo").field("reference", self.reference()).finish()
+        f.debug_struct("MessageVideo")
+            .field("reference", self.reference())
+            .finish()
     }
 }
 
@@ -96,7 +106,11 @@ impl MessageVideo {
     }
 
     pub(super) fn verified(reference: VideoReference, mime: String, bytes: Vec<u8>) -> Self {
-        Self::Verified(VerifiedVideo { reference, mime, bytes: bytes.into() })
+        Self::Verified(VerifiedVideo {
+            reference,
+            mime,
+            bytes: bytes.into(),
+        })
     }
 
     pub(super) fn inline_data(&self) -> Option<(&str, String)> {

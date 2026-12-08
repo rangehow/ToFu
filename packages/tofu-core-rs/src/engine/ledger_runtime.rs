@@ -196,15 +196,12 @@ fn select_ledger_policy(
     is_autopilot: bool,
     has_tools: bool,
 ) -> String {
-    if let Some(explicit) = explicit_policy
-        .map(str::trim)
-        .filter(|value| {
-            matches!(
-                *value,
-                "ordinary_chat" | "coding_react" | "autopilot_workflow" | "subagent_swarm"
-            )
-        })
-    {
+    if let Some(explicit) = explicit_policy.map(str::trim).filter(|value| {
+        matches!(
+            *value,
+            "ordinary_chat" | "coding_react" | "autopilot_workflow" | "subagent_swarm"
+        )
+    }) {
         return explicit.to_owned();
     }
     if frame_id > 0 || matches!(session_role, Some("task_worker_l2" | "l2" | "task_worker")) {

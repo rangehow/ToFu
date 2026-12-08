@@ -26,14 +26,21 @@ fn schema() -> &'static Value {
 }
 
 pub fn max_facts() -> usize {
-    schema()["x-limits"]["maxFacts"].as_u64().expect("working-facts population bound") as usize
+    schema()["x-limits"]["maxFacts"]
+        .as_u64()
+        .expect("working-facts population bound") as usize
 }
 
 /// Model-facing arguments derive from the same proposal accepted by HTTP.
 pub fn record_tool_schema() -> Value {
     let mut record = schema()["$defs"]["WorkingFactRecord"].clone();
-    record["properties"].as_object_mut().expect("proposal properties").remove("action");
-    record["required"].as_array_mut().expect("required proposal properties")
+    record["properties"]
+        .as_object_mut()
+        .expect("proposal properties")
+        .remove("action");
+    record["required"]
+        .as_array_mut()
+        .expect("required proposal properties")
         .retain(|field| field != "action");
     record["properties"]["sources"]["items"] = schema()["$defs"]["WorkingFactSource"].clone();
     record

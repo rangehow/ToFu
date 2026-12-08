@@ -5,37 +5,16 @@
 //! response projection, receipts, and logical replay capture happen above the
 //! physical authority; all database effects flow through `TransactionIr`.
 
-use std::time::Duration;
-use serde_json::json;
-use serde_json::Map;
-use serde_json::Value;
-use sha2::Digest;
-use sha2::Sha256;
 use crate::authority::AuthorityDatabase;
 use crate::authority_gc::AuthorityGarbageCollectionBudget;
 use crate::entity::EntityKey;
-use crate::generated_tofudb_ir::EXECUTABLE_STORAGE_OPERATIONS;
-use crate::generated_tofudb_ir::RECORD_DOCUMENT_NAMESPACE;
-use crate::semantic::AdmittedRequest;
-use crate::transaction_ir::TransactionIr;
-use crate::transaction_ir::TransactionIrResult;
-use crate::transaction_ir::TransactionIrStep;
-#[cfg(test)]
-use std::io;
-#[cfg(test)]
-use uuid::Uuid;
-#[cfg(test)]
-use crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES;
-#[cfg(test)]
-use std::collections::BTreeMap;
-#[cfg(test)]
-use std::time::Instant;
-#[cfg(test)]
-use base64::Engine as _;
 #[cfg(test)]
 use crate::generated_storage_operations::STORAGE_SCHEMA_VERSION;
 #[cfg(test)]
 use crate::generated_tofudb_ir::EVENT_FORMAT_VERSION;
+use crate::generated_tofudb_ir::EXECUTABLE_STORAGE_OPERATIONS;
+#[cfg(test)]
+use crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES;
 #[cfg(test)]
 use crate::generated_tofudb_ir::MAX_RECENT_PROJECT_PATH_CHARACTERS;
 #[cfg(test)]
@@ -46,40 +25,88 @@ use crate::generated_tofudb_ir::MAX_TURN_PRESENTATION_ID_CHARACTERS;
 use crate::generated_tofudb_ir::MAX_WORKER_JOB_CLAIM_KINDS;
 #[cfg(test)]
 use crate::generated_tofudb_ir::MAX_WORKER_JOB_PAYLOAD_BYTES;
+use crate::generated_tofudb_ir::RECORD_DOCUMENT_NAMESPACE;
 #[cfg(test)]
 use crate::generated_tofudb_ir::TASK_RESULT_CACHE_SETTINGS_CONTRACT;
 #[cfg(test)]
 use crate::generated_tofudb_ir::TASK_RESULT_CHECKPOINT_GUARD_CONTRACT;
+use crate::semantic::AdmittedRequest;
+use crate::transaction_ir::TransactionIr;
+use crate::transaction_ir::TransactionIrResult;
+use crate::transaction_ir::TransactionIrStep;
+#[cfg(test)]
+use base64::Engine as _;
+use serde_json::json;
+use serde_json::Map;
+use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
+#[cfg(test)]
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::io;
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
+#[cfg(test)]
+use uuid::Uuid;
 
+#[path = "../semantic_project_dispatch.rs"]
+mod project_dispatch;
 #[path = "../semantic_search_backfill.rs"]
 pub(crate) mod search_backfill;
 #[path = "../semantic_search_backfill_global.rs"]
 pub(crate) mod search_backfill_global;
-#[path = "../semantic_project_dispatch.rs"]
-mod project_dispatch;
 
-mod error;
-mod validate;
-mod search;
-mod compile_turn;
 mod compile_conversation;
 mod compile_domains;
+mod compile_turn;
+mod error;
+mod search;
+mod validate;
 
-pub use error::SemanticExecutionError;
-pub use search::execute_search_admitted_request;
-pub(crate) use error::{COMMAND_ID_REUSED, conflict_fence, integrity_failure, map_storage_error, validation_fence};
-pub(crate) use search::execute_search_admitted_on_database;
-pub(crate) use compile_domains::{scheduler_create_document, timer_poll_document, worker_job_request_digest};
-use validate::{AppendSettledRawFields, agent_id, canonical_json, canonical_request_raw, command_effects, command_effects_from_canonical, command_effects_with_outbox, conversation_clone_identity_seed, deterministic_attempt_id, deterministic_branch_lane_id, is_python_falsy_json, legacy_text_field, lossy_nonnegative_integer, missing_preference, normalized_turn_projection, normalized_turn_projection_raw, optional_nonnegative_integer, owner_user_id, payload_object, positive_identity, preference_key, present_preference, python_truthy, request_digest, required_text, split_append_settled_payload};
-use compile_turn::compile_turn;
-use compile_conversation::{compile_compaction_archive, compile_conversation, compile_desktop, compile_event, compile_event_item};
-use compile_domains::{compile_artifact, compile_automation_run, compile_billing, compile_browser_site_observation, compile_coordinator_report, compile_credential, compile_daily_cost, compile_integration_workspace, compile_invocation, compile_knowledge, compile_log_aggregate, compile_model_continuation, compile_model_routing, compile_optimizer, compile_orchestration, compile_paper, compile_paper_artifact, compile_paper_build_artifact, compile_paper_document, compile_paper_library, compile_paper_podcast, compile_plugin, compile_project_brain, compile_project_relink, compile_provider, compile_queue, compile_rate_limit, compile_raw_archive, compile_receipt_prune, compile_recent_project, compile_record, compile_research, compile_router_report_notice, compile_scheduler, compile_swarm, compile_system, compile_task_result, compile_tenant_user, compile_timer, compile_worker_job, record_composite_key, record_key, validate_desktop_response, worker_job_now};
-#[cfg(test)]
-use validate::canonical_request;
 #[cfg(test)]
 use compile_conversation::stamp_event_format_envelope;
+use compile_conversation::{
+    compile_compaction_archive, compile_conversation, compile_desktop, compile_event,
+    compile_event_item,
+};
 #[cfg(test)]
 use compile_domains::timer_id;
+use compile_domains::{
+    compile_artifact, compile_automation_run, compile_billing, compile_browser_site_observation,
+    compile_coordinator_report, compile_credential, compile_daily_cost,
+    compile_integration_workspace, compile_invocation, compile_knowledge, compile_log_aggregate,
+    compile_model_continuation, compile_model_routing, compile_optimizer, compile_orchestration,
+    compile_paper, compile_paper_artifact, compile_paper_build_artifact, compile_paper_document,
+    compile_paper_library, compile_paper_podcast, compile_plugin, compile_project_brain,
+    compile_project_relink, compile_provider, compile_queue, compile_rate_limit,
+    compile_raw_archive, compile_receipt_prune, compile_recent_project, compile_record,
+    compile_research, compile_router_report_notice, compile_scheduler, compile_swarm,
+    compile_system, compile_task_result, compile_tenant_user, compile_timer, compile_worker_job,
+    record_composite_key, record_key, validate_desktop_response, worker_job_now,
+};
+pub(crate) use compile_domains::{
+    scheduler_create_document, timer_poll_document, worker_job_request_digest,
+};
+use compile_turn::compile_turn;
+pub use error::SemanticExecutionError;
+pub(crate) use error::{
+    conflict_fence, integrity_failure, map_storage_error, validation_fence, COMMAND_ID_REUSED,
+};
+pub(crate) use search::execute_search_admitted_on_database;
+pub use search::execute_search_admitted_request;
+#[cfg(test)]
+use validate::canonical_request;
+use validate::{
+    agent_id, canonical_json, canonical_request_raw, command_effects,
+    command_effects_from_canonical, command_effects_with_outbox, conversation_clone_identity_seed,
+    deterministic_attempt_id, deterministic_branch_lane_id, is_python_falsy_json,
+    legacy_text_field, lossy_nonnegative_integer, missing_preference, normalized_turn_projection,
+    normalized_turn_projection_raw, optional_nonnegative_integer, owner_user_id, payload_object,
+    positive_identity, preference_key, present_preference, python_truthy, request_digest,
+    required_text, split_append_settled_payload, AppendSettledRawFields,
+};
 
 fn system_reclaim_integer(
     payload: &Map<String, Value>,

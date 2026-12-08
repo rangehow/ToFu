@@ -1,6 +1,7 @@
 //! Owner-local resource access for the authenticated execution processes.
 
 use crate::routes::NativeRoutes;
+use http_body_util::BodyExt;
 use std::io;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -9,17 +10,15 @@ use std::time::Duration;
 use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebRead, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::{
-    socket_address, HOME_COMMAND_TCP_FRAME, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
-    WORKSPACE_UPLOAD_FRAME, PLACEMENT_FRAME, COMMAND_WEB_CHECK_FRAME, COMMAND_NETWORK_FRAME,
-    WorkspaceDispatch, PUBLIC_STREAM_REVIEW_STATUS,
-    RESOURCE_OBSERVATION_FRAME,
+    socket_address, WorkspaceDispatch, COMMAND_NETWORK_FRAME, COMMAND_WEB_CHECK_FRAME,
+    HOME_COMMAND_TCP_FRAME, PLACEMENT_FRAME, PUBLIC_STREAM_FRAME, PUBLIC_STREAM_REVIEW_STATUS,
+    RESOURCE_OBSERVATION_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP, WORKSPACE_UPLOAD_FRAME,
 };
 use tofu_resource_fabric::observations::ObservationRequest;
 use tofu_resource_fabric::placement_advice::AdviceRequest;
-use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
 use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
+use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
 use tofu_resource_fabric::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
-use http_body_util::BodyExt;
 mod command_tcp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
@@ -95,7 +94,8 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     stream.read_exact(&mut bytes).await?;
     if bytes.first() == Some(&PUBLIC_STREAM_FRAME) {
         let url = std::str::from_utf8(&bytes[1..]).map_err(io::Error::other)?;
-        return PublicPage::parse(url).map(Request::PublicStream)
+        return PublicPage::parse(url)
+            .map(Request::PublicStream)
             .or_else(|| http_service::parse_address(url).map(Request::HttpService))
             .ok_or_else(|| io::ErrorKind::InvalidInput.into());
     }
@@ -106,7 +106,9 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     }
     if bytes.first() == Some(&COMMAND_WEB_CHECK_FRAME) {
         let pages: Vec<String> = serde_json::from_slice(&bytes[1..]).map_err(io::Error::other)?;
-        let pages = pages.iter().map(|page| PublicPage::parse(page).ok_or(io::ErrorKind::InvalidInput))
+        let pages = pages
+            .iter()
+            .map(|page| PublicPage::parse(page).ok_or(io::ErrorKind::InvalidInput))
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(Request::CommandWebCheck(pages));
     }
@@ -117,16 +119,24 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
         return Ok(Request::CommandNetwork(services));
     }
     if bytes.first() == Some(&WORKSPACE_UPLOAD_FRAME) {
-        return serde_json::from_slice(&bytes[1..]).map(Request::Upload).map_err(io::Error::other);
+        return serde_json::from_slice(&bytes[1..])
+            .map(Request::Upload)
+            .map_err(io::Error::other);
     }
     if bytes.first() == Some(&PLACEMENT_FRAME) {
-        return serde_json::from_slice(&bytes[1..]).map(Request::Placement).map_err(io::Error::other);
+        return serde_json::from_slice(&bytes[1..])
+            .map(Request::Placement)
+            .map_err(io::Error::other);
     }
     if bytes.first() == Some(&RESOURCE_OBSERVATION_FRAME) {
-        return serde_json::from_slice(&bytes[1..]).map(Request::Observations).map_err(io::Error::other);
+        return serde_json::from_slice(&bytes[1..])
+            .map(Request::Observations)
+            .map_err(io::Error::other);
     }
     if bytes.first() == Some(&WORKSPACE_EXEC_FRAME) {
-        return serde_json::from_slice(&bytes[1..]).map(Request::Execute).map_err(io::Error::other);
+        return serde_json::from_slice(&bytes[1..])
+            .map(Request::Execute)
+            .map_err(io::Error::other);
     }
     if bytes.first() == Some(&b'{') {
         let request: WorkspaceReadRequest =
@@ -170,7 +180,13 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             command_tcp::serve(stream, owner, routes, command_tcp::Bindings::LegacyTcp(ids)).await;
         }
         Request::CommandNetwork(services) => {
-            command_tcp::serve(stream, owner, routes, command_tcp::Bindings::Network(services)).await;
+            command_tcp::serve(
+                stream,
+                owner,
+                routes,
+                command_tcp::Bindings::Network(services),
+            )
+            .await;
         }
         Request::CommandWebCheck(pages) => {
             let result = tokio::select! {
@@ -178,7 +194,9 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
                 _ = stream.read_u8() => return,
             };
             match result {
-                Ok(()) => { let _ = stream.write_u8(0).await; }
+                Ok(()) => {
+                    let _ = stream.write_u8(0).await;
+                }
                 Err(error) if stream.write_u8(1).await.is_ok() => {
                     let _ = stream.write_all(error.to_string().as_bytes()).await;
                 }
@@ -223,12 +241,22 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             let _ = mutation_reply(&mut outgoing, result).await;
         }
         Request::Placement(request) => {
-            send_resource_read(stream, ttl, "Home placement advice timed out.",
-                routes.advise_resource_placement(owner, request)).await;
+            send_resource_read(
+                stream,
+                ttl,
+                "Home placement advice timed out.",
+                routes.advise_resource_placement(owner, request),
+            )
+            .await;
         }
         Request::Observations(request) => {
-            send_resource_read(stream, ttl, "Home resource observation timed out.",
-                routes.observe_resources(owner, request, true)).await;
+            send_resource_read(
+                stream,
+                ttl,
+                "Home resource observation timed out.",
+                routes.observe_resources(owner, request, true),
+            )
+            .await;
         }
         Request::Execute(request) => {
             let (stop, signal) = tokio::sync::watch::channel(false);
@@ -248,19 +276,26 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             let reply = match result {
                 Ok(WorkspaceDispatch::Local(command)) => match command.reply_payload() {
                     Ok(payload) => {
-                        let sent = stream.async_io(tokio::io::Interest::WRITABLE, || command.send(&stream)).await;
+                        let sent = stream
+                            .async_io(tokio::io::Interest::WRITABLE, || command.send(&stream))
+                            .await;
                         if sent.is_ok() {
                             let _ = stream.write_all(&payload).await;
                         }
                         return;
                     }
                     Err(error) => WorkspaceExecReply::Refused {
-                        detail: error.to_string(), approval: None, service_reviews: Vec::new(),
+                        detail: error.to_string(),
+                        approval: None,
+                        service_reviews: Vec::new(),
                     },
                 },
                 Ok(WorkspaceDispatch::Remote(reply)) => reply,
-                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted =>
-                    WorkspaceExecReply::Unknown { detail: error.to_string() },
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+                    WorkspaceExecReply::Unknown {
+                        detail: error.to_string(),
+                    }
+                }
                 Err(error) => WorkspaceExecReply::Refused {
                     detail: error.to_string(),
                     approval: None,
@@ -292,7 +327,6 @@ async fn send_resource_read(
         let _ = stream.write_all(&bytes).await;
     }
 }
-
 
 async fn send_web_stream<R: serde::Serialize>(
     stream: tokio::net::UnixStream,

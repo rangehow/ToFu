@@ -81,13 +81,21 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
     let restored = json_response(&change_default(json!("fixture-1")), 200);
     assert_eq!(restored["data"]["defaults"]["computer"], "fixture-1");
     assert_eq!(restored["data"]["rev"], 3);
-    assert_eq!(json_response(&change_default(json!("fixture-1")), 200)["data"], restored["data"]);
-    json_response(&change_default(json!("fixture-2")), 404);
-    assert_eq!(list("/api/v4/devices/defaults")["data"]["defaults"]["computer"], "fixture-1");
-    let policy_record = || sidecar.query_fixture(
-        "record.get",
-        json!({"namespace":"desktop.device_policy.v1", "key":"1"}),
+    assert_eq!(
+        json_response(&change_default(json!("fixture-1")), 200)["data"],
+        restored["data"]
     );
+    json_response(&change_default(json!("fixture-2")), 404);
+    assert_eq!(
+        list("/api/v4/devices/defaults")["data"]["defaults"]["computer"],
+        "fixture-1"
+    );
+    let policy_record = || {
+        sidecar.query_fixture(
+            "record.get",
+            json!({"namespace":"desktop.device_policy.v1", "key":"1"}),
+        )
+    };
     let before = policy_record();
     let mut forged = before["value"].clone();
     forged["defaults"]["computer"] = json!("fixture-2");
@@ -96,12 +104,18 @@ fn desktop_registry_reads_return_only_the_configured_sqlite_owner() {
         "expected_version":before["version"], "value":forged,
     });
     assert_eq!(
-        client.command("record.put", payload.as_object(), Some("forged-default"), None)
-            .unwrap_err().code,
+        client
+            .command(
+                "record.put",
+                payload.as_object(),
+                Some("forged-default"),
+                None
+            )
+            .unwrap_err()
+            .code,
         "database_conflict",
     );
     assert_eq!(policy_record(), before);
-
 
     assert_eq!(list("/api/v4/desktop/status")["data"]["connected"], false);
 
@@ -251,16 +265,20 @@ fn desktop_token_revoke_disconnects_a_paired_tofudb_node() {
         Some(1),
     ))
     .unwrap();
-    verify_paired_revocation(&server, |_, _, _| {}, |namespace, key| {
-        reader
-            .query(
-                "record.get",
-                json!({"namespace":namespace,"key":key,"user_id":1}).as_object(),
-                None,
-                None,
-            )
-            .unwrap()
-    });
+    verify_paired_revocation(
+        &server,
+        |_, _, _| {},
+        |namespace, key| {
+            reader
+                .query(
+                    "record.get",
+                    json!({"namespace":namespace,"key":key,"user_id":1}).as_object(),
+                    None,
+                    None,
+                )
+                .unwrap()
+        },
+    );
 }
 
 #[test]
@@ -285,18 +303,27 @@ fn desktop_token_revoke_disconnects_a_paired_sqlite_node() {
                 "DELETE",
                 &format!("/api/v4/desktop/token/{key}"),
             );
-            assert!(failed.starts_with("HTTP/1.1 4") || failed.starts_with("HTTP/1.1 5"), "{failed}");
+            assert!(
+                failed.starts_with("HTTP/1.1 4") || failed.starts_with("HTTP/1.1 5"),
+                "{failed}"
+            );
             json_response(&desktop_poll(server.address, token, node), 200);
             assert_eq!(
-                sidecar.query_fixture("record.get", json!({
-                    "namespace":"desktop.node.v1", "key":format!("1:{node}")
-                }))["value"]["credentialId"],
+                sidecar.query_fixture(
+                    "record.get",
+                    json!({
+                        "namespace":"desktop.node.v1", "key":format!("1:{node}")
+                    })
+                )["value"]["credentialId"],
                 key,
             );
             assert_eq!(
-                sidecar.query_fixture("record.get", json!({
-                    "namespace":"desktop.node.credential.v1", "key":format!("1:{key}")
-                }))["value"]["nodeId"],
+                sidecar.query_fixture(
+                    "record.get",
+                    json!({
+                        "namespace":"desktop.node.credential.v1", "key":format!("1:{key}")
+                    })
+                )["value"]["nodeId"],
                 node,
             );
             sidecar.execute_fixture_sql("DROP TRIGGER fail_desktop_detach");
@@ -679,10 +706,14 @@ fn adapter_stop_leaves_neighbor_routing_and_clears_its_catalog_in_sqlite() {
         200,
     );
     for reference in ["retired-secret", "shared-secret"] {
-        sidecar.seed("model_routing.secret.put", json!({
-            "owner_user_id":1,"tenant_id":"","secret_reference":reference,
-            "ciphertext":"opaque-test-fixture","updated_at":1.0,
-        }), reference);
+        sidecar.seed(
+            "model_routing.secret.put",
+            json!({
+                "owner_user_id":1,"tenant_id":"","secret_reference":reference,
+                "ciphertext":"opaque-test-fixture","updated_at":1.0,
+            }),
+            reference,
+        );
     }
     let revision = sidecar.seed("model_routing.commit", json!({
         "owner_user_id":1,"tenant_id":"","expected_revision":0,"updated_at":1.0,
@@ -773,9 +804,14 @@ fn adapter_stop_leaves_neighbor_routing_and_clears_its_catalog_in_sqlite() {
         after["document"]["connections"][0]["adapter"]["agent_id"],
         "adapter-neighbor"
     );
-    let secret = |reference| sidecar.query_fixture("model_routing.secret.get", json!({
-        "owner_user_id":1,"tenant_id":"","secret_reference":reference,
-    }));
+    let secret = |reference| {
+        sidecar.query_fixture(
+            "model_routing.secret.get",
+            json!({
+                "owner_user_id":1,"tenant_id":"","secret_reference":reference,
+            }),
+        )
+    };
     assert!(secret("retired-secret").is_null());
     assert_eq!(secret("shared-secret")["secret_reference"], "shared-secret");
 }
@@ -857,8 +893,12 @@ fn verify_paired_revocation(
 }
 
 fn desktop_poll(address: SocketAddr, token: &str, node: &str) -> String {
-    desktop_frame(address, token, json!({"agent":{"agent_id":node,"protocol_version":3,
-        "execution_slots":0,"active_command_ids":[]},"results":[],"streams":[]}))
+    desktop_frame(
+        address,
+        token,
+        json!({"agent":{"agent_id":node,"protocol_version":3,
+        "execution_slots":0,"active_command_ids":[]},"results":[],"streams":[]}),
+    )
 }
 
 fn desktop_frame(address: SocketAddr, token: &str, frame: Value) -> String {

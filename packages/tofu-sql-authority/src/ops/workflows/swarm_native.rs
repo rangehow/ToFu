@@ -238,8 +238,10 @@ pub(super) fn worker_complete(session: &Session<'_>, payload: &Payload) -> OpRes
         let owner = identity["owner_id"].as_i64().unwrap_or(0);
         let archive = swarm_teardown::native_dependency_archive(session, identity, &launch.agent_id)?;
         let parent = worker_jobs::worker_job_get(session, fields(&json!({"task_id":caller,"user_id":owner})))?;
-        let parent_open = matches!(parent["status"].as_str(), Some("running" | "succeeded")) && bound_parent(&parent, &launch);
-        let block = !parent_open || matches!(result["recovery_reason"].as_str(), Some(MODEL_OUTCOME_UNCONFIRMED | RUN_CANCELLED));
+        let parent_open =
+            matches!(parent["status"].as_str(), Some("running" | "succeeded")) && bound_parent(&parent, &launch);
+        let block = !parent_open
+            || matches!(result["recovery_reason"].as_str(), Some(MODEL_OUTCOME_UNCONFIRMED | RUN_CANCELLED));
         let prerequisite = dependency_proof(&archive, &launch.agent_id);
         for dependent in dependents {
             let task = task_id(digest, &dependent.agent_id, true);

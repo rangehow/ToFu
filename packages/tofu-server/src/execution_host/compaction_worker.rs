@@ -345,16 +345,18 @@ mod tests {
 
     #[test]
     fn shared_pool_chains_followup_tickets_and_survives_handle_drop() {
-        let storage = Arc::new(FakeStorage::new(episode_slice(), false, false).with_follow_ups(
-            Some(json!({
-                "expected_prev_sealed_seq": 70,
-                "seal_seq_range": [71, 100]
-            })),
-            Some(json!({
-                "expected_prev_era_covered_ep": 0,
-                "episode_range": [1, 16]
-            })),
-        ));
+        let storage = Arc::new(
+            FakeStorage::new(episode_slice(), false, false).with_follow_ups(
+                Some(json!({
+                    "expected_prev_sealed_seq": 70,
+                    "seal_seq_range": [71, 100]
+                })),
+                Some(json!({
+                    "expected_prev_era_covered_ep": 0,
+                    "episode_range": [1, 16]
+                })),
+            ),
+        );
         let pool = ResidentCompactionWorker::new_shared(storage.clone());
         let handle = pool.scoped_handle(
             Arc::new(NoModelSummarizer),
@@ -403,14 +405,26 @@ mod tests {
         assert_eq!(observed[0].0, "cheap-model");
         assert_eq!(observed[0].1["prompt_tokens"], 42);
 
-        let chat = LedgerStorageConfig::select(Some(200_000), 4096, 8000, None, None, 0, false, false);
+        let chat =
+            LedgerStorageConfig::select(Some(200_000), 4096, 8000, None, None, 0, false, false);
         assert_eq!(chat.policy, "ordinary_chat");
         assert!(chat.b_hist_tokens < 200_000 - 12_000);
-        let coding = LedgerStorageConfig::select(Some(200_000), 4096, 8000, None, None, 0, false, true);
+        let coding =
+            LedgerStorageConfig::select(Some(200_000), 4096, 8000, None, None, 0, false, true);
         assert_eq!(coding.policy, "coding_react");
-        let coord = LedgerStorageConfig::select(Some(200_000), 4096, 8000, None, Some("project_coordinator_l1"), 0, false, true);
+        let coord = LedgerStorageConfig::select(
+            Some(200_000),
+            4096,
+            8000,
+            None,
+            Some("project_coordinator_l1"),
+            0,
+            false,
+            true,
+        );
         assert_eq!(coord.policy, "autopilot_workflow");
-        let subframe = LedgerStorageConfig::select(Some(200_000), 4096, 8000, None, None, 3, false, true);
+        let subframe =
+            LedgerStorageConfig::select(Some(200_000), 4096, 8000, None, None, 3, false, true);
         assert_eq!(subframe.policy, "subagent_swarm");
     }
 }

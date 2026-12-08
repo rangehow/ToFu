@@ -4,7 +4,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io;
 use tofu_contracts::coordinator_board as board;
-use tofu_contracts::coordinator_deadline::{self as deadline, Delivery, Job, ProposedWake, Recovery, JOB_KIND};
+use tofu_contracts::coordinator_deadline::{
+    self as deadline, Delivery, Job, ProposedWake, Recovery, JOB_KIND,
+};
 use tofu_contracts::coordinator_report::ReportScope;
 use tofu_contracts::utc::format_utc_iso8601;
 
@@ -29,8 +31,8 @@ pub(crate) fn require_due_witness(
     proposal: &ProposedWake,
     now_ms: u64,
 ) -> io::Result<()> {
-    use crate::generated_project_dispatch_storage::DOCUMENTS;
     use crate::coordinator_board::get;
+    use crate::generated_project_dispatch_storage::DOCUMENTS;
 
     let witness = &proposal.witness;
     let scope = &witness.scope;
@@ -38,13 +40,24 @@ pub(crate) fn require_due_witness(
     if !crate::coordinator_report_publication::scope_is_current(database, tx, scope)? {
         return Err(changed());
     }
-    let (head, version) = get(database, tx, board::namespace(), &board::head_key(scope, digest))?;
+    let (head, version) = get(
+        database,
+        tx,
+        board::namespace(),
+        &board::head_key(scope, digest),
+    )?;
     if !witness.matches_board(&head, version, now_ms) {
         return Err(changed());
     }
     let project = format!("{}:{}", scope.owner, digest(&scope.project_path));
-    let source_key = format!("{project}:assignments:{}", digest(&witness.source_assignment_id));
-    let settlement_key = format!("{project}:settlements:{}", digest(&witness.source_attempt_id));
+    let source_key = format!(
+        "{project}:assignments:{}",
+        digest(&witness.source_assignment_id)
+    );
+    let settlement_key = format!(
+        "{project}:settlements:{}",
+        digest(&witness.source_attempt_id)
+    );
     let (source, _) = get(database, tx, DOCUMENTS, &source_key)?;
     let (settlement, _) = get(database, tx, DOCUMENTS, &settlement_key)?;
     if !settlement.is_null() || !proposal.source_matches(&source["record"]) {
@@ -157,30 +170,51 @@ pub(crate) fn recover(
     now_ms: u64,
 ) -> io::Result<Vec<u8>> {
     let task_id = &request.task_id;
-    let row = schedule(database, tx, Scheduler::Get { task_id: task_id.clone() })?;
+    let row = schedule(
+        database,
+        tx,
+        Scheduler::Get {
+            task_id: task_id.clone(),
+        },
+    )?;
     let unchanged = || Ok(br#"{"changed":false}"#.to_vec());
     let Some((scope, scheduled_at)) = deadline::retained_schedule(&row, tx.owner_user_id(), digest)
-    else { return unchanged() };
+    else {
+        return unchanged();
+    };
     if !crate::coordinator_report_publication::scope_is_current(database, tx, &scope)? {
         return unchanged();
     }
     let (head, _) = crate::coordinator_board::get(
-        database, tx, board::namespace(), &board::head_key(&scope, digest),
+        database,
+        tx,
+        board::namespace(),
+        &board::head_key(&scope, digest),
     )?;
     if head["scope"] != json!(scope) {
         return unchanged();
     }
-    let Some((_, settings)) = crate::conversation_header::sync_header(database, tx, &scope.coordinator_id)?
-    else { return unchanged() };
+    let Some((_, settings)) =
+        crate::conversation_header::sync_header(database, tx, &scope.coordinator_id)?
+    else {
+        return unchanged();
+    };
     let settings = Value::Object(settings);
     let model = deadline::recovery_model(&settings, &request.default_model);
     reserve_at(database, tx, &scope, &head, model, now_ms, scheduled_at)?;
     let updated = json!({"enabled":0, "updated_at":format_utc_iso8601((now_ms / 1000) as i64)});
-    schedule(database, tx, Scheduler::Update {
-        task_id: task_id.clone(),
-        updates: updated.as_object().expect("retained deadline update").clone(),
-        updated_at_ms: now_ms,
-    })?;
+    schedule(
+        database,
+        tx,
+        Scheduler::Update {
+            task_id: task_id.clone(),
+            updates: updated
+                .as_object()
+                .expect("retained deadline update")
+                .clone(),
+            updated_at_ms: now_ms,
+        },
+    )?;
     Ok(br#"{"changed":true}"#.to_vec())
 }
 

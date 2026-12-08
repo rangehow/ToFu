@@ -148,7 +148,11 @@ fn parse_error_envelope(val: Option<&Value>) -> Result<Option<Value>, ()> {
 
 const CONVERSATION_TASK_KIND: &str = "conversation-attempt";
 
-pub(super) async fn has_active_worker_for_task(routes: &NativeRoutes, owner: i64, task_id: &str) -> bool {
+pub(super) async fn has_active_worker_for_task(
+    routes: &NativeRoutes,
+    owner: i64,
+    task_id: &str,
+) -> bool {
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner));
     payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
@@ -488,7 +492,9 @@ pub(super) async fn handle_conv_wire(
     }
     let page = read_conversation_task_page(routes, owner, conv_id, 100, None).await;
     let wire = conversation_wire::project(routes, owner, conv_id, &page).await;
-    Some(v4_conditional_read_response(method, headers, &wire, request_id))
+    Some(v4_conditional_read_response(
+        method, headers, &wire, request_id,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,7 +559,9 @@ pub(super) async fn handle_by_conv(
     };
 
     let page = read_conversation_task_page(routes, owner, conv_id, limit, before).await;
-    Some(v4_conditional_read_response(method, headers, &page, request_id))
+    Some(v4_conditional_read_response(
+        method, headers, &page, request_id,
+    ))
 }
 
 async fn read_conversation_task_page(
@@ -627,7 +635,9 @@ async fn read_conversation_task_page(
                         );
                         item.insert(
                             "live".to_owned(),
-                            Value::Bool(rec_obj.get("status").and_then(Value::as_str) == Some("running")),
+                            Value::Bool(
+                                rec_obj.get("status").and_then(Value::as_str) == Some("running"),
+                            ),
                         );
                         if let Some(count) = rec_obj.get("request_count").and_then(Value::as_u64) {
                             item.insert("requestCount".to_owned(), Value::from(count));
@@ -939,10 +949,16 @@ pub(super) async fn handle_get_task(
         if !durable_only {
             match super::super::research::load_public_action_task(routes, owner, task_id).await {
                 Ok(Some(action)) => {
-                    return Some(v4_conditional_read_response(method, headers, &action, request_id));
+                    return Some(v4_conditional_read_response(
+                        method, headers, &action, request_id,
+                    ));
                 }
                 Ok(None) => {}
-                Err(error) => return Some(super::super::v4_storage_problem(method, &error, path, request_id, false)),
+                Err(error) => {
+                    return Some(super::super::v4_storage_problem(
+                        method, &error, path, request_id, false,
+                    ))
+                }
             }
         }
         return Some(v4_not_found(method, "Task not found", path, request_id));
@@ -1004,11 +1020,14 @@ pub(super) async fn handle_task_abort(
     }
     let payload = json!({"task_id":task_id, "user_id":owner, "source":"user"});
     let command_id = format!("headless-task:{task_id}:stop");
-    let receipt = match routes.command(
-        "task_results.abort",
-        payload.as_object().expect("task stop payload").clone(),
-        Some(command_id),
-    ).await {
+    let receipt = match routes
+        .command(
+            "task_results.abort",
+            payload.as_object().expect("task stop payload").clone(),
+            Some(command_id),
+        )
+        .await
+    {
         Ok(receipt) => receipt,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
@@ -1017,9 +1036,13 @@ pub(super) async fn handle_task_abort(
     }
     if receipt["signaled"] != true || !receipt["changed"].is_boolean() {
         return Some(v4_problem(
-            method, StatusCode::SERVICE_UNAVAILABLE, "execution_unavailable",
-            "Execution unavailable", "Storage did not confirm the Stop request.",
-            path, request_id,
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "execution_unavailable",
+            "Execution unavailable",
+            "Storage did not confirm the Stop request.",
+            path,
+            request_id,
         ));
     }
     mark_task_abort_requested(owner, task_id);

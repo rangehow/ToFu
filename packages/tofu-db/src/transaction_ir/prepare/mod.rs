@@ -6,8 +6,8 @@ mod entities_streams;
 mod knowledge_paper;
 mod orchestration_workers;
 mod platform_runtime;
-mod turns;
 mod turn_runtime;
+mod turns;
 mod workspace_project;
 
 use std::io;
@@ -358,7 +358,9 @@ fn prepare_transaction_ir_mode(
             StepDomain::Conversations => conversations::execute_step(&mut ctx, step)?,
             StepDomain::EntitiesStreams => entities_streams::execute_step(&mut ctx, step)?,
             StepDomain::KnowledgePaper => knowledge_paper::execute_step(&mut ctx, step)?,
-            StepDomain::OrchestrationWorkers => orchestration_workers::execute_step(&mut ctx, step)?,
+            StepDomain::OrchestrationWorkers => {
+                orchestration_workers::execute_step(&mut ctx, step)?
+            }
             StepDomain::PlatformRuntime => platform_runtime::execute_step(&mut ctx, step)?,
             StepDomain::Turns => turns::execute_step(&mut ctx, step)?,
             StepDomain::TurnRuntime => turn_runtime::execute_step(&mut ctx, step)?,
@@ -437,4 +439,3 @@ fn prepare_transaction_ir_mode(
         transaction: Some(transaction),
     })
 }
-

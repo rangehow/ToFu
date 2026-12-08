@@ -516,21 +516,22 @@ fn prepare_linear_flow(
     let Some(definition) = canonical else {
         return Err(ControlFlowRunError::InvalidDefinition(inspection));
     };
-    let expanded = expand_subflows(&definition, &Map::new(), 0)
-        .map_err(|_| RequiresResidentExecutor)?;
-    let expanded_nodes = expanded["nodes"].as_array().ok_or(RequiresResidentExecutor)?;
+    let expanded =
+        expand_subflows(&definition, &Map::new(), 0).map_err(|_| RequiresResidentExecutor)?;
+    let expanded_nodes = expanded["nodes"]
+        .as_array()
+        .ok_or(RequiresResidentExecutor)?;
     if expanded_nodes.iter().any(|node| node["type"] == "subflow") {
         return Err(RequiresResidentExecutor);
     }
-    let nodes: Map<String, Value> = expanded_nodes.iter()
+    let nodes: Map<String, Value> = expanded_nodes
+        .iter()
         .filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
         .collect();
     if nodes.len() != expanded_nodes.len() {
         return Err(RequiresResidentExecutor);
     }
-    let edges = expanded["edges"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
+    let edges = expanded["edges"].as_array().map_or(&[][..], Vec::as_slice);
     if !admit_branch && edges.len() != nodes.len().saturating_sub(1) {
         return Err(RequiresResidentExecutor);
     }
@@ -559,14 +560,22 @@ fn prepare_linear_flow(
         match (step["type"].as_str(), step["kind"].as_str(), successors) {
             (Some("control"), Some("start"), 1) if visited == 1 => {}
             (Some("control"), Some("barrier"), 1) if visited > 1 => {}
-            (Some("control"), Some("stop"), 0) if !branch_events.is_empty() || visited == graph.nodes.len() => break,
-            (Some("control"), Some("branch"), count) if admit_branch && count > 0
-                && (count == 1 || classifier.is_null() || classifier == "") =>
+            (Some("control"), Some("stop"), 0)
+                if !branch_events.is_empty() || visited == graph.nodes.len() =>
+            {
+                break
+            }
+            (Some("control"), Some("branch"), count)
+                if admit_branch
+                    && count > 0
+                    && (count == 1 || classifier.is_null() || classifier == "") =>
             {
                 let chosen = step["next"].as_str().ok_or(RequiresResidentExecutor)?;
-                branch_events.push(tofu_contracts::orchestration_role_chain::first_edge_branch_event(
-                    node_id, chosen, count,
-                ));
+                branch_events.push(
+                    tofu_contracts::orchestration_role_chain::first_edge_branch_event(
+                        node_id, chosen, count,
+                    ),
+                );
             }
             (Some("role"), Some(""), 1) if admit_role => {
                 role_nodes.push(graph.nodes[node_id].clone());
@@ -671,7 +680,10 @@ impl HumanGateFlow {
             definition,
             inspection: self.inspection,
             events: [opening[0].clone(), opening[1].clone(), self.start_event]
-                .into_iter().chain(self.before_gate).chain([entered, request]).collect(),
+                .into_iter()
+                .chain(self.before_gate)
+                .chain([entered, request])
+                .collect(),
             first_edge_branch,
         })
     }
@@ -955,14 +967,33 @@ pub fn text_role_trace(
     elapsed: f64,
     finished_ms: i64,
 ) -> Value {
-    use crate::events::{build_trace_entry, TRACE_ERROR_CHARS, TRACE_INPUT_CHARS, TRACE_OUTPUT_CHARS};
+    use crate::events::{
+        build_trace_entry, TRACE_ERROR_CHARS, TRACE_INPUT_CHARS, TRACE_OUTPUT_CHARS,
+    };
     let timestamp = chrono::DateTime::from_timestamp_millis(finished_ms)
         .map(|time| time.format("%Y-%m-%dT%H:%M:%S").to_string())
         .unwrap_or_default();
     build_trace_entry(
-        0, node, 0, brief, input_context, output, status, error, elapsed, "assistant", "fresh",
-        &json!(0), &json!(0), &json!([]), false, "", TRACE_INPUT_CHARS, TRACE_OUTPUT_CHARS,
-        TRACE_ERROR_CHARS, Some(&timestamp),
+        0,
+        node,
+        0,
+        brief,
+        input_context,
+        output,
+        status,
+        error,
+        elapsed,
+        "assistant",
+        "fresh",
+        &json!(0),
+        &json!(0),
+        &json!([]),
+        false,
+        "",
+        TRACE_INPUT_CHARS,
+        TRACE_OUTPUT_CHARS,
+        TRACE_ERROR_CHARS,
+        Some(&timestamp),
     )
 }
 
@@ -984,8 +1015,8 @@ pub fn plan_text_role_flow(
         model_route,
         objective,
     } = prepare_text_role(node.clone(), |tools| tools == &json!([]))?;
-    let input_context = crate::io_plane::compose_inputs(&node, &Map::new(), &plan.context)
-        .unwrap_or(plan.context);
+    let input_context =
+        crate::io_plane::compose_inputs(&node, &Map::new(), &plan.context).unwrap_or(plan.context);
     Ok(TextRoleFlow {
         definition: plan.definition,
         inspection: plan.inspection,
@@ -1097,7 +1128,11 @@ fn prepare_text_role(
     }
     let brief = render_role_brief(&node);
     let objective = if brief.is_empty() {
-        node["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("Execute this step.").to_owned()
+        node["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Execute this step.")
+            .to_owned()
     } else {
         brief
     };
@@ -1283,7 +1318,11 @@ fn verify_parallel_join(
     end: &str,
 ) -> Result<(), ControlFlowRunError> {
     let branches: Vec<String> = fork.branches.iter().map(|id| (*id).to_owned()).collect();
-    if graph.find_common_barrier_before(&branches, Some(end)).as_deref() != Some(fork.join_id) {
+    if graph
+        .find_common_barrier_before(&branches, Some(end))
+        .as_deref()
+        != Some(fork.join_id)
+    {
         return Err(ControlFlowRunError::RequiresResidentExecutor);
     }
     Ok(())
@@ -1453,7 +1492,13 @@ fn run_control_flow(
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
     let plan = prepare_linear_flow(definition, input, false, admit_branch, false)?;
     Ok(finish_control_flow(
-        plan.definition, plan.inspection, plan.start_event, &plan.context, plan.started, plan.branch_events, &[],
+        plan.definition,
+        plan.inspection,
+        plan.start_event,
+        &plan.context,
+        plan.started,
+        plan.branch_events,
+        &[],
     ))
 }
 
@@ -1483,10 +1528,7 @@ fn finish_control_flow(
         definition,
         inspection,
         result,
-        events: [
-            start_event,
-            finish["flow_complete_event"].clone(),
-        ],
+        events: [start_event, finish["flow_complete_event"].clone()],
         control_events,
     }
 }
@@ -1494,7 +1536,10 @@ fn finish_control_flow(
 // ── Parallel runtime helpers (parallel_runtime.py) ──────────────────────
 
 pub fn parallel_merge(context: &str, outputs: &[String]) -> String {
-    tofu_contracts::orchestration_parallel_control::merge_outputs(context, outputs.iter().map(String::as_str))
+    tofu_contracts::orchestration_parallel_control::merge_outputs(
+        context,
+        outputs.iter().map(String::as_str),
+    )
 }
 
 pub fn parallel_branch_failure(branch_id: &str, error_type: &str, error_msg: &str) -> Value {

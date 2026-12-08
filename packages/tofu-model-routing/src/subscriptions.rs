@@ -15,8 +15,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::json_util::{as_finite_f64, as_plain_object, py_is_printable};
 use crate::error::RoutingError;
+use crate::json_util::{as_finite_f64, as_plain_object, py_is_printable};
 
 /// Deterministic prefix for a subscription's linked companion API credit provider.
 pub const COMPANION_CREDIT_PREFIX: &str = "sub_credit_";

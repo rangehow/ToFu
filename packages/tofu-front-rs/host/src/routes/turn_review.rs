@@ -9,7 +9,9 @@
 //! Supporting fact revisions are revalidated through the owned working-facts graph.
 
 use crate::auth::AuthContext;
-use crate::routes::review_fact_bindings::{capture_review_facts, review_dependencies_current, ReviewFactScope, ReviewFacts};
+use crate::routes::review_fact_bindings::{
+    capture_review_facts, review_dependencies_current, ReviewFactScope, ReviewFacts,
+};
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
@@ -422,11 +424,23 @@ async fn load_review_attempt(
     attempt_id: &str,
 ) -> Result<Value, ReviewError> {
     let payload = json!({"user_id":owner,"attempt_id":attempt_id,"include_execution_config":true});
-    match routes.query("turn.attempt.get", payload.as_object().expect("attempt lookup").clone()).await {
+    match routes
+        .query(
+            "turn.attempt.get",
+            payload.as_object().expect("attempt lookup").clone(),
+        )
+        .await
+    {
         Ok(attempt) if attempt["attemptId"] == attempt_id => Ok(attempt),
         Ok(_) => Err(ReviewError::NotFound("not_found".to_owned())),
-        Err(error) if matches!(error.code.as_str(), "database_not_found" | "database_forbidden") =>
-            Err(ReviewError::NotFound("not_found".to_owned())),
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "database_not_found" | "database_forbidden"
+            ) =>
+        {
+            Err(ReviewError::NotFound("not_found".to_owned()))
+        }
         Err(error) => Err(ReviewError::Storage(error)),
     }
 }
@@ -435,8 +449,11 @@ fn review_source_contract() -> &'static Value {
     static CONTRACT: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     CONTRACT.get_or_init(|| {
         serde_json::from_str::<Value>(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"), "/../../../contracts/conversation_execution_identity_v1.json"
-        ))).expect("conversation execution identity contract")["reviewSource"].clone()
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../contracts/conversation_execution_identity_v1.json"
+        )))
+        .expect("conversation execution identity contract")["reviewSource"]
+            .clone()
     })
 }
 
@@ -799,20 +816,30 @@ async fn resolve_record_turn_id(
     owner: i64,
     tenant: Option<&str>,
 ) -> Result<String, ReviewError> {
-    let turn_id = turn.get("turnId").and_then(Value::as_str)
+    let turn_id = turn
+        .get("turnId")
+        .and_then(Value::as_str)
         .ok_or_else(|| ReviewError::NotFound("not_found".to_owned()))?;
-    let Some(attempt_id) = turn.get("currentAttemptId").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+    let Some(attempt_id) = turn
+        .get("currentAttemptId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
         return Ok(turn_id.to_owned());
     };
     let attempt = load_review_attempt(routes, owner, attempt_id).await?;
-    let conversation = turn.get("conversationId").and_then(Value::as_str)
+    let conversation = turn
+        .get("conversationId")
+        .and_then(Value::as_str)
         .ok_or_else(|| ReviewError::NotFound("not_found".to_owned()))?;
     if attempt["turnId"] != turn_id || attempt["conversationId"] != conversation {
         return Err(ReviewError::NotFound("not_found".to_owned()));
     }
 
     let contract = review_source_contract();
-    let key = contract["configKey"].as_str().expect("review source config key");
+    let key = contract["configKey"]
+        .as_str()
+        .expect("review source config key");
     if attempt["config"].get(key).is_none() {
         return Ok(turn_id.to_owned());
     }
@@ -827,7 +854,9 @@ async fn resolve_record_turn_id(
         key,
         &contract["schema"],
     )?;
-    let origin_id = source["turn"].as_str().expect("validated review source Turn");
+    let origin_id = source["turn"]
+        .as_str()
+        .expect("validated review source Turn");
     let original = load_owned_ordinary_turn(routes, conversation, origin_id, owner).await?;
     if original.get("turnId").and_then(Value::as_str) != Some(origin_id)
         || original.get("conversationId").and_then(Value::as_str) != Some(conversation)
@@ -835,7 +864,9 @@ async fn resolve_record_turn_id(
         return Err(ReviewError::NotFound("not_found".to_owned()));
     }
     validate_review_source_step2(source, &original)?;
-    let origin_attempt_id = source["attempt"].as_str().expect("validated review source Attempt");
+    let origin_attempt_id = source["attempt"]
+        .as_str()
+        .expect("validated review source Attempt");
     let origin_attempt = load_review_attempt(routes, owner, origin_attempt_id).await?;
     validate_owned_attempt(&origin_attempt, &original, tenant)?;
     validate_review_source_step3(source, &origin_attempt, key)?;
@@ -898,8 +929,13 @@ async fn build_turn_review_view(
         .cloned()
         .unwrap_or_default();
 
-    let scope = ReviewFactScope { owner, tenant: tenant_id, conversation: conv_id };
-    let review_facts = ReviewFacts::load_for_decisions(routes, scope, &criteria_items, &decisions).await?;
+    let scope = ReviewFactScope {
+        owner,
+        tenant: tenant_id,
+        conversation: conv_id,
+    };
+    let review_facts =
+        ReviewFacts::load_for_decisions(routes, scope, &criteria_items, &decisions).await?;
 
     // Build outputs list (answer + declared artifact slots).
     let cur_attempt = turn.get("currentAttemptId").cloned().unwrap_or(Value::Null);
@@ -1003,7 +1039,11 @@ async fn build_turn_review_view(
             } else {
                 true
             };
-            if crit_match && bindings_ok && constraint_ok && review_dependencies_current(&dependencies) {
+            if crit_match
+                && bindings_ok
+                && constraint_ok
+                && review_dependencies_current(&dependencies)
+            {
                 let verdict = ev.get("verdict").and_then(Value::as_str).unwrap_or("stale");
                 if verdict == "pass" {
                     for b in &bindings {
@@ -1271,10 +1311,11 @@ pub async fn handle(
                 Err(err) => return review_error_response(method, err, path, request_id),
             };
             let bound_attempt = turn.get("currentAttemptId").cloned();
-            let record_turn_id = match resolve_record_turn_id(routes, &turn, owner, tenant_opt).await {
-                Ok(id) => id,
-                Err(err) => return review_error_response(method, err, path, request_id),
-            };
+            let record_turn_id =
+                match resolve_record_turn_id(routes, &turn, owner, tenant_opt).await {
+                    Ok(id) => id,
+                    Err(err) => return review_error_response(method, err, path, request_id),
+                };
             let target = json!([conv_id, record_turn_id]);
             let req_key = review_record_key(owner, tenant_opt, "requirements", &target);
             let (previous, current_rev) = match read_review_record(
@@ -1568,10 +1609,11 @@ pub async fn handle(
                 Err(err) => return review_error_response(method, err, path, request_id),
             };
             let bound_attempt = turn.get("currentAttemptId").cloned();
-            let record_turn_id = match resolve_record_turn_id(routes, &turn, owner, tenant_opt).await {
-                Ok(id) => id,
-                Err(err) => return review_error_response(method, err, path, request_id),
-            };
+            let record_turn_id =
+                match resolve_record_turn_id(routes, &turn, owner, tenant_opt).await {
+                    Ok(id) => id,
+                    Err(err) => return review_error_response(method, err, path, request_id),
+                };
             let current_view = match build_turn_review_view(
                 routes,
                 &conv_id,
@@ -1691,12 +1733,21 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            let previous = decisions.get("items").and_then(|items| items.get(criterion_id));
-            let scope = ReviewFactScope { owner, tenant: tenant_opt, conversation: &conv_id };
-            let fact_bindings = match capture_review_facts(routes, scope, parsed.get("factBindings"), previous).await {
-                Ok(bindings) => bindings,
-                Err(error) => return review_error_response(method, error, path, request_id),
+            let previous = decisions
+                .get("items")
+                .and_then(|items| items.get(criterion_id));
+            let scope = ReviewFactScope {
+                owner,
+                tenant: tenant_opt,
+                conversation: &conv_id,
             };
+            let fact_bindings =
+                match capture_review_facts(routes, scope, parsed.get("factBindings"), previous)
+                    .await
+                {
+                    Ok(bindings) => bindings,
+                    Err(error) => return review_error_response(method, error, path, request_id),
+                };
             let captured: Vec<Value> = parsed_bindings
                 .into_iter()
                 .map(|(bid, bver)| {

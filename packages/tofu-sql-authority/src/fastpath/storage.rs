@@ -62,10 +62,7 @@ pub(super) fn write_json(path: &Path, value: &Value) -> OpResult<()> {
         #[cfg(test)]
         super::fault::check("manifest_replace")?;
         fs::rename(&temporary, path).map_err(io)?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         sync_dir(parent)
     })();
     if result.is_err() {

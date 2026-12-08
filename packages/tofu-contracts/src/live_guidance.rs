@@ -10,25 +10,41 @@ pub const SQLITE_MANAGED_SCOPE: &str = "_nativeManagedLiveGuidance";
 
 /// Identify the accepted owner-only managed Attempt without consulting a caller config.
 pub fn managed_source(config: &Map<String, Value>, owner: u64, conversation: &str) -> bool {
-    let Some(identity) = config.get("_conversationExecutionIdentity") else { return false };
-    let Some(workspace) = config.get("_conversationWorkspace") else { return false };
-    let Some(path) = workspace["path"].as_str().filter(|path| !path.is_empty()) else { return false };
-    identity["version"] == 1 && identity["attended"] == true
+    let Some(identity) = config.get("_conversationExecutionIdentity") else {
+        return false;
+    };
+    let Some(workspace) = config.get("_conversationWorkspace") else {
+        return false;
+    };
+    let Some(path) = workspace["path"].as_str().filter(|path| !path.is_empty()) else {
+        return false;
+    };
+    identity["version"] == 1
+        && identity["attended"] == true
         && identity["principal"]["kind"] == "user"
         && identity["principal"]["owner_user_id"] == owner
         && identity["principal"].get("tenant_id") == Some(&Value::Null)
-        && *workspace == json!({
-            "version":1,"kind":"managed","ownerUserId":owner,"conversationId":conversation,"path":path,
-        })
+        && *workspace
+            == json!({
+                "version":1,"kind":"managed","ownerUserId":owner,"conversationId":conversation,"path":path,
+            })
         && config.get("chatMode") == Some(&json!("chat"))
         && config.get("projectPath") == Some(&json!(path))
         && config.get("projectPaths") == Some(&json!([path]))
         && config.get("readOnlyPaths") == Some(&json!([]))
         && [
-            crate::coordinator_report::ATTEMPT_SCOPE, "_projectDispatchAdmission", "tools",
-            "_explicitToolSchemas", "providerRoute", "externalRuntime", "workspace",
-            "workingDir", "working_dir",
-        ].iter().all(|key| !config.contains_key(*key))
+            crate::coordinator_report::ATTEMPT_SCOPE,
+            "_projectDispatchAdmission",
+            "tools",
+            "_explicitToolSchemas",
+            "providerRoute",
+            "externalRuntime",
+            "workspace",
+            "workingDir",
+            "working_dir",
+        ]
+        .iter()
+        .all(|key| !config.contains_key(*key))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -85,7 +101,10 @@ mod tests {
         assert!(parse(command.clone()).unwrap().is_valid());
         command["target"]["tenantId"] = json!(0);
         assert!(!parse(command.clone()).unwrap().is_valid());
-        command["target"].as_object_mut().unwrap().remove("tenantId");
+        command["target"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tenantId");
         assert!(parse(command).is_err());
     }
 
@@ -98,16 +117,23 @@ mod tests {
                 "principal":{"kind":"user","owner_user_id":1,"tenant_id":null}},
             "chatMode":"chat","projectPath":"/managed","projectPaths":["/managed"],"readOnlyPaths":[],
         });
-        let matches = |config: &serde_json::Value| managed_source(config.as_object().unwrap(), 1, "conversation");
+        let matches = |config: &serde_json::Value| {
+            managed_source(config.as_object().unwrap(), 1, "conversation")
+        };
         assert!(matches(&config));
-        assert!(!managed_source(config.as_object().unwrap(), 2, "conversation"));
+        assert!(!managed_source(
+            config.as_object().unwrap(),
+            2,
+            "conversation"
+        ));
         assert!(!managed_source(config.as_object().unwrap(), 1, "other"));
-        config["projectPaths"] = json!(["/managed","/unowned"]);
+        config["projectPaths"] = json!(["/managed", "/unowned"]);
         assert!(!matches(&config));
         config["projectPaths"] = json!(["/managed"]);
         config["_conversationExecutionIdentity"]["principal"]["tenant_id"] = json!(1);
         assert!(!matches(&config));
-        config["_conversationExecutionIdentity"]["principal"]["tenant_id"] = serde_json::Value::Null;
+        config["_conversationExecutionIdentity"]["principal"]["tenant_id"] =
+            serde_json::Value::Null;
         config["_coordinatorReportScope"] = json!({});
         assert!(!matches(&config));
     }

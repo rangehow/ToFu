@@ -43,7 +43,8 @@ pub(super) fn max_mutation_body_bytes(method: &Method, path: &str) -> usize {
         return tofu_browser::bridge::MAX_POLL_BODY_BYTES;
     }
     if *method == Method::POST && path == "/api/desktop/poll" {
-        return crate::MAX_NATIVE_JSON_BODY_BYTES + crate::desktop_domain::config::poll_output_byte_budget();
+        return crate::MAX_NATIVE_JSON_BODY_BYTES
+            + crate::desktop_domain::config::poll_output_byte_budget();
     }
     if (*method == Method::POST
         && matches!(
@@ -145,8 +146,7 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
                 mcp::claims_mutation(method, path) || mcp_media_ext::claims_mutation(method, path)
             }
             "media" => {
-                media::claims_mutation(method, path)
-                    || mcp_media_ext::claims_mutation(method, path)
+                media::claims_mutation(method, path) || mcp_media_ext::claims_mutation(method, path)
             }
             "memory" => memory::claims_mutation(method, path),
             "mobile" => mobile::claims_mutation(method, path),
@@ -191,9 +191,7 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
             "skills" => skills::claims_mutation(method, path),
             "slides" => slides::claims_mutation(method, path),
             "swarm" => swarm::claims_mutation(method, path),
-            "tasks" => {
-                tasks::claims_mutation(method, path) || proof::claims_mutation(method, path)
-            }
+            "tasks" => tasks::claims_mutation(method, path) || proof::claims_mutation(method, path),
             "trading" => {
                 trading_replay_jobs::claims_mutation(method, path)
                     || trading_price_snapshots::claims_mutation(method, path)
@@ -297,7 +295,9 @@ fn dispatch_v4<'a>(
             }
             agents::handle(routes, m, p, q, h, b, auth, rid).await
         })),
-        "artifacts" => Some(Box::pin(artifacts::handle(routes, m, p, q, h, b, auth, rid))),
+        "artifacts" => Some(Box::pin(artifacts::handle(
+            routes, m, p, q, h, b, auth, rid,
+        ))),
         "attempts" => Some(Box::pin(conversations_ext::handle(
             routes, m, p, q, h, b, auth, rid, started_ms,
         ))),
@@ -321,9 +321,9 @@ fn dispatch_v4<'a>(
         "browser" => Some(Box::pin(browser::handle(
             routes, m, p, q, h, b, peer, auth, rid,
         ))),
-        "capabilities" | "system-prompt" | "tools" => {
-            Some(Box::pin(capabilities::handle(routes, m, p, q, h, auth, rid)))
-        }
+        "capabilities" | "system-prompt" | "tools" => Some(Box::pin(capabilities::handle(
+            routes, m, p, q, h, auth, rid,
+        ))),
         "channels" => Some(Box::pin(channels::handle(routes, m, p, q, h, b, auth, rid))),
         "chat" => Some(Box::pin(async move {
             if let Some(resp) = conversations::handle(routes, m, p, q, h, b, auth, rid).await {
@@ -336,7 +336,9 @@ fn dispatch_v4<'a>(
             }
             llm_live::handle(routes, m, p, h, b, auth, rid).await
         })),
-        "client" => Some(Box::pin(client_support::handle(routes, m, p, h, b, auth, rid))),
+        "client" => Some(Box::pin(client_support::handle(
+            routes, m, p, h, b, auth, rid,
+        ))),
         "context" | "owner-memory" | "profile" => Some(Box::pin(user_context::handle(
             routes, m, p, q, h, b, auth, rid,
         ))),
@@ -360,10 +362,12 @@ fn dispatch_v4<'a>(
         "cost-experiments" | "experiments" | "network" | "server-config" => Some(Box::pin(
             server_config::handle(routes, m, p, q, h, b, auth, rid),
         )),
-        "credentials" | "keys" => Some(Box::pin(credentials::handle(
+        "credentials" | "keys" => {
+            Some(Box::pin(credentials::handle(routes, m, p, h, b, auth, rid)))
+        }
+        "daily-report" => Some(Box::pin(daily_report::handle(
             routes, m, p, h, b, auth, rid,
         ))),
-        "daily-report" => Some(Box::pin(daily_report::handle(routes, m, p, h, b, auth, rid))),
         "database" => Some(Box::pin(async move {
             if let Some(resp) = config_surface::handle(routes, m, p, q, h, b, peer, auth, rid).await
             {
@@ -395,7 +399,9 @@ fn dispatch_v4<'a>(
             }
             mcp_media_ext::handle(routes, m, p, h, b, auth, rid).await
         })),
-        "licensing" => Some(Box::pin(licensing::handle(routes, m, p, q, h, b, auth, rid))),
+        "licensing" => Some(Box::pin(licensing::handle(
+            routes, m, p, q, h, b, auth, rid,
+        ))),
         "local-serve" => Some(Box::pin(local_serve::handle(routes, m, p, q, h, auth, rid))),
         "logs" | "messages" | "text" => {
             Some(Box::pin(logs::handle(routes, m, p, q, h, b, auth, rid)))
@@ -441,7 +447,9 @@ fn dispatch_v4<'a>(
             }
             oauth_accounts::handle(routes, m, p, q, h, auth, rid).await
         })),
-        "optimizer" => Some(Box::pin(optimizer::handle(routes, m, p, q, h, b, auth, rid))),
+        "optimizer" => Some(Box::pin(optimizer::handle(
+            routes, m, p, q, h, b, auth, rid,
+        ))),
         "orchestrations" => Some(Box::pin(async move {
             if let Some(resp) = orchestrations_ext::poll_completed(routes, m, p, q, auth, rid).await
             {
@@ -687,13 +695,29 @@ mod tests {
 
         // /api/v4/ domains
         let meta_resp = routes
-            .handle(&Method::GET, "/api/v4/meta", None, &headers, Bytes::new(), None, "r1")
+            .handle(
+                &Method::GET,
+                "/api/v4/meta",
+                None,
+                &headers,
+                Bytes::new(),
+                None,
+                "r1",
+            )
             .await
             .expect("/api/v4/meta handled");
         assert_eq!(meta_resp.status(), StatusCode::OK);
 
         let folders_unauth = routes
-            .handle(&Method::GET, "/api/v4/folders", None, &headers, Bytes::new(), None, "r2")
+            .handle(
+                &Method::GET,
+                "/api/v4/folders",
+                None,
+                &headers,
+                Bytes::new(),
+                None,
+                "r2",
+            )
             .await
             .expect("/api/v4/folders handled");
         assert_eq!(folders_unauth.status(), StatusCode::UNAUTHORIZED);
@@ -742,38 +766,86 @@ mod tests {
 
         // /api/ non-v4 & retired major gate
         let retired_v1 = routes
-            .handle(&Method::GET, "/api/v1/meta", None, &headers, Bytes::new(), None, "r6")
+            .handle(
+                &Method::GET,
+                "/api/v1/meta",
+                None,
+                &headers,
+                Bytes::new(),
+                None,
+                "r6",
+            )
             .await
             .expect("/api/v1/meta handled");
         assert_eq!(retired_v1.status(), StatusCode::UPGRADE_REQUIRED);
 
         let retired_v3 = routes
-            .handle(&Method::GET, "/api/v3/ping", None, &headers, Bytes::new(), None, "r7")
+            .handle(
+                &Method::GET,
+                "/api/v3/ping",
+                None,
+                &headers,
+                Bytes::new(),
+                None,
+                "r7",
+            )
             .await
             .expect("/api/v3/ping handled");
         assert_eq!(retired_v3.status(), StatusCode::UPGRADE_REQUIRED);
 
         let health = routes
-            .handle(&Method::GET, "/api/health", None, &headers, Bytes::new(), None, "r8")
+            .handle(
+                &Method::GET,
+                "/api/health",
+                None,
+                &headers,
+                Bytes::new(),
+                None,
+                "r8",
+            )
             .await
             .expect("/api/health handled");
         assert_eq!(health.status(), StatusCode::OK);
 
         // Non-/api/ domains (/health/*, /v1/*, pages)
         let live = routes
-            .handle(&Method::GET, "/health/live", None, &headers, Bytes::new(), None, "r9")
+            .handle(
+                &Method::GET,
+                "/health/live",
+                None,
+                &headers,
+                Bytes::new(),
+                None,
+                "r9",
+            )
             .await
             .expect("/health/live handled");
         assert_eq!(live.status(), StatusCode::OK);
 
         let compat_unauth = routes
-            .handle(&Method::GET, "/v1/models", None, &headers, Bytes::new(), None, "r10")
+            .handle(
+                &Method::GET,
+                "/v1/models",
+                None,
+                &headers,
+                Bytes::new(),
+                None,
+                "r10",
+            )
             .await
             .expect("/v1/models handled");
         assert_eq!(compat_unauth.status(), StatusCode::UNAUTHORIZED);
 
         let favicon = routes
-            .handle(&Method::GET, "/favicon.svg", None, &headers, Bytes::new(), None, "r11")
+            .handle(
+                &Method::GET,
+                "/favicon.svg",
+                None,
+                &headers,
+                Bytes::new(),
+                None,
+                "r11",
+            )
             .await
             .expect("/favicon.svg handled");
         assert_eq!(favicon.status(), StatusCode::OK);
@@ -796,7 +868,10 @@ mod tests {
     #[test]
     fn claims_mutation_matches_across_v4_api_and_v1_namespaces() {
         assert!(claims_mutation(&Method::POST, "/api/v4/folders"));
-        assert!(claims_mutation(&Method::POST, "/api/v4/dispatch/key-override"));
+        assert!(claims_mutation(
+            &Method::POST,
+            "/api/v4/dispatch/key-override"
+        ));
         assert!(claims_mutation(&Method::POST, "/api/v4/videos/upload"));
         assert!(claims_mutation(&Method::POST, "/api/v4/trading/cash"));
         assert!(claims_mutation(&Method::POST, "/api/browser/poll"));

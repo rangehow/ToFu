@@ -531,4 +531,3 @@ pub(super) fn parse_geometry_text_bottom_bp(log_text: &str) -> Option<f64> {
     let top_pt = ONE_INCH_PT + voffset + topmargin + headheight + headsep;
     Some((top_pt + textheight) * TEX_PT_TO_BP)
 }
-

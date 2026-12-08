@@ -1,8 +1,18 @@
-use std::collections::HashMap;
-use std::collections::HashSet;
-use std::io;
-use serde_json::json;
-use serde_json::Value;
+use super::{
+    adjust_owner_index, asset_json, asset_projection_json, asset_raw, cascade_delete_document,
+    category_of, chunk_json, conflict, counts_by_document, decode_digest_index, decode_owner_index,
+    document_asset_counts, document_chunk_logical_key, document_raw, encode_response,
+    in_issue_class, in_queue_class, insert_document, invalid_data, invalid_input, is_scoped,
+    list_chunk_refs, list_document_assets, list_document_records, load_metadata, metadata_json,
+    next_document_sequence, owner_index_entity_key, owner_key, parse_chunk_key, push_text,
+    python_casefold, queue_delete, queue_insert, read_asset_record, read_chunk_record,
+    read_document_record, read_settings, read_text, resync_owner_index, scan_owner_assets,
+    scan_prefix, scoped_document_ids, search_terms, seconds, settings_json, sha256_digest,
+    term_raw, write_asset_record, write_chunk_record, write_document_record, write_settings,
+    AssetCounts, AssetRecord, ChunkRecord, DocumentRecord, SettingsRecord, ValidatedDocument,
+    CHUNK_LOGICAL_NAMESPACE, DOCUMENT_CATEGORIES, DOCUMENT_SCOPES, DOCUMENT_SEQUENCE_KEY,
+    DOCUMENT_SORTS, ENRICHMENT_STATUSES, MUTABLE_ASSET_FIELDS, SETTINGS_KEY,
+};
 use crate::authority::AuthorityDatabase;
 use crate::authority::AuthorityTransaction;
 use crate::entity::EntityKey;
@@ -32,7 +42,11 @@ use crate::generated_tofudb_ir::MAX_KNOWLEDGE_SEARCH_TOKENS;
 use crate::generated_tofudb_ir::MAX_KNOWLEDGE_TERM_CHARACTERS;
 use crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES;
 use crate::versioned_document;
-use super::{AssetCounts, AssetRecord, CHUNK_LOGICAL_NAMESPACE, ChunkRecord, DOCUMENT_CATEGORIES, DOCUMENT_SCOPES, DOCUMENT_SEQUENCE_KEY, DOCUMENT_SORTS, DocumentRecord, ENRICHMENT_STATUSES, MUTABLE_ASSET_FIELDS, SETTINGS_KEY, SettingsRecord, ValidatedDocument, adjust_owner_index, asset_json, asset_projection_json, asset_raw, cascade_delete_document, category_of, chunk_json, conflict, counts_by_document, decode_digest_index, decode_owner_index, document_asset_counts, document_chunk_logical_key, document_raw, encode_response, in_issue_class, in_queue_class, insert_document, invalid_data, invalid_input, is_scoped, list_chunk_refs, list_document_assets, list_document_records, load_metadata, metadata_json, next_document_sequence, owner_index_entity_key, owner_key, parse_chunk_key, push_text, python_casefold, queue_delete, queue_insert, read_asset_record, read_chunk_record, read_document_record, read_settings, read_text, resync_owner_index, scan_owner_assets, scan_prefix, scoped_document_ids, search_terms, seconds, settings_json, sha256_digest, term_raw, write_asset_record, write_chunk_record, write_document_record, write_settings};
+use serde_json::json;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::io;
 
 // ---------------------------------------------------------------------------
 // Request surface.
@@ -125,21 +139,17 @@ pub enum KnowledgeRequest {
     OwnerClear,
 }
 
-
 fn valid_document_id(document_id: &str) -> bool {
     !document_id.is_empty() && document_id.chars().count() <= MAX_KNOWLEDGE_DOCUMENT_ID_CHARACTERS
 }
-
 
 fn valid_asset_id(asset_id: &str) -> bool {
     !asset_id.is_empty() && asset_id.chars().count() <= MAX_KNOWLEDGE_ASSET_ID_CHARACTERS
 }
 
-
 fn valid_window(offset: u64, limit: u64) -> bool {
     (1..=MAX_KNOWLEDGE_PAGE_ROWS as u64).contains(&limit) && offset <= u32::MAX as u64
 }
-
 
 impl KnowledgeRequest {
     pub fn mutates_state(&self) -> bool {
@@ -164,16 +174,21 @@ impl KnowledgeRequest {
             | Self::Availability
             | Self::EnrichmentActivity
             | Self::OwnerClear => 0,
-            Self::DocumentGet { document_id }
-            | Self::DocumentMetadata { document_id } => {
+            Self::DocumentGet { document_id } | Self::DocumentMetadata { document_id } => {
                 if !valid_document_id(document_id) {
                     return Err(invalid_input("invalid knowledge document identity"));
                 }
                 document_id.len()
             }
-            Self::DocumentDelete { document_id, expected_scope, .. } => {
+            Self::DocumentDelete {
+                document_id,
+                expected_scope,
+                ..
+            } => {
                 if !valid_document_id(document_id)
-                    || expected_scope.as_deref().is_some_and(|scope| !DOCUMENT_SCOPES.contains(&scope))
+                    || expected_scope
+                        .as_deref()
+                        .is_some_and(|scope| !DOCUMENT_SCOPES.contains(&scope))
                 {
                     return Err(invalid_input("invalid knowledge document delete condition"));
                 }
@@ -210,9 +225,12 @@ impl KnowledgeRequest {
                             .is_ok_and(|decoded| decoded.is_object())
                 });
                 if !valid_document_id(document_id)
-                    || expected_scope_and_digest.as_ref().is_some_and(|(expected, digest)| {
-                        !DOCUMENT_SCOPES.contains(&expected.as_str()) || sha256_digest(digest.clone()).is_err()
-                    })
+                    || expected_scope_and_digest
+                        .as_ref()
+                        .is_some_and(|(expected, digest)| {
+                            !DOCUMENT_SCOPES.contains(&expected.as_str())
+                                || sha256_digest(digest.clone()).is_err()
+                        })
                     || !scope_valid
                     || !metadata_valid
                     || (scope.is_none() && media_metadata_json.is_none())
@@ -220,7 +238,10 @@ impl KnowledgeRequest {
                 {
                     return Err(invalid_input("invalid knowledge document patch"));
                 }
-                document_id.len() + expected_scope_and_digest.as_ref().map_or(0, |(scope, digest)| scope.len() + digest.len())
+                document_id.len()
+                    + expected_scope_and_digest
+                        .as_ref()
+                        .map_or(0, |(scope, digest)| scope.len() + digest.len())
                     + scope.as_deref().map_or(0, str::len)
                     + media_metadata_json.as_deref().map_or(0, str::len)
             }
@@ -278,7 +299,9 @@ impl KnowledgeRequest {
                 chunk_search_text,
                 now_unix_ms,
             } => {
-                if !valid_asset_id(asset_id) || updates.is_empty() || *now_unix_ms == 0
+                if !valid_asset_id(asset_id)
+                    || updates.is_empty()
+                    || *now_unix_ms == 0
                     || expected_claim_updated_at
                         .is_some_and(|value| !value.is_finite() || value <= 0.0)
                 {
@@ -373,7 +396,6 @@ impl KnowledgeRequest {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Operation implementations.
 // ---------------------------------------------------------------------------
@@ -407,7 +429,6 @@ fn document_list(
         .collect::<Vec<_>>();
     encode_response(&Value::Array(rows))
 }
-
 
 fn document_get(
     database: &AuthorityDatabase,
@@ -459,7 +480,6 @@ fn document_get(
     encode_response(&document).map(Some)
 }
 
-
 fn document_metadata(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -469,7 +489,6 @@ fn document_metadata(
         .map(|metadata| encode_response(&metadata))
         .transpose()
 }
-
 
 fn document_assets(
     database: &AuthorityDatabase,
@@ -504,7 +523,6 @@ fn document_assets(
     }
     encode_response(&Value::Array(assets)).map(Some)
 }
-
 
 fn document_content(
     database: &AuthorityDatabase,
@@ -549,11 +567,9 @@ fn document_content(
     encode_response(&response).map(Some)
 }
 
-
 fn chunks_len(chunks: &[Value]) -> u64 {
     chunks.len() as u64
 }
-
 
 fn document_patch(
     database: &AuthorityDatabase,
@@ -568,8 +584,12 @@ fn document_patch(
         return Ok(None);
     };
     if let Some((expected_scope, digest)) = expected_scope_and_digest {
-        if record.sha256 != digest || (record.scope != expected_scope && scope != Some(record.scope.as_str())) {
-            return Err(crate::semantic_executor::conflict_fence("Knowledge document changed before sharing"));
+        if record.sha256 != digest
+            || (record.scope != expected_scope && scope != Some(record.scope.as_str()))
+        {
+            return Err(crate::semantic_executor::conflict_fence(
+                "Knowledge document changed before sharing",
+            ));
         }
         if scope == Some(record.scope.as_str()) {
             return document_metadata(database, transaction, document_id);
@@ -640,7 +660,6 @@ fn document_patch(
         .transpose()
 }
 
-
 fn contribution(scope: &str, assets: &[AssetRecord]) -> i64 {
     if !is_scoped(scope) {
         return 0;
@@ -650,7 +669,6 @@ fn contribution(scope: &str, assets: &[AssetRecord]) -> i64 {
         .filter(|asset| in_queue_class(&asset.enrichment_status))
         .count() as i64
 }
-
 
 fn document_find_digest(
     database: &AuthorityDatabase,
@@ -673,7 +691,6 @@ fn document_find_digest(
         .map(|metadata| encode_response(&metadata))
         .transpose()
 }
-
 
 pub(super) fn document_create(
     database: &AuthorityDatabase,
@@ -724,7 +741,6 @@ pub(super) fn document_create(
     }))
 }
 
-
 fn document_replace(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -737,14 +753,20 @@ fn document_replace(
     };
     let old_assets = list_document_assets(database, transaction, &document.id)?;
     if expected_updated_at.is_some_and(|expected| {
-        current.updated_at != expected || current.sha256 != document.sha256
-            || current.stored_name != document.stored_name || current.scope != document.scope
-            || current.created_at != document.created_at || current.name != document.name
+        current.updated_at != expected
+            || current.sha256 != document.sha256
+            || current.stored_name != document.stored_name
+            || current.scope != document.scope
+            || current.created_at != document.created_at
+            || current.name != document.name
             || current.size_bytes != document.size_bytes
             || current.media_metadata_json != document.media_metadata_json
-            || !old_assets.is_empty() || !document.assets.is_empty()
+            || !old_assets.is_empty()
+            || !document.assets.is_empty()
     }) {
-        return Err(crate::semantic_executor::conflict_fence("Knowledge document changed before reindex"));
+        return Err(crate::semantic_executor::conflict_fence(
+            "Knowledge document changed before reindex",
+        ));
     }
     let mut reindexed;
     let document = if let Some(expected) = expected_updated_at {
@@ -781,7 +803,6 @@ fn document_replace(
     encode_response(&response).map(Some)
 }
 
-
 /// Resolve and retain an attended Knowledge source in the owning Turn transaction.
 pub(crate) fn retain_turn_attachments(
     database: &AuthorityDatabase,
@@ -792,26 +813,36 @@ pub(crate) fn retain_turn_attachments(
 ) -> io::Result<Vec<Value>> {
     let ids = kind.submitted_ids(attachments).map_err(invalid_input)?;
     let unavailable = || crate::semantic_executor::conflict_fence(kind.unavailable_message());
-    ids.into_iter().map(|id| {
-        let record = read_document_record(database, transaction, id)?.ok_or_else(unavailable)?;
-        let projection = kind.projection(id, &metadata_json(&record, &AssetCounts::default()))
-            .ok_or_else(unavailable)?;
-                    let retained_scope = match record.scope.as_str() {
+    ids.into_iter()
+        .map(|id| {
+            let record =
+                read_document_record(database, transaction, id)?.ok_or_else(unavailable)?;
+            let projection = kind
+                .projection(id, &metadata_json(&record, &AssetCounts::default()))
+                .ok_or_else(unavailable)?;
+            let retained_scope = match record.scope.as_str() {
                 "draft" => Some("attachment"),
                 "library" => Some("shared"),
                 _ => None,
             };
             if let Some(retained_scope) = retained_scope {
-            document_patch(database, transaction, id, Some(retained_scope), None, None, now_unix_ms)?
+                document_patch(
+                    database,
+                    transaction,
+                    id,
+                    Some(retained_scope),
+                    None,
+                    None,
+                    now_unix_ms,
+                )?
                 .ok_or_else(unavailable)?;
-        }
-        Ok(projection)
-    }).collect()
+            }
+            Ok(projection)
+        })
+        .collect()
 }
 
-
 fn document_delete(
-
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     document_id: &str,
@@ -828,10 +859,23 @@ fn document_delete(
         return encode_response(&json!({"deleted": false, "scope_mismatch": true}));
     }
     if expected_scope == Some("library")
-        && crate::turn::has_owned_document_attachment(database, transaction, document_id, &record.sha256)?
+        && crate::turn::has_owned_document_attachment(
+            database,
+            transaction,
+            document_id,
+            &record.sha256,
+        )?
     {
-        document_patch(database, transaction, document_id, Some("attachment"), None, None, now_unix_ms)?
-            .ok_or_else(|| invalid_data("Referenced knowledge document disappeared"))?;
+        document_patch(
+            database,
+            transaction,
+            document_id,
+            Some("attachment"),
+            None,
+            None,
+            now_unix_ms,
+        )?
+        .ok_or_else(|| invalid_data("Referenced knowledge document disappeared"))?;
         return encode_response(&json!({"deleted":false,"library_membership_removed":true}));
     }
     let counts = document_asset_counts(database, transaction, document_id)?;
@@ -856,7 +900,6 @@ fn document_delete(
     }))
 }
 
-
 fn settings_get(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -864,7 +907,6 @@ fn settings_get(
     let settings = read_settings(database, transaction)?;
     encode_response(&settings_json(settings.as_ref()))
 }
-
 
 pub(super) fn settings_patch(
     database: &AuthorityDatabase,
@@ -920,7 +962,6 @@ pub(super) fn settings_patch(
     }))
 }
 
-
 fn availability(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -935,7 +976,6 @@ fn availability(
     }
     encode_response(&json!({ "available": available }))
 }
-
 
 fn asset_get(
     database: &AuthorityDatabase,
@@ -952,7 +992,6 @@ fn asset_get(
     };
     encode_response(&asset_projection_json(&asset, &document.name)).map(Some)
 }
-
 
 fn enrichment_activity(
     database: &AuthorityDatabase,
@@ -979,7 +1018,6 @@ fn enrichment_activity(
         "visual_enrichment": settings.is_some_and(|settings| settings.visual_enrichment),
     }))
 }
-
 
 pub(super) fn enrichment_owners(
     database: &AuthorityDatabase,
@@ -1037,7 +1075,6 @@ pub(super) fn enrichment_owners(
     encode_response(&Value::Array(owners.into_iter().map(Value::from).collect()))
 }
 
-
 fn asset_claim(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1085,7 +1122,6 @@ fn asset_claim(
     }
     Ok(None)
 }
-
 
 fn asset_update(
     database: &AuthorityDatabase,
@@ -1230,7 +1266,6 @@ fn asset_update(
     }))
 }
 
-
 fn parse_reverse_key(key_bytes: &[u8], asset_id: &str) -> io::Result<(String, u64)> {
     let prefix_length = 2 + asset_id.len();
     if key_bytes.len() < prefix_length {
@@ -1246,7 +1281,6 @@ fn parse_reverse_key(key_bytes: &[u8], asset_id: &str) -> io::Result<(String, u6
         u32::from_be_bytes(rest.try_into().expect("length checked")) as u64,
     ))
 }
-
 
 fn assets_mark_no_vision(
     database: &AuthorityDatabase,
@@ -1270,7 +1304,6 @@ fn assets_mark_no_vision(
     encode_response(&json!({ "changed": changed }))
 }
 
-
 pub(super) fn catalog_name_matches(name: &str, folded_needle: &[u32]) -> bool {
     // Legacy: LOWER(d.name) LIKE '%<casefold(query)>%' ESCAPE '!' under
     // ENABLE_ICU — ASCII-only LOWER, then per-codepoint simple folding of
@@ -1291,7 +1324,6 @@ pub(super) fn catalog_name_matches(name: &str, folded_needle: &[u32]) -> bool {
             .windows(folded_needle.len())
             .any(|window| window == folded_needle)
 }
-
 
 fn catalog(
     database: &AuthorityDatabase,
@@ -1454,7 +1486,6 @@ fn catalog(
     }))
 }
 
-
 fn search_candidates(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1588,7 +1619,6 @@ fn search_candidates(
     encode_response(&Value::Array(rows))
 }
 
-
 fn owner_clear(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1614,7 +1644,6 @@ fn owner_clear(
     database.entity_delete(transaction, owner_index_entity_key(transaction)?)?;
     encode_response(&json!({ "deleted_documents": deleted_documents }))
 }
-
 
 pub(crate) fn execute(
     database: &AuthorityDatabase,
@@ -1651,7 +1680,9 @@ pub(crate) fn execute(
             transaction,
             document_id,
             scope.as_deref(),
-            expected_scope_and_digest.as_ref().map(|(scope, digest)| (scope.as_str(), digest.as_str())),
+            expected_scope_and_digest
+                .as_ref()
+                .map(|(scope, digest)| (scope.as_str(), digest.as_str())),
             media_metadata_json.as_deref(),
             *now_unix_ms,
         ),
@@ -1666,10 +1697,25 @@ pub(crate) fn execute(
             document,
             expected_updated_at,
             now_unix_ms,
-        } => document_replace(database, transaction, document, *expected_updated_at, *now_unix_ms),
-        KnowledgeRequest::DocumentDelete { document_id, expected_scope, now_unix_ms } => {
-            document_delete(database, transaction, document_id, expected_scope.as_deref(), *now_unix_ms).map(Some)
-        }
+        } => document_replace(
+            database,
+            transaction,
+            document,
+            *expected_updated_at,
+            *now_unix_ms,
+        ),
+        KnowledgeRequest::DocumentDelete {
+            document_id,
+            expected_scope,
+            now_unix_ms,
+        } => document_delete(
+            database,
+            transaction,
+            document_id,
+            expected_scope.as_deref(),
+            *now_unix_ms,
+        )
+        .map(Some),
         KnowledgeRequest::SettingsGet => settings_get(database, transaction).map(Some),
         KnowledgeRequest::SettingsPatch {
             enabled,

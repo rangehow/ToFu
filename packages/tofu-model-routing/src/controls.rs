@@ -7,13 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 
 use crate::domain::{ModelRef, NativeModelSelection, ProviderOfferingRef};
+use crate::error::RoutingError;
 use crate::inference::{
     candidate_inference_metadata, resolve_inference_profile, validate_inference_profile,
 };
 use crate::json_util::{as_plain_object, py_text_or_empty, py_truthy};
 use crate::model_defaults::ModelDefaultsTable;
 use crate::offering::apply_inherited_model_fields_val;
-use crate::error::RoutingError;
 use crate::selection::CompiledAuthority;
 use crate::traversal::{compile_candidates, CompileOptions};
 

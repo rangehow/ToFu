@@ -704,7 +704,9 @@ mod tests {
         let driver = queue.driver_lock().unwrap();
         let inherited = driver.0.try_clone().unwrap();
         drop(driver);
-        queue.drain().expect("an inherited descriptor must not retain the previous driver's lease");
+        queue
+            .drain()
+            .expect("an inherited descriptor must not retain the previous driver's lease");
         drop(inherited);
         assert_eq!(
             fs::read_to_string(target.join("ready")).unwrap(),

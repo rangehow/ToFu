@@ -102,7 +102,12 @@ fn register(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Va
     let task_id = format!("conversation-attempt:{}", request.attempt_id);
     require_owner_publication_claim(session, &request.attempt_id, &task_id, owner_id, &request.worker_claim)?;
     let Some((config, settings, _)) = crate::ops::turns::current_main_attempt(
-        session, owner_id, &request.conversation_id, &request.turn_id, &request.attempt_id, &task_id,
+        session,
+        owner_id,
+        &request.conversation_id,
+        &request.turn_id,
+        &request.attempt_id,
+        &task_id,
     )?
     else {
         return fail("database_conflict", "Desktop wait requires the current running conversation attempt");
@@ -348,11 +353,10 @@ pub(crate) fn observe(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     if !usable_bridge(session, owner, &observation, &node["value"], now_ms)? {
         return fail("database_forbidden", "Desktop observation requires the active owner bridge binding");
     }
-    let keys = waits::connection_lookup_keys(
-        &observation.agent_id,
-        node["value"]["name"].as_str().unwrap_or(""),
-        |bytes| format!("{:x}", Sha256::digest(bytes)),
-    );
+    let keys =
+        waits::connection_lookup_keys(&observation.agent_id, node["value"]["name"].as_str().unwrap_or(""), |bytes| {
+            format!("{:x}", Sha256::digest(bytes))
+        });
     let row = get(session, waits::OBSERVATIONS, &key)?;
     let previous = waits::Observation::load(owner, &observation.agent_id, &row).map_err(registration_error)?;
     let Some((next, new_connection, previous_observed_at)) = observation.publish(owner, previous, now_ms) else {

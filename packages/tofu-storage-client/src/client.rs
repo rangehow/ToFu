@@ -1062,48 +1062,62 @@ impl StorageV2Client {
             (None, _) => None,
         };
         if operation == "record.put"
-            && payload.is_some_and(|payload| payload.contains_key(tofu_contracts::coordinator_board::WRITE))
+            && payload.is_some_and(|payload| {
+                payload.contains_key(tofu_contracts::coordinator_board::WRITE)
+            })
             && payload != redacted.as_ref()
         {
             return Err(StorageError::new(
                 "database_forbidden",
                 "Task board contains values requiring credential redaction",
-            ).not_dispatched());
+            )
+            .not_dispatched());
         }
         if operation == "artifact.create"
-            && payload.is_some_and(|payload| payload.get("source").and_then(Value::as_str) == Some("response_file"))
+            && payload.is_some_and(|payload| {
+                payload.get("source").and_then(Value::as_str) == Some("response_file")
+            })
             && payload != redacted.as_ref()
         {
             return Err(StorageError::new(
                 "database_forbidden",
                 "Response file contains values requiring credential redaction",
-            ).not_dispatched());
+            )
+            .not_dispatched());
         }
         if operation == "record.put"
             && payload.is_some_and(|payload| {
                 use tofu_contracts::working_facts_records::{CONSUMERS, FACTS};
-                matches!(payload.get("namespace").and_then(Value::as_str), Some(FACTS | CONSUMERS))
+                matches!(
+                    payload.get("namespace").and_then(Value::as_str),
+                    Some(FACTS | CONSUMERS)
+                )
             })
             && payload != redacted.as_ref()
         {
             return Err(StorageError::new(
                 "database_forbidden",
                 "Working facts contain values requiring credential redaction",
-            ).not_dispatched());
+            )
+            .not_dispatched());
         }
         if operation == crate::contract::ENVIRONMENT_PUT && payload != redacted.as_ref() {
             return Err(StorageError::new(
                 "database_forbidden",
                 "Environment checkpoints contain values requiring credential redaction",
-            ).not_dispatched());
+            )
+            .not_dispatched());
         }
-        if matches!(operation, crate::contract::TRADING_PUT | crate::contract::TRADING_BATCH)
-            && payload != redacted.as_ref()
+        if matches!(
+            operation,
+            crate::contract::TRADING_PUT | crate::contract::TRADING_BATCH
+        ) && payload != redacted.as_ref()
         {
             return Err(StorageError::new(
                 "database_forbidden",
                 "Trading records contain values requiring credential redaction",
-            ).not_dispatched());
+            )
+            .not_dispatched());
         }
         self.command_pre_redacted(operation, redacted.as_ref(), command_id, deadline)
     }
@@ -1402,19 +1416,37 @@ impl StorageV2Client {
         use tofu_contracts::swarm_result_watch::{Scope, FORMAT, OPERATION};
 
         let scope = Scope::new(self.owner_id, conversation_id, run_id).ok_or_else(|| {
-            StorageError::new("database_protocol_error", "Invalid native Swarm watch scope")
+            StorageError::new(
+                "database_protocol_error",
+                "Invalid native Swarm watch scope",
+            )
         })?;
         let remaining = deadline_unix_ms as f64 / 1000.0 - now_seconds();
         if remaining <= 0.0 {
-            return Err(StorageError::new("database_timeout", "Swarm watch deadline elapsed"));
+            return Err(StorageError::new(
+                "database_timeout",
+                "Swarm watch deadline elapsed",
+            ));
         }
         let body = serde_json::json!({"cursor":cursor,"scope":scope});
-        let reply = self.request_once(OPERATION, body.as_object().unwrap(),
-            Duration::from_secs_f64(remaining), None, deadline_unix_ms, Some(cancellation))?;
-        if reply["format"] != FORMAT || !reply["cursor"].is_object()
-            || !reply.get("results").is_some_and(|result| result.is_null() || result.is_array())
+        let reply = self.request_once(
+            OPERATION,
+            body.as_object().unwrap(),
+            Duration::from_secs_f64(remaining),
+            None,
+            deadline_unix_ms,
+            Some(cancellation),
+        )?;
+        if reply["format"] != FORMAT
+            || !reply["cursor"].is_object()
+            || !reply
+                .get("results")
+                .is_some_and(|result| result.is_null() || result.is_array())
         {
-            return Err(StorageError::new("database_protocol_error", "Invalid native Swarm watch receipt"));
+            return Err(StorageError::new(
+                "database_protocol_error",
+                "Invalid native Swarm watch receipt",
+            ));
         }
         Ok(reply)
     }
@@ -1428,12 +1460,20 @@ impl StorageV2Client {
         cancellation: &Cancellation,
     ) -> StorageResult<Value> {
         self.commit_watch(
-            &contract().worker_watch_operation, cursor, deadline_unix_ms,
-            Some(cancellation), self.backend != StorageBackend::TofuDb,
-        ).and_then(|reply| {
-            reply["cursor"].as_object().cloned().map(Value::Object).ok_or_else(|| {
-                StorageError::new("database_protocol_error", "Timer watch returned no cursor")
-            })
+            &contract().worker_watch_operation,
+            cursor,
+            deadline_unix_ms,
+            Some(cancellation),
+            self.backend != StorageBackend::TofuDb,
+        )
+        .and_then(|reply| {
+            reply["cursor"]
+                .as_object()
+                .cloned()
+                .map(Value::Object)
+                .ok_or_else(|| {
+                    StorageError::new("database_protocol_error", "Timer watch returned no cursor")
+                })
         })
     }
 

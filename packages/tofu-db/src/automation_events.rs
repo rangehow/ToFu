@@ -54,21 +54,32 @@ pub(crate) fn owned_human_task_start(
     conversation: &str,
     parent: Option<&str>,
 ) -> io::Result<Option<TaskStartedContext>> {
-    let Some(parent) = parent else { return Ok(None) };
+    let Some(parent) = parent else {
+        return Ok(None);
+    };
     let owner = tx.owner_user_id();
-    let Some(raw_job) = worker_job::get(db, tx, task, owner)? else { return Ok(None) };
-    let job: Value = serde_json::from_slice(&raw_job).map_err(|_| invalid("malformed task-start job"))?;
+    let Some(raw_job) = worker_job::get(db, tx, task, owner)? else {
+        return Ok(None);
+    };
+    let job: Value =
+        serde_json::from_slice(&raw_job).map_err(|_| invalid("malformed task-start job"))?;
     let principal = &job["payload"]["principal"];
-    let tenant = job["tenantId"].as_str().ok_or_else(|| invalid("missing task-start tenant"))?;
-    if principal["kind"] != "user" || principal["owner_user_id"] != owner
+    let tenant = job["tenantId"]
+        .as_str()
+        .ok_or_else(|| invalid("missing task-start tenant"))?;
+    if principal["kind"] != "user"
+        || principal["owner_user_id"] != owner
         || principal["tenant_id"].as_str().unwrap_or_default() != tenant
     {
         return Ok(None);
     }
-    let Some(raw_parent) = crate::turn::get_with_projection(db, tx, conversation, parent, false, None)? else {
+    let Some(raw_parent) =
+        crate::turn::get_with_projection(db, tx, conversation, parent, false, None)?
+    else {
         return Ok(None);
     };
-    let parent: Value = serde_json::from_slice(&raw_parent).map_err(|_| invalid("malformed task-start parent"))?;
+    let parent: Value =
+        serde_json::from_slice(&raw_parent).map_err(|_| invalid("malformed task-start parent"))?;
     if parent["actor"] != "human" {
         return Ok(None);
     }

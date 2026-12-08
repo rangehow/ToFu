@@ -2,16 +2,16 @@
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tofu_contracts::headless_client_sqlite::{PaidProtocol, PaidRoute, TASK_PREFIX};
 
 use crate::auth::AuthContext;
 use crate::routes::execution::{
+    direct_model_pricing::{direct_chat_request_id, DirectModelPriceWitness},
     DirectChatAdmission, DirectChatSettlement, SharedTaskExecutionPort, TaskExecutionFailure,
-    direct_model_pricing::{DirectModelPriceWitness, direct_chat_request_id},
 };
 use crate::routes::http_client::{PaidChatRoute, ResolvedProviderTarget};
-use crate::routes::{NativeRoutes, billing, sha256_hex};
+use crate::routes::{billing, sha256_hex, NativeRoutes};
 
 pub(super) fn has_wallet(auth: &AuthContext) -> bool {
     !auth.via_open_mode && !auth.account_user_id.is_empty()
@@ -60,13 +60,21 @@ pub(super) fn prepare(
     Ok(PreparedAdmission { execution, request })
 }
 
-
 pub(super) fn scoped_headless_birth(
-    owner: i64, auth: &AuthContext, headers: &HeaderMap, storage_tenant: Option<u64>,
+    owner: i64,
+    auth: &AuthContext,
+    headers: &HeaderMap,
+    storage_tenant: Option<u64>,
 ) -> Result<(String, String), TaskExecutionFailure> {
     let nonce = crate::routes::random_hex(16).map_err(|_| unavailable())?;
     let key = request_identity(headers, &nonce)?;
-    let mut scope = vec![json!("headless-client-tools"), json!(owner), json!(auth.account_user_id), json!(auth.key_id), json!(key)];
+    let mut scope = vec![
+        json!("headless-client-tools"),
+        json!(owner),
+        json!(auth.account_user_id),
+        json!(auth.key_id),
+        json!(key),
+    ];
     if let Some(tenant) = storage_tenant {
         scope.push(json!(tenant));
     }
@@ -75,8 +83,13 @@ pub(super) fn scoped_headless_birth(
 }
 
 pub(super) fn paid_headless_route(
-    routes: &NativeRoutes, auth: &AuthContext, owner: i64, target: &ResolvedProviderTarget,
-    offer: &PaidChatRoute, output_tokens: u64, storage_tenant: Option<u64>,
+    routes: &NativeRoutes,
+    auth: &AuthContext,
+    owner: i64,
+    target: &ResolvedProviderTarget,
+    offer: &PaidChatRoute,
+    output_tokens: u64,
+    storage_tenant: Option<u64>,
 ) -> Option<PaidRoute> {
     let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)?;
     let protocol = match target.protocol.as_str() {
@@ -85,27 +98,42 @@ pub(super) fn paid_headless_route(
         _ => return None,
     };
     Some(PaidRoute {
-        owner, wallet: auth.account_user_id.clone(), storage_tenant, protocol,
+        owner,
+        wallet: auth.account_user_id.clone(),
+        storage_tenant,
+        protocol,
         price: price_witness(routes, "", target, offer, output_tokens),
     })
 }
 
-fn request_identity<'a>(headers: &'a HeaderMap, fallback: &'a str) -> Result<[&'a str; 2], TaskExecutionFailure> {
-    let Some(key) = headers.get("idempotency-key") else { return Ok(["request", fallback]); };
-    let key = key.to_str().ok().filter(|key| !key.trim().is_empty()).ok_or_else(|| {
-        TaskExecutionFailure::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_idempotency_key",
-            "Invalid Idempotency-Key",
-            "The idempotency key must be nonempty text.",
-        )
-    })?;
+fn request_identity<'a>(
+    headers: &'a HeaderMap,
+    fallback: &'a str,
+) -> Result<[&'a str; 2], TaskExecutionFailure> {
+    let Some(key) = headers.get("idempotency-key") else {
+        return Ok(["request", fallback]);
+    };
+    let key = key
+        .to_str()
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| {
+            TaskExecutionFailure::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_idempotency_key",
+                "Invalid Idempotency-Key",
+                "The idempotency key must be nonempty text.",
+            )
+        })?;
     Ok(["client", key])
 }
 
 fn price_witness(
-    routes: &NativeRoutes, tenant: &str, target: &ResolvedProviderTarget,
-    offer: &PaidChatRoute, output_tokens: u64,
+    routes: &NativeRoutes,
+    tenant: &str,
+    target: &ResolvedProviderTarget,
+    offer: &PaidChatRoute,
+    output_tokens: u64,
 ) -> DirectModelPriceWitness {
     DirectModelPriceWitness {
         revision: offer.revision,

@@ -9,7 +9,10 @@ use std::{
     sync::Arc,
 };
 use tofu_resource_fabric::{
-    network::{public_page::MAX_REPLY_BYTES, relay_socket::{CommandNetworkPorts, CommandNetworkRequest, COMMAND_NETWORK_REVIEW_STATUS}},
+    network::{
+        public_page::MAX_REPLY_BYTES,
+        relay_socket::{CommandNetworkPorts, CommandNetworkRequest, COMMAND_NETWORK_REVIEW_STATUS},
+    },
     workspace_execution::CommandServiceReviews,
     ServiceId,
 };
@@ -74,10 +77,17 @@ pub(super) async fn serve(
     let (offers, reply) = match result {
         Ok(prepared) => prepared,
         Err(error) => {
-            if let Some(reviews) = error.get_ref().and_then(|source| source.downcast_ref::<CommandServiceReviews>()) {
+            if let Some(reviews) = error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<CommandServiceReviews>())
+            {
                 if let Ok(body) = serde_json::to_vec(reviews) {
                     if body.len() <= MAX_REPLY_BYTES {
-                        if control.write_u8(COMMAND_NETWORK_REVIEW_STATUS).await.is_ok() {
+                        if control
+                            .write_u8(COMMAND_NETWORK_REVIEW_STATUS)
+                            .await
+                            .is_ok()
+                        {
                             let _ = control.write_all(&body).await;
                         }
                         return;

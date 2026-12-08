@@ -72,12 +72,36 @@ fn decoded(body: String) -> ProviderReport {
 #[test]
 fn openai_round_preserves_the_resolved_chat_endpoint() {
     for (protocol, base, expected) in [
-        (Protocol::OpenAi, "http://127.0.0.1:1/v1/", "http://127.0.0.1:1/v1/chat/completions"),
-        (Protocol::OpenAi, "http://127.0.0.1:1/v1/?profile=local", "http://127.0.0.1:1/v1/chat/completions?profile=local"),
-        (Protocol::OpenAi, "http://127.0.0.1:1/v1/chat/completions", "http://127.0.0.1:1/v1/chat/completions"),
-        (Protocol::OpenAi, "http://127.0.0.1:1/v1/chat/completions/?profile=local", "http://127.0.0.1:1/v1/chat/completions/?profile=local"),
-        (Protocol::Anthropic, "http://127.0.0.1:1/v1/", "http://127.0.0.1:1/v1/messages"),
-        (Protocol::Anthropic, "http://127.0.0.1:1/v1/messages", "http://127.0.0.1:1/v1/messages"),
+        (
+            Protocol::OpenAi,
+            "http://127.0.0.1:1/v1/",
+            "http://127.0.0.1:1/v1/chat/completions",
+        ),
+        (
+            Protocol::OpenAi,
+            "http://127.0.0.1:1/v1/?profile=local",
+            "http://127.0.0.1:1/v1/chat/completions?profile=local",
+        ),
+        (
+            Protocol::OpenAi,
+            "http://127.0.0.1:1/v1/chat/completions",
+            "http://127.0.0.1:1/v1/chat/completions",
+        ),
+        (
+            Protocol::OpenAi,
+            "http://127.0.0.1:1/v1/chat/completions/?profile=local",
+            "http://127.0.0.1:1/v1/chat/completions/?profile=local",
+        ),
+        (
+            Protocol::Anthropic,
+            "http://127.0.0.1:1/v1/",
+            "http://127.0.0.1:1/v1/messages",
+        ),
+        (
+            Protocol::Anthropic,
+            "http://127.0.0.1:1/v1/messages",
+            "http://127.0.0.1:1/v1/messages",
+        ),
     ] {
         let mut options = options(protocol);
         options.route = RouteSpec::plain(base, "scratch-key");
@@ -560,11 +584,9 @@ fn metered_openai_stream_requires_exact_complete_wire_usage() {
                 matches!(report.outcome, ProviderOutcome::Completed { tool_calls, .. }
                 if tool_calls.len() == 1 && tool_calls[0].id == "tool-1")
             );
-            assert!(
-                stream_items
-                    .iter()
-                    .any(|item| matches!(item, StreamItem::ToolCall(call) if call.id == "tool-1"))
-            );
+            assert!(stream_items
+                .iter()
+                .any(|item| matches!(item, StreamItem::ToolCall(call) if call.id == "tool-1")));
         }
     }
 }
@@ -662,10 +684,15 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
         assert_eq!(evidence.usage, expected, "{case}");
         let attempts = provider.transport.attempts.load(Ordering::SeqCst);
         let (refused, evidence) = port.stream_authorized_metered_chat(
-            &request(), &mut |_| {}, &CancelToken::new(), 16,
+            &request(),
+            &mut |_| {},
+            &CancelToken::new(),
+            16,
             &mut || Err("wallet refused".into()),
         );
-        assert!(matches!(refused, ProviderOutcome::Internal { detail } if detail == "wallet refused"));
+        assert!(
+            matches!(refused, ProviderOutcome::Internal { detail } if detail == "wallet refused")
+        );
         assert!(!evidence.entered_transport);
         assert!(evidence.usage.is_none());
         assert_eq!(provider.transport.attempts.load(Ordering::SeqCst), attempts);

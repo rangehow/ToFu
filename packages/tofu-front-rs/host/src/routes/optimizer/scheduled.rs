@@ -4,7 +4,8 @@ use super::{optimizer_enabled, run, NativeRoutes};
 use serde_json::{json, Value};
 use tofu_contracts::optimizer_run::BUILTIN_FIELD;
 use tofu_scheduler::manager::{
-    builtin_task_spec, daily_optimizer_local_timestamp, DAILY_OPTIMIZER_COMMAND, DAILY_OPTIMIZER_KEY,
+    builtin_task_spec, daily_optimizer_local_timestamp, DAILY_OPTIMIZER_COMMAND,
+    DAILY_OPTIMIZER_KEY,
 };
 
 pub async fn run_scheduled_optimizer(
@@ -15,11 +16,14 @@ pub async fn run_scheduled_optimizer(
     if !optimizer_enabled(routes) {
         return Ok(());
     }
-    let executor = routes.task_execution().cloned().ok_or("optimizer_execution_unavailable")?;
+    let executor = routes
+        .task_execution()
+        .cloned()
+        .ok_or("optimizer_execution_unavailable")?;
     let now = daily_optimizer_local_timestamp(local_date).ok_or("optimizer_schedule_invalid")?;
     let scope = run::scheduled_scope(owner, local_date).ok_or("optimizer_schedule_invalid")?;
-    let mut definition = builtin_task_spec(DAILY_OPTIMIZER_KEY)
-        .expect("the Daily Optimizer built-in is registered");
+    let mut definition =
+        builtin_task_spec(DAILY_OPTIMIZER_KEY).expect("the Daily Optimizer built-in is registered");
     definition["task_id"] = json!(format!("daily-optimizer-{owner}"));
     definition["user_id"] = json!(owner);
     definition["created_at"] = json!(&now);
@@ -49,7 +53,9 @@ pub async fn run_scheduled_optimizer(
         return Err("optimizer_schedule_integrity".into());
     }
     if (task["enabled"] != true && task["enabled"] != 1)
-        || task["last_run"].as_str().is_some_and(|last| last >= now.as_str())
+        || task["last_run"]
+            .as_str()
+            .is_some_and(|last| last >= now.as_str())
     {
         return Ok(());
     }

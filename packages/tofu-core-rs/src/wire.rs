@@ -126,7 +126,8 @@ fn to_chat(body: &Msg, route: &RouteSpec<'_>) -> Result<Msg> {
 // ── Anthropic Messages ─────────────────────────────────────────────────────
 
 fn owned_image_url(image_url: Option<&Value>) -> Result<&str> {
-    image_url.and_then(|image| image["url"].as_str())
+    image_url
+        .and_then(|image| image["url"].as_str())
         .ok_or_else(|| Error::Unsupported("verified image payload is missing".into()))
 }
 
@@ -361,7 +362,9 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
         match role {
             "system" | "developer" => {
                 let blocks = match content {
-                    Some(value) if truthy(Some(value)) => anthropic_content_blocks(Some(value), false)?,
+                    Some(value) if truthy(Some(value)) => {
+                        anthropic_content_blocks(Some(value), false)?
+                    }
                     _ => anthropic_content_blocks(Some(&json!("")), false)?,
                 };
                 system.extend(blocks);
@@ -761,7 +764,11 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
                     }
                 }
                 if parts.is_empty() {
-                    let text = if text.is_empty() { "[empty message]".to_owned() } else { text };
+                    let text = if text.is_empty() {
+                        "[empty message]".to_owned()
+                    } else {
+                        text
+                    };
                     parts.push(json!({"text":text}));
                 }
                 contents.push(json!({
@@ -1024,13 +1031,18 @@ pub fn prepare(body: Msg, protocol: Protocol, route: &RouteSpec<'_>) -> Result<S
 
 /// The resident supplies only image payloads it resolved under the current owner.
 pub(crate) fn prepare_with_owned_media(
-    body: Msg, protocol: Protocol, route: &RouteSpec<'_>,
+    body: Msg,
+    protocol: Protocol,
+    route: &RouteSpec<'_>,
 ) -> Result<SealedRequest> {
     prepare_scoped(body, protocol, route, true)
 }
 
 fn prepare_scoped(
-    mut body: Msg, protocol: Protocol, route: &RouteSpec<'_>, owned_media: bool,
+    mut body: Msg,
+    protocol: Protocol,
+    route: &RouteSpec<'_>,
+    owned_media: bool,
 ) -> Result<SealedRequest> {
     crate::route::check_profile(route.inference_profile)?;
     let model = body

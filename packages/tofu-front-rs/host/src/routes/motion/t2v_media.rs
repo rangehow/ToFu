@@ -168,7 +168,11 @@ fn op_prepare_request(payload: &Value) -> Result<Value, String> {
     }))
 }
 
-fn parse_bounded_object(raw_len: i64, raw_text: &str, what: &str) -> Result<Map<String, Value>, String> {
+fn parse_bounded_object(
+    raw_len: i64,
+    raw_text: &str,
+    what: &str,
+) -> Result<Map<String, Value>, String> {
     if raw_len > MAX_TASK_RESPONSE_BYTES {
         return Err(format!("{what} response exceeds 2 MiB"));
     }

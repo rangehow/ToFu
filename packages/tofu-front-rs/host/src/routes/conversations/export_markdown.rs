@@ -345,12 +345,7 @@ pub(super) async fn handle_export_conversation(
     let document = match get_document(routes, conv_id, user_id, 0, None).await {
         Ok(Some(doc)) => doc,
         Ok(None) => {
-            return v4_not_found(
-                method,
-                "Conversation not found",
-                path,
-                request_id,
-            );
+            return v4_not_found(method, "Conversation not found", path, request_id);
         }
         Err(err) if err.code == "database_conflict" => {
             return v4_conflict(
@@ -390,4 +385,3 @@ pub(super) async fn handle_export_conversation(
     }
     resp
 }
-

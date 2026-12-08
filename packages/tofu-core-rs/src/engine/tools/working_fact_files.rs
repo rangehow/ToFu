@@ -52,9 +52,14 @@ impl TaskSources {
         }
     }
 
-    pub(super) fn consumer_execution<'a>(&'a self, task: &'a str) -> tofu_contracts::working_facts_records::ConsumerExecution<'a> {
+    pub(super) fn consumer_execution<'a>(
+        &'a self,
+        task: &'a str,
+    ) -> tofu_contracts::working_facts_records::ConsumerExecution<'a> {
         tofu_contracts::working_facts_records::ConsumerExecution {
-            task, turn: &self.turn, attempt: &self.attempt,
+            task,
+            turn: &self.turn,
+            attempt: &self.attempt,
         }
     }
 

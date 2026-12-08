@@ -18,43 +18,43 @@
 
 pub mod browser;
 pub mod command;
-#[cfg(unix)]
-pub(in crate::engine) mod managed_file_write;
-pub(in crate::engine) mod file_effect_inspection;
 pub(super) mod command_background;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_records;
 #[cfg(target_os = "linux")]
-pub(super) mod command_background_wake;
-#[cfg(target_os = "linux")]
 pub(super) mod command_background_wait;
+#[cfg(target_os = "linux")]
+pub(super) mod command_background_wake;
 pub(super) mod command_services;
+pub(in crate::engine) mod file_effect_inspection;
+#[cfg(unix)]
+pub(in crate::engine) mod managed_file_write;
 pub mod project_checkers;
 pub use super::client_tool_handoff::ClientOnlyToolPort;
 pub(crate) mod command_stdin;
+pub(in crate::engine) mod coordinator_board;
+pub(super) mod coordinator_report;
+mod coordinator_report_tasks;
+pub(super) mod device_wait;
 pub mod domain_cli;
 pub mod fs_ops;
-#[cfg(unix)]
-pub(crate) mod project_files;
 mod human_guidance;
 pub mod mcp;
+pub(crate) mod paper_build;
+#[cfg(unix)]
+pub(crate) mod project_files;
 pub mod registry;
+pub(super) mod research_discovery;
+pub(crate) mod resource_download;
+mod resource_tools;
+pub(super) mod response_documents;
 pub mod search;
 pub mod storage_tools;
 pub(in crate::engine) mod swarm_archive;
 #[cfg(target_os = "linux")]
 mod swarm_current;
-pub(crate) mod paper_build;
-pub mod tool_role_policy;
-mod resource_tools;
-pub(crate) mod resource_download;
-pub(super) mod research_discovery;
-pub(super) mod response_documents;
-pub(super) mod coordinator_report;
-pub(in crate::engine) mod coordinator_board;
-mod coordinator_report_tasks;
-pub(super) mod device_wait;
 pub(super) mod timer_create;
+pub mod tool_role_policy;
 pub mod web;
 mod web_archive;
 mod web_evidence;
@@ -144,7 +144,11 @@ pub struct ProductionToolPort {
     pub storage_client: Option<Arc<StorageV2Client>>,
     response_publication: Option<response_documents::PublicationRoot>,
     research_discovery_model: Option<String>,
-    colab_execution: Option<(PathBuf, Arc<McpHostClient>, resource_tools::colab::HomeWorkspace)>,
+    colab_execution: Option<(
+        PathBuf,
+        Arc<McpHostClient>,
+        resource_tools::colab::HomeWorkspace,
+    )>,
     pub web_config: WebToolConfig,
     managed_search_host: Option<Arc<McpHostClient>>,
     pub domain_cli: Option<Arc<DomainCliPool>>,
@@ -322,7 +326,10 @@ impl ProductionToolPort {
         self
     }
 
-    pub(super) fn with_response_publication(mut self, root: response_documents::PublicationRoot) -> Self {
+    pub(super) fn with_response_publication(
+        mut self,
+        root: response_documents::PublicationRoot,
+    ) -> Self {
         self.tool_schemas.insert(
             response_documents::NAME.into(),
             response_documents::specification()["function"]["parameters"].clone(),
@@ -333,15 +340,21 @@ impl ProductionToolPort {
 
     pub(super) fn with_research_discovery(mut self, model: &str) -> Self {
         self.research_discovery_model = Some(model.to_owned());
-        self.tool_schemas.insert("produce_research".into(), research_discovery::specification()["function"]["parameters"].clone());
+        self.tool_schemas.insert(
+            "produce_research".into(),
+            research_discovery::specification()["function"]["parameters"].clone(),
+        );
         self
     }
 
     pub fn permits_timer_management(context: Option<&Map<String, Value>>) -> bool {
         context.is_some_and(|config| {
             config.get("schedulerEnabled").and_then(Value::as_bool) == Some(true)
-                && config.get("plan_mode").or_else(|| config.get("planMode"))
-                    .and_then(Value::as_bool) != Some(true)
+                && config
+                    .get("plan_mode")
+                    .or_else(|| config.get("planMode"))
+                    .and_then(Value::as_bool)
+                    != Some(true)
                 && Self::permits_owner_conversation_tools(config)
         })
     }
@@ -372,7 +385,8 @@ impl ProductionToolPort {
         }
         self.tool_schemas.insert(
             coordinator_report::NAME.into(),
-            coordinator_report::specification(binding.accepts_files)["function"]["parameters"].clone(),
+            coordinator_report::specification(binding.accepts_files)["function"]["parameters"]
+                .clone(),
         );
         self.coordinator_report = Some(binding);
         self
@@ -390,7 +404,8 @@ impl ProductionToolPort {
     pub(super) fn with_timer_creation(mut self, binding: timer_create::Binding) -> Self {
         use tofu_contracts::timer_management::{create_specification, CREATE_NAME};
         self.tool_schemas.insert(
-            CREATE_NAME.into(), create_specification()["function"]["parameters"].clone(),
+            CREATE_NAME.into(),
+            create_specification()["function"]["parameters"].clone(),
         );
         self.timer_creation = Some(binding);
         self
@@ -591,12 +606,25 @@ impl ToolPort for ProductionToolPort {
     }
 
     #[cfg(unix)]
-    fn select_working_fact_input(&self, tokens: u64, cancel: &CancelToken) -> Option<super::ports::WorkingFactInput> {
-        working_fact_context::select(&self.working_fact_context()?, self.working_files.as_ref()?, tokens, cancel)
+    fn select_working_fact_input(
+        &self,
+        tokens: u64,
+        cancel: &CancelToken,
+    ) -> Option<super::ports::WorkingFactInput> {
+        working_fact_context::select(
+            &self.working_fact_context()?,
+            self.working_files.as_ref()?,
+            tokens,
+            cancel,
+        )
     }
 
     #[cfg(unix)]
-    fn prepare_working_fact_input(&self, input: &super::ports::WorkingFactInput, cancel: &CancelToken) -> bool {
+    fn prepare_working_fact_input(
+        &self,
+        input: &super::ports::WorkingFactInput,
+        cancel: &CancelToken,
+    ) -> bool {
         let (Some(ctx), Some(task)) = (self.working_fact_context(), &self.working_files) else {
             return false;
         };
@@ -604,7 +632,11 @@ impl ToolPort for ProductionToolPort {
     }
 
     #[cfg(unix)]
-    fn confirm_working_fact_input(&self, input: &super::ports::WorkingFactInput, cancel: &CancelToken) {
+    fn confirm_working_fact_input(
+        &self,
+        input: &super::ports::WorkingFactInput,
+        cancel: &CancelToken,
+    ) {
         if let (Some(ctx), Some(task)) = (self.working_fact_context(), &self.working_files) {
             working_fact_context::confirm(&ctx, task, input, cancel);
         }
@@ -625,25 +657,35 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn run_with_live_events(
-        &self, call: &ToolCall, round: u32, operation_id: &str,
-        publish: super::ports::ToolEventPublisher, cancel: &CancelToken,
+        &self,
+        call: &ToolCall,
+        round: u32,
+        operation_id: &str,
+        publish: super::ports::ToolEventPublisher,
+        cancel: &CancelToken,
     ) -> ToolRun {
         if let Some(tool) = self.client_tools.get(&call.name) {
             let Some(registry) = &self.registry else {
-                return ToolRun::RefusedBeforeEntry { reason: "Client tool execution has no active Turn owner.".into() };
+                return ToolRun::RefusedBeforeEntry {
+                    reason: "Client tool execution has no active Turn owner.".into(),
+                };
             };
             return tool.invoke(registry, self.owner_user_id, &self.task_id, call, publish);
         }
         #[cfg(unix)]
-        if let Some(run) = self.managed_file_write.as_ref().and_then(|binding| {
-            binding.run(self, call, operation_id, &publish, cancel)
-        }) {
+        if let Some(run) = self
+            .managed_file_write
+            .as_ref()
+            .and_then(|binding| binding.run(self, call, operation_id, &publish, cancel))
+        {
             return run;
         }
         let _events = self.registry.as_ref().and_then(|registry| {
-            (self.command_stdin && call.name == "run_command").then(|| {
-                registry.attach_command_events(&self.task_id, &call.id, operation_id, publish)
-            }).flatten()
+            (self.command_stdin && call.name == "run_command")
+                .then(|| {
+                    registry.attach_command_events(&self.task_id, &call.id, operation_id, publish)
+                })
+                .flatten()
         });
         self.run_in_round(call, round, cancel)
     }
@@ -676,7 +718,9 @@ impl ToolPort for ProductionToolPort {
 
     fn requires_live_events(&self, name: &str) -> bool {
         #[cfg(unix)]
-        if tofu_contracts::project_file_write::supports_managed_replacement(name) && self.managed_file_write.is_some() {
+        if tofu_contracts::project_file_write::supports_managed_replacement(name)
+            && self.managed_file_write.is_some()
+        {
             return true;
         }
         self.client_tools.contains_key(name)
@@ -688,10 +732,19 @@ impl ToolPort for ProductionToolPort {
                 .is_ok_and(|args| args["bind_sources"] != true)
     }
 
-    fn stage_offloaded_result(&self, round: u32, call: &ToolCall, artifact: &str, body: &str, preview: &str) {
+    fn stage_offloaded_result(
+        &self,
+        round: u32,
+        call: &ToolCall,
+        artifact: &str,
+        body: &str,
+        preview: &str,
+    ) {
         #[cfg(unix)]
         if let Some(scope) = &self.working_files {
-            scope.tools.attach_archive(round, call, artifact, body, preview);
+            scope
+                .tools
+                .attach_archive(round, call, artifact, body, preview);
         }
     }
 
@@ -707,7 +760,11 @@ impl ToolPort for ProductionToolPort {
 
     fn effect_class(&self, name: &str) -> EffectClass {
         if let Some(tool) = self.client_tools.get(name) {
-            return if tool.write { EffectClass::Mutating } else { EffectClass::ReadOnly };
+            return if tool.write {
+                EffectClass::Mutating
+            } else {
+                EffectClass::ReadOnly
+            };
         }
         if name.starts_with("mcp__") {
             return if self
@@ -742,7 +799,9 @@ impl ProductionToolPort {
     #[cfg(unix)]
     pub(super) fn permits_working_facts(config: &Map<String, Value>) -> bool {
         Self::permits_owner_conversation_tools(config)
-            && !config.get("plan_mode").or_else(|| config.get("planMode"))
+            && !config
+                .get("plan_mode")
+                .or_else(|| config.get("planMode"))
                 .is_some_and(|value| value == true)
     }
 
@@ -755,7 +814,10 @@ impl ProductionToolPort {
         claim: super::storage_v2::WorkerClaim,
     ) -> Self {
         self.working_files = Some(working_fact_files::TaskSources::new(
-            tenant, turn.to_owned(), attempt.to_owned(), claim,
+            tenant,
+            turn.to_owned(),
+            attempt.to_owned(),
+            claim,
         ));
         self
     }
@@ -820,7 +882,9 @@ impl ProductionToolPort {
             return ToolRun::Cancelled { entered: false };
         }
         if self.dag_read_only && !self::tool_role_policy::dag_worker_tool(&call.name, false) {
-            return ToolRun::RefusedBeforeEntry { reason: "Read-only project worker tool scope".into() };
+            return ToolRun::RefusedBeforeEntry {
+                reason: "Read-only project worker tool scope".into(),
+            };
         }
         let schema = self.tool_schemas.get(&call.name);
         let args: Value = match serde_json::from_str::<Value>(&call.arguments) {
@@ -840,11 +904,19 @@ impl ProductionToolPort {
         // route and schema maps, but old transcripts may still call it.
         if call.name == "router_project" {
             let Some(tool) = &self.router_project else {
-                return ToolRun::RefusedBeforeEntry { reason: "Project lifecycle requires the main coordinator".into() };
+                return ToolRun::RefusedBeforeEntry {
+                    reason: "Project lifecycle requires the main coordinator".into(),
+                };
             };
             return match tool(&args) {
-                Ok(value) => ToolRun::Finished { output: value.to_string(), is_error: false },
-                Err(output) => ToolRun::Finished { output, is_error: true },
+                Ok(value) => ToolRun::Finished {
+                    output: value.to_string(),
+                    is_error: false,
+                },
+                Err(output) => ToolRun::Finished {
+                    output,
+                    is_error: true,
+                },
             };
         }
 
@@ -1248,10 +1320,7 @@ impl ProductionToolPort {
 }
 
 fn is_human_gate_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "ask_human" | "ask_user_question" | "request_approval"
-    )
+    matches!(name, "ask_human" | "ask_user_question" | "request_approval")
 }
 
 #[cfg(test)]

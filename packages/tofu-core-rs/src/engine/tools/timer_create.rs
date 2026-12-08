@@ -1,7 +1,9 @@
 //! Create a supported timer from the exact live owner Attempt.
 
 use serde_json::{json, Value};
-use tofu_contracts::timer_management::{workspace_file_path, LiteralTimerArguments, LiteralTimerCreation};
+use tofu_contracts::timer_management::{
+    workspace_file_path, LiteralTimerArguments, LiteralTimerCreation,
+};
 
 use super::super::{cancel::CancelToken, types::ToolRun};
 use super::storage_tools::{storage_err_run, StorageToolContext};
@@ -66,7 +68,10 @@ pub(super) fn execute(
     }
     let manual = workspace_file_path(&request.arguments.condition_command).is_some();
     let (readiness, message) = if manual {
-        ("manual", "Saved for this conversation. Use Check to evaluate the managed workspace file.")
+        (
+            "manual",
+            "Saved for this conversation. Use Check to evaluate the managed workspace file.",
+        )
     } else {
         ("scheduled", "Saved for this conversation. The server checks this timer on its interval. Use Check for an immediate evaluation.")
     };

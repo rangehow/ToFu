@@ -44,8 +44,11 @@ pub fn register(registry: &mut Registry) {
             .with_timeout(project::PROJECT_RELINK_STORAGE_DEADLINE_SECONDS),
     );
     add(registry, "task_results.replay_get", OperationSpec::query(records::task_results_replay_get));
-    add(registry, tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION,
-        OperationSpec::query(records::task_results_headless_replay_page));
+    add(
+        registry,
+        tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION,
+        OperationSpec::query(records::task_results_headless_replay_page),
+    );
     add(registry, "task_results.summary_list", OperationSpec::query(records::task_results_summary_list));
     add(
         registry,
@@ -53,7 +56,8 @@ pub fn register(registry: &mut Registry) {
         OperationSpec::query(records::task_results_cost_experiment_scan),
     );
     add(
-        registry, "task_results.checkpoint",
+        registry,
+        "task_results.checkpoint",
         OperationSpec::command(false, records::task_results_checkpoint).with_receipt_when_true("_nativeRoleCheckpoint"),
     );
     add(registry, "task_results.abort", OperationSpec::command(false, records::task_results_abort));

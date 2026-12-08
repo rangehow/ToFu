@@ -188,9 +188,7 @@ pub(crate) fn lookup_paper_report_task(
 pub(crate) fn abort_paper_task(owner_id: i64, task_id: &str) -> bool {
     let mut guard = task_registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rec) = guard.get_mut(task_id) {
-        if rec.owner_user_id == owner_id
-            && rec.podcast_scope.is_none()
-        {
+        if rec.owner_user_id == owner_id && rec.podcast_scope.is_none() {
             rec.aborted = true;
             rec.status = "aborted".to_owned();
             rec.updated_at = now_seconds();
@@ -254,7 +252,8 @@ pub(crate) async fn stop_paper_task(
         if task.status == "aborted" {
             return PaperTaskStop::Confirmed;
         }
-        if !task.is_live() || (kind == CancellablePaperKind::Podcast && task.stage == "publishing") {
+        if !task.is_live() || (kind == CancellablePaperKind::Podcast && task.stage == "publishing")
+        {
             return PaperTaskStop::Terminal;
         }
         let Some(signal) = &task.stop_signal else {
@@ -675,18 +674,31 @@ async fn save_paper_library_entry(
         ("user_id".to_owned(), Value::from(owner_id)),
         ("id".to_owned(), Value::String(paper_id.to_owned())),
     ]);
-    let previous = routes.query("paper.library.get", identity).await.map_err(|_| unavailable())?;
+    let previous = routes
+        .query("paper.library.get", identity)
+        .await
+        .map_err(|_| unavailable())?;
     if !previous.is_null() && !previous.is_object() {
         return Err(unavailable());
     }
-    let retained = if previous["paperHash"] == entry["paper_hash"] { &previous } else { &Value::Null };
-    let title = retained["title"].as_str().filter(|title| !title.is_empty())
-        .or_else(|| entry["title"].as_str()).unwrap_or_default().to_owned();
+    let retained = if previous["paperHash"] == entry["paper_hash"] {
+        &previous
+    } else {
+        &Value::Null
+    };
+    let title = retained["title"]
+        .as_str()
+        .filter(|title| !title.is_empty())
+        .or_else(|| entry["title"].as_str())
+        .unwrap_or_default()
+        .to_owned();
     if retained["pdfFilename"] == entry["filename"]
         && retained["parsedText"] == entry["parsed_text"]
         && retained["pageCount"] == entry["pages"]
         && retained["images"] == entry["images"]
-        && entry.get("arxiv_id").is_none_or(|id| retained["arxivId"] == *id)
+        && entry
+            .get("arxiv_id")
+            .is_none_or(|id| retained["arxivId"] == *id)
     {
         return Ok(title);
     }
@@ -706,9 +718,17 @@ async fn save_paper_library_entry(
         "created_at":previous["createdAt"].as_i64().filter(|clock| *clock > 0).unwrap_or(now),
         "updated_at":now,
     });
-    let receipt = format!("paper-upload:{owner_id}:{}", sha256_hex(payload.to_string().as_bytes()));
-    let Value::Object(payload) = payload else { unreachable!() };
-    let saved = routes.command("paper.library.put", payload, Some(receipt)).await.map_err(|_| unavailable())?;
+    let receipt = format!(
+        "paper-upload:{owner_id}:{}",
+        sha256_hex(payload.to_string().as_bytes())
+    );
+    let Value::Object(payload) = payload else {
+        unreachable!()
+    };
+    let saved = routes
+        .command("paper.library.put", payload, Some(receipt))
+        .await
+        .map_err(|_| unavailable())?;
     if saved["saved"] != true {
         return Err(unavailable());
     }
@@ -728,7 +748,10 @@ async fn ingest_pdf_bytes_into_library(
     abstract_text: Option<String>,
 ) -> Result<Map<String, Value>, (StatusCode, String)> {
     if pdf_bytes.len() < 16 || !pdf_bytes.starts_with(b"%PDF-") {
-        return Err((StatusCode::BAD_REQUEST, "Invalid PDF file (missing %PDF header)".to_owned()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid PDF file (missing %PDF header)".to_owned(),
+        ));
     }
     let full_hash = sha256_hex(&pdf_bytes);
     let phash = full_hash[..16.min(full_hash.len())].to_owned();
@@ -749,7 +772,12 @@ async fn ingest_pdf_bytes_into_library(
     let img_dir = paper_images_dir(routes, &phash);
     let phash_clone = phash.clone();
     let pdf_len = pdf_bytes.len();
-    let save_failed = || (StatusCode::INTERNAL_SERVER_ERROR, "Could not save the PDF".to_owned());
+    let save_failed = || {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not save the PDF".to_owned(),
+        )
+    };
     let (pages, text, images) =
         tokio::task::spawn_blocking(move || -> std::io::Result<(usize, String, Vec<Value>)> {
             std::fs::create_dir_all(&pdir)?;
@@ -800,7 +828,8 @@ async fn ingest_pdf_bytes_into_library(
     out.insert("created_at".to_owned(), Value::from(now));
     out.insert("updated_at".to_owned(), Value::from(now));
 
-    let title = save_paper_library_entry(routes, owner_id, paper_id, &out).await
+    let title = save_paper_library_entry(routes, owner_id, paper_id, &out)
+        .await
         .map_err(|message| (StatusCode::SERVICE_UNAVAILABLE, message))?;
     out.insert("title".to_owned(), Value::String(title));
     Ok(out)
@@ -835,7 +864,8 @@ async fn run_paper_llm_text(
         Some(4096),
         None,
     );
-    let content = request_paper_chat_text(&target, url, hdrs, req_body, stop, 120, 8 * 1024 * 1024).await?;
+    let content =
+        request_paper_chat_text(&target, url, hdrs, req_body, stop, 120, 8 * 1024 * 1024).await?;
     Ok(content.map(|text| (text, target.model_id)))
 }
 
@@ -850,7 +880,15 @@ async fn request_paper_chat_text(
 ) -> Result<Option<String>, String> {
     let response = match stop {
         Some(signal) => {
-            post_bytes_until_stopped(&url, &headers, body, timeout_seconds, response_limit, signal).await
+            post_bytes_until_stopped(
+                &url,
+                &headers,
+                body,
+                timeout_seconds,
+                response_limit,
+                signal,
+            )
+            .await
         }
         None => request_bytes(
             "POST",
@@ -1138,7 +1176,9 @@ pub(crate) async fn handle(
                     StatusCode::OK,
                     &Value::Object(doc),
                 )),
-                Err((status, msg)) => Some(v4_status_problem(method, status, &msg, path, request_id)),
+                Err((status, msg)) => {
+                    Some(v4_status_problem(method, status, &msg, path, request_id))
+                }
             }
         }
         "/api/paper/fetch-arxiv-stream" => {
@@ -1369,7 +1409,9 @@ pub(crate) async fn handle(
                     &Value::Object(doc),
                     request_id,
                 )),
-                Err((status, msg)) => Some(v4_status_problem(method, status, &msg, path, request_id)),
+                Err((status, msg)) => {
+                    Some(v4_status_problem(method, status, &msg, path, request_id))
+                }
             }
         }
         "/api/v4/paper/search-arxiv" => {
@@ -1972,9 +2014,9 @@ pub(crate) async fn handle(
                 request_id,
             ))
         }
-        "/api/v4/paper/podcast/start" => Some(
-            podcast::start(routes, method, path, headers, body, principal, request_id).await,
-        ),
+        "/api/v4/paper/podcast/start" => {
+            Some(podcast::start(routes, method, path, headers, body, principal, request_id).await)
+        }
         "/api/v4/paper/video/start" => {
             let Some(ctx) = principal else {
                 return Some(v4_unauthorized(method, path, request_id));

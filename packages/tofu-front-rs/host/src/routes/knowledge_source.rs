@@ -5,7 +5,9 @@ use std::path::Path;
 
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{fsync, openat, unlinkat, AtFlags, Mode, OFlags};
-use tofu_knowledge_studio::knowledge::source_files::{knowledge_directory, validate_stored_name, FileArea};
+use tofu_knowledge_studio::knowledge::source_files::{
+    knowledge_directory, validate_stored_name, FileArea,
+};
 
 pub(super) use tofu_knowledge_studio::knowledge::source_files::{open_asset, open_document_source};
 

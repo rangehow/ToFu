@@ -55,7 +55,9 @@ pub fn validate_mailbox_scope_settings(p: &Value) -> Result<String, RpcError> {
         .and_then(Value::as_str)
         .is_some_and(|s| (1..=256).contains(&s.chars().count()));
     if !valid_id {
-        return Err(RpcError::project_message("A bounded conversation ID is required"));
+        return Err(RpcError::project_message(
+            "A bounded conversation ID is required",
+        ));
     }
     let settings = p.get("settings").and_then(Value::as_object);
     let Some(s) = settings else {
@@ -168,9 +170,10 @@ pub fn validate_sender_pointer(p: &Value) -> Result<Value, RpcError> {
 }
 
 pub fn plan_seal_segment(p: &Value) -> Result<Value, RpcError> {
-    let head = p.get("head").and_then(Value::as_object).ok_or_else(|| {
-        RpcError::storage_integrity("Invalid project mailbox head")
-    })?;
+    let head = p
+        .get("head")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::storage_integrity("Invalid project mailbox head"))?;
     let binding = p.get("binding").cloned().unwrap_or(Value::Null);
     let revision = p.get("revision").and_then(Value::as_i64).unwrap_or(0);
     let size = p.get("size").and_then(Value::as_u64).unwrap_or(1) as usize;
@@ -203,7 +206,9 @@ pub fn plan_seal_segment(p: &Value) -> Result<Value, RpcError> {
     let mut links = Map::new();
     for sender in &sender_order {
         let count = counts[sender];
-        let ptr = pointers.and_then(|m| m.get(sender)).and_then(Value::as_object);
+        let ptr = pointers
+            .and_then(|m| m.get(sender))
+            .and_then(Value::as_object);
         let link = match ptr {
             None => json!({ "count": count, "cumulative": count, "previous": -1 }),
             Some(po) => {
@@ -441,7 +446,10 @@ pub fn format_directory_rows(rows: &[Value], truncate_256: bool) -> Vec<Value> {
                 .unwrap_or("")
                 .to_owned();
             let chars = content.chars().count();
-            obj.insert("content".to_owned(), Value::String(truncate_chars(&content, 256)));
+            obj.insert(
+                "content".to_owned(),
+                Value::String(truncate_chars(&content, 256)),
+            );
             obj.insert("contentChars".to_owned(), json!(chars));
             obj.insert("contentTruncated".to_owned(), Value::Bool(chars > 256));
             Value::Object(obj)
@@ -477,7 +485,10 @@ pub fn format_page_view(p: &Value) -> Value {
                     }
                 }
                 let content = obj.get("content").and_then(Value::as_str).unwrap_or("");
-                out.insert("content".to_owned(), Value::String(truncate_chars(content, 256)));
+                out.insert(
+                    "content".to_owned(),
+                    Value::String(truncate_chars(content, 256)),
+                );
             }
             Value::Object(out)
         })
@@ -569,8 +580,12 @@ pub fn validate_board_call_rules(p: &Value) -> Result<Value, RpcError> {
         for list_key in ["tasks", "changes"] {
             if let Some(arr) = args.get(list_key).and_then(Value::as_array) {
                 for row in arr {
-                    let Some(robj) = row.as_object() else { continue };
-                    let Some(blocker) = robj.get("blocker") else { continue };
+                    let Some(robj) = row.as_object() else {
+                        continue;
+                    };
+                    let Some(blocker) = robj.get("blocker") else {
+                        continue;
+                    };
                     let truthy = match blocker {
                         Value::Null | Value::Bool(false) => false,
                         Value::Object(m) => !m.is_empty(),
@@ -645,7 +660,9 @@ pub fn plan_check_blockers(p: &Value) -> Result<Value, RpcError> {
         if previous.contains(task) {
             continue;
         }
-        let Some(tobj) = task.as_object() else { continue };
+        let Some(tobj) = task.as_object() else {
+            continue;
+        };
         let status = tobj.get("status").and_then(Value::as_str).unwrap_or("");
         if !OPEN_STATUSES.contains(&status) {
             continue;
@@ -732,14 +749,15 @@ pub fn validate_progress_head_integrity(p: &Value) -> Result<Value, RpcError> {
                     "Invalid Coordinator task board record",
                 ));
             };
-            let k = io
-                .get("key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator task board record"))?;
+            let k = io.get("key").and_then(Value::as_str).ok_or_else(|| {
+                RpcError::storage_integrity("Invalid Coordinator task board record")
+            })?;
             let ch_rev = io
                 .get("changedRevision")
                 .and_then(Value::as_i64)
-                .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator task board record"))?;
+                .ok_or_else(|| {
+                    RpcError::storage_integrity("Invalid Coordinator task board record")
+                })?;
             if !seen.insert(k.to_owned())
                 || io.get("scope").and_then(Value::as_object) != Some(scope)
                 || ch_rev > board_rev
@@ -841,7 +859,10 @@ pub fn classify_replaceable_blocker(blocker: &Value) -> Value {
         return json!({ "decision": "replace" });
     }
     if kind == "active_dispatch" || kind == "blocked_by_dependency" {
-        let old_id = obj.get("assignmentId").and_then(Value::as_str).unwrap_or("");
+        let old_id = obj
+            .get("assignmentId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if old_id.is_empty() {
             return json!({ "decision": "replace" });
         }
@@ -877,11 +898,11 @@ pub fn finalize_progress_read_state(p: &Value) -> Value {
     let progress_valid = opt_bool(p, "progress_valid", true);
     let has_witness = opt_bool(p, "has_witness", false);
 
-    let mut work = p.get("work_evidence").cloned().unwrap_or_else(continuation::unknown_work_evidence);
-    let mut proj_rows = p
-        .get("projected_rows")
-        .and_then(Value::as_array)
-        .cloned();
+    let mut work = p
+        .get("work_evidence")
+        .cloned()
+        .unwrap_or_else(continuation::unknown_work_evidence);
+    let mut proj_rows = p.get("projected_rows").and_then(Value::as_array).cloned();
 
     if !stable {
         work = continuation::unknown_work_evidence();
@@ -917,7 +938,9 @@ pub fn finalize_progress_read_state(p: &Value) -> Value {
         if let Some(rows) = proj_rows.as_mut() {
             if !latest_valid || !older_valid || !progress_valid {
                 for item in rows.iter_mut() {
-                    let Some(obj) = item.as_object_mut() else { continue };
+                    let Some(obj) = item.as_object_mut() else {
+                        continue;
+                    };
                     let aid = obj
                         .get("assignmentId")
                         .and_then(Value::as_str)
@@ -950,9 +973,7 @@ pub fn finalize_progress_read_state(p: &Value) -> Value {
         }
     }
 
-    let idle_keys = if all_valid
-        && !conflict
-        && work.get("requestId").is_some_and(|v| !v.is_null())
+    let idle_keys = if all_valid && !conflict && work.get("requestId").is_some_and(|v| !v.is_null())
     {
         let (running, dep_phases) =
             progress::idle_evidence_inputs(head, &work, proj_rows.as_deref());
@@ -1010,8 +1031,12 @@ pub fn filter_work_evidence_linked(p: &Value) -> Value {
     let mut linked_indices = Vec::new();
     let mut task_keys_per_linked = Vec::new();
     for (idx, row) in assignments.iter().enumerate() {
-        let Some(grant) = row.get("grant").and_then(Value::as_object) else { continue };
-        let Some(req) = row.get("request").and_then(Value::as_object) else { continue };
+        let Some(grant) = row.get("grant").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(req) = row.get("request").and_then(Value::as_object) else {
+            continue;
+        };
         if grant.get("owner").and_then(Value::as_i64) != Some(owner)
             || grant.get("tenant") != tenant
             || req.get("projectPath").and_then(Value::as_str) != Some(project)
@@ -1086,7 +1111,10 @@ pub fn check_witness_observe(p: &Value) -> Value {
                     valid = false;
                 }
             }
-            if let Some(prior) = existing_vers.and_then(|m| m.get(key_str)).and_then(non_bool_i64) {
+            if let Some(prior) = existing_vers
+                .and_then(|m| m.get(key_str))
+                .and_then(non_bool_i64)
+            {
                 let doc_ver = doc
                     .as_object()
                     .and_then(|o| o.get("version"))

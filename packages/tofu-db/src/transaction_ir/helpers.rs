@@ -363,7 +363,6 @@ pub(super) fn execute_fenced_indexed_append(
     crate::indexed_stream::append(database, transaction, request)
 }
 
-
 pub(super) fn invalid_input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -471,7 +470,6 @@ pub(super) fn referenced_slot(condition: EntityWriteCondition) -> Option<usize> 
     }
 }
 
-
 pub(super) fn condition_matches(
     condition: EntityWriteCondition,
     slots: &SparseSlotValues<Option<Option<Vec<u8>>>>,
@@ -490,7 +488,6 @@ pub(super) fn condition_matches(
             .ok_or_else(|| invalid_input("Transaction IR condition slot is unavailable")),
     }
 }
-
 
 pub(super) fn lookup_receipt(
     database: &AuthorityDatabase,
@@ -522,4 +519,3 @@ pub(super) fn lookup_receipt(
         effects.alternate_request_digest,
     )
 }
-

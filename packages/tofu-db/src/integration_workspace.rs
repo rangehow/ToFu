@@ -13,7 +13,10 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_contracts::integration_execution::{IntegrationAdvance, IntegrationExecution, IntegrationProgress, SubmissionCheckpoint, EXECUTION_FIELD, JOB_KIND};
+use tofu_contracts::integration_execution::{
+    IntegrationAdvance, IntegrationExecution, IntegrationProgress, SubmissionCheckpoint,
+    EXECUTION_FIELD, JOB_KIND,
+};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -941,14 +944,22 @@ pub(crate) fn execute(
         "integration.workspace.register" => register(database, tx, request),
         "integration.workspace.get" => get(database, tx, request),
         "integration.workspace.save_checkpoint" => checkpoint(database, tx, request),
-        "integration.workspace.submit" if request.payload.contains_key(tofu_contracts::assignment_publication::SUBMISSION_FIELD) => {
+        "integration.workspace.submit"
+            if request
+                .payload
+                .contains_key(tofu_contracts::assignment_publication::SUBMISSION_FIELD) =>
+        {
             assignment::submit(database, tx, request)
         }
         "integration.workspace.submit" => submit(database, tx, request),
         "integration.workspace.retry" => retry(database, tx, request),
         "integration.workspace.discard" => discard(database, tx, request),
         "integration.workspace.set_meta" => set_meta(database, tx, request),
-        "integration.workspace.claim_next" if request.payload.contains_key(tofu_contracts::assignment_publication::PROGRESS_FIELD) => {
+        "integration.workspace.claim_next"
+            if request
+                .payload
+                .contains_key(tofu_contracts::assignment_publication::PROGRESS_FIELD) =>
+        {
             assignment::advance(database, tx, request)
         }
         "integration.workspace.claim_next" => match request.payload.get("native_advance") {
@@ -1010,7 +1021,9 @@ fn register(
     let origin_raw = optional_text(&request.payload, "origin_json", 4000)?;
     let origin = origin_document(&origin_raw);
     if origin.get(EXECUTION_FIELD).is_some()
-        || origin.get(tofu_contracts::assignment_publication::WORKSPACE_PUBLICATION_FIELD).is_some()
+        || origin
+            .get(tofu_contracts::assignment_publication::WORKSPACE_PUBLICATION_FIELD)
+            .is_some()
     {
         return Err(invalid_input("Integration execution metadata is reserved"));
     }
@@ -1026,7 +1039,9 @@ fn register(
     let existing = read_workspace(database, tx, owner, project_root, task_id)?;
     if let Some(require_absent) = request.payload.get("require_absent") {
         if require_absent != true {
-            return Err(invalid_input("invalid integration registration precondition"));
+            return Err(invalid_input(
+                "invalid integration registration precondition",
+            ));
         }
         if existing.is_some() {
             return Err(conflict("Workspace registration already exists"));
@@ -1038,7 +1053,9 @@ fn register(
             return Err(conflict("Task delivery has been revoked"));
         }
         if tofu_contracts::assignment_publication::workspace_is_pinned(&origin) {
-            return Err(conflict("The workspace checkpoint is pinned by assignment publication"));
+            return Err(conflict(
+                "The workspace checkpoint is pinned by assignment publication",
+            ));
         }
     }
     if existing.as_ref().is_some_and(|workspace| {
@@ -1124,7 +1141,13 @@ fn get(
     request: &Request,
 ) -> io::Result<Option<Vec<u8>>> {
     let (owner, project_root, task_id) = public_identity(request)?;
-    bounded_response(&owned_workspace(database, tx, owner, project_root, task_id)?)
+    bounded_response(&owned_workspace(
+        database,
+        tx,
+        owner,
+        project_root,
+        task_id,
+    )?)
 }
 
 pub(crate) fn owned_workspace(
@@ -1149,15 +1172,23 @@ fn transition_public(
     let now = number(&request.payload, "now")?;
     let mut workspace = required_workspace(database, tx, owner, project_root, task_id)?;
     let old = workspace.clone();
-    if tofu_contracts::assignment_publication::workspace_is_pinned(&origin_document(&old.origin_raw)) {
-        return Err(conflict("The workspace checkpoint is pinned by assignment publication"));
+    if tofu_contracts::assignment_publication::workspace_is_pinned(&origin_document(
+        &old.origin_raw,
+    )) {
+        return Err(conflict(
+            "The workspace checkpoint is pinned by assignment publication",
+        ));
     }
     if let Some(witness) = request.payload.get("workspace_witness") {
         if !matches!(action, "checkpoint" | "discard" | "submit" | "retry") {
             return Err(invalid_input("unexpected integration workspace witness"));
         }
-        if witness != &workspace_projection(&old) && !(action == "discard" && old.state == "discarded") {
-            return Err(conflict("Integration workspace changed during the operation"));
+        if witness != &workspace_projection(&old)
+            && !(action == "discard" && old.state == "discarded")
+        {
+            return Err(conflict(
+                "Integration workspace changed during the operation",
+            ));
         }
     }
     if matches!(action, "submit" | "retry")
@@ -1165,8 +1196,12 @@ fn transition_public(
     {
         return Err(conflict("revoked task cannot enter the integration queue"));
     }
-    if matches!(action, "submit" | "retry") && origin_document(&workspace.origin_raw)["_projectDispatchAdmission"].is_object() {
-        return Err(conflict("A project assignment checkpoint requires its reviewed publication"));
+    if matches!(action, "submit" | "retry")
+        && origin_document(&workspace.origin_raw)["_projectDispatchAdmission"].is_object()
+    {
+        return Err(conflict(
+            "A project assignment checkpoint requires its reviewed publication",
+        ));
     }
     let mut job_id = None;
     match action {
@@ -1189,7 +1224,12 @@ fn transition_public(
                 workspace.base_sha = base;
             }
             if let Some(origin) = file_completion::origin(
-                database, tx, request, &old, &workspace.checkpoint_sha, now,
+                database,
+                tx,
+                request,
+                &old,
+                &workspace.checkpoint_sha,
+                now,
             )? {
                 workspace.origin_raw = origin.to_string();
             }
@@ -1221,11 +1261,15 @@ fn transition_public(
         "submit" => {
             if let Some(proposed) = request.payload.get("submission_checkpoint") {
                 if request.payload.get("queue_request_id").is_none() {
-                    return Err(invalid_input("A submission checkpoint requires a native integration job"));
+                    return Err(invalid_input(
+                        "A submission checkpoint requires a native integration job",
+                    ));
                 }
                 let proposed: SubmissionCheckpoint = serde_json::from_value(proposed.clone())
                     .map_err(|_| invalid_input("Invalid submission checkpoint"))?;
-                proposed.apply(&mut workspace_projection(&old)).map_err(conflict)?;
+                proposed
+                    .apply(&mut workspace_projection(&old))
+                    .map_err(conflict)?;
                 workspace.checkpoint_sha = proposed.checkpoint_sha;
                 workspace.base_sha = proposed.base_sha;
             } else if workspace.state != "checkpointed" || workspace.checkpoint_sha.is_empty() {
@@ -1318,33 +1362,51 @@ fn enqueue_integration(
     request: &Request,
     workspace: &mut Workspace,
 ) -> io::Result<Option<String>> {
-    let Some(raw) = request.payload.get("queue_request_id") else { return Ok(None) };
-    let command = raw.as_str().filter(|id| !id.is_empty() && id.len() <= 128)
+    let Some(raw) = request.payload.get("queue_request_id") else {
+        return Ok(None);
+    };
+    let command = raw
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 128)
         .ok_or_else(|| invalid_input("Invalid integration submission command"))?;
     if request.payload.get("workspace_witness").is_none() {
-        return Err(invalid_input("Integration submission requires its workspace witness"));
+        return Err(invalid_input(
+            "Integration submission requires its workspace witness",
+        ));
     }
     let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
-    let execution = IntegrationExecution::from_workspace(&workspace_projection(workspace), command, hash)
-        .ok_or_else(|| invalid_input("Integration submission could not pin the checkpoint"))?;
+    let execution =
+        IntegrationExecution::from_workspace(&workspace_projection(workspace), command, hash)
+            .ok_or_else(|| invalid_input("Integration submission could not pin the checkpoint"))?;
     let mut origin = origin_document(&workspace.origin_raw);
     origin[EXECUTION_FIELD] = json!({"jobId":execution.job_id});
-    origin.as_object_mut().expect("integration origin").remove("acceptanceRecord");
+    origin
+        .as_object_mut()
+        .expect("integration origin")
+        .remove("acceptanceRecord");
     workspace.origin_raw = origin.to_string();
     let payload = json!(execution);
-    let digest = hash(json!({"tenantId":"","taskKind":JOB_KIND,"payload":payload}).to_string().as_bytes());
-    crate::worker_job::enqueue(database, tx, crate::worker_job::EnqueueRequest {
-        task_id: execution.job_id.clone(),
-        user_id: execution.owner,
-        tenant_id: String::new(),
-        task_kind: JOB_KIND.into(),
-        payload,
-        idempotency_key: execution.job_id.clone(),
-        request_digest: digest,
-        priority: 100,
-        available_at_ms: request.now_ms,
-        now_ms: request.now_ms,
-    })?;
+    let digest = hash(
+        json!({"tenantId":"","taskKind":JOB_KIND,"payload":payload})
+            .to_string()
+            .as_bytes(),
+    );
+    crate::worker_job::enqueue(
+        database,
+        tx,
+        crate::worker_job::EnqueueRequest {
+            task_id: execution.job_id.clone(),
+            user_id: execution.owner,
+            tenant_id: String::new(),
+            task_kind: JOB_KIND.into(),
+            payload,
+            idempotency_key: execution.job_id.clone(),
+            request_digest: digest,
+            priority: 100,
+            available_at_ms: request.now_ms,
+            now_ms: request.now_ms,
+        },
+    )?;
     Ok(Some(execution.job_id))
 }
 fn checkpoint(
@@ -1399,7 +1461,9 @@ fn set_meta(
     }
     let mut workspace = required_workspace(database, tx, owner, project_root, task_id)?;
     let old = workspace.clone();
-    if patch.contains_key("delivery") && origin_document(&old.origin_raw)[publication]["phase"] == "applying" {
+    if patch.contains_key("delivery")
+        && origin_document(&old.origin_raw)[publication]["phase"] == "applying"
+    {
         return Err(conflict("An authorized worktree publication is applying"));
     }
     let mut origin = origin_document(&workspace.origin_raw)
@@ -1408,8 +1472,12 @@ fn set_meta(
         .unwrap_or_default();
     fence_delivery_patch(&Value::Object(origin.clone()), &mut patch);
     origin.extend(patch);
-    if delivery_denied(&Value::Object(origin.clone())) && is_active(&workspace.state)
-        && origin.get(EXECUTION_FIELD).and_then(|value| value.get("intent")).is_none()
+    if delivery_denied(&Value::Object(origin.clone()))
+        && is_active(&workspace.state)
+        && origin
+            .get(EXECUTION_FIELD)
+            .and_then(|value| value.get("intent"))
+            .is_none()
     {
         workspace.state = "checkpointed".to_owned();
         workspace.error.clear();
@@ -1499,7 +1567,11 @@ fn stale_integrating(
             if workspace.state != "integrating" {
                 return Err(invalid_data("integration active index state mismatch"));
             }
-            if workspace.updated_at < cutoff && origin_document(&workspace.origin_raw).get(EXECUTION_FIELD).is_none() {
+            if workspace.updated_at < cutoff
+                && origin_document(&workspace.origin_raw)
+                    .get(EXECUTION_FIELD)
+                    .is_none()
+            {
                 stale.push(workspace);
             }
             Ok(None::<()>)
@@ -1560,20 +1632,38 @@ fn advance_owned(
     let job: Value = decode(&job, "integration job")?;
     let execution: IntegrationExecution = serde_json::from_value(job["payload"].clone())
         .map_err(|_| invalid_data("Malformed integration job"))?;
-    if job["taskKind"] != JOB_KIND || job["idempotencyKey"] != lease.job_id
-        || execution.job_id != lease.job_id || execution.owner != owner
+    if job["taskKind"] != JOB_KIND
+        || job["idempotencyKey"] != lease.job_id
+        || execution.job_id != lease.job_id
+        || execution.owner != owner
     {
         return Err(conflict("Integration job is outside the worker scope"));
     }
-    let proof: Value = decode(&crate::worker_job::claim_state(
-        database, tx, &lease.job_id, &lease.worker_id, lease.token, request.now_ms,
-    )?, "integration lease")?;
+    let proof: Value = decode(
+        &crate::worker_job::claim_state(
+            database,
+            tx,
+            &lease.job_id,
+            &lease.worker_id,
+            lease.token,
+            request.now_ms,
+        )?,
+        "integration lease",
+    )?;
     if proof["ok"] != true {
         return Err(conflict("Integration worker lease expired"));
     }
-    let old = required_workspace(database, tx, owner, &execution.project_path, &execution.work_id)?;
+    let old = required_workspace(
+        database,
+        tx,
+        owner,
+        &execution.project_path,
+        &execution.work_id,
+    )?;
     let current = workspace_projection(&old);
-    if matches!(advance.progress, IntegrationProgress::Begin) && !execution.matches_workspace(&current, owner) {
+    if matches!(advance.progress, IntegrationProgress::Begin)
+        && !execution.matches_workspace(&current, owner)
+    {
         return bounded_response(&json!({"superseded":true}));
     }
     if matches!(advance.progress, IntegrationProgress::Prepared { .. })
@@ -1581,22 +1671,42 @@ fn advance_owned(
     {
         return Err(conflict("Integration work was revoked"));
     }
-    let next = execution.advance(&current, &advance.progress).map_err(conflict)?;
+    let next = execution
+        .advance(&current, &advance.progress)
+        .map_err(conflict)?;
     if current == next {
         return bounded_response(&current);
     }
     let mut workspace = old.clone();
-    workspace.state = next["state"].as_str().expect("projected workspace state").to_owned();
-    workspace.candidate_sha = next["candidate_sha"].as_str().expect("projected candidate").to_owned();
-    workspace.error = next["error"].as_str().expect("projected workspace error").to_owned();
+    workspace.state = next["state"]
+        .as_str()
+        .expect("projected workspace state")
+        .to_owned();
+    workspace.candidate_sha = next["candidate_sha"]
+        .as_str()
+        .expect("projected candidate")
+        .to_owned();
+    workspace.error = next["error"]
+        .as_str()
+        .expect("projected workspace error")
+        .to_owned();
     workspace.origin_raw = next["origin"].to_string();
     workspace.updated_at = request.now_ms as f64 / 1000.0;
     write_workspace(database, tx, Some(&old), &workspace)?;
     if let Some((kind, message, detail)) = advance.progress.event() {
-        append_event(database, tx, EventAppend {
-            owner, project_root: &execution.project_path, task_id: &execution.work_id,
-            kind, message, detail, now: workspace.updated_at,
-        })?;
+        append_event(
+            database,
+            tx,
+            EventAppend {
+                owner,
+                project_root: &execution.project_path,
+                task_id: &execution.work_id,
+                kind,
+                message,
+                detail,
+                now: workspace.updated_at,
+            },
+        )?;
     }
     bounded_response(&workspace_projection(&workspace))
 }
@@ -1750,7 +1860,9 @@ fn cas_state(
         return bounded_response(&json!({"changed":false}));
     };
     let origin = origin_document(&workspace.origin_raw);
-    if workspace.state != "integrating" || origin.get(EXECUTION_FIELD).is_some() || delivery_denied(&origin)
+    if workspace.state != "integrating"
+        || origin.get(EXECUTION_FIELD).is_some()
+        || delivery_denied(&origin)
     {
         return bounded_response(&json!({"changed":false}));
     }

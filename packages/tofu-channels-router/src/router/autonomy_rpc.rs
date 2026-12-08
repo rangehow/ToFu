@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
+use crate::error::RpcError;
 use crate::router::decision_gate::{
     evaluate_decision_proposal, resolve_redline_by_owner, sweep_stale_and_expired_decisions,
     trigger_optimistic_memo_rework, CallerRole, DecisionProposal, OptimisticDecisionMemo,
@@ -26,7 +27,6 @@ use crate::router::scoped_directive::{
     build_validated_scoped_directive, guard_legacy_broadcast_disabled, mark_directive_revoked,
     DirectiveOriginKind, EmitDirectiveInput, ScopedDirective,
 };
-use crate::error::RpcError;
 
 fn bad(message: impl Into<String>) -> RpcError {
     RpcError::value(message)

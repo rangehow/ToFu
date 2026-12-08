@@ -357,10 +357,15 @@ impl Executor {
         }
         use tofu_resource_fabric::network::public_page::{PROBE_COMMAND, STREAM_COMMAND};
         let delegated_web = cmd_type == PROBE_COMMAND
-            || (matches!(cmd_type.as_str(), "egress_http" | STREAM_COMMAND) && params["delegated"] == true);
-        let mut result = if delegated_web && !crate::config::delegates_public_web(
-            &crate::config::load(), workspace_link.0, workspace_link.1, workspace_link.2,
-        ) {
+            || (matches!(cmd_type.as_str(), "egress_http" | STREAM_COMMAND)
+                && params["delegated"] == true);
+        let mut result = if delegated_web
+            && !crate::config::delegates_public_web(
+                &crate::config::load(),
+                workspace_link.0,
+                workspace_link.1,
+                workspace_link.2,
+            ) {
             json!({"error": "This pairing has no public web delegation on the node."})
         } else if cmd_type == PROBE_COMMAND {
             match commands::egress::probe_delegated_web_share(&params) {
@@ -371,7 +376,8 @@ impl Executor {
             commands::egress::delegated_web_read(&params)
         } else if cmd_type == tofu_resource_fabric::network::tcp_service::OPEN_COMMAND {
             #[cfg(unix)]
-            let result = crate::tcp_forward::open_provider(workspace_link.1, workspace_link.2, &params);
+            let result =
+                crate::tcp_forward::open_provider(workspace_link.1, workspace_link.2, &params);
             #[cfg(not(unix))]
             let result: Result<(), String> = Err("TCP forwarding requires a POSIX node.".into());
             match result {
@@ -380,13 +386,27 @@ impl Executor {
             }
         } else if cmd_type == STREAM_COMMAND {
             let (_, base, credential) = workspace_link;
-            match commands::egress::stream_public_page(&cmd_id, base, credential, &params, delegated_web) {
+            match commands::egress::stream_public_page(
+                &cmd_id,
+                base,
+                credential,
+                &params,
+                delegated_web,
+            ) {
                 Ok(result) => result,
                 Err(error) => json!({"error": error}),
             }
         } else if tofu_resource_fabric::native_workspace::is_command(&cmd_type) {
             let (node, base, credential) = workspace_link;
-            commands::workspace_transfer::run(&cmd_type, &cmd_id, node, base, credential, params.clone(), self.runtime.stop.clone())
+            commands::workspace_transfer::run(
+                &cmd_type,
+                &cmd_id,
+                node,
+                base,
+                credential,
+                params.clone(),
+                self.runtime.stop.clone(),
+            )
         } else {
             commands::dispatch(&cmd_type, &params)
         };
@@ -581,7 +601,9 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                 },
             );
             if public_web_delegated {
-                frame.get_mut("protocol_features").expect("node inventory protocol features")
+                frame
+                    .get_mut("protocol_features")
+                    .expect("node inventory protocol features")
                     [tofu_resource_fabric::network::public_page::DELEGATION_FEATURE] = json!(1);
             }
             json!({"results": out_results, "streams": out_streams, "agent": Value::Object(frame.clone())})
@@ -799,7 +821,10 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
                 .spawn(move || {
                     let paper = (cmd["type"] == "paper_build")
                         .then(|| cmd["id"].as_str().unwrap_or("").to_string());
-                    worker.execute(cmd, (&workspace_link.0, &workspace_link.1, &workspace_link.2));
+                    worker.execute(
+                        cmd,
+                        (&workspace_link.0, &workspace_link.1, &workspace_link.2),
+                    );
                     // Every exit path (refusal, journal replay, build) frees the admission.
                     if let (Some(id), Some(paper)) = (paper, worker.paper.get()) {
                         paper.release(&id);

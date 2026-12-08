@@ -49,16 +49,17 @@ use super::intent_stall::{
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
     EventSink, LedgerFrame, ProviderPort, ProviderRequest, StoreError, StreamItem, ToolPort,
-    WorkingFactWireInput,
-    FILE_WRITE_PREPARED,
+    WorkingFactWireInput, FILE_WRITE_PREPARED,
 };
-use super::redaction::{redact_creation_receipt, redact_tool_content, redact_tool_run, SettlementRedactor};
+use super::redaction::{
+    redact_creation_receipt, redact_tool_content, redact_tool_run, SettlementRedactor,
+};
 use super::settlement::{stop_done_event, TerminalCandidate, TerminalKind, TurnSettlement};
 use super::steer::{delivery_record, inject_steers, take_steers, SteerLedger};
 use super::tool_effect::{
-    decide_entry, intent_event, plan_effect, project_failure, settle_effect, EffectScope, EntryDecision,
-    EntryRefusal, ExecutionEffect, FailureContext, RecoveryPolicy, ToolFailure, TypedToolError,
-    INTENT_NOT_ACKNOWLEDGED,
+    decide_entry, intent_event, plan_effect, project_failure, settle_effect, EffectScope,
+    EntryDecision, EntryRefusal, ExecutionEffect, FailureContext, RecoveryPolicy, ToolFailure,
+    TypedToolError, INTENT_NOT_ACKNOWLEDGED,
 };
 use super::tool_repair::parse_and_repair_tool_arguments;
 use super::types::{
@@ -205,7 +206,10 @@ enum RoundEnd {
     },
     /// The stream ended without a provider finish: resend the identical
     /// request in a new round.
-    Resend { text_only: bool, backoff_s: f64 },
+    Resend {
+        text_only: bool,
+        backoff_s: f64,
+    },
     /// A whole-turn re-run (`turn_retry`) after `backoff_s`.
     RetryTurn {
         backoff_s: f64,
@@ -405,11 +409,15 @@ impl Loop<'_> {
                     kind,
                     detail,
                 } => return self.settle_failed(round, &finish_reason, &kind, &detail),
-                RoundEnd::Resend { text_only, backoff_s } => {
+                RoundEnd::Resend {
+                    text_only,
+                    backoff_s,
+                } => {
                     canonical_text_retry &= text_only;
                     let boundary = self.runtime.scheduled_summary.filter(|_| {
                         self.runtime.ledger.is_none()
-                            && canonical_text_retry && applied_scheduled_request.is_none()
+                            && canonical_text_retry
+                            && applied_scheduled_request.is_none()
                     });
                     if let Some(source) = boundary {
                         source.begin_reply_retry(&self.trace.messages);
@@ -471,7 +479,10 @@ impl Loop<'_> {
                             self.trace.messages.push(nudge.nudge);
                             if let Err(error) = self.append_ledger_delta_tagged(
                                 before,
-                                &format!("{}:{round}:nudge:{}", self.config.attempt_id, self.stall_nudges),
+                                &format!(
+                                    "{}:{round}:nudge:{}",
+                                    self.config.attempt_id, self.stall_nudges
+                                ),
                             ) {
                                 return self.settle_storage_failure(&error);
                             }
@@ -501,10 +512,11 @@ impl Loop<'_> {
                             }
                             let answer = format!("{}{text}", self.live_text);
                             self.trace.content = delivered_answer(&answer).into_owned();
-                            let publishes_scheduled_retry = canonical_text_retry
-                                && applied_scheduled_request.is_some();
+                            let publishes_scheduled_retry =
+                                canonical_text_retry && applied_scheduled_request.is_some();
                             if (round == 1 || publishes_scheduled_retry)
-                                && finish_reason == "stop" && confirmed.is_empty()
+                                && finish_reason == "stop"
+                                && confirmed.is_empty()
                                 && pre_executed.is_empty()
                             {
                                 self.ports.store.stage_completed_model_view(
@@ -571,7 +583,8 @@ impl Loop<'_> {
             if let Some(witness) = &item.report_witness {
                 let Some(text) = self.retry_transient(|store| {
                     store.read_router_report_steer(witness, &item.injection_id, &item.value)
-                })? else {
+                })?
+                else {
                     continue;
                 };
                 item.value = text;
@@ -699,10 +712,8 @@ impl Loop<'_> {
         if compiled.is_empty() {
             self.request_messages = None;
         } else {
-            self.request_messages = Some(messages_from_compiled_view(
-                &compiled,
-                &self.trace.messages,
-            ));
+            self.request_messages =
+                Some(messages_from_compiled_view(&compiled, &self.trace.messages));
         }
         Ok(())
     }
@@ -911,7 +922,10 @@ impl Loop<'_> {
             self.deadline_usage_unconfirmed = true;
         }
         if let Some(usage) = summary_usage {
-            let fields = self.trace.usage_totals.record_round(round, model, "SUMMARY", &usage);
+            let fields = self
+                .trace
+                .usage_totals
+                .record_round(round, model, "SUMMARY", &usage);
             self.trace.usage_rounds.push(usage);
             if self.runtime.emit_round_usage {
                 self.emit("round_usage", fields);
@@ -959,13 +973,23 @@ impl Loop<'_> {
                 round,
             };
             let fact_input = self.runtime.context_budget.as_ref().and_then(|cfg| {
-                let budget = super::compaction::AdmissionBudget::resolve(cfg.context_window, cfg.max_output_tokens);
+                let budget = super::compaction::AdmissionBudget::resolve(
+                    cfg.context_window,
+                    cfg.max_output_tokens,
+                );
                 let used = super::context::estimate_messages_tokens(&request.messages)
                     .saturating_add(cfg.tool_schema_tokens);
-                self.ports.tools.select_working_fact_input(budget.hard_ceiling.saturating_sub(used), self.cancel)
+                self.ports.tools.select_working_fact_input(
+                    budget.hard_ceiling.saturating_sub(used),
+                    self.cancel,
+                )
             });
             let fact_position = fact_input.as_ref().map(|input| {
-                let boundary = request.messages.iter().take_while(|message| message.role == Role::System).count();
+                let boundary = request
+                    .messages
+                    .iter()
+                    .take_while(|message| message.role == Role::System)
+                    .count();
                 request.messages.insert(boundary, input.message.clone());
                 boundary
             });
@@ -978,7 +1002,8 @@ impl Loop<'_> {
             let provider = self.ports.provider;
             let tools = self.ports.tools;
             let cancel = self.cancel;
-            let enable_spec = !planner_text_only && self.runtime.enable_streaming_tool_exec
+            let enable_spec = !planner_text_only
+                && self.runtime.enable_streaming_tool_exec
                 && attempt == 0
                 && self.tool_limit.is_none();
             let enable_repair = self.runtime.enable_tool_input_repair;
@@ -995,42 +1020,38 @@ impl Loop<'_> {
                     std::thread::ScopedJoinHandle<'_, (String, String, String, ToolRun)>,
                 > = Vec::new();
                 let mut on_item = |item| match item {
-                        _ if cancel.is_cancelled() => {}
-                        StreamItem::Text(text) => {
-                            streamed.push_str(&text);
-                            self.emit("delta", json!({"content": text}));
+                    _ if cancel.is_cancelled() => {}
+                    StreamItem::Text(text) => {
+                        streamed.push_str(&text);
+                        self.emit("delta", json!({"content": text}));
+                        self.flush_events();
+                    }
+                    StreamItem::Thinking(thinking) => {
+                        if !thinking.is_empty() {
+                            streamed_thinking = true;
+                            self.emit("delta", json!({"thinking": thinking}));
                             self.flush_events();
                         }
-                        StreamItem::Thinking(thinking) => {
-                            if !thinking.is_empty() {
-                                streamed_thinking = true;
-                                self.emit("delta", json!({"thinking": thinking}));
-                                self.flush_events();
-                            }
+                    }
+                    StreamItem::ToolCall(call) => {
+                        if planner_text_only {
+                            announced.push(call);
+                            return;
                         }
-                        StreamItem::ToolCall(call) => {
-                            if planner_text_only {
-                                announced.push(call);
-                                return;
-                            }
-                            // A round's first attempt announces each call as it
-                            // streams, durably, before the stream ends.
-                            if attempt == 0 {
-                                self.emit_tool_start(round, &call);
-                                self.flush_events();
-                            }
-                            if enable_spec
-                                && tools.effect_class(&call.name) == EffectClass::ReadOnly
-                                && !tools.requires_live_events(&call.name)
-                                && !cancel.is_cancelled()
-                            {
-                                let maybe_repaired = if enable_repair {
-                                    let schema = tool_schemas.and_then(|m| m.get(&call.name));
-                                    parse_and_repair_tool_arguments(
-                                        &call.name,
-                                        &call.arguments,
-                                        schema,
-                                    )
+                        // A round's first attempt announces each call as it
+                        // streams, durably, before the stream ends.
+                        if attempt == 0 {
+                            self.emit_tool_start(round, &call);
+                            self.flush_events();
+                        }
+                        if enable_spec
+                            && tools.effect_class(&call.name) == EffectClass::ReadOnly
+                            && !tools.requires_live_events(&call.name)
+                            && !cancel.is_cancelled()
+                        {
+                            let maybe_repaired = if enable_repair {
+                                let schema = tool_schemas.and_then(|m| m.get(&call.name));
+                                parse_and_repair_tool_arguments(&call.name, &call.arguments, schema)
                                     .ok()
                                     .map(|r| ToolCall {
                                         id: call.id.clone(),
@@ -1038,38 +1059,49 @@ impl Loop<'_> {
                                         arguments: serde_json::to_string(&r.args)
                                             .unwrap_or_else(|_| call.arguments.clone()),
                                     })
-                                } else {
-                                    Some(call.clone())
-                                };
-                                if let Some(exec_call) =
-                                    maybe_repaired.filter(|call| tools.permits_speculation(call))
-                                {
-                                    let sc = &spec_cancel;
-                                    spec_handles.push(scope.spawn(move || {
-                                        let run =
-                                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                                || tools.run(&exec_call, sc),
-                                            ))
-                                            .unwrap_or_else(|_| ToolRun::LostAfterEntry {
-                                                detail: "tool executor panicked after entry".into(),
-                                            });
-                                        (exec_call.id, exec_call.name, exec_call.arguments, run)
-                                    }));
-                                }
+                            } else {
+                                Some(call.clone())
+                            };
+                            if let Some(exec_call) =
+                                maybe_repaired.filter(|call| tools.permits_speculation(call))
+                            {
+                                let sc = &spec_cancel;
+                                spec_handles.push(scope.spawn(move || {
+                                    let run = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| tools.run(&exec_call, sc)),
+                                    )
+                                    .unwrap_or_else(|_| ToolRun::LostAfterEntry {
+                                        detail: "tool executor panicked after entry".into(),
+                                    });
+                                    (exec_call.id, exec_call.name, exec_call.arguments, run)
+                                }));
                             }
-                            announced.push(call);
                         }
+                        announced.push(call);
+                    }
                 };
-                let (outcome, facts_returned) = if let Some((input, position)) = fact_input.as_ref().zip(fact_position) {
-                    let mut admit = || tools.prepare_working_fact_input(input, cancel);
-                    let mut observation = WorkingFactWireInput {
-                        position, content: &input.message.content, admit: &mut admit, returned: false,
+                let (outcome, facts_returned) =
+                    if let Some((input, position)) = fact_input.as_ref().zip(fact_position) {
+                        let mut admit = || tools.prepare_working_fact_input(input, cancel);
+                        let mut observation = WorkingFactWireInput {
+                            position,
+                            content: &input.message.content,
+                            admit: &mut admit,
+                            returned: false,
+                        };
+                        let outcome = provider.stream_reply(
+                            &request,
+                            Some(&mut observation),
+                            &mut on_item,
+                            cancel,
+                        );
+                        (outcome, observation.returned)
+                    } else {
+                        (
+                            provider.stream_reply(&request, None, &mut on_item, cancel),
+                            false,
+                        )
                     };
-                    let outcome = provider.stream_reply(&request, Some(&mut observation), &mut on_item, cancel);
-                    (outcome, observation.returned)
-                } else {
-                    (provider.stream_reply(&request, None, &mut on_item, cancel), false)
-                };
                 let keep_spec =
                     matches!(outcome, ProviderOutcome::Completed { .. }) && !cancel.is_cancelled();
                 if !keep_spec {
@@ -1087,13 +1119,21 @@ impl Loop<'_> {
             });
 
             if self.cancel.is_cancelled() || matches!(outcome, ProviderOutcome::Cancelled { .. }) {
-                if self.cancel.reason().as_deref() == Some(super::serve::attended_deadline::EXCEEDED) {
+                if self.cancel.reason().as_deref()
+                    == Some(super::serve::attended_deadline::EXCEEDED)
+                {
                     match &outcome {
                         ProviderOutcome::Completed { usage, .. }
                             if ["prompt_tokens", "input_tokens", "promptTokenCount"]
-                                .iter().any(|key| usage[*key].is_u64())
-                            && ["completion_tokens", "output_tokens", "candidatesTokenCount"]
-                                .iter().any(|key| usage[*key].is_u64()) =>
+                                .iter()
+                                .any(|key| usage[*key].is_u64())
+                                && [
+                                    "completion_tokens",
+                                    "output_tokens",
+                                    "candidatesTokenCount",
+                                ]
+                                .iter()
+                                .any(|key| usage[*key].is_u64()) =>
                         {
                             self.record_reply_usage(round, &request.model, usage);
                         }
@@ -1102,11 +1142,14 @@ impl Loop<'_> {
                 }
                 return RoundEnd::Stopped { partial: streamed };
             }
-            if planner_text_only && (!announced.is_empty() || matches!(
-                &outcome,
-                ProviderOutcome::Completed { tool_calls, finish_reason, .. }
-                    if !tool_calls.is_empty() || finish_reason == "tool_calls"
-            )) {
+            if planner_text_only
+                && (!announced.is_empty()
+                    || matches!(
+                        &outcome,
+                        ProviderOutcome::Completed { tool_calls, finish_reason, .. }
+                            if !tool_calls.is_empty() || finish_reason == "tool_calls"
+                    ))
+            {
                 if let ProviderOutcome::Completed { usage, .. } = &outcome {
                     self.record_reply_usage(round, &request.model, usage);
                 }
@@ -1146,7 +1189,9 @@ impl Loop<'_> {
                         unreachable!("fallback accepts only completed outcomes")
                     };
                     if let Some(input) = fact_input.as_ref().filter(|_| facts_returned) {
-                        self.ports.tools.confirm_working_fact_input(input, self.cancel);
+                        self.ports
+                            .tools
+                            .confirm_working_fact_input(input, self.cancel);
                     }
                     self.record_reply_usage(round, &request.model, &usage);
                     if !tool_calls.is_empty() {
@@ -1165,30 +1210,45 @@ impl Loop<'_> {
                 FallbackDecision::RetrySameModel { backoff_s, .. } => {
                     self.reset_live_text(round, &streamed);
                     (self.ports.pause)(backoff_s);
-                    canonical_text_retry &= text_only && matches!(
-                        &outcome,
-                        ProviderOutcome::Completed { text, tool_calls, finish_reason, .. }
-                            if super::fallback::is_empty_stop(text, tool_calls.is_empty(), finish_reason)
-                    );
+                    canonical_text_retry &= text_only
+                        && matches!(
+                            &outcome,
+                            ProviderOutcome::Completed { text, tool_calls, finish_reason, .. }
+                                if super::fallback::is_empty_stop(text, tool_calls.is_empty(), finish_reason)
+                        );
                     if self.runtime.ledger.is_none()
                         && canonical_text_retry
                         && self.request_messages.is_none()
                         && applied_scheduled_request.is_none()
                         && !self.cancel.is_cancelled()
                     {
-                        let scheduled = self.runtime.scheduled_summary.and_then(ScheduledSummarySource::claim);
+                        let scheduled = self
+                            .runtime
+                            .scheduled_summary
+                            .and_then(ScheduledSummarySource::claim);
                         if let Some(summary) = scheduled.as_ref() {
-                            match self.enforce_reply_context(&summary.budget, &request.model, round, Some(summary)) {
-                                ContextEnforcement::Admitted { compacted: true, .. } => {
+                            match self.enforce_reply_context(
+                                &summary.budget,
+                                &request.model,
+                                round,
+                                Some(summary),
+                            ) {
+                                ContextEnforcement::Admitted {
+                                    compacted: true, ..
+                                } => {
                                     *applied_scheduled_request = Some(summary.request_id.clone());
                                 }
                                 ContextEnforcement::Admitted { .. } => {}
-                                ContextEnforcement::Cancelled => return RoundEnd::Stopped { partial: streamed },
-                                ContextEnforcement::Refused(refusal) => return RoundEnd::Failed {
-                                    finish_reason: "context_limit".to_owned(),
-                                    kind: "context_limit".to_owned(),
-                                    detail: format!("{refusal:?}"),
-                                },
+                                ContextEnforcement::Cancelled => {
+                                    return RoundEnd::Stopped { partial: streamed }
+                                }
+                                ContextEnforcement::Refused(refusal) => {
+                                    return RoundEnd::Failed {
+                                        finish_reason: "context_limit".to_owned(),
+                                        kind: "context_limit".to_owned(),
+                                        detail: format!("{refusal:?}"),
+                                    }
+                                }
                             }
                         }
                     }
@@ -1251,12 +1311,10 @@ impl Loop<'_> {
             format!("R{round}")
         };
         if has_usage || self.runtime.emit_round_usage {
-            let ev_fields = self.trace.usage_totals.record_round(
-                round,
-                model,
-                &tag,
-                usage,
-            );
+            let ev_fields = self
+                .trace
+                .usage_totals
+                .record_round(round, model, &tag, usage);
             if self.runtime.emit_round_usage {
                 self.emit("round_usage", ev_fields);
             }
@@ -1325,10 +1383,16 @@ impl Loop<'_> {
                 RecoveryPolicy::from(self.ports.tools.effect_class(&call.name)),
                 EffectScope::Attempt,
                 operation_id(&self.config.attempt_id, round, index, &call.id),
-            ).effect;
-            self.settle_tool(round, call, effect, ToolRun::RefusedBeforeEntry {
-                reason: reason.into(),
-            });
+            )
+            .effect;
+            self.settle_tool(
+                round,
+                call,
+                effect,
+                ToolRun::RefusedBeforeEntry {
+                    reason: reason.into(),
+                },
+            );
         }
     }
 
@@ -1480,7 +1544,8 @@ impl Loop<'_> {
                     let guidance_id = format!("hg_{}", effect.operation_id);
                     match tools.prepare_human_guidance(call, &guidance_id, cancel) {
                         Ok(Some(prompt)) => {
-                            if round == 1 && call.name == "ask_human"
+                            if round == 1
+                                && call.name == "ask_human"
                                 && prompt.response_type == "free_text"
                                 && self.config.resumed_accepted_model.is_none()
                             {
@@ -1501,20 +1566,26 @@ impl Loop<'_> {
                                     }
                                 }
                             }
-                            self.emit("human_guidance_request", json!({
-                                "roundNum": round,
-                                "toolCallId": call.id,
-                                "guidanceId": guidance_id,
-                                "question": prompt.question,
-                                "responseType": prompt.response_type,
-                                "options": prompt.options,
-                            }));
+                            self.emit(
+                                "human_guidance_request",
+                                json!({
+                                    "roundNum": round,
+                                    "toolCallId": call.id,
+                                    "guidanceId": guidance_id,
+                                    "question": prompt.question,
+                                    "responseType": prompt.response_type,
+                                    "options": prompt.options,
+                                }),
+                            );
                             if self.commit_pending_events() {
                                 admitted.push((index, effect, Some(prompt.wait)));
                             } else {
-                                settled[index] = Some((effect, ToolRun::RefusedBeforeEntry {
-                                    reason: "human question could not be published".into(),
-                                }));
+                                settled[index] = Some((
+                                    effect,
+                                    ToolRun::RefusedBeforeEntry {
+                                        reason: "human question could not be published".into(),
+                                    },
+                                ));
                             }
                         }
                         Ok(None) => admitted.push((index, effect, None)),
@@ -1537,7 +1608,8 @@ impl Loop<'_> {
                 }
             }
         }
-        let issued: HashMap<_, _> = admitted.iter()
+        let issued: HashMap<_, _> = admitted
+            .iter()
             .filter(|(index, _, _)| {
                 let name = effective_calls[*index].name.as_str();
                 tofu_contracts::project_file_write::supports_managed_replacement(name)
@@ -1554,23 +1626,42 @@ impl Loop<'_> {
                     let call = &effective_calls[index];
                     let events = events.clone();
                     scope.spawn(move || {
-                        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            match guidance {
-                                Some(wait) => wait(),
-                                None => {
-                                    let tool_call_id = call.id.clone();
-                                    let publish = std::sync::Arc::new(move |kind, fields: Value| {
-                                        let (complete, ack) = std::sync::mpsc::sync_channel(1);
-                                        events.send((index, kind, fields, tool_call_id.clone(), complete))
-                                            .ok().map(|()| ack)
-                                    });
-                                    tools.run_with_live_events(call, round, &effect.operation_id, publish, cancel)
+                        let run =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || match guidance {
+                                    Some(wait) => wait(),
+                                    None => {
+                                        let tool_call_id = call.id.clone();
+                                        let publish =
+                                            std::sync::Arc::new(move |kind, fields: Value| {
+                                                let (complete, ack) =
+                                                    std::sync::mpsc::sync_channel(1);
+                                                events
+                                                    .send((
+                                                        index,
+                                                        kind,
+                                                        fields,
+                                                        tool_call_id.clone(),
+                                                        complete,
+                                                    ))
+                                                    .ok()
+                                                    .map(|()| ack)
+                                            });
+                                        tools.run_with_live_events(
+                                            call,
+                                            round,
+                                            &effect.operation_id,
+                                            publish,
+                                            cancel,
+                                        )
+                                    }
+                                },
+                            ))
+                            .unwrap_or_else(|_| {
+                                ToolRun::LostAfterEntry {
+                                    detail: "tool executor panicked after entry".into(),
                                 }
-                            }
-                        }))
-                        .unwrap_or_else(|_| ToolRun::LostAfterEntry {
-                            detail: "tool executor panicked after entry".into(),
-                        });
+                            });
                         (index, effect, run)
                     })
                 })
@@ -1578,18 +1669,21 @@ impl Loop<'_> {
             drop(events);
             for (index, kind, fields, tool_call_id, ack) in live_events {
                 if kind == FILE_WRITE_PREPARED {
-                    let accepted = if let Some(effect) = issued.get(&index)
-                        .filter(|effect| !prepared_files.contains_key(&index)
+                    let accepted = if let Some(effect) = issued.get(&index).filter(|effect| {
+                        !prepared_files.contains_key(&index)
                             && fields["kind"] == "project_file_write"
                             && fields["changeId"] == effect.operation_id
-                            && !cancel.is_cancelled())
-                    {
+                            && !cancel.is_cancelled()
+                    }) {
                         let mut effect = effect.clone();
                         effect.recovery = RecoveryPolicy::Reconcile;
                         effect.reconciliation = Some(fields);
-                        let intent = intent_event(&effective_calls[index], i64::from(round), &effect);
+                        let intent =
+                            intent_event(&effective_calls[index], i64::from(round), &effect);
                         if self.commit_pending_events()
-                            && self.retry_transient(|store| store.commit_tool_intent(&intent)).is_ok()
+                            && self
+                                .retry_transient(|store| store.commit_tool_intent(&intent))
+                                .is_ok()
                         {
                             prepared_files.insert(index, effect);
                             true
@@ -1602,7 +1696,10 @@ impl Loop<'_> {
                     let _ = ack.send(accepted);
                     continue;
                 }
-                let mut fields = self.ports.redactor.redact_value(self.config.owner_user_id, &fields);
+                let mut fields = self
+                    .ports
+                    .redactor
+                    .redact_value(self.config.owner_user_id, &fields);
                 fields["roundNum"] = json!(round);
                 fields["toolCallId"] = json!(tool_call_id);
                 self.emit(kind, fields);
@@ -1630,8 +1727,13 @@ impl Loop<'_> {
     fn settle_tool(&mut self, round: u32, call: &ToolCall, effect: ExecutionEffect, run: ToolRun) {
         let owner = self.config.owner_user_id;
         let creation_receipt = match (&run, effect.reconciliation.as_ref()) {
-            (ToolRun::Finished { output, is_error: false }, Some(reference))
-                if call.name == "write_file" => {
+            (
+                ToolRun::Finished {
+                    output,
+                    is_error: false,
+                },
+                Some(reference),
+            ) if call.name == "write_file" => {
                 redact_creation_receipt(self.ports.redactor, owner, reference, output)
             }
             _ => None,
@@ -1713,7 +1815,11 @@ impl Loop<'_> {
                     }),
                 );
                 self.ports.tools.stage_offloaded_result(
-                    round, &call, &notice.artifact_id, &result, &notice.preview,
+                    round,
+                    &call,
+                    &notice.artifact_id,
+                    &result,
+                    &notice.preview,
                 );
                 result = notice.preview;
             }
@@ -1726,7 +1832,9 @@ impl Loop<'_> {
             });
             // The settled state lands on the tool round; a lost commit leaves
             // the durable `entered` intent, which recovery reads as uncertain.
-            if let Err(error) = self.retry_transient(|store| store.commit_tool_settlement(&settlement)) {
+            if let Err(error) =
+                self.retry_transient(|store| store.commit_tool_settlement(&settlement))
+            {
                 if self.tool_limit.is_some() {
                     self.bounded_tool_receipt_error.get_or_insert(error);
                 }
@@ -1848,8 +1956,8 @@ impl Loop<'_> {
                 if checkpoint["resumeWitness"]["toolRoundCount"] != 0 {
                     return;
                 }
-                checkpoint["resumeWitness"][tofu_contracts::pending_guidance::PENDING_GUIDANCE_KEY] =
-                    json!(witness);
+                checkpoint["resumeWitness"]
+                    [tofu_contracts::pending_guidance::PENDING_GUIDANCE_KEY] = json!(witness);
                 if serde_json::to_vec(&checkpoint).map_or(true, |bytes| {
                     bytes.len() > super::checkpoint::MAX_CHECKPOINT_VIEW_BYTES
                 }) {
@@ -1887,13 +1995,18 @@ impl Loop<'_> {
         let result = if events.iter().any(|event| event["type"] == "tool_complete") {
             self.retry_transient(|store| store.record_event_sequences(&events))
         } else {
-            self.retry_transient(|store| store.record_events(&events)).map(|_| None)
+            self.retry_transient(|store| store.record_events(&events))
+                .map(|_| None)
         };
-        let Ok(sequences) = result else { return false; };
+        let Ok(sequences) = result else {
+            return false;
+        };
         for (index, event) in events.iter().enumerate() {
             if event["type"] == "tool_complete" {
                 let sequence = sequences.as_ref().and_then(|rows| rows.get(index)).copied();
-                self.ports.tools.committed_result(event, sequence, self.cancel);
+                self.ports
+                    .tools
+                    .committed_result(event, sequence, self.cancel);
             }
             self.ports.sink.publish(event);
         }
@@ -2101,10 +2214,9 @@ fn messages_from_compiled_view(messages: &[Value], verified_history: &[Message])
                 if !parsed.is_meta {
                     if let Some((_, blocks)) = pending_steers.iter().rev().find(|(text, _)| {
                         parsed.content == *text
-                            || parsed
-                                .content
-                                .strip_prefix(*text)
-                                .is_some_and(|rest| rest.starts_with("\n\n<recalled_archive_evidence"))
+                            || parsed.content.strip_prefix(*text).is_some_and(|rest| {
+                                rest.starts_with("\n\n<recalled_archive_evidence")
+                            })
                     }) {
                         parsed.steer_blocks = (*blocks).clone();
                     }

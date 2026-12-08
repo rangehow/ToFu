@@ -16,23 +16,24 @@ use http::header::{
 pub mod auth;
 pub mod auth_mode;
 pub mod authz;
-pub mod conversation_sse;
 mod control_rpc;
+pub mod conversation_sse;
 pub mod credential;
 pub mod desktop_domain;
 pub mod licensing;
 pub mod llm_wire;
 pub mod project_dispatch_service;
 pub mod push;
-pub mod routes;
 #[cfg(target_os = "linux")]
 pub mod resource_egress;
+pub mod routes;
 pub mod static_http;
 pub mod storage_auth;
 
 use crate::auth::AuthContext;
 use crate::auth_mode::address_is_loopback;
 use crate::conversation_sse::ConversationSse;
+use crate::push::PushFrontDoor;
 use crate::routes::NativeRoutes;
 use crate::static_http::StaticOptions;
 use crate::storage_auth::{AuthGate, GateDecision};
@@ -53,7 +54,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use crate::push::PushFrontDoor;
 use tokio::net::TcpListener;
 
 const INDEX_TEMPLATE_MARKER: &[u8] = b"<!-- TOFU_APP_ASSETS -->";
@@ -195,8 +195,8 @@ impl FrontHost {
     /// Attach the native storage-backed conversation SSE owner
     /// (`/api/v4/conversation-events` and `/api/v4/conversations/{id}/events`).
     pub fn with_conversation_sse(mut self: Arc<Self>, sse: Arc<ConversationSse>) -> Arc<Self> {
-        let host = Arc::get_mut(&mut self)
-            .expect("conversation SSE attaches before the host is shared");
+        let host =
+            Arc::get_mut(&mut self).expect("conversation SSE attaches before the host is shared");
         if let Some(routes) = &host.native_routes {
             routes.observe_office_reports(&sse);
         }
@@ -208,8 +208,7 @@ impl FrontHost {
     /// whenever the shared storage client is attached; unmatched paths return
     /// a structured `404 Not Found`.
     pub fn with_native_routes(mut self: Arc<Self>, routes: Arc<NativeRoutes>) -> Arc<Self> {
-        let host = Arc::get_mut(&mut self)
-            .expect("native routes attach before the host is shared");
+        let host = Arc::get_mut(&mut self).expect("native routes attach before the host is shared");
         if let Some(sse) = &host.conversation_sse {
             routes.observe_office_reports(sse);
         }
@@ -229,10 +228,7 @@ impl FrontHost {
     }
 
     /// Install an authenticated standalone socket on the shared wake hub.
-    pub fn with_native_push(
-        mut self: Arc<Self>,
-        hub: Arc<crate::push::hub::PushHub>,
-    ) -> Arc<Self> {
+    pub fn with_native_push(mut self: Arc<Self>, hub: Arc<crate::push::hub::PushHub>) -> Arc<Self> {
         Arc::get_mut(&mut self)
             .expect("push attaches before the host is shared")
             .push = Some(Arc::new(PushFrontDoor::native(hub)));
@@ -273,7 +269,10 @@ impl FrontHost {
                     let request_id = resolve_request_id(request.headers(), request.uri().query());
                     return push
                         .handle_native(
-                            request, owner_id, request_id, abort,
+                            request,
+                            owner_id,
+                            request_id,
+                            abort,
                             Arc::new(control_rpc::ControlRpc::default()),
                         )
                         .map(|body| body.map_err(BoxError::from).boxed());
@@ -286,7 +285,9 @@ impl FrontHost {
         };
         text_response(
             status,
-            status.canonical_reason().unwrap_or("Push handshake refused"),
+            status
+                .canonical_reason()
+                .unwrap_or("Push handshake refused"),
         )
     }
 
@@ -479,13 +480,15 @@ impl FrontHost {
         }
         if let Some(routes) = &self.native_routes {
             #[cfg(unix)]
-            if let Some(id) = request.uri().path()
+            if let Some(id) = request
+                .uri()
+                .path()
                 .strip_prefix(tofu_resource_fabric::native_workspace::STREAM_PREFIX)
                 .map(str::to_owned)
             {
-                let response = routes::desktop_workspace::stream(
-                    routes, request, &id, principal.as_ref(),
-                ).await;
+                let response =
+                    routes::desktop_workspace::stream(routes, request, &id, principal.as_ref())
+                        .await;
                 return Ok(with_request_id(response, &request_id));
             }
             // True streaming video upload: stream chunks straight from `Incoming`
@@ -1372,11 +1375,7 @@ fn content_type(path: &Path) -> Option<HeaderValue> {
     HeaderValue::from_static(value).into()
 }
 
-fn not_found_response(
-    method: &Method,
-    path: &str,
-    request_id: &str,
-) -> Response<BoxBody> {
+fn not_found_response(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
     if path == "/api/v4" || path.starts_with("/api/v4/") {
         return v4_problem_response(
             StatusCode::NOT_FOUND,
@@ -1526,12 +1525,12 @@ mod tests {
     }
 }
 
+pub use tofu_contracts::integration_execution::JOB_KIND as PROJECT_INTEGRATION_JOB_KIND;
 /// The Research review job kind advertised by the resident execution owner.
 pub use tofu_contracts::research_review_dispatch::JOB_KIND as RESEARCH_REVIEW_JOB_KIND;
-pub use tofu_contracts::integration_execution::JOB_KIND as PROJECT_INTEGRATION_JOB_KIND;
 pub use tofu_contracts::research_survey_map::JOB_KIND as RESEARCH_SURVEY_MAP_JOB_KIND;
 pub use tofu_contracts::research_survey_map::MAP_BATCH_JOB as RESEARCH_SURVEY_MAP_BATCH_JOB_KIND;
-pub use tofu_contracts::research_survey_map::REDUCE_JOB as RESEARCH_SURVEY_REDUCE_JOB_KIND;
-pub use tofu_contracts::research_survey_map::REDUCE_GROUP_JOB as RESEARCH_SURVEY_REDUCE_GROUP_JOB_KIND;
-pub use tofu_contracts::research_survey_map::SYNTHESIS_JOB as RESEARCH_SURVEY_SYNTHESIS_JOB_KIND;
 pub use tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB as RESEARCH_SURVEY_MULTI_SYNTHESIS_JOB_KIND;
+pub use tofu_contracts::research_survey_map::REDUCE_GROUP_JOB as RESEARCH_SURVEY_REDUCE_GROUP_JOB_KIND;
+pub use tofu_contracts::research_survey_map::REDUCE_JOB as RESEARCH_SURVEY_REDUCE_JOB_KIND;
+pub use tofu_contracts::research_survey_map::SYNTHESIS_JOB as RESEARCH_SURVEY_SYNTHESIS_JOB_KIND;

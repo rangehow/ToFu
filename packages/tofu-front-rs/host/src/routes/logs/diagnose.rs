@@ -23,21 +23,20 @@ pub(super) async fn handle_diagnostics(
             request_id,
         ));
     }
-    let window_hours: f64 =
-        match query_param(query, "window_hours").filter(|s| !s.is_empty()) {
-            None => 24.0,
-            Some(raw) => match raw.trim().parse::<f64>() {
-                Ok(v) if v.is_finite() => v,
-                _ => {
-                    return Some(v4_bad_request(
-                        method,
-                        "invalid numeric parameter",
-                        path,
-                        request_id,
-                    ));
-                }
-            },
-        };
+    let window_hours: f64 = match query_param(query, "window_hours").filter(|s| !s.is_empty()) {
+        None => 24.0,
+        Some(raw) => match raw.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                return Some(v4_bad_request(
+                    method,
+                    "invalid numeric parameter",
+                    path,
+                    request_id,
+                ));
+            }
+        },
+    };
     let max_items: i64 = match query_param(query, "max_items").filter(|s| !s.is_empty()) {
         None => 20,
         Some(raw) => match raw.trim().parse::<i64>() {

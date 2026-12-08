@@ -175,8 +175,8 @@ fn encode_wav_blob(
     framerate: u32,
     pcm: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let data_len = u32::try_from(pcm.len())
-        .map_err(|_| "WAV payload exceeds 4 GiB RIFF limit".to_owned())?;
+    let data_len =
+        u32::try_from(pcm.len()).map_err(|_| "WAV payload exceeds 4 GiB RIFF limit".to_owned())?;
     let riff_size = data_len
         .checked_add(36)
         .ok_or_else(|| "WAV RIFF size overflow".to_owned())?;
@@ -218,7 +218,11 @@ fn pcm_wav_params(bytes: &[u8]) -> Result<[u64; 4], String> {
     ])
 }
 
-fn join_pcm_wavs(parts: &[Vec<u8>], pause_ms: &[i64], byte_limit: usize) -> Result<Vec<u8>, String> {
+fn join_pcm_wavs(
+    parts: &[Vec<u8>],
+    pause_ms: &[i64],
+    byte_limit: usize,
+) -> Result<Vec<u8>, String> {
     let Some(first) = parts.first() else {
         return Err("concat_wavs: no parts".to_owned());
     };

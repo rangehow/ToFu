@@ -16,12 +16,18 @@ pub struct Scope {
 
 impl Scope {
     pub fn new(user_id: u64, conversation_id: &str, run_id: &str) -> Option<Self> {
-        if user_id == 0 || conversation_id.is_empty() || conversation_id.chars().count() > 512
+        if user_id == 0
+            || conversation_id.is_empty()
+            || conversation_id.chars().count() > 512
             || crate::swarm_native_dispatch::native_run_digest(run_id).is_none()
         {
             return None;
         }
-        Some(Self { user_id, conversation_id: conversation_id.into(), run_id: run_id.into() })
+        Some(Self {
+            user_id,
+            conversation_id: conversation_id.into(),
+            run_id: run_id.into(),
+        })
     }
 
     pub fn validated(&self) -> bool {

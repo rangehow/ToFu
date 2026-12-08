@@ -440,14 +440,24 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
             Some(references) => {
                 use super::types::MessageImage;
                 use tofu_contracts::image_attachments::ImageReference;
-                let invalid = || RecoveryError::new(
-                    RecoveryRefusalCode::CheckpointBoundaryInvalid,
-                    format!("checkpoint postMessages[{idx}] has invalid owned image references"),
-                );
-                references.as_array().filter(|_| role == Role::User).ok_or_else(invalid)?
+                let invalid = || {
+                    RecoveryError::new(
+                        RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                        format!(
+                            "checkpoint postMessages[{idx}] has invalid owned image references"
+                        ),
+                    )
+                };
+                references
+                    .as_array()
+                    .filter(|_| role == Role::User)
+                    .ok_or_else(invalid)?
                     .iter()
-                    .map(|reference| ImageReference::from_projection(reference)
-                        .map(MessageImage::Reference).ok_or_else(invalid))
+                    .map(|reference| {
+                        ImageReference::from_projection(reference)
+                            .map(MessageImage::Reference)
+                            .ok_or_else(invalid)
+                    })
                     .collect::<Result<Vec<_>, _>>()?
             }
         };
@@ -456,14 +466,24 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
             Some(references) => {
                 use super::types::MessageVideo;
                 use tofu_contracts::video_attachments::VideoReference;
-                let invalid = || RecoveryError::new(
-                    RecoveryRefusalCode::CheckpointBoundaryInvalid,
-                    format!("checkpoint postMessages[{idx}] has invalid owned video references"),
-                );
-                references.as_array().filter(|_| role == Role::User).ok_or_else(invalid)?
+                let invalid = || {
+                    RecoveryError::new(
+                        RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                        format!(
+                            "checkpoint postMessages[{idx}] has invalid owned video references"
+                        ),
+                    )
+                };
+                references
+                    .as_array()
+                    .filter(|_| role == Role::User)
+                    .ok_or_else(invalid)?
                     .iter()
-                    .map(|reference| VideoReference::from_projection(reference)
-                        .map(MessageVideo::Reference).ok_or_else(invalid))
+                    .map(|reference| {
+                        VideoReference::from_projection(reference)
+                            .map(MessageVideo::Reference)
+                            .ok_or_else(invalid)
+                    })
                     .collect::<Result<Vec<_>, _>>()?
             }
         };
@@ -471,7 +491,11 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
             let entries = tofu_compaction::history::history_entries(row);
             let matches_rendering = tofu_compaction::history::make_history_carrier(&entries, true)
                 .is_some_and(|carrier| carrier["content"].as_str() == Some(&content));
-            if matches_rendering { entries } else { Vec::new() }
+            if matches_rendering {
+                entries
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
@@ -830,8 +854,15 @@ pub fn validate_checkpoint_view(
     turn_projection: Option<&Map<String, Value>>,
     expectations: &CheckpointPolicyExpectations,
 ) -> Result<ValidatedCheckpointView, RecoveryError> {
-    validate_checkpoint_view_for_recovery(lineage, archive_id, archive_response, source_summary,
-        turn_projection, expectations, false)
+    validate_checkpoint_view_for_recovery(
+        lineage,
+        archive_id,
+        archive_response,
+        source_summary,
+        turn_projection,
+        expectations,
+        false,
+    )
 }
 
 fn validate_checkpoint_view_for_recovery(
@@ -1079,8 +1110,11 @@ fn validate_checkpoint_view_for_recovery(
             .is_some_and(|(boundary_content, boundary_thinking)| {
                 resume_execution_digest(boundary_content, boundary_thinking) == execution_digest
             });
-    let matches_rewind_boundary = rewound && execution_digest == resume_execution_digest("", "")
-        && source_summary.empty_checkpoint_boundaries.contains(&tool_round_count);
+    let matches_rewind_boundary = rewound
+        && execution_digest == resume_execution_digest("", "")
+        && source_summary
+            .empty_checkpoint_boundaries
+            .contains(&tool_round_count);
     if (rewound && !matches_rewind_boundary)
         || (!rewound && execution_digest != frontier_digest && !boundary_matches)
     {
@@ -1110,16 +1144,24 @@ fn validate_attended_rewind(
     lineage: &AcceptedRecoveryLineage,
     summary: &SourceLogSummary,
 ) -> Result<(), RecoveryError> {
-    let refused = || RecoveryError::new(RecoveryRefusalCode::CheckpointPresentationMismatch,
-        "The successor's rolledBack entry does not match the source Attempt's committed prose");
+    let refused =
+        || {
+            RecoveryError::new(RecoveryRefusalCode::CheckpointPresentationMismatch,
+        "The successor's rolledBack entry does not match the source Attempt's committed prose")
+        };
     if projection.get("content").and_then(Value::as_str) != Some("")
         || projection.get("thinking").and_then(Value::as_str) != Some("")
-        || !summary.saw_deltas || summary.committed_content.is_empty()
+        || !summary.saw_deltas
+        || summary.committed_content.is_empty()
     {
         return Err(refused());
     }
-    let rolled = projection.get("rolledBack").and_then(Value::as_array)
-        .and_then(|entries| entries.last()).and_then(Value::as_object).ok_or_else(refused)?;
+    let rolled = projection
+        .get("rolledBack")
+        .and_then(Value::as_array)
+        .and_then(|entries| entries.last())
+        .and_then(Value::as_object)
+        .ok_or_else(refused)?;
     if str_field(rolled, "attemptId") != Some(&lineage.source_attempt_id)
         || str_field(rolled, "content") != Some(&summary.committed_content)
         || str_field(rolled, "thinking").unwrap_or_default() != summary.committed_thinking
@@ -1605,22 +1647,40 @@ pub fn verify_and_adopt_checkpoint(
     let rewound = lineage.successor_operation == "checkpoint_resume"
         && successor_attempt["config"]["_attendedCheckpointRewind"] == true;
     if rewound {
-        validate_attended_rewind(turn_projection.ok_or_else(|| RecoveryError::new(
-            RecoveryRefusalCode::CheckpointPresentationMismatch, "The successor has no Turn projection",
-        ))?, &lineage, &source_summary)?;
+        validate_attended_rewind(
+            turn_projection.ok_or_else(|| {
+                RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointPresentationMismatch,
+                    "The successor has no Turn projection",
+                )
+            })?,
+            &lineage,
+            &source_summary,
+        )?;
     }
-    let rolled_back = turn_projection.and_then(|projection| projection.get("rolledBack"))
-        .and_then(Value::as_array).cloned().unwrap_or_default();
+    let rolled_back = turn_projection
+        .and_then(|projection| projection.get("rolledBack"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let mut guidance = None;
     let mut pending_messages = None;
     if lineage.successor_operation == "answer_guidance" {
-        let refused = || RecoveryError::new(RecoveryRefusalCode::UncertainToolEffect,
-            "The accepted answer does not match a single paid, pending source question");
+        let refused = || {
+            RecoveryError::new(
+                RecoveryRefusalCode::UncertainToolEffect,
+                "The accepted answer does not match a single paid, pending source question",
+            )
+        };
         let receipt = &archive_response["archive"]["receipt"];
-        let witness = tofu_contracts::pending_guidance::PendingGuidanceWitness::from_checkpoint(receipt)
-            .ok_or_else(refused)?;
-        let [answered] = current_turn["projection"]["toolRounds"].as_array()
-            .map(Vec::as_slice).ok_or_else(refused)? else {
+        let witness =
+            tofu_contracts::pending_guidance::PendingGuidanceWitness::from_checkpoint(receipt)
+                .ok_or_else(refused)?;
+        let [answered] = current_turn["projection"]["toolRounds"]
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(refused)?
+        else {
             return Err(refused());
         };
         let mut pending = answered.clone();
@@ -1638,16 +1698,22 @@ pub fn verify_and_adopt_checkpoint(
             return Err(refused());
         }
         let response = tofu_contracts::pending_guidance::requested_answer(
-            &successor_attempt["config"]["_humanGuidanceAnswer"], true,
-        ).filter(|response| answered["guidanceResponse"].as_str() == Some(*response))
-            .ok_or_else(refused)?;
-        let paid = witness.paid_round(&source_events).ok_or_else(refused)?.clone();
+            &successor_attempt["config"]["_humanGuidanceAnswer"],
+            true,
+        )
+        .filter(|response| answered["guidanceResponse"].as_str() == Some(*response))
+        .ok_or_else(refused)?;
+        let paid = witness
+            .paid_round(&source_events)
+            .ok_or_else(refused)?
+            .clone();
         // The exact pending ask_human entered only the human-wait gate. Its
         // owner answer now supplies this result; other open intents still fail.
         let [effect] = source_summary.unsettled_entered_effects.as_slice() else {
             return Err(refused());
         };
-        if effect.call_id != witness.tool_call_id || effect.operation_id != witness.operation_id
+        if effect.call_id != witness.tool_call_id
+            || effect.operation_id != witness.operation_id
             || effect.tool_name != "ask_human"
         {
             return Err(refused());
@@ -1657,7 +1723,8 @@ pub fn verify_and_adopt_checkpoint(
             "guidance_id": witness.guidance_id,
             "question": witness.question,
             "response": response,
-        }).to_string();
+        })
+        .to_string();
         let result = Message::tool_result(&witness.tool_call_id, tool_result);
         let assistant = Message {
             retained_user_history: Vec::new(),
@@ -1677,7 +1744,10 @@ pub fn verify_and_adopt_checkpoint(
             steer_blocks: Vec::new(),
         };
         pending_messages = Some([assistant, result]);
-        guidance = Some(AdoptedGuidance { round: answered.clone(), paid_usage: paid });
+        guidance = Some(AdoptedGuidance {
+            round: answered.clone(),
+            paid_usage: paid,
+        });
     }
     let mut validated = validate_checkpoint_view_for_recovery(
         &lineage,
@@ -1704,8 +1774,16 @@ pub fn verify_and_adopt_checkpoint(
         archive_id: validated.archive_id,
         checkpoint_receipt: validated.receipt,
         messages: validated.messages,
-        committed_content: if rewound { String::new() } else { validated.committed_content },
-        committed_thinking: if rewound { String::new() } else { validated.committed_thinking },
+        committed_content: if rewound {
+            String::new()
+        } else {
+            validated.committed_content
+        },
+        committed_thinking: if rewound {
+            String::new()
+        } else {
+            validated.committed_thinking
+        },
         settled_tools: validated.settled_tools,
         announced_without_entry: validated.announced_without_entry,
         source_events,
@@ -1822,23 +1900,53 @@ mod tests {
         for change in ["different text", ""] {
             let mut wrong = rolled.clone();
             wrong["rolledBack"][0]["content"] = json!(change);
-            assert_eq!(validate_attended_rewind(wrong.as_object().unwrap(), &lineage, &summary)
-                .unwrap_err().code, RecoveryRefusalCode::CheckpointPresentationMismatch);
+            assert_eq!(
+                validate_attended_rewind(wrong.as_object().unwrap(), &lineage, &summary)
+                    .unwrap_err()
+                    .code,
+                RecoveryRefusalCode::CheckpointPresentationMismatch
+            );
         }
         let mut wrong_source = rolled.clone();
         wrong_source["rolledBack"][0]["attemptId"] = json!("another-attempt");
-        assert!(validate_attended_rewind(wrong_source.as_object().unwrap(), &lineage, &summary).is_err());
+        assert!(
+            validate_attended_rewind(wrong_source.as_object().unwrap(), &lineage, &summary)
+                .is_err()
+        );
         let expectations = CheckpointPolicyExpectations {
             policy_digest: Some("policy-abc".into()),
             history_digest: Some("history-xyz".into()),
             tool_prefix_digest: None,
             forbid_uncertain_effects: true,
         };
-        assert_eq!(validate_checkpoint_view_for_recovery(&lineage, "arch-1", &sample_archive("", "WROTE"),
-            &summary, None, &expectations, true).unwrap().tool_round_count, 1);
-        assert_eq!(validate_checkpoint_view_for_recovery(&lineage, "arch-1",
-            &sample_archive("Draft after checkpoint", "WROTE"), &summary, None, &expectations, true)
-            .unwrap_err().code, RecoveryRefusalCode::CheckpointPresentationMismatch);
+        assert_eq!(
+            validate_checkpoint_view_for_recovery(
+                &lineage,
+                "arch-1",
+                &sample_archive("", "WROTE"),
+                &summary,
+                None,
+                &expectations,
+                true
+            )
+            .unwrap()
+            .tool_round_count,
+            1
+        );
+        assert_eq!(
+            validate_checkpoint_view_for_recovery(
+                &lineage,
+                "arch-1",
+                &sample_archive("Draft after checkpoint", "WROTE"),
+                &summary,
+                None,
+                &expectations,
+                true
+            )
+            .unwrap_err()
+            .code,
+            RecoveryRefusalCode::CheckpointPresentationMismatch
+        );
     }
 
     #[test]

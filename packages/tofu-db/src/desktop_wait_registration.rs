@@ -384,5 +384,5 @@ pub(crate) fn observe(
         "lookupKeys":keys,"connectionEpoch":next["observation"]["connectionEpoch"],
         "connectedAt":next["observation"]["connectedAt"],
     }))
-        .map_err(io::Error::other)
+    .map_err(io::Error::other)
 }

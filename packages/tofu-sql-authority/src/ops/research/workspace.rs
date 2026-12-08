@@ -93,8 +93,12 @@ impl<'a> ActionSettlement<'a> {
     fn from_payload(payload: &'a Payload) -> OpResult<Option<Self>> {
         let (value, action) = match (payload.get("manuscript_settlement"), payload.get("analysis_settlement")) {
             (None, None) => return Ok(None),
-            (Some(value), None) if get(payload, "expected_revision") == "research-manuscript-resume/v1" => (value, "manuscript"),
-            (None, Some(value)) if get(payload, "expected_revision") == "research-analysis-resume/v1" => (value, "analyze"),
+            (Some(value), None) if get(payload, "expected_revision") == "research-manuscript-resume/v1" => {
+                (value, "manuscript")
+            }
+            (None, Some(value)) if get(payload, "expected_revision") == "research-analysis-resume/v1" => {
+                (value, "analyze")
+            }
             _ => return fail("database_protocol_error", "Invalid Research settlement selector"),
         };
         let Some(response_digest) = value["response_digest"].as_str().filter(|digest| {
@@ -109,7 +113,8 @@ impl<'a> ActionSettlement<'a> {
             return fail("database_protocol_error", "Invalid Research manuscript settlement");
         }
         let analysis = if action == "analyze" {
-            let Some(evidence) = tofu_contracts::research_analysis_resume::AnalysisEvidence::parse(&value["evidence"]) else {
+            let Some(evidence) = tofu_contracts::research_analysis_resume::AnalysisEvidence::parse(&value["evidence"])
+            else {
                 return fail("database_protocol_error", "Invalid Research analysis source evidence");
             };
             let terminal = &value["terminal"];
@@ -235,41 +240,70 @@ impl<'a> ActionSettlement<'a> {
         let request = read_journal_for_update(session, "research.request_contexts.v1", &request_key)?;
         let definition = &request["value"]["action_definition"];
         if [usage, &intent["value"], &request["value"], &response["value"]].iter().any(|row| row["schema_version"] != 1)
-            || usage["usage_mapping_received"] != true || usage["ordinal"] != 1
+            || usage["usage_mapping_received"] != true
+            || usage["ordinal"] != 1
             || usage["admission_id"] != intent["value"]["admission_id"]
-            || intent["version"] != 1 || response["version"] != 1 || request["version"] != 1
-            || intent["value"]["binding"] != *binding || intent["value"]["request_digest"] != analysis.request_digest
-            || intent["value"]["ordinal"] != 1 || intent["value"]["round_index"] != 0
-            || request["value"]["binding"] != *binding || request["value"]["request_digest"] != analysis.request_digest
-            || definition["action"] != "analyze" || definition["confirm_external_writes"] != false
-            || definition["expected_revision"] != binding["revision"] || definition["lang"] != binding["lang"]
-            || response["value"]["binding"] != *binding || response["value"]["ordinal"] != 1
+            || intent["version"] != 1
+            || response["version"] != 1
+            || request["version"] != 1
+            || intent["value"]["binding"] != *binding
+            || intent["value"]["request_digest"] != analysis.request_digest
+            || intent["value"]["ordinal"] != 1
+            || intent["value"]["round_index"] != 0
+            || request["value"]["binding"] != *binding
+            || request["value"]["request_digest"] != analysis.request_digest
+            || definition["action"] != "analyze"
+            || definition["confirm_external_writes"] != false
+            || definition["expected_revision"] != binding["revision"]
+            || definition["lang"] != binding["lang"]
+            || response["value"]["binding"] != *binding
+            || response["value"]["ordinal"] != 1
             || response["value"]["admission_id"] != intent["value"]["admission_id"]
             || response["value"]["response_digest"] != self.response_digest
         {
             return conflict();
         }
         let updated = &self.terminal["result"]["workspace"];
-        if updated["stage"] != "evidence" || ["runs", "figures", "tables", "hypothesis", "protocol", "source_files", "manuscript",
-            "compilation", "publication", "capability_bindings"].iter()
+        if updated["stage"] != "evidence"
+            || [
+                "runs",
+                "figures",
+                "tables",
+                "hypothesis",
+                "protocol",
+                "source_files",
+                "manuscript",
+                "compilation",
+                "publication",
+                "capability_bindings",
+            ]
+            .iter()
             .any(|field| updated[field] != *previous.get(*field).unwrap_or(&Value::Null))
         {
             return conflict();
         }
-        let Some(runs) = previous.get("runs").and_then(Value::as_array) else { return conflict(); };
+        let Some(runs) = previous.get("runs").and_then(Value::as_array) else {
+            return conflict();
+        };
         if analysis.sources.len() > runs.len() {
             return conflict();
         }
-        let mut sources = analysis.sources.iter().map(|source| {
-            let experiment = json!({"task_id":source.experiment_task}).to_string();
-            (format!("{}:{:x}:", self.terminal["user_id"], Sha256::digest(experiment)), source)
-        }).collect::<Vec<_>>();
+        let mut sources = analysis
+            .sources
+            .iter()
+            .map(|source| {
+                let experiment = json!({"task_id":source.experiment_task}).to_string();
+                (format!("{}:{:x}:", self.terminal["user_id"], Sha256::digest(experiment)), source)
+            })
+            .collect::<Vec<_>>();
         sources.sort_by(|(left, _), (right, _)| left.cmp(right));
         let mut attested = Vec::with_capacity(sources.len());
         for (experiment_key, source) in sources {
             session.lock_key("record", &format!("{TERMINAL}:{experiment_key}"));
             let prior = read_journal_for_update(session, TERMINAL, &experiment_key)?;
-            let Some(run) = runs.iter().find(|run| source.matches_run(run)) else { return conflict(); };
+            let Some(run) = runs.iter().find(|run| source.matches_run(run)) else {
+                return conflict();
+            };
             if prior["version"] != 1 || !source.attests(&prior["value"], binding, run) {
                 return conflict();
             }
@@ -277,7 +311,9 @@ impl<'a> ActionSettlement<'a> {
         }
         if analysis.sources.iter().any(|source| source.terminal_digest.is_some())
             && !tofu_contracts::research_analysis_resume::claims_use_attested_runs(
-                previous.get("claims").unwrap_or(&Value::Null), &updated["claims"], &attested,
+                previous.get("claims").unwrap_or(&Value::Null),
+                &updated["claims"],
+                &attested,
             )
         {
             return conflict();
@@ -348,7 +384,16 @@ pub(super) fn research_workspace_put(session: &Session<'_>, payload: &Payload) -
         .as_ref()
         .map(|settlement| {
             settlement
-                .terminal_key(session, user_id, &paper_hash, &lang, expected_revision, next_revision, workspace, &previous)
+                .terminal_key(
+                    session,
+                    user_id,
+                    &paper_hash,
+                    &lang,
+                    expected_revision,
+                    next_revision,
+                    workspace,
+                    &previous,
+                )
                 .map(|key| (key, settlement.terminal))
         })
         .transpose()?;

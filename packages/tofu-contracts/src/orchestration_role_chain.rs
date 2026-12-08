@@ -182,8 +182,13 @@ pub fn completed_control_events<'a>(
     {
         return None;
     }
-    let success = (finish["lifecycle_status"] == "done" && finish["ok"] == true)
-        .then_some(CompletedControl { events, status: "done", error: None });
+    let success = (finish["lifecycle_status"] == "done" && finish["ok"] == true).then_some(
+        CompletedControl {
+            events,
+            status: "done",
+            error: None,
+        },
+    );
     let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
         return middle.is_empty().then_some(()).and(success);
     };
@@ -192,8 +197,11 @@ pub fn completed_control_events<'a>(
     let definition = if has_subflow {
         expanded = crate::orchestration_subflow::expand_subflows(
             &Value::Object(definition.clone()),
-            &Map::new(), 0, &|_| {},
-        ).ok()?;
+            &Map::new(),
+            0,
+            &|_| {},
+        )
+        .ok()?;
         expanded.as_object()?
     } else {
         definition
@@ -213,9 +221,12 @@ pub fn completed_control_events<'a>(
             return None;
         }
         let proof = plan(definition)?;
-        return proof.verify_completion(input, final_text, start, middle, finish)
+        return proof
+            .verify_completion(input, final_text, start, middle, finish)
             .then_some(CompletedControl {
-                events, status: "error", error: Some(MAX_ITERATIONS_REASON),
+                events,
+                status: "error",
+                error: Some(MAX_ITERATIONS_REASON),
             });
     }
     if nodes.iter().any(|node| node["kind"] == "parallel") {
@@ -228,10 +239,14 @@ pub fn completed_control_events<'a>(
             && start.get("name") == definition.get("name")
             && finish["agents_run"] == 0
             && plan.matches_final(input, final_text))
-            .then_some(())
-            .and(success);
+        .then_some(())
+        .and(success);
     }
-    if middle.is_empty() && !nodes.iter().any(|node| matches!(node["kind"].as_str(), Some("branch" | "loop"))) {
+    if middle.is_empty()
+        && !nodes
+            .iter()
+            .any(|node| matches!(node["kind"].as_str(), Some("branch" | "loop")))
+    {
         return success;
     }
     let cursor = selected_roles(definition, true, false)?;
@@ -269,7 +284,10 @@ pub(crate) fn human_gate_branch_path(
     if cursor.node_ids.as_slice() != [node_id] || cursor.branch_picks.is_empty() {
         return None;
     }
-    Some([cursor.branch_events(0).collect(), cursor.branch_events(1).collect()])
+    Some([
+        cursor.branch_events(0).collect(),
+        cursor.branch_events(1).collect(),
+    ])
 }
 
 fn selected_path(
@@ -333,7 +351,9 @@ fn selected_path(
             (Some("control"), Some("start")) if index == 0 && outgoing.len() == 1 => {}
             (Some("control"), Some("barrier")) if outgoing.len() == 1 => {}
             (Some("role"), _)
-                if !human_gate && authorized_role_model(node, checklist).is_some() && outgoing.len() == 1 =>
+                if !human_gate
+                    && authorized_role_model(node, checklist).is_some()
+                    && outgoing.len() == 1 =>
             {
                 result.node_ids.push(id.to_owned());
                 has_checklist_tool |= node["params"]["tools"]

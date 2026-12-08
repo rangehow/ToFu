@@ -322,7 +322,9 @@ pub fn validate_actions_catalog(doc: &Value) -> RpcResult<Vec<Value>> {
 }
 
 pub fn builtin_actions_op(_payload: &Value) -> RpcResult<Value> {
-    Ok(Value::Array(validate_actions_catalog(actions_catalog_doc())?))
+    Ok(Value::Array(validate_actions_catalog(
+        actions_catalog_doc(),
+    )?))
 }
 
 // ── Definition Compilation (`definitions.py`) ────────────────────────────────
@@ -477,16 +479,13 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
         }
     }
 
-    let steps_arr = obj
-        .get("steps")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            RpcError::automation_error(
-                "invalid_definition",
-                "Steps must be an array",
-                Some("/steps".to_owned()),
-            )
-        })?;
+    let steps_arr = obj.get("steps").and_then(Value::as_array).ok_or_else(|| {
+        RpcError::automation_error(
+            "invalid_definition",
+            "Steps must be an array",
+            Some("/steps".to_owned()),
+        )
+    })?;
     let mut step_order_in: Vec<String> = Vec::with_capacity(steps_arr.len());
     let mut steps: HashMap<String, &Map<String, Value>> = HashMap::new();
     for s in steps_arr {
@@ -527,16 +526,13 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
                 None,
             )
         })?;
-        let after_arr = step
-            .get("after")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                RpcError::automation_error(
-                    "invalid_definition",
-                    format!("Step {sid} requires an after array"),
-                    Some(format!("/steps/{sid}/after")),
-                )
-            })?;
+        let after_arr = step.get("after").and_then(Value::as_array).ok_or_else(|| {
+            RpcError::automation_error(
+                "invalid_definition",
+                format!("Step {sid} requires an after array"),
+                Some(format!("/steps/{sid}/after")),
+            )
+        })?;
         let mut deps = Vec::with_capacity(after_arr.len());
         for p in after_arr {
             let ps = p.as_str().ok_or_else(|| {
@@ -604,16 +600,13 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
                 None,
             )
         })?;
-        let action_id = step
-            .get("action")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                RpcError::automation_error(
-                    "invalid_definition",
-                    format!("Step {key} requires a string action"),
-                    Some(format!("/steps/{key}/action")),
-                )
-            })?;
+        let action_id = step.get("action").and_then(Value::as_str).ok_or_else(|| {
+            RpcError::automation_error(
+                "invalid_definition",
+                format!("Step {key} requires a string action"),
+                Some(format!("/steps/{key}/action")),
+            )
+        })?;
         let Some(contract_doc) = registry_docs.get(action_id) else {
             return Err(RpcError::automation_error(
                 "unknown_action",
@@ -1299,9 +1292,8 @@ pub fn validate_delivery_advance_op(payload: &Value) -> RpcResult<Value> {
             None,
         ));
     };
-    let cursor_err = || {
-        RpcError::automation_error("invalid_event_cursor", "Invalid event cursor", None)
-    };
+    let cursor_err =
+        || RpcError::automation_error("invalid_event_cursor", "Invalid event cursor", None);
     let cur_idx = current
         .get("index")
         .and_then(Value::as_u64)
@@ -1342,8 +1334,9 @@ pub fn validate_delivery_advance_op(payload: &Value) -> RpcResult<Value> {
             .is_some_and(|p| next_after.starts_with(p.as_str()))
         && next_after > cur_after
         && delta > 0;
-    let following =
-        cur_idx.checked_add(1) == Some(next_idx) && next_idx <= prefixes.len() && next_after.is_empty();
+    let following = cur_idx.checked_add(1) == Some(next_idx)
+        && next_idx <= prefixes.len()
+        && next_after.is_empty();
     if !(0 <= delta && delta <= batch_rows && (same || following)) {
         return Err(RpcError::automation_error(
             "invalid_event_cursor",
@@ -1713,7 +1706,8 @@ fn validate_project_payload(payload: &Value) -> RpcResult<String> {
     let tenant = obj.get("tenant_id").and_then(Value::as_str).unwrap_or("");
     let prefix = format!("{uid}:{}:", &sha256_hex(tenant.as_bytes())[..32]);
     let identity = project_id_for_root(root_str);
-    if obj.get("project_key").and_then(Value::as_str) != Some(format!("{prefix}{identity}").as_str())
+    if obj.get("project_key").and_then(Value::as_str)
+        != Some(format!("{prefix}{identity}").as_str())
     {
         return Err(RpcError::value_error(
             "Project registration escaped its owner/root",

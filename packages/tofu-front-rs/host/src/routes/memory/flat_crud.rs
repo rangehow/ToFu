@@ -106,7 +106,8 @@ pub(super) async fn handle_get_memory(
         }
         ProbeOutcome::NotFound
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to read memory",
@@ -620,7 +621,8 @@ pub(super) async fn handle_create_memory(
         invalidate_memory_listing_snapshot(&data_dir, &dirpath, &scope);
         WriteOutcome::Created(Value::Object(record))
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to create memory",
@@ -744,7 +746,8 @@ pub(super) async fn handle_update_memory(
         }
         UpdateOutcome::Updated(Value::Object(target))
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to update memory",
@@ -806,7 +809,10 @@ pub(super) async fn handle_delete_memory(
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         match locate_flat_memory(&data_dir, &project_path, &id_clean) {
             LocatedMemory::Flat {
-                filepath, scope, revision, ..
+                filepath,
+                scope,
+                revision,
+                ..
             } => {
                 if !flat_memory_revision_is_current(&filepath, &revision) {
                     return DeleteOutcome::RevisionConflict;
@@ -827,7 +833,8 @@ pub(super) async fn handle_delete_memory(
             LocatedMemory::RevisionConflict => DeleteOutcome::RevisionConflict,
         }
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to delete memory",
@@ -909,7 +916,8 @@ pub(super) async fn handle_toggle_memory(
 
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        let owner_package = skills::owner_global_skills_dir(&data_dir, owner_user_id).join(&id_clean);
+        let owner_package =
+            skills::owner_global_skills_dir(&data_dir, owner_user_id).join(&id_clean);
         let located = if owner_package.join("SKILL.md").is_file() {
             LocatedMemory::Package {
                 directory: owner_package,
@@ -969,7 +977,8 @@ pub(super) async fn handle_toggle_memory(
         }
         ToggleOutcome::Ok(Value::Object(target))
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to toggle memory",
@@ -1246,12 +1255,21 @@ pub(super) async fn handle_merge_memories(
         merged.insert("id".to_owned(), Value::String(final_id));
         merged.insert("updated".to_owned(), Value::String(stamp));
         if has_merge_policy {
-            if let FlatFileOutcome::Ok { record: Value::Object(projected), .. } =
-                project_flat_memory_file(&md, &merged_path, &scope, false, false)
+            if let FlatFileOutcome::Ok {
+                record: Value::Object(projected),
+                ..
+            } = project_flat_memory_file(&md, &merged_path, &scope, false, false)
             {
                 for key in [
-                    "allow_implicit_invocation", "requires_tools", "requires_any_bins", "requires_os",
-                    "homepage", "primary_env", "install_specs", "always", "eligible",
+                    "allow_implicit_invocation",
+                    "requires_tools",
+                    "requires_any_bins",
+                    "requires_os",
+                    "homepage",
+                    "primary_env",
+                    "install_specs",
+                    "always",
+                    "eligible",
                     "ineligible_reasons",
                 ] {
                     if let Some(value) = projected.get(key) {
@@ -1281,7 +1299,8 @@ pub(super) async fn handle_merge_memories(
             "failed_ids": failed_ids,
         }))
     })
-    .await else {
+    .await
+    else {
         return Some(v4_internal_error(
             method,
             "Failed to merge memories",

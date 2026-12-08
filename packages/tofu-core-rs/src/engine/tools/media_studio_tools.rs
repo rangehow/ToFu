@@ -171,14 +171,15 @@ pub fn run_motion_video_tool(
             .to_string())
         }
         "motion_video_storyboard_check" | "motion_video_check" => {
-            let storyboard_val: Value = if let Some(path_str) =
-                args.get("path").or_else(|| args.get("storyboard_path")).and_then(Value::as_str)
+            let storyboard_val: Value = if let Some(path_str) = args
+                .get("path")
+                .or_else(|| args.get("storyboard_path"))
+                .and_then(Value::as_str)
             {
                 let p = resolve_confined_path(workspace, path_str)?;
                 let raw = std::fs::read_to_string(&p)
                     .map_err(|e| format!("failed to read storyboard {}: {e}", p.display()))?;
-                serde_json::from_str(&raw)
-                    .map_err(|e| format!("invalid storyboard JSON: {e}"))?
+                serde_json::from_str(&raw).map_err(|e| format!("invalid storyboard JSON: {e}"))?
             } else if let Some(sb) = args.get("storyboard") {
                 sb.clone()
             } else {
@@ -324,10 +325,9 @@ pub fn run_paid_media_generation(
     }
 
     // Check ledger headroom BEFORE calling provider
-    let (spent_before, _) = tofu_media_studio::motion::cinema::budget::read_ledger_total_usd(
-        &project_dir,
-    )
-    .map_err(|e| format!("failed to read budget ledger: {e}"))?;
+    let (spent_before, _) =
+        tofu_media_studio::motion::cinema::budget::read_ledger_total_usd(&project_dir)
+            .map_err(|e| format!("failed to read budget ledger: {e}"))?;
     if let Some(cap) = budget_cap_usd {
         if spent_before + estimated_cost_usd > cap + 1e-6 {
             return Err(format!(
@@ -414,19 +414,17 @@ mod tests {
     use crate::engine::cancel::CancelToken;
     use crate::engine::ports::{ProviderRequest, ToolPort};
     use crate::engine::provider_wire::{self, RequestOptions};
-    use crate::route::RouteSpec;
     use crate::engine::tools::{
         registry::{effect_class_for_tool, route_for_tool, ToolRoute},
         DomainCliPool, DomainKind, ProductionToolPort,
     };
     use crate::engine::types::{EffectClass, Message, Role, ToolCall, ToolRun};
+    use crate::route::RouteSpec;
     use crate::wire::Protocol;
 
     fn temp_ws(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tofu-core-cinema-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tofu-core-cinema-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp workspace");
         dir
@@ -460,7 +458,10 @@ mod tests {
         write_test_plate(&plate_path);
 
         let port = ProductionToolPort::new(ws.clone(), 42, "task-1", None, None);
-        assert_eq!(effect_class_for_tool("inspect_image"), EffectClass::ReadOnly);
+        assert_eq!(
+            effect_class_for_tool("inspect_image"),
+            EffectClass::ReadOnly
+        );
         assert_eq!(route_for_tool("inspect_image"), Some(ToolRoute::Native));
 
         let call = ToolCall {
@@ -531,8 +532,8 @@ mod tests {
         let plate_path = ws.join("p1.png");
         write_test_plate(&plate_path);
 
-        let port = ProductionToolPort::new(ws.clone(), 7, "task-2", None, None).with_media_provider(
-            Arc::new(|tool_name, owner_id, args| {
+        let port = ProductionToolPort::new(ws.clone(), 7, "task-2", None, None)
+            .with_media_provider(Arc::new(|tool_name, owner_id, args| {
                 assert_eq!(owner_id, 7);
                 let out = args["output_path"].as_str().unwrap();
                 let mut img = RgbF32::zeros(64, 36);
@@ -545,8 +546,7 @@ mod tests {
                     "cost_usd": 0.05,
                     "request_id": "mock-req-1"
                 }))
-            }),
-        );
+            }));
 
         // 1. cinema_lock_anchor auto-stages lock_sheet.jpg for vision inspection
         let lock_call = ToolCall {

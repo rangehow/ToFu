@@ -125,7 +125,10 @@ pub fn run_inspect_video(
         .ok_or_else(|| "inspect_video requires a non-empty 'path'".to_string())?;
     let path = resolve_read_path(workspace, extra_roots, read_only_roots, raw_path)?;
     if !path.exists() {
-        return Err(format!("video or frames path not found: {}", path.display()));
+        return Err(format!(
+            "video or frames path not found: {}",
+            path.display()
+        ));
     }
 
     let max_tiles = args

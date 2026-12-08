@@ -20,7 +20,9 @@ use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
 
-use super::anchor_lock::{screen_arc_y, solve_framing, AnchorMode, DetectedAnchor, FramingSolution, PlateLockRecord};
+use super::anchor_lock::{
+    screen_arc_y, solve_framing, AnchorMode, DetectedAnchor, FramingSolution, PlateLockRecord,
+};
 use super::cadence::{decode_video_frames, load_frame_sequence};
 use super::cutlist::{
     validate_cutlist, CinemaCutList, CreditWatermarkSpec, CurvedTitleSpec, CutShot, ShotModality,
@@ -43,11 +45,7 @@ struct ShotArcModel {
 }
 
 impl ShotArcModel {
-    fn from_lock(
-        lock: Option<&PlateLockRecord>,
-        cutlist: &CinemaCutList,
-        shot: &CutShot,
-    ) -> Self {
+    fn from_lock(lock: Option<&PlateLockRecord>, cutlist: &CinemaCutList, shot: &CutShot) -> Self {
         if let Some(rec) = lock {
             let framing = solve_framing(
                 &rec.anchor,
@@ -125,11 +123,7 @@ impl ShotArcModel {
 
 /// Overlay a curved title whose baseline follows the shot's real screen anchor parabola
 /// with tangent slope clamped to `spec.max_tilt_slope` (default `0.19` ≈ 11°).
-pub fn overlay_curved_title(
-    img: &mut RgbF32,
-    spec: &CurvedTitleSpec,
-    arc_y: &dyn Fn(f64) -> f64,
-) {
+pub fn overlay_curved_title(img: &mut RgbF32, spec: &CurvedTitleSpec, arc_y: &dyn Fn(f64) -> f64) {
     let chars: Vec<char> = spec.text.chars().collect();
     if chars.is_empty() {
         return;
@@ -621,19 +615,8 @@ pub fn render_cutlist_video(
     let fps_arg = format!("{:.6}", cutlist.fps);
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
-        "-y",
-        "-v",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        &size_arg,
-        "-r",
-        &fps_arg,
-        "-i",
-        "pipe:0",
+        "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size_arg, "-r",
+        &fps_arg, "-i", "pipe:0",
     ]);
 
     let resolved_audio = cutlist.audio_path.as_deref().map(|a| {
@@ -690,13 +673,7 @@ pub fn render_cutlist_video(
             .and_then(|name| locks.get(name))
             .or_else(|| locks.get(&shot.id));
         let arc_model = ShotArcModel::from_lock(lock_rec, cutlist, shot);
-        let source = load_shot_source(
-            shot,
-            base_dir,
-            Some(ffmpeg),
-            cutlist.width,
-            cutlist.height,
-        )?;
+        let source = load_shot_source(shot, base_dir, Some(ffmpeg), cutlist.width, cutlist.height)?;
         let mid_local = shot.frames / 2;
 
         for local_idx in 0..shot.frames {

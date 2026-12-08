@@ -67,9 +67,8 @@ pub struct NativeEngineConfig {
 pub type RouterProjectFactory = dyn Fn(&StartRequest) -> Option<Arc<tofu_core_rs::engine::tools::RouterProjectTool>>
     + Send
     + Sync;
-pub type MediaProviderFactory = dyn Fn(&StartRequest) -> Option<Arc<tofu_core_rs::engine::tools::MediaGenTool>>
-    + Send
-    + Sync;
+pub type MediaProviderFactory =
+    dyn Fn(&StartRequest) -> Option<Arc<tofu_core_rs::engine::tools::MediaGenTool>> + Send + Sync;
 
 pub struct NativeEnginePortsFactory {
     config: NativeEngineConfig,

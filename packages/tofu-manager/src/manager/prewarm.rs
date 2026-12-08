@@ -112,6 +112,7 @@ impl LifecycleManager {
             return;
         }
         let started_at = now();
+        self.prewarm_cancel.store(false, Ordering::Release);
         {
             let mut s = self.lock();
             s.state.insert(
@@ -204,21 +205,23 @@ impl LifecycleManager {
                 (Self::server_env(&s), self.port(&s))
             };
             let composition = self.composition(&server_env, port)?;
-            let runtime = crate::runtime_binaries::prepare(
+            let runtime = crate::runtime_binaries::prepare_with_cancel(
                 &self.project,
                 &self.source_root,
                 &composition.environment,
+                Some(&self.prewarm_cancel),
             )?;
             let mut environment = runtime.apply(&composition.environment);
             let short: String = revision.chars().take(12).collect();
             let operation = format!("manager runtime prewarm {short} before restart");
-            let engine = crate::preparation::run_frontend_preflight(
+            let engine = crate::preparation::run_frontend_preflight_with_cancel(
                 &self.project,
                 &self.source_root,
                 &mut environment,
                 &operation,
                 Parts::StorageEngine,
                 None,
+                Some(&self.prewarm_cancel),
             );
             if !engine.ready {
                 return Err(format!("storage engine preflight failed: {}", engine.error));
@@ -235,7 +238,17 @@ impl LifecycleManager {
                 );
             }
             Err(error) => {
-                self.finish_prewarm(&revision, "error", None, &error);
+                let cancelled = self.prewarm_cancel.load(Ordering::Acquire);
+                self.finish_prewarm(
+                    &revision,
+                    if cancelled { "superseded" } else { "error" },
+                    None,
+                    &if cancelled {
+                        "cancelled because a restart needs the generation".to_owned()
+                    } else {
+                        error.clone()
+                    },
+                );
                 crate::mlog!(
                     Warning,
                     "runtime prewarm from {revision} failed after {seconds:.1}s: {error}"

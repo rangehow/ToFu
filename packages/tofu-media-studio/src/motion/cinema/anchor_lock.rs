@@ -226,7 +226,11 @@ pub fn detect_anchor(img: &RgbF32, mode: AnchorMode, hint: Option<&AnchorHint>) 
     } else {
         (hint.sag_range[1] * ah as f64) as i32
     };
-    let s_step = if mode == AnchorMode::HorizonLine { 1 } else { 2 };
+    let s_step = if mode == AnchorMode::HorizonLine {
+        1
+    } else {
+        2
+    };
     let t_max = (ah as f64 * (50.0 / 540.0)).round().max(10.0) as i32;
     let t_step = (t_max / 10).max(2);
 
@@ -498,16 +502,8 @@ pub fn lock_plates_batch(
         let hint = hints.get(name);
         let anchor = detect_anchor(&img, mode.clone(), hint);
         let framing = solve_framing(
-            &anchor,
-            img.width,
-            img.height,
-            canvas_w,
-            canvas_h,
-            target_x,
-            target_y,
-            sag_target,
-            max_scale,
-            0.0,
+            &anchor, img.width, img.height, canvas_w, canvas_h, target_x, target_y, sag_target,
+            max_scale, 0.0,
         );
         if anchor.low_confidence {
             low_conf.push(name.clone());

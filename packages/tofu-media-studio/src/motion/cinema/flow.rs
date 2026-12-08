@@ -231,7 +231,11 @@ pub fn warp_rgb_by_flow(src: &RgbF32, flow: &FlowField, alpha: f32) -> RgbF32 {
             let (u, v) = flow.sample_reflect(fx, fy);
             let ux = u * inv_sx;
             let vy = v * inv_sy;
-            out.set(x, y, sample_rgb_reflect(src, x as f32 - alpha * ux, y as f32 - alpha * vy));
+            out.set(
+                x,
+                y,
+                sample_rgb_reflect(src, x as f32 - alpha * ux, y as f32 - alpha * vy),
+            );
         }
     }
     out

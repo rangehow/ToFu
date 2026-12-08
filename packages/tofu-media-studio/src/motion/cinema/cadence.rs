@@ -64,8 +64,7 @@ pub fn decode_video_frames(
         None => probe_video_dimensions(ffmpeg, video_path)?,
     };
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-v", "error", "-nostdin", "-i"])
-        .arg(video_path);
+    cmd.args(["-v", "error", "-nostdin", "-i"]).arg(video_path);
     if dst_size.is_some() {
         cmd.args(["-vf", &format!("scale={w}:{h}:flags=area")]);
     }
@@ -296,7 +295,10 @@ pub fn analyze_frames_cadence(frames: &[RgbF32]) -> CadenceReport {
         min_phase_ratio: (min_r * 1000.0).round() / 1000.0,
         status,
         jump_frame_mod4: jump_mod4,
-        pair_steps_px: steps.into_iter().map(|v| (v * 1000.0).round() / 1000.0).collect(),
+        pair_steps_px: steps
+            .into_iter()
+            .map(|v| (v * 1000.0).round() / 1000.0)
+            .collect(),
         recommendation,
     }
 }
@@ -366,7 +368,15 @@ pub fn check_clip_full(
             };
             let mut tile = resize_rgb(&frames[idx], CADENCE_W, CADENCE_H);
             let ty = (target_y * CADENCE_H as f64).round() as i32;
-            draw_line(&mut tile, 0, ty, CADENCE_W as i32 - 1, ty, [0.0, 1.0, 1.0], 1);
+            draw_line(
+                &mut tile,
+                0,
+                ty,
+                CADENCE_W as i32 - 1,
+                ty,
+                [0.0, 1.0, 1.0],
+                1,
+            );
             draw_label(
                 &mut tile,
                 6,

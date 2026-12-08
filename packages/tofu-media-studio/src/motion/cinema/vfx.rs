@@ -240,13 +240,29 @@ pub fn apply_vfx(
             origin_x,
             origin_y,
             intensity,
-        } => render_sparks(base, *seed, *wave_count, *origin_x, *origin_y, *intensity, frame_idx),
+        } => render_sparks(
+            base,
+            *seed,
+            *wave_count,
+            *origin_x,
+            *origin_y,
+            *intensity,
+            frame_idx,
+        ),
         ProceduralVfx::Embers { seed, count } => render_embers(base, *seed, *count, frame_idx),
         ProceduralVfx::InkReveal {
             seed,
             start_x,
             end_x,
-        } => render_ink_reveal(base, *seed, *start_x, *end_x, frame_idx, total_frames, arc_y),
+        } => render_ink_reveal(
+            base,
+            *seed,
+            *start_x,
+            *end_x,
+            frame_idx,
+            total_frames,
+            arc_y,
+        ),
         ProceduralVfx::SteamAdvect {
             seed,
             rise_px_per_frame,
@@ -307,7 +323,14 @@ fn render_sparks(
         let dt_flash = frame_idx as f32 - t0;
         if (0.0..=3.0).contains(&dt_flash) {
             let amp = (1.0 - dt_flash / 3.0) * 0.45 * intensity;
-            splat(&mut out, sx, sy, 90.0 * scale.max(0.25), [1.0, 0.82, 0.48], amp);
+            splat(
+                &mut out,
+                sx,
+                sy,
+                90.0 * scale.max(0.25),
+                [1.0, 0.82, 0.48],
+                amp,
+            );
         }
         for _ in 0..count {
             let launch = t0 + rng.range(0.0, 1.8);
@@ -452,7 +475,8 @@ fn render_steam(
             if (y as f32) >= yl {
                 continue;
             }
-            let turb_x = (value_noise_2d(x as f32 * 0.015, y as f32 * 0.015 + t * 0.05, seed) - 0.5)
+            let turb_x = (value_noise_2d(x as f32 * 0.015, y as f32 * 0.015 + t * 0.05, seed)
+                - 0.5)
                 * 14.0
                 * scale;
             let turb_y = (value_noise_2d(x as f32 * 0.02 + 19.0, y as f32 * 0.02 + t * 0.04, seed)

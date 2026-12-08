@@ -174,18 +174,24 @@ fn dispatch_in_process(
         DomainKind::MediaStudio => {
             if op == "motion_plan" || op == "motion_video_storyboard_check" {
                 let scenes_val = payload.get("scenes").unwrap_or(payload);
-                let findings =
-                    tofu_media_studio::motion::gates::check_storyboard(scenes_val, [0.5, 18.0], 0.25);
+                let findings = tofu_media_studio::motion::gates::check_storyboard(
+                    scenes_val,
+                    [0.5, 18.0],
+                    0.25,
+                );
                 Ok(serde_json::json!({
                     "ok": findings.is_empty(),
                     "findings": findings,
                 }))
             } else if op == "motion_render" || op == "slides_render" {
-                tofu_media_studio::motion::cinema::dispatch_cinema_op("cinema_render_cutlist", payload)
-                    .map_err(|message| DomainCliError::Remote {
-                        error_type: "MediaStudioError".to_owned(),
-                        message,
-                    })
+                tofu_media_studio::motion::cinema::dispatch_cinema_op(
+                    "cinema_render_cutlist",
+                    payload,
+                )
+                .map_err(|message| DomainCliError::Remote {
+                    error_type: "MediaStudioError".to_owned(),
+                    message,
+                })
             } else {
                 tofu_media_studio::motion::cinema::dispatch_cinema_op(op, payload).map_err(
                     |message| DomainCliError::Remote {

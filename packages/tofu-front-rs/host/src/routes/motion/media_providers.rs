@@ -39,15 +39,31 @@ pub enum MediaProviderFlavor {
     OpenAiCompat,
 }
 
-pub fn detect_provider_flavor(base_url: &str, wire_model: &str, provider_id: &str) -> MediaProviderFlavor {
+pub fn detect_provider_flavor(
+    base_url: &str,
+    wire_model: &str,
+    provider_id: &str,
+) -> MediaProviderFlavor {
     let b = base_url.to_ascii_lowercase();
     let m = wire_model.to_ascii_lowercase();
     let p = provider_id.to_ascii_lowercase();
-    if b.contains("volces.com") || p.contains("volcengine") || p.contains("ark") || m.contains("doubao-seed") || m.contains("seedream") || m.contains("seedance") {
+    if b.contains("volces.com")
+        || p.contains("volcengine")
+        || p.contains("ark")
+        || m.contains("doubao-seed")
+        || m.contains("seedream")
+        || m.contains("seedance")
+    {
         MediaProviderFlavor::VolcengineArk
     } else if b.contains("openrouter.ai") || p.contains("openrouter") {
         MediaProviderFlavor::OpenRouter
-    } else if b.contains("googleapis.com") || p.contains("google") || p.contains("gemini") || m.starts_with("veo-") || m.starts_with("lyria-") || m.starts_with("gemini-") {
+    } else if b.contains("googleapis.com")
+        || p.contains("google")
+        || p.contains("gemini")
+        || m.starts_with("veo-")
+        || m.starts_with("lyria-")
+        || m.starts_with("gemini-")
+    {
         MediaProviderFlavor::GoogleGemini
     } else {
         MediaProviderFlavor::OpenAiCompat
@@ -105,7 +121,10 @@ pub fn build_ark_seedream_body(
     let mut body = Map::new();
     body.insert("model".into(), json!(wire_model));
     body.insert("prompt".into(), json!(prompt));
-    body.insert("size".into(), json!(if size.is_empty() { "2K" } else { size }));
+    body.insert(
+        "size".into(),
+        json!(if size.is_empty() { "2K" } else { size }),
+    );
     body.insert("output_format".into(), json!("png"));
     body.insert("response_format".into(), json!("b64_json"));
     body.insert("watermark".into(), json!(false));
@@ -178,7 +197,11 @@ pub fn parse_openrouter_lyria_sse(sse_text: &str) -> LyriaSseResult {
         if request_id.is_none() {
             request_id = v.get("id").and_then(Value::as_str).map(str::to_owned);
         }
-        if let Some(cost) = v.get("usage").and_then(|u| u.get("cost")).and_then(Value::as_f64) {
+        if let Some(cost) = v
+            .get("usage")
+            .and_then(|u| u.get("cost"))
+            .and_then(Value::as_f64)
+        {
             cost_usd = Some(cost);
         }
         if let Some(choices) = v.get("choices").and_then(Value::as_array) {
@@ -228,9 +251,17 @@ async fn post_json(
     max_bytes: usize,
 ) -> Result<OutboundResponse, String> {
     let bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-    let resp = request_bytes("POST", url, headers, Some(bytes), timeout_s, false, max_bytes)
-        .await
-        .map_err(|e| format!("media provider POST failed: {}", e.detail))?;
+    let resp = request_bytes(
+        "POST",
+        url,
+        headers,
+        Some(bytes),
+        timeout_s,
+        false,
+        max_bytes,
+    )
+    .await
+    .map_err(|e| format!("media provider POST failed: {}", e.detail))?;
     if resp.status / 100 != 2 {
         let preview = String::from_utf8_lossy(&resp.body);
         let snippet: String = preview.chars().take(400).collect();
@@ -333,7 +364,12 @@ pub async fn generate_image_owned(
                 })
                 .ok_or_else(|| "Gemini image response contained no inlineData image".to_string())?;
             let decoded = decode_base64_std(b64).map_err(|e| e.to_string())?;
-            (decoded, data.get("responseId").and_then(Value::as_str).map(str::to_owned))
+            (
+                decoded,
+                data.get("responseId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            )
         }
         MediaProviderFlavor::VolcengineArk => {
             let endpoint = if base.ends_with("/images/generations") {
@@ -371,7 +407,11 @@ pub async fn generate_image_owned(
         .ok_or_else(|| "generated image payload failed magic-byte validation".to_string())?;
 
     let mut output_path_str = String::new();
-    if let Some(out) = args.get("output_path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(out) = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         let p = Path::new(out);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -465,8 +505,14 @@ pub async fn generate_video_owned(
     };
 
     let duration_s = args.get("duration_s").and_then(Value::as_i64).unwrap_or(5);
-    let resolution = args.get("resolution").and_then(Value::as_str).unwrap_or("720p");
-    let ratio = args.get("ratio").and_then(Value::as_str).unwrap_or("adaptive");
+    let resolution = args
+        .get("resolution")
+        .and_then(Value::as_str)
+        .unwrap_or("720p");
+    let ratio = args
+        .get("ratio")
+        .and_then(Value::as_str)
+        .unwrap_or("adaptive");
     let timeout_s = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(420);
 
     let flavor = detect_provider_flavor(&target.base_url, &target.wire_model, &target.provider_id);
@@ -549,15 +595,27 @@ pub async fn generate_video_owned(
     validate_public_fetch_url_async(&video_url, None)
         .await
         .map_err(|e| format!("untrusted generated video URL: {e}"))?;
-    let dl = request_bytes("GET", &video_url, &[], None, 180, false, VIDEO_RESPONSE_BYTES)
-        .await
-        .map_err(|e| format!("failed to download generated video: {}", e.detail))?;
+    let dl = request_bytes(
+        "GET",
+        &video_url,
+        &[],
+        None,
+        180,
+        false,
+        VIDEO_RESPONSE_BYTES,
+    )
+    .await
+    .map_err(|e| format!("failed to download generated video: {}", e.detail))?;
     if dl.status / 100 != 2 || dl.body.is_empty() {
         return Err(format!("video download returned HTTP {}", dl.status));
     }
 
     let mut output_path_str = String::new();
-    if let Some(out) = args.get("output_path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(out) = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         let p = Path::new(out);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -585,16 +643,26 @@ async fn poll_ark_video_task(
     tokio::time::timeout(Duration::from_secs(timeout_s), async {
         loop {
             tokio::time::sleep(Duration::from_secs(4)).await;
-            let resp = request_bytes("GET", poll_url, headers, None, 30, false, TASK_RESPONSE_BYTES)
-                .await
-                .map_err(|e| e.detail)?;
+            let resp = request_bytes(
+                "GET",
+                poll_url,
+                headers,
+                None,
+                30,
+                false,
+                TASK_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|e| e.detail)?;
             let data: Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
             let status = data["status"].as_str().unwrap_or("").to_ascii_lowercase();
             if status == "succeeded" {
                 let url = data["content"]["video_url"]
                     .as_str()
                     .or_else(|| data["video_url"].as_str())
-                    .ok_or_else(|| "Ark Seedance succeeded without content.video_url".to_string())?;
+                    .ok_or_else(|| {
+                        "Ark Seedance succeeded without content.video_url".to_string()
+                    })?;
                 return Ok(url.to_string());
             }
             if matches!(status.as_str(), "failed" | "cancelled" | "expired") {
@@ -618,7 +686,8 @@ async fn poll_google_video_op(poll_url: &str, timeout_s: u64) -> Result<String, 
                 if let Some(err) = data.get("error") {
                     return Err(format!("Google Veo failed: {err}"));
                 }
-                let url = data["response"]["generateVideoResponse"]["generatedSamples"][0]["video"]["uri"]
+                let url = data["response"]["generateVideoResponse"]["generatedSamples"][0]["video"]
+                    ["uri"]
                     .as_str()
                     .or_else(|| data["response"]["videos"][0]["uri"].as_str())
                     .ok_or_else(|| "Google Veo completed without video uri".to_string())?;
@@ -638,9 +707,17 @@ async fn poll_generic_video_task(
     tokio::time::timeout(Duration::from_secs(timeout_s), async {
         loop {
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let resp = request_bytes("GET", poll_url, headers, None, 30, false, TASK_RESPONSE_BYTES)
-                .await
-                .map_err(|e| e.detail)?;
+            let resp = request_bytes(
+                "GET",
+                poll_url,
+                headers,
+                None,
+                30,
+                false,
+                TASK_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|e| e.detail)?;
             let data: Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
             let status = data
                 .get("status")
@@ -648,7 +725,10 @@ async fn poll_generic_video_task(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if matches!(status.as_str(), "succeeded" | "completed" | "done" | "success") {
+            if matches!(
+                status.as_str(),
+                "succeeded" | "completed" | "done" | "success"
+            ) {
                 let url = data
                     .get("video_url")
                     .or_else(|| data.get("url"))
@@ -743,18 +823,26 @@ pub async fn generate_audio_stem_owned(
                             .and_then(Value::as_str)
                     })
                 })
-                .ok_or_else(|| "Google Lyria response contained no inline audio data".to_string())?;
+                .ok_or_else(|| {
+                    "Google Lyria response contained no inline audio data".to_string()
+                })?;
             let decoded = decode_base64_std(b64).map_err(|e| e.to_string())?;
             (
                 decoded,
                 None,
-                data.get("responseId").and_then(Value::as_str).map(str::to_owned),
+                data.get("responseId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             )
         }
     };
 
     let mut output_path_str = String::new();
-    if let Some(out) = args.get("output_path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(out) = args
+        .get("output_path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         let p = Path::new(out);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;

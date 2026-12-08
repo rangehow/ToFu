@@ -4,8 +4,8 @@ use super::scene_publication::{self, Replacement, Source};
 use super::subtitle_publication::{locked_job, sync_directory};
 use super::subtitle_revision::{owned_manifest, probe, stage_subtitle_filter, verify_media};
 use super::{
-    assets, audio_cues, concat, creative_plan, fonts, gates, quality, runtime_assets,
-    shot_recipes, srt, storyboard, subtitle, template, timeline,
+    assets, audio_cues, concat, creative_plan, fonts, gates, quality, runtime_assets, shot_recipes,
+    srt, storyboard, subtitle, template, timeline,
 };
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -164,7 +164,8 @@ pub fn render_film(
         for f in fonts::cjk_fallback_findings(&composition) {
             extra_findings.push(format!("{id}: {f}"));
         }
-        let asset_floor = quality::asset_floor_findings(scene, &composition, &dir_str, creative_mode);
+        let asset_floor =
+            quality::asset_floor_findings(scene, &composition, &dir_str, creative_mode);
         let mode_label = if fallback_scene_ids.iter().any(|fid| fid == id) {
             "template_fallback"
         } else if authored > 0 || scene_author_requested {

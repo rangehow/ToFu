@@ -5,18 +5,23 @@ use std::f32::consts::PI;
 
 use serde_json::json;
 
-use super::anchor_lock::{detect_anchor, lock_plates_batch, screen_arc_y, solve_framing, AnchorMode};
+use super::anchor_lock::{
+    detect_anchor, lock_plates_batch, screen_arc_y, solve_framing, AnchorMode,
+};
 use super::budget::{
     build_cost_quote, issue_approval_token, read_ledger_total_usd, record_spend_and_check_budget,
     verify_approval_token, CostQuoteItem, CostQuoteRequest, LedgerEntry, MediaSpendKind,
 };
 use super::cadence::{analyze_frames_cadence, CadenceStatus};
-use super::compositor::{compose_ab_comparison_frames, overlay_curved_title, render_cutlist_frames};
+use super::compositor::{
+    compose_ab_comparison_frames, overlay_curved_title, render_cutlist_frames,
+};
 use super::cutlist::{
     diff_cutlists, prepare_first_frame, save_versioned_cutlist, summarize_taste_ratings,
     CandidateRating, CinemaCutList, CurvedTitleSpec, CutShot, GradeConfig, ShotModality,
     CUTLIST_CONTRACT_VERSION,
 };
+use super::dispatch_cinema_op;
 use super::forensics::{analyze_frames_forensics, auto_detect_shots};
 use super::image_ops::{
     apply_print_grade, lab_pixel_to_rgb, rgb_pixel_to_lab, save_rgb_f32, transform_for_inspection,
@@ -28,13 +33,9 @@ use super::score::{
     AudioAnalyzeMode, AudioBuffer, BpmKeyframe, BusSpec, ScoreEvent, ScoreSpec,
 };
 use super::vfx::{apply_vfx, ProceduralVfx};
-use super::dispatch_cinema_op;
 
 fn temp_test_dir(tag: &str) -> std::path::PathBuf {
-    let base = std::env::temp_dir().join(format!(
-        "tofu-cinema-test-{tag}-{}",
-        std::process::id()
-    ));
+    let base = std::env::temp_dir().join(format!("tofu-cinema-test-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("create temp test dir");
     base
@@ -98,18 +99,38 @@ fn lab_roundtrip_and_print_grade_bounded() {
             );
         }
     }
-    let bright = synthetic_parabola_plate(64, 36, 0.5, 0.0, 0.0, [0.99, 0.99, 0.99], [0.95, 0.15, 0.1]);
+    let bright =
+        synthetic_parabola_plate(64, 36, 0.5, 0.0, 0.0, [0.99, 0.99, 0.99], [0.95, 0.15, 0.1]);
     let graded = apply_print_grade(&bright, true, 0.9);
     // Print grade shoulder keeps highlights softly below clipped white
     let top_px = graded.get(32, 4);
-    assert!(top_px[0] < 0.985, "expected highlight shoulder roll-off, got {top_px:?}");
+    assert!(
+        top_px[0] < 0.985,
+        "expected highlight shoulder roll-off, got {top_px:?}"
+    );
 }
 
 #[test]
 fn anchor_lock_detects_parabola_and_locks_crest_under_half_percent() {
     let dir = temp_test_dir("anchor");
-    let p1 = synthetic_parabola_plate(320, 180, 0.42, 0.02, 0.12, [0.85, 0.90, 0.95], [0.15, 0.18, 0.22]);
-    let p2 = synthetic_parabola_plate(320, 180, 0.58, -0.01, 0.16, [0.12, 0.14, 0.20], [0.82, 0.76, 0.68]);
+    let p1 = synthetic_parabola_plate(
+        320,
+        180,
+        0.42,
+        0.02,
+        0.12,
+        [0.85, 0.90, 0.95],
+        [0.15, 0.18, 0.22],
+    );
+    let p2 = synthetic_parabola_plate(
+        320,
+        180,
+        0.58,
+        -0.01,
+        0.16,
+        [0.12, 0.14, 0.20],
+        [0.82, 0.76, 0.68],
+    );
 
     let a1 = detect_anchor(&p1, AnchorMode::ConvexArc, None);
     let a2 = detect_anchor(&p2, AnchorMode::ConvexArc, None);
@@ -152,7 +173,17 @@ fn anchor_lock_detects_parabola_and_locks_crest_under_half_percent() {
     let records: BTreeMap<String, super::anchor_lock::PlateLockRecord> =
         serde_json::from_slice(&std::fs::read(&lock_json).unwrap()).unwrap();
     let ff_out = dir.join("p1_first_frame.png");
-    let ff = prepare_first_frame(&p1_path, &records["p1"], 640, 360, 0.5, 0.505, false, &ff_out).unwrap();
+    let ff = prepare_first_frame(
+        &p1_path,
+        &records["p1"],
+        640,
+        360,
+        0.5,
+        0.505,
+        false,
+        &ff_out,
+    )
+    .unwrap();
     assert!(ff_out.is_file());
     assert_eq!(ff["framing_binding_digest"].as_str().unwrap().len(), 64);
 
@@ -164,7 +195,12 @@ fn cadence_detects_drop_frame_judder_and_retime_converges_even() {
     // Synthesize 30fps constant-velocity clip, then drop every 5th frame -> 24fps judder (mod4 pattern)
     let mut frames_30 = Vec::new();
     for i in 0..35 {
-        frames_30.push(synthetic_moving_blob_frame(160, 90, 24.0 + i as f32 * 3.0, 45.0));
+        frames_30.push(synthetic_moving_blob_frame(
+            160,
+            90,
+            24.0 + i as f32 * 3.0,
+            45.0,
+        ));
     }
     let frames_judder: Vec<RgbF32> = frames_30
         .iter()
@@ -248,12 +284,28 @@ fn forensics_detects_cuts_polarity_flip_and_glitches() {
     let dir = temp_test_dir("forensics");
     let mut seq = Vec::new();
     // Shot 1 (10 frames): bright sky above dark ground
-    let s1 = synthetic_parabola_plate(160, 90, 0.50, 0.0, 0.08, [0.90, 0.92, 0.95], [0.12, 0.14, 0.18]);
+    let s1 = synthetic_parabola_plate(
+        160,
+        90,
+        0.50,
+        0.0,
+        0.08,
+        [0.90, 0.92, 0.95],
+        [0.12, 0.14, 0.18],
+    );
     for _ in 0..10 {
         seq.push(s1.clone());
     }
     // Shot 2 (10 frames): dark sky above bright ground (ΔL* polarity flip!)
-    let s2 = synthetic_parabola_plate(160, 90, 0.50, 0.0, 0.08, [0.10, 0.12, 0.16], [0.88, 0.84, 0.78]);
+    let s2 = synthetic_parabola_plate(
+        160,
+        90,
+        0.50,
+        0.0,
+        0.08,
+        [0.10, 0.12, 0.16],
+        [0.88, 0.84, 0.78],
+    );
     for _ in 0..10 {
         seq.push(s2.clone());
     }
@@ -291,7 +343,15 @@ fn forensics_detects_cuts_polarity_flip_and_glitches() {
 #[test]
 fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
     let dir = temp_test_dir("compositor");
-    let plate = synthetic_parabola_plate(160, 90, 0.50, 0.0, 0.10, [0.22, 0.25, 0.30], [0.10, 0.11, 0.14]);
+    let plate = synthetic_parabola_plate(
+        160,
+        90,
+        0.50,
+        0.0,
+        0.10,
+        [0.22, 0.25, 0.30],
+        [0.10, 0.11, 0.14],
+    );
     let arc_fn = |_: f32| 45.0f32;
     let fx = ProceduralVfx::Sparks {
         seed: 7,
@@ -302,7 +362,10 @@ fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
     };
     let a = apply_vfx(&plate, &fx, 9, 24, &arc_fn);
     let b = apply_vfx(&plate, &fx, 9, 24, &arc_fn);
-    assert_eq!(a.data, b.data, "VFX must be bitwise deterministic on arbitrary frame seek");
+    assert_eq!(
+        a.data, b.data,
+        "VFX must be bitwise deterministic on arbitrary frame seek"
+    );
 
     // Save plate & render 2-shot cutlist with curved title & contact sheet
     let plate_path = dir.join("plate.png");
@@ -390,13 +453,14 @@ fn vfx_is_deterministic_on_arbitrary_seek_and_compositor_renders_cutlist() {
 
     // Curved title actually alters pixels during its active window
     let mut canvas = RgbF32::zeros(160, 90);
-    overlay_curved_title(
-        &mut canvas,
-        cutlist.title_overlay.as_ref().unwrap(),
-        &|x| 45.0 + 0.0005 * (x - 80.0).powi(2),
-    );
+    overlay_curved_title(&mut canvas, cutlist.title_overlay.as_ref().unwrap(), &|x| {
+        45.0 + 0.0005 * (x - 80.0).powi(2)
+    });
     let bright_pixels = canvas.data.iter().filter(|&&v| v > 0.5).count();
-    assert!(bright_pixels > 20, "curved title should paint visible glyphs");
+    assert!(
+        bright_pixels > 20,
+        "curved title should paint visible glyphs"
+    );
 
     // A/B comparison frames render cleanly
     let ab = compose_ab_comparison_frames(&frames, &frames, "V1", "V2", 160, 180);
@@ -478,8 +542,14 @@ fn audio_stem_analysis_yin_pitch_and_score_render_work_pure_rust() {
 
     // 3. BPM ramp math + declarative multi-bus score render + cut sync verification
     let ramp = vec![
-        BpmKeyframe { beat: 0.0, bpm: 120.0 },
-        BpmKeyframe { beat: 4.0, bpm: 120.0 },
+        BpmKeyframe {
+            beat: 0.0,
+            bpm: 120.0,
+        },
+        BpmKeyframe {
+            beat: 4.0,
+            bpm: 120.0,
+        },
     ];
     assert!((beat_to_seconds(2.0, &ramp) - 1.0).abs() < 1e-4);
 
@@ -542,9 +612,21 @@ fn audio_stem_analysis_yin_pitch_and_score_render_work_pure_rust() {
 
     let (master, stems, receipt) = render_score_buffer(&spec, &dir, None).unwrap();
     assert_eq!(stems.len(), 2);
-    let max_peak = master.samples.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
-    assert!(max_peak > 0.05 && max_peak <= 1.0, "unexpected master peak {max_peak}");
-    assert!(receipt["cuts_verification"]["within_one_frame_rate"].as_f64().unwrap() >= 0.5);
+    let max_peak = master
+        .samples
+        .iter()
+        .map(|x| x.abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_peak > 0.05 && max_peak <= 1.0,
+        "unexpected master peak {max_peak}"
+    );
+    assert!(
+        receipt["cuts_verification"]["within_one_frame_rate"]
+            .as_f64()
+            .unwrap()
+            >= 0.5
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -654,11 +736,8 @@ fn budget_quote_approval_token_and_ledger_gate_enforce_caps() {
     assert_eq!(taste["rejected"], 1);
     assert!(taste["moving_like_rate"].as_f64().unwrap() > 0.9);
 
-    let dispatched = dispatch_cinema_op(
-        "cinema_taste_summary",
-        &json!({ "ratings": ratings }),
-    )
-    .unwrap();
+    let dispatched =
+        dispatch_cinema_op("cinema_taste_summary", &json!({ "ratings": ratings })).unwrap();
     assert_eq!(dispatched["ok"], true);
 
     let _ = std::fs::remove_dir_all(&dir);

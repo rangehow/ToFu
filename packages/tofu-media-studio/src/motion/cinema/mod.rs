@@ -47,7 +47,9 @@ use cutlist::{
 };
 use forensics::{analyze_video_forensics, ShotSpan};
 use retime::{retime_clip_to_dir, RetimeConfig, RetimeMode};
-use score::{analyze_audio_buffer, load_audio_file, render_score_to_file, AudioAnalyzeMode, ScoreSpec};
+use score::{
+    analyze_audio_buffer, load_audio_file, render_score_to_file, AudioAnalyzeMode, ScoreSpec,
+};
 
 /// Resolve a host binary from explicit override, env var, or `PATH`.
 pub fn resolve_binary(explicit: Option<&str>, env_var: &str, name: &str) -> Option<PathBuf> {
@@ -206,7 +208,9 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
             let plates_arr = payload
                 .get("plates")
                 .and_then(Value::as_array)
-                .ok_or_else(|| "missing required array field 'plates' ([{name, path}])".to_string())?;
+                .ok_or_else(|| {
+                    "missing required array field 'plates' ([{name, path}])".to_string()
+                })?;
             let mut plates = Vec::with_capacity(plates_arr.len());
             for entry in plates_arr {
                 let name = entry
@@ -220,12 +224,30 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
                 plates.push((name.to_string(), PathBuf::from(path)));
             }
             let mode = parse_anchor_mode(payload);
-            let canvas_w = payload.get("canvas_w").and_then(Value::as_u64).unwrap_or(1920) as usize;
-            let canvas_h = payload.get("canvas_h").and_then(Value::as_u64).unwrap_or(1080) as usize;
-            let target_x = payload.get("target_x").and_then(Value::as_f64).unwrap_or(0.5);
-            let target_y = payload.get("target_y").and_then(Value::as_f64).unwrap_or(0.505);
-            let sag_target = payload.get("sag_target").and_then(Value::as_f64).unwrap_or(0.14);
-            let max_scale = payload.get("max_scale").and_then(Value::as_f64).unwrap_or(1.55);
+            let canvas_w = payload
+                .get("canvas_w")
+                .and_then(Value::as_u64)
+                .unwrap_or(1920) as usize;
+            let canvas_h = payload
+                .get("canvas_h")
+                .and_then(Value::as_u64)
+                .unwrap_or(1080) as usize;
+            let target_x = payload
+                .get("target_x")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.5);
+            let target_y = payload
+                .get("target_y")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.505);
+            let sag_target = payload
+                .get("sag_target")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.14);
+            let max_scale = payload
+                .get("max_scale")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.55);
             let hints: BTreeMap<String, AnchorHint> = payload
                 .get("hints")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -257,17 +279,32 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
             let plate_name = require_str(payload, "plate_name")?;
             let out_path = PathBuf::from(require_str(payload, "out_path")?);
             let out_w = payload.get("width").and_then(Value::as_u64).unwrap_or(1920) as usize;
-            let out_h = payload.get("height").and_then(Value::as_u64).unwrap_or(1080) as usize;
-            let target_x = payload.get("target_x").and_then(Value::as_f64).unwrap_or(0.5);
-            let target_y = payload.get("target_y").and_then(Value::as_f64).unwrap_or(0.505);
-            let shift_only = payload.get("shift_only").and_then(Value::as_bool).unwrap_or(false);
+            let out_h = payload
+                .get("height")
+                .and_then(Value::as_u64)
+                .unwrap_or(1080) as usize;
+            let target_x = payload
+                .get("target_x")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.5);
+            let target_y = payload
+                .get("target_y")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.505);
+            let shift_only = payload
+                .get("shift_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
             let raw = std::fs::read(&lock_json_path)
                 .map_err(|e| format!("failed to read lock_json_path: {e}"))?;
-            let records: BTreeMap<String, PlateLockRecord> = serde_json::from_slice(&raw)
-                .map_err(|e| format!("invalid lock.json: {e}"))?;
+            let records: BTreeMap<String, PlateLockRecord> =
+                serde_json::from_slice(&raw).map_err(|e| format!("invalid lock.json: {e}"))?;
             let rec = records.get(plate_name).ok_or_else(|| {
-                format!("plate '{plate_name}' not found in {}", lock_json_path.display())
+                format!(
+                    "plate '{plate_name}' not found in {}",
+                    lock_json_path.display()
+                )
             })?;
             prepare_first_frame(
                 &plate_path,
@@ -290,7 +327,10 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
                 require_ffmpeg(payload)?
             };
             let anchor_mode = parse_anchor_mode(payload);
-            let target_y = payload.get("target_y").and_then(Value::as_f64).unwrap_or(0.505);
+            let target_y = payload
+                .get("target_y")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.505);
             let crest_window: [f64; 2] = payload
                 .get("crest_window")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -361,8 +401,8 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
             let cutlist: CinemaCutList = if let Some(path) =
                 payload.get("cutlist_path").and_then(Value::as_str)
             {
-                let bytes = std::fs::read(path)
-                    .map_err(|e| format!("failed to read cutlist_path: {e}"))?;
+                let bytes =
+                    std::fs::read(path).map_err(|e| format!("failed to read cutlist_path: {e}"))?;
                 serde_json::from_slice(&bytes).map_err(|e| format!("invalid cutlist JSON: {e}"))?
             } else if let Some(obj) = payload.get("cutlist") {
                 serde_json::from_value(obj.clone())
@@ -377,15 +417,14 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
 
-            let locks: BTreeMap<String, PlateLockRecord> = if let Some(lp) =
-                payload.get("lock_json_path").and_then(Value::as_str)
-            {
-                let raw = std::fs::read(lp)
-                    .map_err(|e| format!("failed to read lock_json_path: {e}"))?;
-                serde_json::from_slice(&raw).map_err(|e| format!("invalid lock.json: {e}"))?
-            } else {
-                BTreeMap::new()
-            };
+            let locks: BTreeMap<String, PlateLockRecord> =
+                if let Some(lp) = payload.get("lock_json_path").and_then(Value::as_str) {
+                    let raw = std::fs::read(lp)
+                        .map_err(|e| format!("failed to read lock_json_path: {e}"))?;
+                    serde_json::from_slice(&raw).map_err(|e| format!("invalid lock.json: {e}"))?
+                } else {
+                    BTreeMap::new()
+                };
 
             let save_receipt = if let Some(project_dir) =
                 payload.get("save_version_dir").and_then(Value::as_str)
@@ -406,7 +445,10 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
                 .get("sheet_out")
                 .and_then(Value::as_str)
                 .map(PathBuf::from);
-            let sheet_only = payload.get("sheet_only").and_then(Value::as_bool).unwrap_or(false);
+            let sheet_only = payload
+                .get("sheet_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let ffmpeg_opt = resolve_binary(
                 payload.get("ffmpeg_path").and_then(Value::as_str),
                 "TOFU_FFMPEG_PATH",
@@ -450,21 +492,22 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
             let prev = PathBuf::from(require_str(payload, "prev_video")?);
             let curr = PathBuf::from(require_str(payload, "curr_video")?);
             let out_mp4 = PathBuf::from(require_str(payload, "out_mp4")?);
-            let prev_label = payload.get("prev_label").and_then(Value::as_str).unwrap_or("PREV");
-            let curr_label = payload.get("curr_label").and_then(Value::as_str).unwrap_or("CURR");
+            let prev_label = payload
+                .get("prev_label")
+                .and_then(Value::as_str)
+                .unwrap_or("PREV");
+            let curr_label = payload
+                .get("curr_label")
+                .and_then(Value::as_str)
+                .unwrap_or("CURR");
             let width = payload.get("width").and_then(Value::as_u64).unwrap_or(960) as usize;
-            let height = payload.get("height").and_then(Value::as_u64).unwrap_or(1080) as usize;
+            let height = payload
+                .get("height")
+                .and_then(Value::as_u64)
+                .unwrap_or(1080) as usize;
             let fps = payload.get("fps").and_then(Value::as_f64).unwrap_or(24.0);
             render_ab_comparison_video(
-                &ffmpeg,
-                &prev,
-                &curr,
-                prev_label,
-                curr_label,
-                &out_mp4,
-                width,
-                height,
-                fps,
+                &ffmpeg, &prev, &curr, prev_label, curr_label, &out_mp4, width, height, fps,
             )
             .map_err(|e| format!("cinema_compare_versions failed: {e}"))
         }
@@ -497,18 +540,18 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
         }
 
         "cinema_score_render" | "score_render" => {
-            let spec: ScoreSpec = if let Some(path) =
-                payload.get("spec_path").and_then(Value::as_str)
-            {
-                let bytes = std::fs::read(path)
-                    .map_err(|e| format!("failed to read spec_path: {e}"))?;
-                serde_json::from_slice(&bytes).map_err(|e| format!("invalid ScoreSpec JSON: {e}"))?
-            } else if let Some(obj) = payload.get("spec") {
-                serde_json::from_value(obj.clone())
-                    .map_err(|e| format!("invalid ScoreSpec payload: {e}"))?
-            } else {
-                return Err("missing required 'spec_path' or inline 'spec'".to_string());
-            };
+            let spec: ScoreSpec =
+                if let Some(path) = payload.get("spec_path").and_then(Value::as_str) {
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| format!("failed to read spec_path: {e}"))?;
+                    serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("invalid ScoreSpec JSON: {e}"))?
+                } else if let Some(obj) = payload.get("spec") {
+                    serde_json::from_value(obj.clone())
+                        .map_err(|e| format!("invalid ScoreSpec payload: {e}"))?
+                } else {
+                    return Err("missing required 'spec_path' or inline 'spec'".to_string());
+                };
             let out_wav = PathBuf::from(require_str(payload, "out_wav")?);
             let base_dir = payload
                 .get("base_dir")

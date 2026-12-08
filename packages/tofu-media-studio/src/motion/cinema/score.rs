@@ -120,9 +120,8 @@ pub fn read_wav_file(path: &Path) -> io::Result<AudioBuffer> {
         offset = end + (chunk_len & 1);
     }
 
-    let data = data_slice.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "WAV missing data chunk")
-    })?;
+    let data = data_slice
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAV missing data chunk"))?;
     if channels == 0 || sample_rate == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -447,10 +446,7 @@ fn estimate_bpm_from_onsets(onsets: &[f64]) -> Option<f64> {
             }
         }
     }
-    let (best_idx, &best_v) = hist
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    let (best_idx, &best_v) = hist.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
     if best_v <= 0.0 {
         None
     } else {
@@ -534,7 +530,10 @@ fn hz_to_midi_and_name(hz: f64) -> (f64, String) {
     let m_round = midi.round() as i32;
     let pc = m_round.rem_euclid(12) as usize;
     let oct = m_round.div_euclid(12) - 1;
-    ((midi * 100.0).round() / 100.0, format!("{}{}", PITCH_CLASSES[pc], oct))
+    (
+        (midi * 100.0).round() / 100.0,
+        format!("{}{}", PITCH_CLASSES[pc], oct),
+    )
 }
 
 fn rms_db(samples: &[f32]) -> f64 {
@@ -682,11 +681,7 @@ pub fn analyze_audio_buffer(
         AudioAnalyzeMode::Strokes => {
             let mut strokes = Vec::with_capacity(onsets.len());
             for (idx, &t0) in onsets.iter().enumerate() {
-                let t1 = onsets
-                    .get(idx + 1)
-                    .copied()
-                    .unwrap_or(dur_s)
-                    .min(t0 + 2.5);
+                let t1 = onsets.get(idx + 1).copied().unwrap_or(dur_s).min(t0 + 2.5);
                 let i0 = (t0 * sr as f64).round() as usize;
                 let i1 = ((t1 * sr as f64).round() as usize).min(mono.len());
                 if i1 <= i0 + 64 {
@@ -705,10 +700,7 @@ pub fn analyze_audio_buffer(
                 let mut ring_s = (i1 - i0) as f64 / sr as f64;
                 for pos in (0..seg.len()).step_by(win) {
                     let end = (pos + win).min(seg.len());
-                    let local_pk = seg[pos..end]
-                        .iter()
-                        .map(|x| x.abs())
-                        .fold(0.0f32, f32::max);
+                    let local_pk = seg[pos..end].iter().map(|x| x.abs()).fold(0.0f32, f32::max);
                     if pos > win * 2 && local_pk < thresh {
                         ring_s = pos as f64 / sr as f64;
                         break;
@@ -782,29 +774,26 @@ pub fn analyze_audio_buffer(
             let mut cur_pitches: Vec<f64> = Vec::new();
             let mut cur_confs: Vec<f64> = Vec::new();
 
-            let flush_note = |notes: &mut Vec<Value>,
-                              start: f64,
-                              end: f64,
-                              pitches: &[f64],
-                              confs: &[f64]| {
-                if pitches.len() < 3 {
-                    return;
-                }
-                let mut sp = pitches.to_vec();
-                sp.sort_by(|a, b| a.total_cmp(b));
-                let med_hz = sp[sp.len() / 2];
-                let mean_conf = confs.iter().sum::<f64>() / confs.len().max(1) as f64;
-                let (midi, name) = hz_to_midi_and_name(med_hz);
-                notes.push(json!({
-                    "start_s": (start * 10000.0).round() / 10000.0,
-                    "end_s": (end * 10000.0).round() / 10000.0,
-                    "duration_s": ((end - start) * 1000.0).round() / 1000.0,
-                    "median_hz": (med_hz * 100.0).round() / 100.0,
-                    "midi": midi,
-                    "note": name,
-                    "confidence": (mean_conf * 1000.0).round() / 1000.0,
-                }));
-            };
+            let flush_note =
+                |notes: &mut Vec<Value>, start: f64, end: f64, pitches: &[f64], confs: &[f64]| {
+                    if pitches.len() < 3 {
+                        return;
+                    }
+                    let mut sp = pitches.to_vec();
+                    sp.sort_by(|a, b| a.total_cmp(b));
+                    let med_hz = sp[sp.len() / 2];
+                    let mean_conf = confs.iter().sum::<f64>() / confs.len().max(1) as f64;
+                    let (midi, name) = hz_to_midi_and_name(med_hz);
+                    notes.push(json!({
+                        "start_s": (start * 10000.0).round() / 10000.0,
+                        "end_s": (end * 10000.0).round() / 10000.0,
+                        "duration_s": ((end - start) * 1000.0).round() / 1000.0,
+                        "median_hz": (med_hz * 100.0).round() / 100.0,
+                        "midi": midi,
+                        "note": name,
+                        "confidence": (mean_conf * 1000.0).round() / 1000.0,
+                    }));
+                };
 
             let step_s = hop as f64 / sr as f64;
             for (t, pitch) in raw_frames {
@@ -928,7 +917,11 @@ pub fn analyze_audio_buffer(
             for s in 0..pre_secs {
                 let i0 = (s * sr as usize).min(mono.len());
                 let i1 = ((s + 1) * sr as usize).min(mono.len());
-                let db = if i1 > i0 { rms_db(&mono[i0..i1]) } else { -96.0 };
+                let db = if i1 > i0 {
+                    rms_db(&mono[i0..i1])
+                } else {
+                    -96.0
+                };
                 pre_build_db.push(json!({
                     "sec": s,
                     "rms_db": (db * 10.0).round() / 10.0,
@@ -994,8 +987,14 @@ pub fn analyze_audio_buffer(
             }
 
             let build_rise_db = if pre_build_db.len() >= 2 {
-                let first = pre_build_db.first().and_then(|v| v["rms_db"].as_f64()).unwrap_or(-96.0);
-                let last = pre_build_db.last().and_then(|v| v["rms_db"].as_f64()).unwrap_or(-96.0);
+                let first = pre_build_db
+                    .first()
+                    .and_then(|v| v["rms_db"].as_f64())
+                    .unwrap_or(-96.0);
+                let last = pre_build_db
+                    .last()
+                    .and_then(|v| v["rms_db"].as_f64())
+                    .unwrap_or(-96.0);
                 ((last - first) * 10.0).round() / 10.0
             } else {
                 0.0
@@ -1417,7 +1416,8 @@ fn mix_slice_into_bus(
         let idx1 = (idx0 + 1).min(i1 - 1);
         let frac = (pos - idx0 as f64) as f32;
         let sl = stereo.samples[idx0 * 2] * (1.0 - frac) + stereo.samples[idx1 * 2] * frac;
-        let sr_s = stereo.samples[idx0 * 2 + 1] * (1.0 - frac) + stereo.samples[idx1 * 2 + 1] * frac;
+        let sr_s =
+            stereo.samples[idx0 * 2 + 1] * (1.0 - frac) + stereo.samples[idx1 * 2 + 1] * frac;
 
         let mut env = 1.0f32;
         if fin > 0 && k < fin {
@@ -1594,7 +1594,8 @@ pub fn render_score_buffer(
                     let frac = k as f64 / len.max(1) as f64;
                     let hz = start_hz * (end_hz / start_hz.max(1.0)).powf(frac);
                     phase += 2.0 * std::f64::consts::PI * hz / sr as f64;
-                    let env = ((-3.8 * frac).exp() * (k as f64 / (sr as f64 * 0.004)).min(1.0)) as f32;
+                    let env =
+                        ((-3.8 * frac).exp() * (k as f64 / (sr as f64 * 0.004)).min(1.0)) as f32;
                     let val = (phase.sin() as f32) * env * lin;
                     let d = i0 + k;
                     buf[d * 2] += val;
@@ -1730,7 +1731,8 @@ pub fn render_score_to_file(
     let mut loudnorm_applied = false;
     let mut measured_lufs: Option<f64> = None;
     if let Some(ff) = ffmpeg {
-        if let Ok(measured) = run_iterative_loudnorm(ff, out_wav, spec.target_lufs, spec.true_peak_db)
+        if let Ok(measured) =
+            run_iterative_loudnorm(ff, out_wav, spec.target_lufs, spec.true_peak_db)
         {
             loudnorm_applied = true;
             measured_lufs = measured;
@@ -1759,9 +1761,8 @@ fn run_iterative_loudnorm(
     let mut last_measured: Option<f64> = None;
 
     for _pass in 0..3 {
-        let filter_measure = format!(
-            "loudnorm=I={target_lufs:.2}:TP={true_peak_db:.2}:LRA=11:print_format=json"
-        );
+        let filter_measure =
+            format!("loudnorm=I={target_lufs:.2}:TP={true_peak_db:.2}:LRA=11:print_format=json");
         let probe = Command::new(ffmpeg)
             .args(["-v", "info", "-i"])
             .arg(wav_path)

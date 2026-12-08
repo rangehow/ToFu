@@ -304,7 +304,10 @@ pub fn diff_cutlists(prev: &CinemaCutList, curr: &CinemaCutList) -> Value {
                     changes.push("source_path".to_string());
                 }
                 if (ps.zoom_rate - cs.zoom_rate).abs() > 1e-6 {
-                    changes.push(format!("zoom_rate:{:.4}->{:.4}", ps.zoom_rate, cs.zoom_rate));
+                    changes.push(format!(
+                        "zoom_rate:{:.4}->{:.4}",
+                        ps.zoom_rate, cs.zoom_rate
+                    ));
                 }
                 if ps.moving != cs.moving {
                     changes.push(format!("moving:{}->{}", ps.moving, cs.moving));
@@ -480,7 +483,9 @@ pub fn prepare_first_frame(
     let bytes = std::fs::read(out_path)?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
-    hasher.update(format!("{out_w}x{out_h}:{scale:.6}:{offset_x:.3}:{offset_y:.3}:{shift_only}").as_bytes());
+    hasher.update(
+        format!("{out_w}x{out_h}:{scale:.6}:{offset_x:.3}:{offset_y:.3}:{shift_only}").as_bytes(),
+    );
     let digest = hex::encode(hasher.finalize());
 
     Ok(json!({
@@ -539,10 +544,10 @@ pub fn summarize_taste_ratings(
     let mut tag_rejected: BTreeMap<String, usize> = BTreeMap::new();
 
     for r in ratings {
-        let is_like = r.verdict.as_deref() == Some("like")
-            || r.score.map(|s| s >= 4).unwrap_or(false);
-        let is_reject = r.verdict.as_deref() == Some("reject")
-            || r.score.map(|s| s <= 2).unwrap_or(false);
+        let is_like =
+            r.verdict.as_deref() == Some("like") || r.score.map(|s| s >= 4).unwrap_or(false);
+        let is_reject =
+            r.verdict.as_deref() == Some("reject") || r.score.map(|s| s <= 2).unwrap_or(false);
 
         if is_like {
             liked += 1;

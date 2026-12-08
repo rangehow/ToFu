@@ -351,7 +351,9 @@ pub fn compose_with_resident(
             let routes = media_routes.clone();
             let runtime = media_runtime.clone();
             Some(Arc::new(move |tool_name, owner_id, args| {
-                let routes = routes.upgrade().ok_or("Media provider routes unavailable")?;
+                let routes = routes
+                    .upgrade()
+                    .ok_or("Media provider routes unavailable")?;
                 let owner = i64::try_from(owner_id)
                     .map_err(|_| "invalid owner_user_id for media provider".to_string())?;
                 runtime.block_on(async {

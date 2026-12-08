@@ -120,6 +120,7 @@ pub fn build_source_identity(binary: &Path) -> Result<String, String> {
         termination_grace: 5.0,
         failure_subject: "Storage engine preparation",
         stdin: None,
+        cancel: None,
     })?;
     let info: Value = serde_json::from_str(&output.stdout).map_err(|_| {
         "Storage engine has no verifiable source identity; an engine update is required.".to_owned()

@@ -218,9 +218,10 @@ pub fn retime_frames(
             for t in 0..cfg.count {
                 let frame = if let Some(&real_idx) = at_tick.get(&t) {
                     source_frames[real_idx].clone()
-                } else if let (Some(&a), Some(&b)) =
-                    (t.checked_sub(1).and_then(|p| at_tick.get(&p)), at_tick.get(&(t + 1)))
-                {
+                } else if let (Some(&a), Some(&b)) = (
+                    t.checked_sub(1).and_then(|p| at_tick.get(&p)),
+                    at_tick.get(&(t + 1)),
+                ) {
                     let fab = cached_flow(&mut flow_cache, &grays, a, b).clone();
                     let fba = cached_flow(&mut flow_cache, &grays, b, a).clone();
                     let wa = warp_rgb_by_flow(&source_frames[a], &fab, 0.5);

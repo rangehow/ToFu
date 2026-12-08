@@ -129,9 +129,8 @@ pub struct LedgerEntry {
 }
 
 fn load_catalog() -> MediaFactsCatalog {
-    serde_json::from_str(OFFICIAL_MEDIA_FACTS_JSON).unwrap_or(MediaFactsCatalog {
-        models: Vec::new(),
-    })
+    serde_json::from_str(OFFICIAL_MEDIA_FACTS_JSON)
+        .unwrap_or(MediaFactsCatalog { models: Vec::new() })
 }
 
 fn find_rate<'a>(
@@ -362,11 +361,7 @@ fn compute_approval_signature(
 }
 
 /// Issue a verifiable approval token bound to a specific `quote_hash` and `max_usd` cap.
-pub fn issue_approval_token(
-    quote_hash: &str,
-    approved_by: &str,
-    max_usd: f64,
-) -> ApprovalToken {
+pub fn issue_approval_token(quote_hash: &str, approved_by: &str, max_usd: f64) -> ApprovalToken {
     let issued_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

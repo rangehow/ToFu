@@ -365,20 +365,36 @@ fn above_below_lab(img: &RgbF32, anchor: &DetectedAnchor) -> ([f64; 3], [f64; 3]
         }
     }
     let up_m = if up_n > 0 {
-        [up[0] / up_n as f64, up[1] / up_n as f64, up[2] / up_n as f64]
+        [
+            up[0] / up_n as f64,
+            up[1] / up_n as f64,
+            up[2] / up_n as f64,
+        ]
     } else {
         [0.0; 3]
     };
     let dn_m = if dn_n > 0 {
-        [dn[0] / dn_n as f64, dn[1] / dn_n as f64, dn[2] / dn_n as f64]
+        [
+            dn[0] / dn_n as f64,
+            dn[1] / dn_n as f64,
+            dn[2] / dn_n as f64,
+        ]
     } else {
         [0.0; 3]
     };
     (
         up_m,
         dn_m,
-        if up_n > 0 { up_e as f64 / up_n as f64 } else { 0.0 },
-        if dn_n > 0 { dn_e as f64 / dn_n as f64 } else { 0.0 },
+        if up_n > 0 {
+            up_e as f64 / up_n as f64
+        } else {
+            0.0
+        },
+        if dn_n > 0 {
+            dn_e as f64 / dn_n as f64
+        } else {
+            0.0
+        },
     )
 }
 
@@ -465,7 +481,10 @@ pub fn analyze_frames_forensics(
             .map(|(&x, &y)| x.hypot(y) as f64 * 255.0)
             .collect();
         let sob_mean = sob_mags.iter().sum::<f64>() / sob_mags.len().max(1) as f64;
-        let sob_std = (sob_mags.iter().map(|&v| (v - sob_mean).powi(2)).sum::<f64>()
+        let sob_std = (sob_mags
+            .iter()
+            .map(|&v| (v - sob_mean).powi(2))
+            .sum::<f64>()
             / sob_mags.len().max(1) as f64)
             .sqrt();
 
@@ -508,10 +527,7 @@ pub fn analyze_frames_forensics(
         let pan_y = mean_or_0(&tys);
         let rot_rate = mean_or_0(&rots);
         let local_med = median_f64(&locals);
-        let is_moving = zoom_rate
-            .abs()
-            .max(pan_x.hypot(pan_y))
-            .max(rot_rate.abs())
+        let is_moving = zoom_rate.abs().max(pan_x.hypot(pan_y)).max(rot_rate.abs())
             > CAM_MOTION_THRESHOLD
             || local_med > LOCAL_MOTION_THRESHOLD;
 

@@ -5,7 +5,7 @@
 `packages/tofu-core-utils/` holds first-party shared utilities: artifacts,
 design-system data, cost experiments, durable workers, error envelopes, file
 history, key stats, model catalog, pricing, provider endpoint, repo map,
-self-update, server config and video analysis.
+runtime install-tree layout, self-update, server config and video analysis.
 
 ## Boundaries
 
@@ -33,7 +33,7 @@ Every public module is named here; extraction is demand-driven:
 `artifacts`, `cost_engine`, `cost_experiments`, `design_sys`, `error`,
 `experiments`, `git_benchmark`, `json_store`, `key_stats`, `llm_sanitize`,
 `mcp_settings`, `network_auth`, `ops_state`, `pricing`, `provider_endpoint`,
-`pycompat`, `self_update`, `server_config`, `telemetry_traj`, `turn_contracts`,
+`pycompat`, `runtime_layout`, `self_update`, `server_config`, `telemetry_traj`, `turn_contracts`,
 `turn_projection`, `turn_timeline`, `vault_api_utils`.
 
 Antigravity CLI account checks moved to `packages/tofu-oauth/src/antigravity.rs`;

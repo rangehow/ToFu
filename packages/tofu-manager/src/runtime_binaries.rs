@@ -371,7 +371,9 @@ fn build_generation(
         return Ok(cached);
     }
     crate::mlog!(Info, "Preparing Rust runtime generation from {revision}");
-    run_cargo(&snapshot, environment, &target)?;
+    let mut build_environment = environment.clone();
+    build_environment.insert("TOFU_SERVER_SOURCE_REVISION".into(), revision.to_owned());
+    run_cargo(&snapshot, &build_environment, &target)?;
     let release = target.join("release");
     let server = prepared_binary(SERVER_BIN, release.join(SERVER_BIN))?;
     let engine = prepared_binary(ENGINE_BIN, release.join(ENGINE_BIN))?;
@@ -634,6 +636,7 @@ set -eu
 while [ "$1" != '--target-dir' ]; do shift; done
 target="$2"
 mkdir -p "$target/release"
+printf '%s' "${TOFU_SERVER_SOURCE_REVISION:-}" > "$target/release/build-env.txt"
 for bin in tofu-server tofu-engine tofu-sql-authority; do
   printf '%s committed\n' "$bin" > "$target/release/$bin"
   chmod 700 "$target/release/$bin"
@@ -659,6 +662,12 @@ done
 
         let runtime = prepare(&root, &root, &environment).unwrap();
         assert_eq!(runtime.source_revision.as_deref(), Some(revision.as_str()));
+        assert_eq!(
+            fs::read_to_string(root.join("target/tofu-managed-server/build/release/build-env.txt"))
+                .unwrap(),
+            revision,
+            "the build must embed the committed revision for the update check"
+        );
         assert_eq!(
             fs::read_to_string(&runtime.server.binary).unwrap(),
             "tofu-server committed\n"

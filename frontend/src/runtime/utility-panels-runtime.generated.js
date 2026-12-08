@@ -480,6 +480,8 @@ function _doneResultFromPending(p) {
   const depsFailed = !!(p.deps_changed && !p.deps_installed);
   return { ok: !depsFailed, changed: true, needs_restart: true,
            new_version: p.new_version || '', old_version: p.old_version || '',
+           new_commit: p.new_commit || '', old_commit: p.old_commit || '',
+           running_commit: p.running_commit || '',
            deps_changed: !!p.deps_changed, deps_installed: !!p.deps_installed,
            error: p.error || '', detail: p.detail || '' };
 }
@@ -678,7 +680,8 @@ function _renderCheckError(failure) {
 
 /** current → latest version hero card. */
 function _updateHeroHtml(r) {
-  const upToDate = !r.update_available;
+  const upToDate = !r.update_available && !r.needs_restart
+    && !(r.code_pending && r.code_pending.pending === true);
   const cur = 'v' + escapeHtml(r.current || '?');
   const latest = r.latest ? 'v' + escapeHtml(r.latest) : '—';
   const arrow = '<span class="upd-arrow"><svg width="20" height="20" viewBox="0 0 24 24" ' +
@@ -692,6 +695,43 @@ function _updateHeroHtml(r) {
     '<div class="upd-ver latest"><span class="upd-ver-label">' + escapeHtml(t('update.latest')) +
     '</span><span class="upd-ver-num">' + latest + '</span></div>' +
   '</div>';
+}
+
+/* A source checkout can move by commits without changing VERSION. Show the
+ * exact revisions so "both sides say v0.19.4" is never mistaken for "nothing
+ * changed". */
+function _shortRevision(value) {
+  const text = String(value || '').trim();
+  return /^[0-9a-f]{7,64}$/i.test(text) ? text.slice(0, 12) : '';
+}
+
+function _revisionSummary(r) {
+  const behind = Number(r.behind_count) || 0;
+  const pending = r.code_pending && r.code_pending.pending === true;
+  const running = _shortRevision(r.running_commit)
+    || _shortRevision(r.code_pending && r.code_pending.loaded_head);
+  const latest = _shortRevision(r.latest_commit);
+  const checkout = _shortRevision(r.checkout_commit || r.current_commit)
+    || _shortRevision(r.code_pending && r.code_pending.current_head);
+  const rows = [];
+  if (behind > 0) rows.push(t('update.behindCommits', { n: behind }));
+  if (running && latest && running !== latest) {
+    rows.push(t('update.commitPair', { running: running, latest: latest }));
+  } else if (pending && running && checkout && running !== checkout) {
+    rows.push(t('update.commitPending', { running: running, checkout: checkout }));
+  }
+  return rows.length
+    ? '<p class="upd-hint">' + rows.map(escapeHtml).join('<br>') + '</p>'
+    : '';
+}
+
+function _restartActionHtml() {
+  return '<button class="upd-apply-btn" id="updateRestartBtn" data-tofu-action="restartServer()">' +
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/>' +
+    '<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>' +
+    escapeHtml(t('update.restartBtn')) + '</button>' +
+    '<p class="upd-hint">' + escapeHtml(t('update.restartHint')) + '</p>';
 }
 
 /** Pre-restart "local edits will go live" banner. The /update/check payload's
@@ -764,21 +804,31 @@ function _renderUpdateDialogBody(r) {
     return;
   }
 
+  const pendingCode = !!(r.needs_restart
+    || (r.code_pending && r.code_pending.pending === true));
+  const canApply = r.can_apply !== false;
   let actionHtml = '';
-  if (!r.update_available) {
+  if (!r.update_available && !pendingCode) {
     actionHtml = '<div class="upd-badge ok"><span class="upd-badge-icon">' +
       '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
       'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
       '<polyline points="20 6 9 17 4 12"/></svg></span><span>' +
       escapeHtml(t('update.upToDate').replace(/^✅\s*/, '')) + '</span></div>';
   } else if (r.dirty) {
-    // Genuine tracked-source edits block the pull. List a few, never auto-stash.
+    // Genuine tracked-source edits block the pull. Generated frontend output is
+    // already excluded by the backend. List a few, never auto-stash.
     const sample = (r.blocking || []).slice(0, 8).map(escapeHtml).join('<br>');
     actionHtml =
       '<div class="upd-badge warn"><span class="upd-badge-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span><span>' +
       escapeHtml(t('update.dirty')) + '</span></div>' +
       (sample ? '<pre class="upd-files">' + sample + '</pre>' : '');
-  } else {
+    if (pendingCode) actionHtml += _restartActionHtml();
+  } else if (r.update_available && !canApply) {
+    actionHtml =
+      '<div class="upd-badge warn"><span class="upd-badge-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span><span>' +
+      escapeHtml(t(r.diverged ? 'update.diverged' : 'update.applyBlocked')) + '</span></div>';
+    if (pendingCode) actionHtml += _restartActionHtml();
+  } else if (r.update_available) {
     // A non-git deployment (exported copy / zip) updates via a downloaded
     // release-tarball overlay rather than git pull. Note the method so the
     // user understands the one limitation (can't delete files removed upstream).
@@ -793,10 +843,15 @@ function _renderUpdateDialogBody(r) {
       'stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/>' +
       '<polyline points="7 10 12 15 17 10"/><path d="M5 21h14"/></svg>' +
       escapeHtml(t('update.applyBtn')) + '</button>';
+  } else if (pendingCode) {
+    actionHtml =
+      '<p class="upd-ready">' + escapeHtml(t('update.restartToLoad')) + '</p>' +
+      _restartActionHtml();
   }
 
   body.innerHTML =
     _updateHeroHtml(r) +
+    _revisionSummary(r) +
     '<div class="upd-action" id="updateActionArea">' + _restartFailureHtml(r) + _restartRecoveryHtml(r) + _codePendingHtml(r) + actionHtml + '</div>' +
     '<div id="updateLifecycleApprovals" style="display:none"></div>';
   _renderPendingLifecycleApprovals();
@@ -1048,8 +1103,15 @@ function _renderUpdateDone(r) {
   const depsNote = (r.deps_changed && r.deps_installed)
     ? '<p class="upd-uptodate">' + escapeHtml(t('update.depsInstalled')) + '</p>'
     : '';
+  const oldCommit = _shortRevision(r.old_commit || r.running_commit);
+  const newCommit = _shortRevision(r.new_commit);
+  const commitNote = oldCommit && newCommit && oldCommit !== newCommit
+    ? '<p class="upd-hint">' + escapeHtml(
+      t('update.commitChanged', { old: oldCommit, new: newCommit })) + '</p>'
+    : '';
   area.innerHTML =
     '<p class="upd-ready">' + escapeHtml(t('update.pulled').replace('%s', 'v' + (r.new_version || ''))) + '</p>' +
+    commitNote +
     depsNote +
     '<button class="upd-apply-btn" id="updateRestartBtn" data-tofu-action="restartServer()">' +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
@@ -1198,6 +1260,7 @@ var _restartPreFingerprint = null;
 // or the always-live footer "Restart now" button mid-restart). Distinct from
 // _restartDone, which starts false and so can't tell "not started" from "done".
 var _restartActive = false;
+var _restartCutover = false;
 
 function _restartSetControlsBusy(busy) {
   const restartNow = document.getElementById('updateRestartNowBtn');
@@ -1280,6 +1343,25 @@ function _restartEndAvailabilityScope(backendReachable) {
   } catch (error) {
     if (typeof debugLog === 'function') {
       debugLog('[Update] could not restore generic availability alarms: ' +
+        (error && error.message), 'warning');
+    }
+  }
+}
+
+/** The old process accepted sends for the whole build/prepare window. Close
+ *  the gate only once the cutover removes it, so a long preparation is not
+ *  mistaken for downtime. */
+function _restartBeginCutover() {
+  if (_restartCutover) return;
+  _restartCutover = true;
+  try {
+    const restartScope = runtimeScope.BackendAvailabilityRestartScope;
+    if (restartScope && typeof restartScope.cutover === 'function') {
+      restartScope.cutover();
+    }
+  } catch (error) {
+    if (typeof debugLog === 'function') {
+      debugLog('[Update] could not close the send gate for cutover: ' +
         (error && error.message), 'warning');
     }
   }
@@ -1415,6 +1497,7 @@ function _restartBeginExperience() {
   _restartAttemptGeneration += 1;
   _restartHealthProbeActive = false;
   _restartActive = true;
+  _restartCutover = false;
   _restartDone = false;
   _restartNotice = '';
   _restartUnreachableSince = 0;
@@ -1622,6 +1705,20 @@ function _restartSucceed(version, info) {
   // the new browser bundle is explicit so readiness never destroys that work.
   recordRestartDiagnostic(card, 'ready');
   offerRestartReload(card, t('boot.reload'), t('boot.dismiss'));
+  // A main-bundle change needs a navigation. The typed owner allows it only
+  // when the composer owns no draft/attachment and the tab is visible; a
+  // beforeunload guard from any editor still blocks it and leaves the reload
+  // button above in place.
+  try {
+    if (typeof window.__tofuRestartBundleReload === 'function') {
+      const autoReloaded = window.__tofuRestartBundleReload(info && info.bootId);
+      if (autoReloaded) {
+        debugLog('[Update] restart verified; applying the new bundle in place', 'info');
+      }
+    }
+  } catch (error) {
+    console.warn('[Update] automatic bundle reload failed:', error);
+  }
 }
 
 /** Warn without giving up observation or permitting a duplicate restart. */
@@ -1964,6 +2061,9 @@ async function _restartCheckHealth() {
   }
   if (_restartDone || attemptGeneration !== _restartAttemptGeneration) return;
   const verdict = projectRestartHealth(info, _restartPreBootId);
+  if (verdict.kind === 'unavailable' || verdict.kind === 'booting') {
+    _restartBeginCutover();
+  }
   if (verdict.kind === 'ready' && (!_restartOutcomeApprovalId || _restartPreBootId)) {
     _restartSucceed(info.version || '', info);
     return;

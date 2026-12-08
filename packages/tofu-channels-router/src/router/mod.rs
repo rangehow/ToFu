@@ -8,6 +8,7 @@ pub mod office_facts;
 pub mod owner_ops;
 pub mod portfolio;
 pub mod relay_forwarding;
+pub mod role_policy;
 pub mod scoped_directive;
 pub mod watchdog;
 

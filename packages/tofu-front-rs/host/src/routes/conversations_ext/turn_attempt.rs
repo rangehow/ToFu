@@ -10,8 +10,8 @@ use tofu_contracts::video_attachments::submitted_video_ids;
 
 use super::turn_references::owned_references;
 use super::turn_submit::{
-    attended_tenant, coordinator_workspace_matches, meaningful, ordinary_config, protected,
-    valid_reply_quotes, AdmissionError,
+    attended_tenant, coordinator_session_role, coordinator_workspace_matches, meaningful,
+    ordinary_config, ordinary_project_chat, protected, valid_reply_quotes, AdmissionError,
 };
 use super::*;
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
@@ -290,40 +290,55 @@ pub(super) async fn submit(
     let protected_selection = protected(conversation_id, config)
         || protected(conversation_id, metadata)
         || settings.is_some_and(|settings| protected(conversation_id, settings));
-    let coordinator = if protected_selection {
-        if conversation_id.starts_with("worker-") || !principal.has_scope("conversations") {
-            return unsupported();
-        }
-        let Some(project) = settings
+    let project_ordinary =
+        ordinary_project_chat(conversation_id, &[Some(config), settings, Some(metadata)]);
+    let coordinator_required = protected_selection && !project_ordinary;
+    let coordinator = if (coordinator_required || project_ordinary)
+        && !conversation_id.starts_with("worker-")
+        && principal.has_scope("conversations")
+    {
+        let project = settings
             .and_then(|settings| settings.get("projectPath"))
             .and_then(Value::as_str)
             .filter(|project| !project.is_empty())
-        else {
-            return unsupported();
-        };
-        match coordinator_turn_scope(routes, owner, project, conversation_id).await {
-            Ok(Some(scope)) => {
-                let Some(canonical) = scope["projectPath"].as_str() else {
-                    return unsupported();
-                };
-                if !coordinator_workspace_matches(config, canonical, false)
-                    || settings.is_some_and(|settings| {
-                        !coordinator_workspace_matches(settings, canonical, true)
-                    })
-                    || !coordinator_workspace_matches(metadata, canonical, true)
-                {
-                    return v4_forbidden(
-                        method,
-                        "Coordinator request exceeds its bound project scope",
-                        path,
-                        request_id,
-                    );
+            .or_else(|| {
+                config
+                    .get("projectPath")
+                    .and_then(Value::as_str)
+                    .filter(|project| !project.is_empty())
+            });
+        match project {
+            None if coordinator_required => return unsupported(),
+            None => None,
+            Some(project) => {
+                match coordinator_turn_scope(routes, owner, project, conversation_id).await {
+                    Ok(Some(scope)) => {
+                        let Some(canonical) = scope["projectPath"].as_str() else {
+                            return unsupported();
+                        };
+                        if !coordinator_workspace_matches(config, canonical, false)
+                            || settings.is_some_and(|settings| {
+                                !coordinator_workspace_matches(settings, canonical, true)
+                            })
+                            || !coordinator_workspace_matches(metadata, canonical, true)
+                        {
+                            return v4_forbidden(
+                                method,
+                                "Coordinator request exceeds its bound project scope",
+                                path,
+                                request_id,
+                            );
+                        }
+                        Some(scope)
+                    }
+                    Ok(None) if coordinator_required => return unsupported(),
+                    Ok(None) => None,
+                    Err(error) => return project_error_response(method, path, request_id, error),
                 }
-                Some(scope)
             }
-            Ok(None) => return unsupported(),
-            Err(error) => return project_error_response(method, path, request_id, error),
         }
+    } else if coordinator_required {
+        return unsupported();
     } else {
         None
     };
@@ -347,7 +362,16 @@ pub(super) async fn submit(
         ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.into(),
         json!(request_started_at_ms),
     );
+    let relay_destination = tofu_contracts::router_report_notice::ATTEMPT_DESTINATION;
+    config.remove(relay_destination);
     if let Some(scope) = coordinator {
+        let role = coordinator_session_role(routes, owner, &scope);
+        config.insert("sessionRole".into(), json!(role));
+        if let Some(destination) =
+            crate::routes::router::coordinator_report_destination(routes, owner, &scope).await
+        {
+            config.insert(relay_destination.into(), json!(destination));
+        }
         config.insert(COORDINATOR_REPORT_SCOPE.into(), scope);
     }
     if late_guidance {

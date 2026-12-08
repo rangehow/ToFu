@@ -572,9 +572,21 @@ impl DispatchEffectPort for NativeDispatchEffects {
             .ok_or("Dispatch storage unavailable")?;
         let model = turns.coordinator_model(owner, conversation)?;
         let fallback_model = turns.fallback_model(owner, conversation);
+        let session_role_str = {
+            let norm = project.trim_end_matches('/');
+            let router_suffix = format!("/router/{owner}");
+            let watchdog_suffix = format!("/watchdog/{owner}");
+            if norm.ends_with(&router_suffix) {
+                "global_router_l0"
+            } else if norm.ends_with(&watchdog_suffix) {
+                "watchdog"
+            } else {
+                "project_coordinator_l1"
+            }
+        };
         let context = json!({
             "projectPath": project, "workspace": project, "model": model,
-            "sessionRole": "project_coordinator_l1", "dagCoordinatorWake":true,
+            "sessionRole": session_role_str, "dagCoordinatorWake":true,
         });
         let PreparedDispatchTurn {
             turn_id,
@@ -591,6 +603,14 @@ impl DispatchEffectPort for NativeDispatchEffects {
         if terminal {
             return Ok(());
         }
+        let parsed_role = tofu_core_rs::engine::tools::SessionRole::parse(session_role_str);
+        let mut messages = Vec::new();
+        if let Some(sys) = context.as_object().and_then(|cfg| {
+            tofu_core_rs::engine::tools::surface::compose_system_prompt(parsed_role, cfg, None, &[])
+        }) {
+            messages.push(Message::text(Role::System, sys));
+        }
+        messages.push(Message::text(Role::User, brief.to_owned()));
         self.host
             .start(StartRequest {
                 identity: TaskIdentity {
@@ -603,7 +623,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 model,
                 fallback_model,
                 auto_turn_retry_max: tofu_core_rs::engine::fallback::AUTO_TURN_RETRY_MAX,
-                messages: vec![Message::text(Role::System, brief.to_owned())],
+                messages,
                 content: String::new(),
                 base_revision,
                 context,

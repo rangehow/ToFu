@@ -109,6 +109,22 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "recall_span"
         | "resource_query"
         | "read_tool_artifact"
+        // Coordinator / Global Router / Watchdog / Channel read-only
+        | "get_project_workers"
+        | "get_project_assignment"
+        | "list_project_leads"
+        | "list_conversations"
+        | "get_conversation"
+        | "get_conversation_status"
+        | "get_project_messages"
+        | "get_router_projects"
+        | "router_instruction_list"
+        | "channel_threads"
+        | "channel_read"
+        | "channel_outbox"
+        | "watchdog_snapshot"
+        | "topology_board"
+        | "pd_dag_board_snapshot"
         // Checklist read-only
         | "todo_list"
         // Knowledge, skills, paper, research, channels, router, orchestration read-only
@@ -159,7 +175,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         // ── Web search/fetch ──────────────────────────────────────────────────
         "web_search" | "web_fetch" | "fetch_url" | super::resource_download::NAME => Some(ToolRoute::Web),
 
-        // ── Owner-scoped storage tools (memory, schedule, swarm, artifacts) ──
+        // ── Owner-scoped storage tools (memory, schedule, swarm, artifacts, coordination) ──
         "search_memories" | "recall_memory" | "create_memory" | "save_memory" | "update_memory"
         | "delete_memory" | "merge_memories" | "read_working_facts" | "record_working_fact"
         | "schedule_create" | "schedule_list"
@@ -167,7 +183,24 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | super::device_wait::NAME | super::coordinator_report::NAME | super::coordinator_board::NAME
         | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
-        | "store_artifact" | "read_artifact" | "list_artifacts" | "recall_span" | "rule_board" | "resource_query" | "resource_change" | "resource_execute" => {
+        | "store_artifact" | "read_artifact" | "list_artifacts" | "recall_span" | "rule_board"
+        | "resource_query" | "resource_storage" | "resource_change" | "resource_execute"
+        // Coordinator, Global Router, Mailbox, Watchdog, and Channel tools
+        | "delegate_project_work" | "get_project_workers" | "get_project_assignment"
+        | "dispatch_project_assignment" | "cancel_project_work" | "review_project_work"
+        | "finish_project_request" | "request_user_decision" | "list_project_leads"
+        | "repair_project" | "restart_server" | "list_conversations" | "get_conversation"
+        | "get_conversation_status" | "create_conversation" | "control_conversation"
+        | "send_project_message" | "get_project_messages" | "consider_project_message"
+        | "get_router_projects" | "router_project" | "route_to_project" | "router_portfolio"
+        | "router_instruction_create" | "router_instruction_list" | "router_instruction_cancel"
+        | "owner_settings" | "router_inspect" | "router_route"
+        | "channels_list" | "channel_threads" | "channel_read" | "channel_send" | "channels_send"
+        | "channel_configure_thread" | "channel_subscribe" | "channel_unsubscribe"
+        | "channel_outbox" | "channel_outbox_approve"
+        | "watchdog_snapshot" | "watchdog_resolve_signals" | "watchdog_schedule_recheck"
+        | "watchdog_message" | "watchdog_notify_router" | "watchdog_configure_review"
+        | "resume_stalled_continuation" => {
             Some(ToolRoute::Storage)
         }
 
@@ -236,23 +269,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "browser_tabs" | "browser_list_tabs" | "browser_eval" | "browser_execute_js"
         | "browser_close" => Some(ToolRoute::Browser),
 
-        // ── Channels & router (`tofu-channels-router-cli`) ────────────────────
-        "channels_list" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::ChannelsRouter,
-            op: "channels_list",
-        }),
-        "channel_send" | "channels_send" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::ChannelsRouter,
-            op: "channel_send",
-        }),
-        "router_inspect" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::ChannelsRouter,
-            op: "router_inspect",
-        }),
-        "router_route" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::ChannelsRouter,
-            op: "router_route",
-        }),
+        // ── Channels & router autonomy (`tofu-channels-router`) ──────────────
         "evaluate_decision_proposal" | "router_decision_evaluate" => Some(ToolRoute::DomainCli {
             domain: DomainKind::ChannelsRouter,
             op: "router.decision.evaluate",
@@ -637,6 +654,25 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "required": ["items"]
         }),
     );
+    for (name, spec) in super::surface::all_tool_specifications() {
+        map.entry(name)
+            .or_insert_with(|| spec["function"]["parameters"].clone());
+    }
+    for (alias, canonical) in [
+        ("recall_memory", "search_memories"),
+        ("save_memory", "create_memory"),
+        ("search_files", "grep_search"),
+        ("ask_user_question", "ask_human"),
+        ("request_approval", "ask_human"),
+        ("channels_list", "channel_threads"),
+        ("channels_send", "channel_send"),
+        ("router_inspect", "get_router_projects"),
+        ("router_route", "route_to_project"),
+    ] {
+        if let Some(schema) = map.get(canonical).cloned() {
+            map.entry(alias.to_owned()).or_insert(schema);
+        }
+    }
     map
 }
 
@@ -653,6 +689,26 @@ mod tests {
         }
         assert_eq!(effect_class_for_tool("pdf_extract"), EffectClass::ReadOnly);
         assert_eq!(effect_class_for_tool("pptx_read"), EffectClass::ReadOnly);
+        for storage_tool in [
+            "resource_storage",
+            "delegate_project_work",
+            "get_project_workers",
+            "router_project",
+            "route_to_project",
+            "get_router_projects",
+            "channels_list",
+            "channel_send",
+            "router_inspect",
+            "router_route",
+            "watchdog_snapshot",
+            "resume_stalled_continuation",
+        ] {
+            assert_eq!(
+                route_for_tool(storage_tool),
+                Some(ToolRoute::Storage),
+                "expected Storage route for {storage_tool}"
+            );
+        }
         assert_eq!(effect_class_for_tool("pptx_create"), EffectClass::Mutating);
         assert_eq!(effect_class_for_tool("docx_create"), EffectClass::Mutating);
         assert_eq!(effect_class_for_tool("plugin_list"), EffectClass::ReadOnly);

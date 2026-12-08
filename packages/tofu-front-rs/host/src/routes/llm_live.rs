@@ -1892,11 +1892,8 @@ async fn handle_images_generate(
             Err(e) => return v4_internal_error(method, e, path, request_id),
         }
     } else if let Some(remote_url) = first.and_then(|f| f.get("url")).and_then(Value::as_str) {
-        if let Err(err) = validate_public_fetch_url_async(
-            remote_url,
-            Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS"),
-        )
-        .await
+        if let Err(err) =
+            validate_public_fetch_url_async(remote_url, Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS")).await
         {
             return v4_status_problem(method, StatusCode::BAD_GATEWAY, &err, path, request_id);
         }

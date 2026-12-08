@@ -33,7 +33,12 @@ impl ProductionToolPort {
             && role.as_deref().is_none_or(|role| {
                 matches!(
                     role,
-                    "" | "unspecified" | "global_router_l0" | "l0" | "global_router"
+                    "" | "unspecified"
+                        | "global_router_l0"
+                        | "l0"
+                        | "global_router"
+                        | "attended_project_coordinator"
+                        | "attended_coordinator"
                 )
             })
     }
@@ -183,8 +188,10 @@ impl ProductionToolPort {
             .strip_prefix("conversation-attempt:")
             .filter(|_| {
                 tenant_id.is_some()
-                    || (client.backend() == StorageBackend::Sqlite
-                        && (self.coordinator_report.is_some() || self.managed_owner_guidance))
+                    || (matches!(
+                        client.backend(),
+                        StorageBackend::Sqlite | StorageBackend::TofuDb
+                    ) && (self.coordinator_report.is_some() || self.managed_owner_guidance))
             })
             .map(|attempt| LiveGuidanceTarget {
                 tenant_id,

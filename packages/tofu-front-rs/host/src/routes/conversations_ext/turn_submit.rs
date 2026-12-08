@@ -91,7 +91,35 @@ fn has_project_roots(settings: &Map<String, Value>) -> bool {
 /// without Plan Mode) without becoming that project's Coordinator or Worker.
 /// A specialized role, flow, autopilot or managed mode keeps the
 /// declared-owner fence: only the bound Coordinator may execute it.
-fn ordinary_project_chat(conversation_id: &str, sources: &[Option<&Map<String, Value>>]) -> bool {
+pub(super) fn coordinator_session_role(
+    routes: &NativeRoutes,
+    owner: i64,
+    scope: &Value,
+) -> &'static str {
+    let project = scope["projectPath"].as_str().unwrap_or("");
+    let router_home = crate::routes::resolve_realpath_lexical(
+        &routes.data_dir().join("router").join(owner.to_string()),
+    )
+    .to_string_lossy()
+    .into_owned();
+    let watchdog_home = crate::routes::resolve_realpath_lexical(
+        &routes.data_dir().join("watchdog").join(owner.to_string()),
+    )
+    .to_string_lossy()
+    .into_owned();
+    if project == router_home {
+        "global_router_l0"
+    } else if project == watchdog_home {
+        "watchdog"
+    } else {
+        "attended_project_coordinator"
+    }
+}
+
+pub(super) fn ordinary_project_chat(
+    conversation_id: &str,
+    sources: &[Option<&Map<String, Value>>],
+) -> bool {
     let mut has_roots = false;
     for settings in sources.iter().flatten() {
         if has_project_roots(settings) {
@@ -372,6 +400,7 @@ pub(super) fn ordinary_config(
     let mut ordinary = Map::new();
     for key in [
         "model",
+        "reasoning",
         "reasoningEffort",
         "reasoningEnabled",
         "temperature",
@@ -620,13 +649,36 @@ pub(super) async fn submit(
     }
     let attachments = attachments.unwrap_or(&Value::Null);
     if attachments.as_array().is_some_and(|entries| {
-        entries
-            .iter()
-            .any(|entry| entry["kind"].is_string() && entry["kind"] != "document")
+        entries.iter().any(|entry| {
+            entry["kind"].is_string() && entry["kind"] != "document" && entry["kind"] != "video"
+        })
     }) {
         return unsupported("This attachment requires its declared execution owner");
     }
-    let attachment_ids = match submitted_document_ids(attachments) {
+    let (doc_attachments, mut merged_videos) = match attachments.as_array() {
+        Some(entries) => {
+            let mut docs = Vec::new();
+            let mut vids = Vec::new();
+            for entry in entries {
+                if entry["kind"] == "video" {
+                    vids.push(entry.clone());
+                } else {
+                    docs.push(entry.clone());
+                }
+            }
+            (Value::Array(docs), vids)
+        }
+        None => (attachments.clone(), Vec::new()),
+    };
+    if let Some(top_videos) = videos.and_then(Value::as_array) {
+        merged_videos.extend(top_videos.iter().cloned());
+    }
+    let videos_value = if merged_videos.is_empty() {
+        videos.unwrap_or(&Value::Null).clone()
+    } else {
+        Value::Array(merged_videos)
+    };
+    let attachment_ids = match submitted_document_ids(&doc_attachments) {
         Ok(ids) => ids,
         Err(message) => return bad_request(message),
     };
@@ -634,7 +686,7 @@ pub(super) async fn submit(
         Ok(ids) => ids,
         Err(message) => return bad_request(message),
     };
-    let video_ids = match submitted_video_ids(videos.unwrap_or(&Value::Null)) {
+    let video_ids = match submitted_video_ids(&videos_value) {
         Ok(ids) => ids,
         Err(message) => return bad_request(message),
     };
@@ -964,6 +1016,8 @@ pub(super) async fn submit(
     let relay_destination = tofu_contracts::router_report_notice::ATTEMPT_DESTINATION;
     config.remove(relay_destination);
     if let Some(scope) = coordinator {
+        let role = coordinator_session_role(routes, owner, &scope);
+        config.insert("sessionRole".into(), json!(role));
         if let Some(destination) =
             crate::routes::router::coordinator_report_destination(routes, owner, &scope).await
         {
@@ -1449,7 +1503,10 @@ mod tests {
         let mut plan_settings = Map::new();
         plan_settings.insert("projectPath".into(), project_value.clone());
         plan_settings.insert("planMode".into(), Value::Bool(true));
-        assert!(ordinary_project_chat("project-chat", &[Some(&plan_settings)]));
+        assert!(ordinary_project_chat(
+            "project-chat",
+            &[Some(&plan_settings)]
+        ));
         assert!(!ordinary_project_chat(
             "coordinator-1",
             &[Some(&plan_settings)]
@@ -1556,5 +1613,33 @@ mod tests {
             StatusCode::NOT_IMPLEMENTED
         );
         assert!(store.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn video_entries_inside_attachments_are_routed_into_videos_not_501() {
+        let store = Arc::new(Store {
+            settings: json!({}),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-turn-submit-vid-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let mut body = browser_body();
+        body["message"]["attachments"] = json!([
+            {"kind": "video", "attachmentId": "vid_0123456789abcdef"}
+        ]);
+        let (status, response) =
+            request(&routes, "new-conversation", "chat", Some("37"), body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes[0].1["input_projection"]["videos"][0]["attachmentId"],
+            "vid_0123456789abcdef"
+        );
+        drop(writes);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

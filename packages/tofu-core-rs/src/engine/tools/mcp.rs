@@ -153,18 +153,9 @@ impl McpHostClient {
         if let Some(path) = explicit {
             return is_executable_file(path).then(|| path.to_path_buf());
         }
-        if let Some(root) = repo_hint {
-            for rel in ["target/release/tofu-mcp-host", "target/debug/tofu-mcp-host"] {
-                let candidate = root.join(rel);
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-                let candidate = root.join(format!("{rel}{}", std::env::consts::EXE_SUFFIX));
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
+        // Prefer the sibling binary next to the running `tofu-engine`/`tofu-server`
+        // executable so production release builds are never hijacked by a stale
+        // `target/debug/tofu-mcp-host` inside the checkout.
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 for name in [
@@ -175,6 +166,18 @@ impl McpHostClient {
                     if is_executable_file(&candidate) {
                         return Some(candidate);
                     }
+                }
+            }
+        }
+        if let Some(root) = repo_hint {
+            for rel in ["target/release/tofu-mcp-host", "target/debug/tofu-mcp-host"] {
+                let candidate = root.join(rel);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+                let candidate = root.join(format!("{rel}{}", std::env::consts::EXE_SUFFIX));
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
                 }
             }
         }
@@ -779,6 +782,20 @@ impl McpHostClient {
             }),
             Some(cancel),
         )
+    }
+
+    /// Fetch OpenAI function tool schemas for all currently connected MCP
+    /// servers owned by `owner_user_id`. Returns an empty list on error or when
+    /// no MCP servers are connected so Turn bootstrap never blocks.
+    pub fn openai_tool_defs(&self, owner_user_id: u64) -> Vec<Value> {
+        match self.request(
+            "openai_tool_defs",
+            json!({"owner_user_id": owner_user_id}),
+            None,
+        ) {
+            Ok(Value::Array(defs)) => defs,
+            _ => Vec::new(),
+        }
     }
 
     /// Refresh read-only tool safety classifications from `tofu-mcp-host`.

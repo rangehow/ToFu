@@ -401,6 +401,7 @@ mod tests {
             trace_id: "overload".into(),
             sleep_fn: None,
             circuit_breaker: None,
+            wire_extras: None,
         };
         let work = tokio::task::spawn_blocking(move || {
             provider.stream_with_stats(
@@ -463,6 +464,7 @@ mod tests {
             trace_id: "lost-response".into(),
             sleep_fn: None,
             circuit_breaker: None,
+            wire_extras: None,
         };
         let work = tokio::task::spawn_blocking(move || {
             provider.stream_with_stats(

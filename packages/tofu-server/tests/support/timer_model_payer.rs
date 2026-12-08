@@ -1269,6 +1269,7 @@ fn read_provider_response(
         trace_id: "timer-model-observation".into(),
         sleep_fn: None,
         circuit_breaker: None,
+        wire_extras: None,
     };
     let (outcome, attempts) = provider.stream_metered_chat_with_stats(
         &ProviderRequest {

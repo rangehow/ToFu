@@ -435,6 +435,58 @@ pub fn coerce_and_validate_schema(
                 _ => {}
             }
         }
+        // Promote shared top-level fields into batch array items and drop
+        // irrecoverably incomplete trailing items (e.g. `reads`, `edits`,
+        // `searches`), matching `tools_catalog::gateway_search`.
+        let source_snapshot = obj.clone();
+        for (key, prop_schema) in props {
+            if prop_schema.get("type").and_then(Value::as_str) != Some("array") {
+                continue;
+            }
+            let Some(item_schema) = prop_schema.get("items").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(arr) = obj.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            let mut batch_repairs = Vec::new();
+            match crate::tools_catalog::gateway_search::normalize_batch_array(
+                arr,
+                item_schema,
+                &format!("$.arguments.{key}"),
+                &mut batch_repairs,
+                &source_snapshot,
+            ) {
+                Ok(normalized) => {
+                    if !batch_repairs.is_empty() {
+                        obj.insert(key.clone(), Value::Array(normalized));
+                        for r in &batch_repairs {
+                            let kind = r
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("batch_repair");
+                            let path = r.get("path").and_then(Value::as_str).unwrap_or(key);
+                            notes.push(format!("{kind}:{path}"));
+                        }
+                    }
+                }
+                Err(detail) => {
+                    let msg = detail
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("all batch items missing required fields")
+                        .to_owned();
+                    let hint = detail
+                        .get("retry_hint")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    return Err(ToolInputError {
+                        message: msg,
+                        schema_hint: hint,
+                    });
+                }
+            }
+        }
     }
 
     if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {

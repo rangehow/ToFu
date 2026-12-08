@@ -696,6 +696,65 @@ pub fn tool_write_file(
     ToolRun::Finished { output, is_error }
 }
 
+fn post_edit_json_note(rel: &str, before: Option<&str>, after: &str) -> Option<String> {
+    let lower = rel.to_ascii_lowercase();
+    if !(lower.ends_with(".json") || lower.ends_with(".jsonc")) {
+        return None;
+    }
+    let note = tofu_project::post_edit_checks::json_check(rel, before, after);
+    let trimmed = note.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Collect canonicalized local file paths targeted by a `read_file` / `read_files` call.
+pub(super) fn collect_read_paths(workspace: &Path, args: &Value) -> Vec<PathBuf> {
+    let mut raw_paths: Vec<&str> = Vec::new();
+    if let Some(reads) = args.get("reads").and_then(Value::as_array) {
+        for item in reads {
+            if let Some(p) = item.get("path").and_then(Value::as_str) {
+                raw_paths.push(p);
+            }
+        }
+    } else if let Some(paths) = args.get("paths").and_then(Value::as_array) {
+        for item in paths {
+            if let Some(p) = item.as_str() {
+                raw_paths.push(p);
+            }
+        }
+    } else if let Some(p) = args
+        .get("path")
+        .or_else(|| args.get("Path"))
+        .and_then(Value::as_str)
+    {
+        raw_paths.push(p);
+    }
+    raw_paths
+        .into_iter()
+        .filter(|p| !p.starts_with(WORKSPACE_URI_PREFIX))
+        .filter_map(|p| resolve_confined_path(workspace, p).ok())
+        .collect()
+}
+
+/// Collect `(rel_path, resolved_path)` pairs targeted by an `edit_file` / `multi_edit` call.
+pub(super) fn collect_edit_paths(workspace: &Path, args: &Value) -> Vec<(String, PathBuf)> {
+    let Ok(edits) = parse_edits(args) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for edit in edits {
+        if edit.rel_path.starts_with(WORKSPACE_URI_PREFIX) {
+            continue;
+        }
+        if let Ok(resolved) = resolve_confined_path(workspace, &edit.rel_path) {
+            if seen.insert(resolved.clone()) {
+                out.push((edit.rel_path, resolved));
+            }
+        }
+    }
+    out
+}
+
 fn write_local_file(
     workspace: &Path,
     mutex: &FileEditMutex,
@@ -729,6 +788,12 @@ fn write_local_file(
         );
     }
 
+    let previous_text = if rechecked.exists() {
+        fs::read_to_string(&rechecked).ok()
+    } else {
+        None
+    };
+
     let final_bytes = if append && rechecked.exists() {
         match fs::read(&rechecked) {
             Ok(mut existing) => {
@@ -747,7 +812,16 @@ fn write_local_file(
     };
 
     match atomic_write_file(&rechecked, &final_bytes) {
-        Ok(()) => (format!("wrote {} bytes to {rel}", content.len()), false),
+        Ok(()) => {
+            let mut msg = format!("wrote {} bytes to {rel}", content.len());
+            if let Ok(after_text) = std::str::from_utf8(&final_bytes) {
+                if let Some(note) = post_edit_json_note(rel, previous_text.as_deref(), after_text) {
+                    msg.push('\n');
+                    msg.push_str(&note);
+                }
+            }
+            (msg, false)
+        }
         Err(err) => (format!("Error writing {rel}: {err}"), true),
     }
 }
@@ -758,6 +832,13 @@ pub(super) struct ParsedEdit {
 }
 
 fn parse_edit_entry(default_path: Option<&str>, obj: &Value) -> Result<ParsedEdit, String> {
+    if let Some(op) = obj.get("operation") {
+        if let Some(err) =
+            crate::tools_catalog::tool_catalog::project_retired_edit_operation_error(op)
+        {
+            return Err(err);
+        }
+    }
     let rel_path = obj
         .get("path")
         .or_else(|| obj.get("Path"))
@@ -803,7 +884,7 @@ fn parse_edit_entry(default_path: Option<&str>, obj: &Value) -> Result<ParsedEdi
     })
 }
 
-/// Route an exact edit to one registered file or to the project filesystem.
+/// Route an exact/drift-tolerant edit to one registered file or to the project filesystem.
 pub fn tool_edit_file(
     workspace: &Path,
     mutex: &FileEditMutex,
@@ -836,7 +917,8 @@ pub fn tool_edit_file(
             },
         });
     }
-    let (output, is_error) = edit_local_files(workspace, mutex, edits);
+    let atomic = args.get("atomic").and_then(Value::as_bool).unwrap_or(true);
+    let (output, is_error) = edit_local_files(workspace, mutex, edits, atomic);
     ToolRun::Finished { output, is_error }
 }
 
@@ -859,11 +941,14 @@ pub(super) fn parse_edits(args: &Value) -> Result<Vec<ParsedEdit>, String> {
     }
 }
 
-/// Keep the ordinary multi-file validation under the sorted project path locks.
+/// Apply single- or multi-file edits under sorted per-path mutexes using the
+/// 6-rung drift-tolerant matching ladder (`tofu_project::edit_text::compute_diff`),
+/// atomic rollback on partial multi-file write failure, and post-edit JSON checks.
 fn edit_local_files(
     workspace: &Path,
     mutex: &FileEditMutex,
     edits: Vec<ParsedEdit>,
+    atomic: bool,
 ) -> (String, bool) {
     let mut resolved_targets: Vec<PathBuf> = Vec::with_capacity(edits.len());
     for edit in &edits {
@@ -894,6 +979,7 @@ fn edit_local_files(
     }
 
     // Load preimages and apply all edits in memory (all-or-nothing validation).
+    let mut originals: HashMap<PathBuf, String> = HashMap::new();
     let mut buffers: HashMap<PathBuf, String> = HashMap::new();
     let mut total_replacements = 0usize;
     for (edit, path) in edits.iter().zip(resolved_targets.iter()) {
@@ -925,22 +1011,65 @@ fn edit_local_files(
                     );
                 }
             };
+            originals.insert(path.clone(), text.clone());
             buffers.insert(path.clone(), text);
         }
         let current = buffers.get_mut(path).expect("loaded above");
-        match edit.edit.apply(current) {
-            Ok(count) => total_replacements += count,
-            Err(error) => return (format!("Error editing {}: {error}", edit.rel_path), true),
+        let outcome = tofu_project::edit_text::compute_diff(
+            current,
+            &edit.rel_path,
+            &edit.edit.target,
+            &edit.edit.replacement,
+            edit.edit.replace_all,
+        );
+        if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
+            let err_msg = outcome
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("edit target not found");
+            return (format!("Error editing {}: {err_msg}", edit.rel_path), true);
         }
+        let next = outcome
+            .get("new_content")
+            .and_then(Value::as_str)
+            .unwrap_or(current.as_str())
+            .to_owned();
+        let count = outcome.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+        *current = next;
+        total_replacements += count;
     }
 
     // Atomically publish each modified file in deterministic sorted path order.
+    // On partial IO failure when `atomic=true`, roll back previously written files.
     let ordered_paths: BTreeSet<PathBuf> = buffers.keys().cloned().collect();
+    let mut published: Vec<PathBuf> = Vec::with_capacity(ordered_paths.len());
+    let mut post_notes: Vec<String> = Vec::new();
     for path in &ordered_paths {
         let updated = &buffers[path];
         if let Err(err) = atomic_write_file(path, updated.as_bytes()) {
             let rel = workspace_relative_display(workspace, path);
+            if atomic && !published.is_empty() {
+                for prev in published.iter().rev() {
+                    if let Some(orig) = originals.get(prev) {
+                        let _ = atomic_write_file(prev, orig.as_bytes());
+                    }
+                }
+                return (
+                    format!(
+                        "Error writing edited {rel}: {err} (rolled back {} previously written file(s))",
+                        published.len()
+                    ),
+                    true,
+                );
+            }
             return (format!("Error writing edited {rel}: {err}"), true);
+        }
+        published.push(path.clone());
+        let rel = workspace_relative_display(workspace, path);
+        if let Some(note) =
+            post_edit_json_note(&rel, originals.get(path).map(String::as_str), updated)
+        {
+            post_notes.push(note);
         }
     }
 
@@ -949,10 +1078,12 @@ fn edit_local_files(
     } else {
         format!("{} files", ordered_paths.len())
     };
-    (
-        format!("applied {total_replacements} replacement(s) to {summary_target}"),
-        false,
-    )
+    let mut receipt = format!("applied {total_replacements} replacement(s) to {summary_target}");
+    if !post_notes.is_empty() {
+        receipt.push('\n');
+        receipt.push_str(&post_notes.join("\n"));
+    }
+    (receipt, false)
 }
 
 /// Execute `delete_file` strictly within `workspace` under the per-path mutex.

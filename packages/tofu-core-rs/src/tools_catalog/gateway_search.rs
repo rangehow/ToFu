@@ -1272,7 +1272,7 @@ fn promote_batch_item_fields(
     out
 }
 
-fn normalize_batch_array(
+pub(crate) fn normalize_batch_array(
     items: &[Value],
     item_schema: &Map<String, Value>,
     path: &str,

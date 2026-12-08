@@ -199,6 +199,7 @@ impl NativeEnginePortsFactory {
                     trace_id: format!("native-{}-ledger-compaction", task.identity.attempt_id),
                     sleep_fn: None,
                     circuit_breaker: None,
+                    wire_extras: None,
                 }),
             )
         } else {
@@ -669,6 +670,7 @@ impl NativeEnginePortsFactory {
             trace_id: format!("native-{}", task.identity.attempt_id),
             sleep_fn: None,
             circuit_breaker: None,
+            wire_extras: None,
         }))
     }
 

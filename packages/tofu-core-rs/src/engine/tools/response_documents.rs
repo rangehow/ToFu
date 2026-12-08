@@ -38,8 +38,15 @@ impl PublicationRoot {
         config: &Map<String, Value>,
         created_at_ms: Option<u64>,
     ) -> Option<Self> {
+        let attended_coordinator = config
+            .get("sessionRole")
+            .or_else(|| config.get("session_role"))
+            .and_then(Value::as_str)
+            .is_some_and(|role| {
+                super::SessionRole::parse(role) == super::SessionRole::AttendedCoordinator
+            });
         if config.get("chatMode").and_then(Value::as_str) != Some("chat")
-            || !ProductionToolPort::permits_resource_execution(config)
+            || (!ProductionToolPort::permits_resource_execution(config) && !attended_coordinator)
         {
             return None;
         }

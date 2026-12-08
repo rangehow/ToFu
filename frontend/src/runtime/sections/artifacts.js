@@ -1042,9 +1042,16 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
     else _showConversationFiles();
   });
 
+  const _hydrateAbort = new WeakMap();
+
   /** Replace the conversation's bounded related-files list. */
   async function hydrateConversation(conv, hasArtifacts) {
     if (!conv || !conv.id) return;
+    const prev = _hydrateAbort.get(conv);
+    if (prev) {
+      try { prev.abort(); } catch {}
+      _hydrateAbort.delete(conv);
+    }
     const epoch = (_hydrateEpoch.get(conv) || 0) + 1;
     _hydrateEpoch.set(conv, epoch);
     _artifactHints.set(conv, hasArtifacts);
@@ -1056,15 +1063,20 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
       _paintConversationFiles();
       return;
     }
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    if (ctrl) _hydrateAbort.set(conv, ctrl);
     try {
-      const payload = await Api.artifacts.forConv(conv.id);
+      const payload = await Api.artifacts.forConv(conv.id, ctrl ? ctrl.signal : undefined);
       if (_hydrateEpoch.get(conv) !== epoch) return;
       const rows = Array.isArray(payload?.artifacts) ? payload.artifacts : [];
       for (const meta of rows) if (meta?.id) _metaCache.set(meta.id, meta);
       _convFiles = { convId: conv.id, items: _relatedFiles(rows) };
       _paintConversationFiles();
     } catch (e) {
+      if (e && e.name === "AbortError") return;
       console.debug("[Artifacts] hydrateConversation failed:", e);
+    } finally {
+      if (ctrl && _hydrateAbort.get(conv) === ctrl) _hydrateAbort.delete(conv);
     }
   }
 

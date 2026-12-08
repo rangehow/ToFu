@@ -135,10 +135,16 @@ impl NativeEnginePortsFactory {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let resolver = StorageProviderResolver::for_storage_client(
-            Arc::clone(client),
-            self.model_routing_config_dir(),
+        let config_dir = self.model_routing_config_dir();
+        let oauth = tofu_core_rs::engine::oauth::OAuthTokenManager::new(
+            Arc::new(Arc::clone(client)),
+            Arc::new(tofu_core_rs::engine::oauth::RustlsOAuthRefreshTransport {
+                web_config: Default::default(),
+            }),
+            tofu_core_rs::engine::provider_routing::SecretKeySource::ConfigDir(config_dir.clone()),
         );
+        let resolver = StorageProviderResolver::for_storage_client(Arc::clone(client), config_dir)
+            .with_oauth_manager(oauth);
         let cheap = if let Some(model) = explicit {
             let lookup = RouteLookup {
                 tenant_id: tenant.clone(),
@@ -572,25 +578,84 @@ impl NativeEnginePortsFactory {
                 }, "required": ["projectPath", "action"]}
             }}));
         }
+        let ledger_active = self
+            .config
+            .storage_client
+            .as_ref()
+            .is_some_and(|client| client.backend() == StorageBackend::TofuDb);
         if task.context["dagNodeId"].as_str().is_some() {
             let can_write = task.context["writeScopes"]
                 .as_array()
                 .is_some_and(|scopes| !scopes.is_empty());
-            let schemas = tofu_core_rs::engine::tools::registry::builtin_tool_schemas()
+            let catalog = tofu_core_rs::engine::tools::surface::all_tool_specifications();
+            let mut specs: Vec<Value> = catalog
                 .into_iter()
-                .collect::<std::collections::BTreeMap<_, _>>();
-            tools = Some(schemas.into_iter()
-                .filter(|(name, _)| tofu_core_rs::engine::tools::tool_role_policy::dag_worker_tool(name, can_write))
-                .map(|(name, schema)| json!({"type":"function","function":{"name":name,"parameters":schema}}))
-                .collect());
+                .filter(|(name, _)| {
+                    if matches!(name.as_str(), "recall_span" | "rule_board") && !ledger_active {
+                        return false;
+                    }
+                    tofu_core_rs::engine::tools::tool_role_policy::dag_worker_tool(name, can_write)
+                })
+                .map(|(_, spec)| spec)
+                .collect();
+            if can_write {
+                specs.push(tofu_core_rs::engine::tools::surface::all_tool_specifications()
+                    .remove("integration_checkpoint")
+                    .unwrap_or_else(|| json!({"type":"function","function":{"name":"integration_checkpoint","description":"Commit a verified worktree checkpoint.","parameters":{"type":"object","properties":{"note":{"type":"string"}},"additionalProperties":false}}})));
+            }
+            specs.sort_by(|a, b| {
+                a["function"]["name"]
+                    .as_str()
+                    .cmp(&b["function"]["name"].as_str())
+            });
+            specs.dedup_by(|a, b| a["function"]["name"] == b["function"]["name"]);
+            tools = Some(specs);
+        } else if include_tools {
+            if let Some(ctx_obj) = task.context.as_object() {
+                let role = SessionRole::resolve_from_config(
+                    ctx_obj,
+                    Some(&self.config.data_root),
+                    task.identity.owner_user_id,
+                );
+                if role.is_coordination_role()
+                    || task.context.get("dagCoordinatorWake") == Some(&Value::Bool(true))
+                {
+                    let effective_role = if role.is_coordination_role() {
+                        role
+                    } else {
+                        SessionRole::ProjectCoordinatorL1
+                    };
+                    let specs = tools.get_or_insert_with(Vec::new);
+                    let ws = self.workspace(task);
+                    tofu_core_rs::engine::tools::surface::advertise_role_tools(
+                        specs,
+                        &tofu_core_rs::engine::tools::surface::ToolSurfaceOptions {
+                            role: effective_role,
+                            config: ctx_obj,
+                            ledger_active,
+                            can_write_worker: false,
+                            has_git_workspace: ws.join(".git").exists(),
+                            conversation_input_allowed:
+                                ProductionToolPort::permits_conversation_input(Some(ctx_obj)),
+                            has_project_workspace: true,
+                            mcp_tools: &[],
+                        },
+                    );
+                }
+            }
         }
+        let resolved_reasoning = provider.get("reasoning").cloned().or_else(|| {
+            task.context
+                .as_object()
+                .and_then(tofu_core_rs::engine::tools::surface::resolve_reasoning_config)
+        });
         Ok(Arc::new(ResilientStreamingProvider {
             routes,
             transport,
             retry: RetryBackoffConfig::default(),
             temperature: provider.get("temperature").and_then(Value::as_f64),
             tools,
-            reasoning: provider.get("reasoning").cloned(),
+            reasoning: resolved_reasoning,
             lineage: task.identity.conversation_id.clone(),
             working_dir: self.workspace(task).to_string_lossy().into_owned(),
             trace_id: format!("native-{}", task.identity.attempt_id),
@@ -786,7 +851,14 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             task.identity.task_id.clone(),
             Some(Arc::clone(&self.command_registry)),
             None,
-        );
+        )
+        .with_domain_cli(tofu_core_rs::engine::tools::DomainCliPool::new())
+        .with_data_root(self.config.data_root.clone());
+        if let Some(ctx_obj) = task.context.as_object() {
+            tools = tools.with_disabled_tools(
+                tofu_core_rs::engine::tools::surface::disabled_tool_set(ctx_obj),
+            );
+        }
         let search_enabled = task.context.as_object().is_none_or(web::search_enabled);
         let search_host = search_enabled
             .then(|| self.web_search_host(task.identity.owner_user_id))
@@ -846,13 +918,25 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             .get("dagNodeId")
             .or_else(|| task.context.get("dag_node_id"))
             .and_then(Value::as_str);
-        let role = SessionRole::resolve(
-            task.context
-                .get("sessionRole")
-                .or_else(|| task.context.get("session_role"))
-                .and_then(Value::as_str),
-            node_id.is_some_and(|id| !id.trim().is_empty()),
-        );
+        let role = task
+            .context
+            .as_object()
+            .map(|ctx_obj| {
+                SessionRole::resolve_from_config(
+                    ctx_obj,
+                    Some(&self.config.data_root),
+                    task.identity.owner_user_id,
+                )
+            })
+            .unwrap_or_else(|| {
+                SessionRole::resolve(
+                    task.context
+                        .get("sessionRole")
+                        .or_else(|| task.context.get("session_role"))
+                        .and_then(Value::as_str),
+                    node_id.is_some_and(|id| !id.trim().is_empty()),
+                )
+            });
         tools = tools.with_session_role(role);
         if let Some(tool) = self.router_project.get().and_then(|factory| factory(task)) {
             tools = tools.with_router_project(tool);

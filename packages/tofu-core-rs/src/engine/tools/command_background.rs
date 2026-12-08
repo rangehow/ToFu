@@ -93,6 +93,70 @@ pub(super) fn poll(
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
     }
+    let requested_ids: Vec<String> = {
+        let mut out = Vec::new();
+        if let Some(id) = args
+            .get("id")
+            .or_else(|| args.get("assignment_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            out.push(id.trim().to_owned());
+        }
+        if let Some(arr) = args.get("ids").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(id) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                    out.push(id.trim().to_owned());
+                }
+            }
+        }
+        out
+    };
+    let looks_like_worker_poll = port.session_role.is_coordination_role()
+        || requested_ids
+            .iter()
+            .any(|id| id.starts_with("asgn-") || id.starts_with("worker-"));
+    if looks_like_worker_poll {
+        if let Some(client) = &port.storage_client {
+            let wait_s = args
+                .get("wait_s")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(BACKGROUND_POLL_WAIT_CAP_S);
+            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("any");
+            let deadline = Instant::now() + Duration::from_secs(wait_s);
+            loop {
+                let snapshot = super::coordination_runtime::poll_delegated_workers(
+                    client,
+                    port.owner_user_id,
+                    &port.conversation_id,
+                    &requested_ids,
+                );
+                let workers = snapshot["workers"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let done = if workers.is_empty() {
+                    true
+                } else if mode == "all" {
+                    workers
+                        .iter()
+                        .all(|w| !matches!(w["status"].as_str(), Some("running" | "pending")))
+                } else {
+                    workers
+                        .iter()
+                        .any(|w| !matches!(w["status"].as_str(), Some("running" | "pending")))
+                };
+                if done || Instant::now() >= deadline || cancel.is_cancelled() {
+                    return ToolRun::Finished {
+                        output: snapshot.to_string(),
+                        is_error: false,
+                    };
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     if port.command_poll_allowed {
         if let Ok(delivery) = Delivery::owned(port) {

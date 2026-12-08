@@ -352,6 +352,26 @@ impl Loop<'_> {
                 Err(error) => return self.settle_storage_failure(&error),
             }
             let mut compacted = false;
+            if self.runtime.ledger.is_some() {
+                if let Some(budget_cfg) = self.runtime.context_budget.as_ref() {
+                    let admission_budget = super::compaction::AdmissionBudget::resolve(
+                        budget_cfg.context_window,
+                        budget_cfg.max_output_tokens,
+                    );
+                    if budget_cfg.tool_schema_tokens >= admission_budget.hard_ceiling {
+                        let refusal = super::compaction::Refusal::ToolSchemaFloor {
+                            tool_schema_tokens: budget_cfg.tool_schema_tokens,
+                            hard_ceiling: admission_budget.hard_ceiling,
+                        };
+                        return self.settle_failed(
+                            round,
+                            "context_limit",
+                            "context_limit",
+                            &format!("{refusal:?}"),
+                        );
+                    }
+                }
+            }
             if self.runtime.ledger.is_none() {
                 let scheduled = self
                     .runtime
@@ -972,18 +992,23 @@ impl Loop<'_> {
                     .unwrap_or_else(|| self.trace.messages.clone()),
                 round,
             };
-            let fact_input = self.runtime.context_budget.as_ref().and_then(|cfg| {
-                let budget = super::compaction::AdmissionBudget::resolve(
-                    cfg.context_window,
-                    cfg.max_output_tokens,
-                );
-                let used = super::context::estimate_messages_tokens(&request.messages)
-                    .saturating_add(cfg.tool_schema_tokens);
-                self.ports.tools.select_working_fact_input(
-                    budget.hard_ceiling.saturating_sub(used),
-                    self.cancel,
-                )
-            });
+            let fact_input = {
+                let headroom = match self.runtime.context_budget.as_ref() {
+                    Some(cfg) => {
+                        let budget = super::compaction::AdmissionBudget::resolve(
+                            cfg.context_window,
+                            cfg.max_output_tokens,
+                        );
+                        let used = super::context::estimate_messages_tokens(&request.messages)
+                            .saturating_add(cfg.tool_schema_tokens);
+                        budget.hard_ceiling.saturating_sub(used)
+                    }
+                    None => u64::MAX / 2,
+                };
+                self.ports
+                    .tools
+                    .select_working_fact_input(headroom, self.cancel)
+            };
             let fact_position = fact_input.as_ref().map(|input| {
                 let boundary = request
                     .messages

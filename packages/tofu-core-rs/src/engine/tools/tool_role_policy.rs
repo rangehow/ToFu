@@ -17,7 +17,9 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRole {
     GlobalRouterL0,
+    AttendedCoordinator,
     ProjectCoordinatorL1,
+    Watchdog,
     TaskWorkerL2,
     /// Legacy/unknown sessions: the historical interactive behavior is kept.
     Unspecified,
@@ -27,7 +29,9 @@ impl SessionRole {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::GlobalRouterL0 => "global_router_l0",
+            Self::AttendedCoordinator => "attended_project_coordinator",
             Self::ProjectCoordinatorL1 => "project_coordinator_l1",
+            Self::Watchdog => "watchdog",
             Self::TaskWorkerL2 => "task_worker_l2",
             Self::Unspecified => "unspecified",
         }
@@ -45,16 +49,86 @@ impl SessionRole {
         }
     }
 
+    /// Resolve the effective role from explicit `sessionRole`, DAG / delegated
+    /// worker bindings, and bound Coordinator / Global Router / Watchdog scopes.
+    pub fn resolve_from_config(
+        config: &serde_json::Map<String, serde_json::Value>,
+        data_root: Option<&std::path::Path>,
+        owner_user_id: u64,
+    ) -> Self {
+        let explicit = config
+            .get("sessionRole")
+            .or_else(|| config.get("session_role"))
+            .and_then(serde_json::Value::as_str);
+        let bound_to_dag = config
+            .get("dagNodeId")
+            .or_else(|| config.get("dag_node_id"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty());
+        let bound_to_worker = config
+            .get("_delegatedWorkerScope")
+            .is_some_and(serde_json::Value::is_object);
+        let parsed = Self::resolve(explicit, bound_to_dag || bound_to_worker);
+        if parsed != Self::Unspecified {
+            return parsed;
+        }
+        let coord_project = config
+            .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+            .and_then(|scope| scope.get("projectPath"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(project_path) = coord_project {
+            if let Some(root) = data_root {
+                let path = std::path::Path::new(project_path);
+                if path == root.join("router").join(owner_user_id.to_string()) {
+                    return Self::GlobalRouterL0;
+                }
+                if path == root.join("watchdog").join(owner_user_id.to_string()) {
+                    return Self::Watchdog;
+                }
+            }
+            if config.get("_globalRouter") == Some(&serde_json::Value::Bool(true)) {
+                return Self::GlobalRouterL0;
+            }
+            if config.get("_watchdog") == Some(&serde_json::Value::Bool(true)) {
+                return Self::Watchdog;
+            }
+            if config.get("dagCoordinatorWake") == Some(&serde_json::Value::Bool(true)) {
+                return Self::ProjectCoordinatorL1;
+            }
+            if config
+                .get("_conversationExecutionIdentity")
+                .and_then(|v| v.get("attended"))
+                == Some(&serde_json::Value::Bool(true))
+            {
+                return Self::AttendedCoordinator;
+            }
+            return Self::ProjectCoordinatorL1;
+        }
+        Self::Unspecified
+    }
+
     /// Parse an explicit role label. Unknown labels fall back to
     /// `Unspecified` so a typo never silently grants an L2 worker the human
     /// gate; callers that must be strict compare the result themselves.
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "global_router_l0" | "l0" | "global_router" => Self::GlobalRouterL0,
+            "attended_project_coordinator" | "attended_coordinator" => Self::AttendedCoordinator,
             "project_coordinator_l1" | "l1" | "project_coordinator" => Self::ProjectCoordinatorL1,
+            "watchdog" | "router_watchdog" => Self::Watchdog,
             "task_worker_l2" | "l2" | "task_worker" => Self::TaskWorkerL2,
             _ => Self::Unspecified,
         }
+    }
+
+    pub fn is_coordination_role(self) -> bool {
+        matches!(
+            self,
+            Self::GlobalRouterL0
+                | Self::AttendedCoordinator
+                | Self::ProjectCoordinatorL1
+                | Self::Watchdog
+        )
     }
 }
 
@@ -73,14 +147,21 @@ pub const L1_HUMAN_GATE_REFUSAL: &str =
      reversible decision memo, and only a Tier3 redline suspends the node with a TTL, a \
      timeout fallback, the DAG revision and the context fingerprint.";
 
+pub const WATCHDOG_HUMAN_GATE_REFUSAL: &str =
+    "Watchdog is a monitor and never opens a blocking human request. Notify the Global Router \
+     with watchdog_notify_router when owner intervention is needed.";
+
 /// `Some(message)` when this role may never open the legacy blocking human
 /// gate. L2 has no path to a human at all; L1 must use the decision gate so a
-/// question is never an indefinite zombie card.
+/// question is never an indefinite zombie card; Watchdog notifies Global Router.
 pub fn human_gate_refusal(role: SessionRole) -> Option<&'static str> {
     match role {
         SessionRole::TaskWorkerL2 => Some(L2_HUMAN_GATE_REFUSAL),
         SessionRole::ProjectCoordinatorL1 => Some(L1_HUMAN_GATE_REFUSAL),
-        SessionRole::GlobalRouterL0 | SessionRole::Unspecified => None,
+        SessionRole::Watchdog => Some(WATCHDOG_HUMAN_GATE_REFUSAL),
+        SessionRole::GlobalRouterL0
+        | SessionRole::AttendedCoordinator
+        | SessionRole::Unspecified => None,
     }
 }
 
@@ -113,6 +194,10 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
             | "git_log"
             | "todo_write"
             | "todo_list"
+            | "store_artifact"
+            | "read_artifact"
+            | "list_artifacts"
+            | "search_memories"
             | "recall_span"
             | "rule_board"
     ) || (can_write
@@ -125,6 +210,9 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
                 | "move_file"
                 | "apply_patch"
                 | "run_command"
+                | "poll"
+                | "kill"
+                | "integration_checkpoint"
         ))
 }
 

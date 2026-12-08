@@ -32,6 +32,7 @@ pub(in crate::engine) mod managed_file_write;
 pub mod project_checkers;
 pub use super::client_tool_handoff::ClientOnlyToolPort;
 pub(crate) mod command_stdin;
+pub mod coordination_runtime;
 pub(in crate::engine) mod coordinator_board;
 pub(super) mod coordinator_report;
 mod coordinator_report_tasks;
@@ -48,8 +49,10 @@ pub(super) mod research_discovery;
 pub(crate) mod resource_download;
 mod resource_tools;
 pub(super) mod response_documents;
+mod router_channel_watchdog;
 pub mod search;
 pub mod storage_tools;
+pub mod surface;
 pub(in crate::engine) mod swarm_archive;
 #[cfg(target_os = "linux")]
 mod swarm_current;
@@ -165,6 +168,10 @@ pub struct ProductionToolPort {
     pub dag_pulse: Option<Arc<dyn DagPulseSink>>,
     router_project: Option<Arc<RouterProjectTool>>,
     dag_read_only: bool,
+    pub data_root: Option<PathBuf>,
+    pub disabled_tools: std::collections::HashSet<String>,
+    pub extra_workspace_roots: Vec<PathBuf>,
+    pub read_only_roots: Vec<PathBuf>,
     scratch: Option<ScratchBinding>,
     scratch_lease: OnceLock<Result<ScratchLease, String>>,
     #[cfg(unix)]
@@ -224,6 +231,10 @@ impl ProductionToolPort {
             dag_pulse: None,
             router_project: None,
             dag_read_only: false,
+            data_root: None,
+            disabled_tools: std::collections::HashSet::new(),
+            extra_workspace_roots: Vec::new(),
+            read_only_roots: Vec::new(),
             scratch: None,
             scratch_lease: OnceLock::new(),
             #[cfg(unix)]
@@ -254,6 +265,77 @@ impl ProductionToolPort {
     pub fn with_dag_read_only(mut self) -> Self {
         self.dag_read_only = true;
         self
+    }
+
+    pub fn with_data_root(mut self, data_root: PathBuf) -> Self {
+        self.data_root = Some(data_root);
+        self
+    }
+
+    pub fn with_disabled_tools(mut self, disabled: std::collections::HashSet<String>) -> Self {
+        self.disabled_tools = disabled;
+        self
+    }
+
+    pub fn with_workspace_roots(
+        mut self,
+        extra_roots: Vec<PathBuf>,
+        read_only_roots: Vec<PathBuf>,
+    ) -> Self {
+        self.extra_workspace_roots = extra_roots;
+        self.read_only_roots = read_only_roots;
+        self
+    }
+
+    /// Resolve which approved root owns a read path (primary workspace, extra
+    /// `projectPaths`, or `readOnlyPaths`).
+    fn read_root_for_path(&self, raw_path: Option<&str>) -> &std::path::Path {
+        if let Some(raw) = raw_path {
+            let p = std::path::Path::new(raw);
+            if p.is_absolute() {
+                for root in self
+                    .extra_workspace_roots
+                    .iter()
+                    .chain(self.read_only_roots.iter())
+                {
+                    if let Ok(canon_root) = std::fs::canonicalize(root) {
+                        if p.starts_with(&canon_root) || p.starts_with(root) {
+                            return root.as_path();
+                        }
+                    } else if p.starts_with(root) {
+                        return root.as_path();
+                    }
+                }
+            }
+        }
+        self.workspace.as_path()
+    }
+
+    /// Return `Some(refusal)` if `raw_path` falls under a configured `readOnlyPaths` root.
+    fn read_only_write_refusal(&self, raw_path: Option<&str>) -> Option<String> {
+        if self.read_only_roots.is_empty() {
+            return None;
+        }
+        let raw = raw_path?.trim();
+        if raw.is_empty() || raw.starts_with("tofu://") {
+            return None;
+        }
+        let candidate = if std::path::Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            self.workspace.join(raw)
+        };
+        let norm_candidate = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        for ro in &self.read_only_roots {
+            let norm_ro = std::fs::canonicalize(ro).unwrap_or_else(|_| ro.clone());
+            if norm_candidate.starts_with(&norm_ro) {
+                return Some(format!(
+                    "Path {raw:?} is under read-only workspace root {:?}",
+                    ro.display()
+                ));
+            }
+        }
+        None
     }
 
     /// Bind the resident engine's managed scratch. A failure is carried to
@@ -881,6 +963,20 @@ impl ProductionToolPort {
         if cancel.is_cancelled() {
             return ToolRun::Cancelled { entered: false };
         }
+        if self.disabled_tools.contains(&call.name) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: format!("tool {:?} is disabled for this Turn", call.name),
+            };
+        }
+        if self.session_role.is_coordination_role() && surface::is_direct_execution_tool(&call.name)
+        {
+            return ToolRun::RefusedBeforeEntry {
+                reason: format!(
+                    "Dispatch-only {:?} cannot run {:?} directly; delegate execution to a Worker via delegate_project_work.",
+                    self.session_role, call.name
+                ),
+            };
+        }
         if self.dag_read_only && !self::tool_role_policy::dag_worker_tool(&call.name, false) {
             return ToolRun::RefusedBeforeEntry {
                 reason: "Read-only project worker tool scope".into(),
@@ -900,24 +996,25 @@ impl ProductionToolPort {
             },
         };
 
-        // Retired `read_tool_artifact` is deliberately absent from the public
-        // route and schema maps, but old transcripts may still call it.
+        // `router_project`: prefer explicit host follow-up hook for narrow
+        // follow-up actions when installed, otherwise execute full native
+        // storage-backed router_project directly in-process.
         if call.name == "router_project" {
-            let Some(tool) = &self.router_project else {
-                return ToolRun::RefusedBeforeEntry {
-                    reason: "Project lifecycle requires the main coordinator".into(),
-                };
-            };
-            return match tool(&args) {
-                Ok(value) => ToolRun::Finished {
-                    output: value.to_string(),
-                    is_error: false,
-                },
-                Err(output) => ToolRun::Finished {
-                    output,
-                    is_error: true,
-                },
-            };
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            if matches!(action, "get" | "pause" | "archive") {
+                if let Some(tool) = &self.router_project {
+                    return match tool(&args) {
+                        Ok(value) => ToolRun::Finished {
+                            output: value.to_string(),
+                            is_error: false,
+                        },
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    };
+                }
+            }
         }
 
         if call.name == "read_tool_artifact" {
@@ -941,29 +1038,68 @@ impl ProductionToolPort {
                             reason: "A working-file witness requires a committed read_files call".into(),
                         };
                     }
+                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
                     let (output, is_error) =
-                        fs_ops::tool_read_file_with(&self.workspace, &args, |uri, max_bytes| {
+                        fs_ops::tool_read_file_with(root, &args, |uri, max_bytes| {
                             self.read_workspace_file(uri, max_bytes, cancel)
                         });
                     ToolRun::Finished { output, is_error }
                 }
-                "write_file" => fs_ops::tool_write_file(&self.workspace, &self.file_mutex, &args, |request| {
-                    self.mutate_workspace_file(request, cancel)
-                }),
-                "edit_file" | "multi_edit" => fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, &args, |request| {
-                    self.mutate_workspace_file(request, cancel)
-                }),
+                "write_file" => {
+                    if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
+                        return ToolRun::RefusedBeforeEntry { reason };
+                    }
+                    fs_ops::tool_write_file(&self.workspace, &self.file_mutex, &args, |request| {
+                        self.mutate_workspace_file(request, cancel)
+                    })
+                }
+                "edit_file" | "multi_edit" => {
+                    if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
+                        return ToolRun::RefusedBeforeEntry { reason };
+                    }
+                    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+                        for item in edits {
+                            if let Some(reason) = self.read_only_write_refusal(item.get("path").and_then(Value::as_str)) {
+                                return ToolRun::RefusedBeforeEntry { reason };
+                            }
+                        }
+                    }
+                    fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, &args, |request| {
+                        self.mutate_workspace_file(request, cancel)
+                    })
+                }
                 "delete_file" => {
+                    if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
+                        return ToolRun::RefusedBeforeEntry { reason };
+                    }
                     let (output, is_error) =
                         fs_ops::tool_delete_file(&self.workspace, &self.file_mutex, &args);
                     ToolRun::Finished { output, is_error }
                 }
                 "move_file" => {
+                    if let Some(reason) = self
+                        .read_only_write_refusal(args.get("source").and_then(Value::as_str))
+                        .or_else(|| self.read_only_write_refusal(args.get("destination").and_then(Value::as_str)))
+                    {
+                        return ToolRun::RefusedBeforeEntry { reason };
+                    }
                     let (output, is_error) =
                         fs_ops::tool_move_file(&self.workspace, &self.file_mutex, &args);
                     ToolRun::Finished { output, is_error }
                 }
                 "apply_patch" => {
+                    if !self.read_only_roots.is_empty() {
+                        if let Some(patch) = args.get("patch").and_then(Value::as_str) {
+                            for line in patch.lines() {
+                                if let Some(rest) = line.strip_prefix("+++ ") {
+                                    let p = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
+                                    if let Some(reason) = self.read_only_write_refusal(Some(p)) {
+                                        return ToolRun::RefusedBeforeEntry { reason };
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let (output, is_error) =
                         fs_ops::tool_apply_patch(&self.workspace, &self.file_mutex, &args);
                     ToolRun::Finished { output, is_error }
@@ -998,8 +1134,9 @@ impl ProductionToolPort {
                         workspace_directory::DirectoryListing,
                         workspace_file::{WorkspaceDirectoryRequest, WorkspaceReadRequest},
                     };
+                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
                     let (output, is_error) = search::tool_list_dir_with(
-                        &self.workspace,
+                        root,
                         &args,
                         |uri, options| {
                             let request = WorkspaceDirectoryRequest { uri: uri.into(), directory: options };
@@ -1010,11 +1147,13 @@ impl ProductionToolPort {
                     ToolRun::Finished { output, is_error }
                 }
                 "glob" => {
-                    let (output, is_error) = search::tool_glob(&self.workspace, &args);
+                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
+                    let (output, is_error) = search::tool_glob(root, &args);
                     ToolRun::Finished { output, is_error }
                 }
                 "grep_search" | "search_files" => {
-                    let (output, is_error) = search::tool_grep_search(&self.workspace, &args);
+                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
+                    let (output, is_error) = search::tool_grep_search(root, &args);
                     ToolRun::Finished { output, is_error }
                 }
                 "run_command" if args.get("workspace").is_some() || args.get("workspace_candidates").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
@@ -1263,6 +1402,112 @@ impl ProductionToolPort {
                 }),
                 "rule_board" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_rule_board(ctx, &args, cancel)
+                }),
+                // ── Coordinator, Global Router, Mailbox, Channel, Watchdog ───
+                "delegate_project_work"
+                | "get_project_workers"
+                | "get_project_assignment"
+                | "dispatch_project_assignment"
+                | "cancel_project_work"
+                | "review_project_work"
+                | "finish_project_request"
+                | "request_user_decision"
+                | "list_project_leads"
+                | "repair_project"
+                | "restart_server"
+                | "list_conversations"
+                | "get_conversation"
+                | "get_conversation_status"
+                | "create_conversation"
+                | "control_conversation"
+                | "send_project_message"
+                | "get_project_messages"
+                | "consider_project_message"
+                | "get_router_projects"
+                | "router_inspect"
+                | "router_project"
+                | "route_to_project"
+                | "router_route"
+                | "router_portfolio"
+                | "router_instruction_create"
+                | "router_instruction_list"
+                | "router_instruction_cancel"
+                | "owner_settings"
+                | "channels_list"
+                | "channel_threads"
+                | "channel_read"
+                | "channel_send"
+                | "channels_send"
+                | "channel_configure_thread"
+                | "channel_subscribe"
+                | "channel_unsubscribe"
+                | "channel_outbox"
+                | "channel_outbox_approve"
+                | "watchdog_snapshot"
+                | "watchdog_resolve_signals"
+                | "watchdog_schedule_recheck"
+                | "watchdog_message"
+                | "watchdog_notify_router"
+                | "watchdog_configure_review"
+                | "resume_stalled_continuation" => self.run_storage_tool(call, |ctx| {
+                    let cc = coordination_runtime::CoordinationContext {
+                        storage: ctx,
+                        workspace: &self.workspace,
+                        data_root: self.data_root.as_deref(),
+                        role: self.session_role,
+                        registry: self.registry.as_deref(),
+                        bound_project_path: self
+                            .coordinator_report
+                            .as_ref()
+                            .map(|b| b.scope.project_path.as_str()),
+                    };
+                    match call.name.as_str() {
+                        "delegate_project_work" => coordination_runtime::tool_delegate_project_work(&cc, &args, cancel),
+                        "get_project_workers" => coordination_runtime::tool_get_project_workers(&cc, &args),
+                        "get_project_assignment" => coordination_runtime::tool_get_project_assignment(&cc, &args),
+                        "dispatch_project_assignment" => coordination_runtime::tool_dispatch_project_assignment(&cc, &args),
+                        "cancel_project_work" => coordination_runtime::tool_cancel_project_work(&cc, &args),
+                        "review_project_work" => coordination_runtime::tool_review_project_work(&cc, &args),
+                        "finish_project_request" => coordination_runtime::tool_finish_project_request(&cc, &args),
+                        "request_user_decision" => coordination_runtime::tool_request_user_decision(&cc, &args),
+                        "list_project_leads" => coordination_runtime::tool_list_project_leads(&cc),
+                        "repair_project" => coordination_runtime::tool_repair_project(&cc, &args),
+                        "restart_server" => coordination_runtime::tool_restart_server(&cc, &args),
+                        "list_conversations" => coordination_runtime::tool_list_conversations(&cc, &args),
+                        "get_conversation" => coordination_runtime::tool_get_conversation(&cc, &args),
+                        "get_conversation_status" => coordination_runtime::tool_get_conversation_status(&cc, &args),
+                        "create_conversation" => coordination_runtime::tool_create_conversation(&cc, &args),
+                        "control_conversation" => coordination_runtime::tool_control_conversation(&cc, &args),
+                        "send_project_message" => coordination_runtime::tool_send_project_message(&cc, &args),
+                        "get_project_messages" => coordination_runtime::tool_get_project_messages(&cc, &args),
+                        "consider_project_message" => coordination_runtime::tool_consider_project_message(&cc, &args),
+                        "get_router_projects" | "router_inspect" => router_channel_watchdog::tool_get_router_projects(&cc, &args),
+                        "router_project" => router_channel_watchdog::tool_router_project(&cc, &args),
+                        "route_to_project" | "router_route" => router_channel_watchdog::tool_route_to_project(&cc, &args),
+                        "router_portfolio" => router_channel_watchdog::tool_router_portfolio(&cc, &args),
+                        "router_instruction_create" => router_channel_watchdog::tool_router_instruction_create(&cc, &args),
+                        "router_instruction_list" => router_channel_watchdog::tool_router_instruction_list(&cc, &args),
+                        "router_instruction_cancel" => router_channel_watchdog::tool_router_instruction_cancel(&cc, &args),
+                        "owner_settings" => router_channel_watchdog::tool_owner_settings(&cc, &args),
+                        "channels_list" | "channel_threads" => router_channel_watchdog::tool_channel_threads(&cc, &args),
+                        "channel_read" => router_channel_watchdog::tool_channel_read(&cc, &args),
+                        "channel_send" | "channels_send" => router_channel_watchdog::tool_channel_send(&cc, &args),
+                        "channel_configure_thread" => router_channel_watchdog::tool_channel_configure_thread(&cc, &args),
+                        "channel_subscribe" => router_channel_watchdog::tool_channel_subscription(&cc, &args, true),
+                        "channel_unsubscribe" => router_channel_watchdog::tool_channel_subscription(&cc, &args, false),
+                        "channel_outbox" => router_channel_watchdog::tool_channel_outbox(&cc, &args),
+                        "channel_outbox_approve" => router_channel_watchdog::tool_channel_outbox_approve(&cc, &args),
+                        "watchdog_snapshot" => router_channel_watchdog::tool_watchdog_snapshot(&cc),
+                        "watchdog_resolve_signals" => router_channel_watchdog::tool_watchdog_resolve_signals(&cc, &args),
+                        "watchdog_schedule_recheck" => router_channel_watchdog::tool_watchdog_schedule_recheck(&cc, &args),
+                        "watchdog_message" => router_channel_watchdog::tool_watchdog_message(&cc, &args),
+                        "watchdog_notify_router" => router_channel_watchdog::tool_watchdog_notify_router(&cc, &args),
+                        "watchdog_configure_review" => router_channel_watchdog::tool_watchdog_configure_review(&cc, &args),
+                        "resume_stalled_continuation" => router_channel_watchdog::tool_resume_stalled_continuation(&cc, &args),
+                        other => ToolRun::RefusedBeforeEntry {
+                            reason: format!("unhandled coordination tool {other:?}"),
+                        },
+                    }
                 }),
                 other => ToolRun::RefusedBeforeEntry {
                     reason: format!("unhandled storage tool {other:?}"),

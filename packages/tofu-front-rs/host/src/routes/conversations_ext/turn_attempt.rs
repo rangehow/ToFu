@@ -10,8 +10,9 @@ use tofu_contracts::video_attachments::submitted_video_ids;
 
 use super::turn_references::owned_references;
 use super::turn_submit::{
-    attended_tenant, coordinator_workspace_matches, meaningful, ordinary_config,
-    ordinary_project_chat, protected_except_plan, valid_reply_quotes, AdmissionError,
+    attended_tenant, coordinator_session_role, coordinator_workspace_matches, meaningful,
+    ordinary_config, ordinary_project_chat, protected_except_plan, valid_reply_quotes,
+    AdmissionError,
 };
 use super::*;
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
@@ -364,7 +365,16 @@ pub(super) async fn submit(
         ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.into(),
         json!(request_started_at_ms),
     );
+    let relay_destination = tofu_contracts::router_report_notice::ATTEMPT_DESTINATION;
+    config.remove(relay_destination);
     if let Some(scope) = coordinator {
+        let role = coordinator_session_role(routes, owner, &scope);
+        config.insert("sessionRole".into(), json!(role));
+        if let Some(destination) =
+            crate::routes::router::coordinator_report_destination(routes, owner, &scope).await
+        {
+            config.insert(relay_destination.into(), json!(destination));
+        }
         config.insert(COORDINATOR_REPORT_SCOPE.into(), scope);
     }
     if late_guidance {

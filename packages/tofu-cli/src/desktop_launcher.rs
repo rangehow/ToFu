@@ -171,15 +171,30 @@ fn find_checkout_upward(start: &Path) -> Option<PathBuf> {
     None
 }
 
+fn existing_binary_with_suffix(base: PathBuf, suffix: &str) -> Option<PathBuf> {
+    if base.is_file() {
+        return Some(base);
+    }
+    if suffix.is_empty() {
+        return None;
+    }
+    let mut name = base.as_os_str().to_os_string();
+    name.push(suffix);
+    let candidate = PathBuf::from(name);
+    candidate.is_file().then_some(candidate)
+}
+
+fn existing_binary(base: PathBuf) -> Option<PathBuf> {
+    existing_binary_with_suffix(base, std::env::consts::EXE_SUFFIX)
+}
+
 fn sibling_binary(name: &str, explicit: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(path) = explicit {
         return path.is_file().then_some(path);
     }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    [dir.join(name), dir.join(format!("{name}.exe"))]
-        .into_iter()
-        .find(|candidate| candidate.is_file())
+    existing_binary(dir.join(name))
 }
 
 fn discover_from_project(project: &Path, name: &str, explicit: Option<PathBuf>) -> Option<PathBuf> {
@@ -190,15 +205,12 @@ fn discover_from_project(project: &Path, name: &str, explicit: Option<PathBuf>) 
         format!("target/release/{name}"),
         format!("target/debug/{name}"),
     ] {
-        let candidate = project.join(relative);
-        if candidate.is_file() {
+        if let Some(candidate) = existing_binary(project.join(relative)) {
             return Some(candidate);
         }
     }
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+    std::env::split_paths(&path).find_map(|dir| existing_binary(dir.join(name)))
 }
 
 fn discover_node(project: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
@@ -320,6 +332,26 @@ fn spawn_manager(
     }
     env.entry("BIND_HOST".into())
         .or_insert_with(|| "127.0.0.1".to_owned());
+    #[cfg(windows)]
+    {
+        let release = project.join("target/release");
+        for (key, name) in [
+            ("TOFU_SERVER_BINARY", "tofu-server"),
+            ("TOFUDB_BIN", "tofu-db"),
+            ("TOFU_CORE_RS_BIN", "tofu-engine"),
+            ("TOFU_SQL_AUTHORITY_BIN", "tofu-sql-authority"),
+        ] {
+            if let Some(path) = existing_binary(release.join(name)) {
+                env.insert(key.to_owned(), path.to_string_lossy().into_owned());
+            }
+        }
+        if let Ok(current) = std::env::current_exe() {
+            env.insert(
+                "TOFU_CLI_BINARY".into(),
+                current.to_string_lossy().into_owned(),
+            );
+        }
+    }
     tofu_manager::resource_policy::install_process_resource_defaults(project, env, None);
     let mut command = command_line(binary);
     command
@@ -763,6 +795,22 @@ mod tests {
         assert!(invoked_as_desktop("tofu-desktop"));
         assert!(!invoked_as_desktop("/usr/local/bin/tofu"));
         assert!(!invoked_as_desktop("tofu.exe"));
+    }
+
+    #[test]
+    fn executable_suffix_is_discovered_explicitly() {
+        let directory =
+            std::env::temp_dir().join(format!("tofu-desktop-suffix-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let base = directory.join("tool");
+        fs::write(directory.join("tool.exe"), b"fixture").unwrap();
+        assert_eq!(
+            existing_binary_with_suffix(base.clone(), ".exe"),
+            Some(directory.join("tool.exe"))
+        );
+        assert!(existing_binary_with_suffix(base, "").is_none());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

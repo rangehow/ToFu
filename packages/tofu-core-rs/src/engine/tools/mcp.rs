@@ -159,21 +159,35 @@ impl McpHostClient {
                 if is_executable_file(&candidate) {
                     return Some(candidate);
                 }
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let candidate = dir.join("tofu-mcp-host");
+                let candidate = root.join(format!("{rel}{}", std::env::consts::EXE_SUFFIX));
                 if is_executable_file(&candidate) {
                     return Some(candidate);
                 }
             }
         }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for name in [
+                    "tofu-mcp-host".to_owned(),
+                    format!("tofu-mcp-host{}", std::env::consts::EXE_SUFFIX),
+                ] {
+                    let candidate = dir.join(name);
+                    if is_executable_file(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join("tofu-mcp-host");
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
+                for name in [
+                    "tofu-mcp-host".to_owned(),
+                    format!("tofu-mcp-host{}", std::env::consts::EXE_SUFFIX),
+                ] {
+                    let candidate = dir.join(name);
+                    if is_executable_file(&candidate) {
+                        return Some(candidate);
+                    }
                 }
             }
         }

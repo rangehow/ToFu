@@ -120,19 +120,16 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let lifecycle = Arc::clone(&composition.lifecycle);
     let stop_timer_recovery = Arc::new(crate::timer_schedule::Stop::default());
-    let stop_optimizer = Arc::new(crate::timer_schedule::Stop::default());
     let stop_billing_reaper = Arc::new(crate::timer_schedule::Stop::default());
     #[cfg(unix)]
     let stop_knowledge = Arc::new(crate::timer_schedule::Stop::default());
     let stopping = Arc::clone(&stop_timer_recovery);
-    let stopping_optimizer = Arc::clone(&stop_optimizer);
     let stopping_billing_reaper = Arc::clone(&stop_billing_reaper);
     #[cfg(unix)]
     let stopping_knowledge = Arc::clone(&stop_knowledge);
     tokio::spawn(async move {
         shutdown_signal().await;
         stopping.cancel();
-        stopping_optimizer.cancel();
         stopping_billing_reaper.cancel();
         #[cfg(unix)]
         stopping_knowledge.cancel();
@@ -157,12 +154,6 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         let logger = Arc::clone(&logger);
         let stopping = Arc::clone(&stop_timer_recovery);
         tokio::spawn(async move { composition.run_timer_schedule(&logger, stopping).await })
-    };
-    let optimizer_schedule = {
-        let composition = Arc::clone(&composition);
-        let logger = Arc::clone(&logger);
-        let stopping = Arc::clone(&stop_optimizer);
-        tokio::spawn(async move { composition.run_optimizer_schedule(&logger, stopping).await })
     };
     let billing_reaper = {
         let composition = Arc::clone(&composition);
@@ -194,12 +185,10 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         });
     let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
     stop_timer_recovery.cancel();
-    stop_optimizer.cancel();
     stop_billing_reaper.cancel();
     #[cfg(unix)]
     stop_knowledge.cancel();
     let _ = timer_recovery.await;
-    let _ = optimizer_schedule.await;
     let _ = billing_reaper.await;
     #[cfg(unix)]
     if let Some(worker) = knowledge_worker {

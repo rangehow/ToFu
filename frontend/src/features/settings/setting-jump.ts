@@ -75,7 +75,6 @@ export const SETTING_JUMP_TARGETS: Readonly<Record<string, SettingJumpTarget>> =
   'input-send-mode': { tab: 'general', elementId: 'settingInputSendMode' },
   'auto-generate-title': { tab: 'general', elementId: 'settingAutoGenerateTitle' },
   'debug-mode': { tab: 'general', elementId: 'settingDebugMode' },
-  'optimizer': { tab: 'general', elementId: 'settingOptimizerEnabled' },
   'trading': { tab: 'general', elementId: 'settingTradingEnabled' },
   'pptx-translate': { tab: 'general', elementId: 'settingPptxTranslateEnabled' },
   'default-model': { tab: 'preset', elementId: 'settingDefaultModel' },

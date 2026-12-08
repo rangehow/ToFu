@@ -1076,7 +1076,6 @@ pub enum Request {
     Ensure {
         task_id: String,
         system_key: String,
-        optimizer_builtin: bool,
         create_document: Map<String, Value>,
         definition: Map<String, Value>,
         updated_at: String,
@@ -1123,7 +1122,6 @@ pub enum Request {
     },
     RecordResult {
         task_id: String,
-        optimizer_builtin: bool,
         now: String,
         result: String,
         success: bool,
@@ -1183,7 +1181,6 @@ impl Request {
             Self::Ensure {
                 task_id,
                 system_key,
-                optimizer_builtin,
                 create_document,
                 definition,
                 updated_at,
@@ -1191,8 +1188,6 @@ impl Request {
             } => {
                 if !valid_task_id(task_id)
                     || system_key.is_empty()
-                    || (*optimizer_builtin
-                        && system_key != tofu_contracts::optimizer_run::DAILY_OPTIMIZER_KEY)
                     || system_key.chars().count() > MAX_SCHEDULER_SYSTEM_KEY_CHARACTERS
                     || updated_at.chars().count() > 20_000
                     || definition.is_empty()
@@ -1430,7 +1425,6 @@ pub(crate) fn execute(
         Request::Ensure {
             task_id,
             system_key,
-            optimizer_builtin,
             create_document,
             definition,
             updated_at,
@@ -1448,17 +1442,12 @@ pub(crate) fn execute(
                         .ok_or_else(|| invalid_data("scheduler system-key claim is malformed"))
                 })
                 .transpose()?;
-            let rows = if *optimizer_builtin && existing_id.is_some() {
-                Vec::new()
-            } else {
-                let (start, end) =
-                    namespace_range(transaction, SCHEDULER_TASK_CREATED_INDEX_NAMESPACE)?;
-                let rows = scan_task_index(database, transaction, start, &end, 0)?;
-                if rows.len() != read_count(database, transaction)? {
-                    return Err(invalid_data("scheduler task count differs from its index"));
-                }
-                rows
-            };
+            let (start, end) =
+                namespace_range(transaction, SCHEDULER_TASK_CREATED_INDEX_NAMESPACE)?;
+            let rows = scan_task_index(database, transaction, start, &end, 0)?;
+            if rows.len() != read_count(database, transaction)? {
+                return Err(invalid_data("scheduler task count differs from its index"));
+            }
             let expected_name = definition["name"]
                 .as_str()
                 .ok_or_else(|| invalid_input("scheduler ensure name is malformed"))?;
@@ -1479,11 +1468,6 @@ pub(crate) fn execute(
                 {
                     legacy.push(candidate);
                 }
-            }
-            if *optimizer_builtin && legacy.len() > 1 {
-                return Err(invalid_input(
-                    "multiple legacy optimizer schedules need reconciliation",
-                ));
             }
             legacy.sort_by(|left, right| {
                 (left["created_at"].as_str(), left["id"].as_str())
@@ -1793,7 +1777,6 @@ pub(crate) fn execute(
         }
         Request::RecordResult {
             task_id,
-            optimizer_builtin,
             now,
             result,
             success,
@@ -1802,21 +1785,6 @@ pub(crate) fn execute(
             let Some(mut document) = read_document(database, transaction, task_id)? else {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             };
-            if *optimizer_builtin {
-                if document["system_key"] != tofu_contracts::optimizer_run::DAILY_OPTIMIZER_KEY {
-                    return Err(invalid_input(
-                        "optimizer result belongs to a different schedule",
-                    ));
-                }
-                if document["last_run"]
-                    .as_str()
-                    .is_some_and(|last| last >= now.as_str())
-                {
-                    return Ok(Some(
-                        br#"{"changed":false,"already_recorded":true}"#.to_vec(),
-                    ));
-                }
-            }
             let run_count = document["run_count"]
                 .as_i64()
                 .ok_or_else(|| invalid_data("scheduler run count is malformed"))?

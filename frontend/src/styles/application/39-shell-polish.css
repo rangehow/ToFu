@@ -1,11 +1,11 @@
 /* ══════════════════════════════════════════════════════════════════════════
    SHELL POLISH — Calm Editorial Chrome (strict token-only, zero [data-theme])
-   Responsibility: quiet topbar & system status popover, cohesive borderless
-   sidebar rhythm, focused welcome hero, clean empty-chat composer, and light
-   reading hierarchy. All color/spacing values flow from 00-design-tokens.css.
+   Responsibility: quiet topbar, cohesive borderless sidebar rhythm, focused
+   welcome hero, clean empty-chat composer, and light reading hierarchy. All
+   color/spacing values flow from 00-design-tokens.css.
    ══════════════════════════════════════════════════════════════════════════ */
 
-/* ── 1. Calm Topbar & System Status Popover ────────────────────────────── */
+/* ── 1. Calm Topbar ────────────────────────────────────────────────────── */
 .topbar {
   gap: var(--space-2);
   padding: 0 var(--space-4);
@@ -44,112 +44,6 @@
   background: var(--accent-subtle);
   color: var(--accent);
   font-weight: var(--weight-semibold);
-}
-
-/* Quiet system status trigger + popover (consolidates RTT, Optimizer & Debug) */
-.topbar-status-menu {
-  position: relative;
-  flex-shrink: 0;
-}
-.topbar-status-trigger {
-  list-style: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-1);
-  min-width: var(--control-h-sm);
-  height: var(--control-h-sm);
-  padding: 0 var(--space-2);
-  border: var(--control-edge-inset) solid transparent;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-  user-select: none;
-  transition: background var(--motion-fast) var(--ease-standard),
-    color var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard);
-}
-.topbar-status-trigger::-webkit-details-marker { display: none; }
-.topbar-status-trigger:hover,
-.topbar-status-menu[open] > .topbar-status-trigger {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-  border-color: var(--border);
-}
-.topbar-status-trigger:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-.topbar-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: var(--radius-pill);
-  background: var(--text-tertiary);
-  flex-shrink: 0;
-}
-.topbar-status-menu:has(#netLatencyBadge[data-state="good"]) .topbar-status-dot {
-  background: var(--success-text);
-}
-.topbar-status-menu:has(#netLatencyBadge[data-state="ok"]) .topbar-status-dot {
-  background: var(--warning-text);
-}
-.topbar-status-menu:has(#netLatencyBadge[data-state="poor"]) .topbar-status-dot,
-.topbar-status-menu:has(#netLatencyBadge[data-state="offline"]) .topbar-status-dot {
-  background: var(--error-text);
-}
-.topbar-status-popover {
-  position: absolute;
-  top: calc(100% + var(--space-2));
-  right: 0;
-  z-index: var(--z-dropdown);
-  min-width: 220px;
-  padding: var(--space-2);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  background: var(--surface-elevated);
-  border: var(--control-edge-inset) solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-popover);
-}
-.topbar-status-row {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-}
-.topbar-status-popover .net-latency-badge,
-.topbar-status-popover .optimizer-badge {
-  width: 100%;
-  min-height: var(--control-h-sm);
-  padding: 0 var(--space-2);
-  margin: 0;
-  border: var(--control-edge-inset) solid transparent;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--text-secondary);
-  box-shadow: none;
-  justify-content: flex-start;
-  font-size: var(--font-size-sm);
-  font-weight: var(--weight-medium);
-  letter-spacing: 0;
-}
-.topbar-status-popover .optimizer-badge:hover,
-.topbar-status-popover .topbar-status-debug-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-.topbar-status-popover .topbar-status-debug-btn {
-  width: 100%;
-  height: var(--control-h-sm);
-  padding: 0 var(--space-2);
-  justify-content: flex-start;
-  gap: var(--space-2);
-  border-radius: var(--radius-xs);
-  font-family: var(--font-ui);
-  font-size: var(--font-size-sm);
-  font-weight: var(--weight-medium);
-  color: var(--text-secondary);
 }
 
 /* ── 2. Cohesive Borderless-First Sidebar ──────────────────────────────── */

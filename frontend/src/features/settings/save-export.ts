@@ -25,7 +25,6 @@ interface SaveExportFeatureFlags {
   trading_enabled?: boolean;
   pptx_translate_enabled?: boolean;
   debug_mode?: boolean;
-  optimizer_enabled?: boolean;
 }
 
 type SaveExportGlobals = Window & {
@@ -150,7 +149,6 @@ async function persistFeatureFlag(
     trading_enabled: ['Trading module enabled — applied', 'Trading module disabled — applied'],
     pptx_translate_enabled: ['PPTX translate enabled', 'PPTX translate disabled'],
     debug_mode: ['Debug mode enabled', 'Debug mode disabled'],
-    optimizer_enabled: ['Daily Optimizer enabled', 'Daily Optimizer disabled'],
   };
   const label = labels[flag];
   bridge.debugLog?.(newVal ? label[0] : label[1], 'success');
@@ -167,10 +165,6 @@ function applyFeatureFlag(flag: SettingsFeatureFlag, value: boolean): void {
     const conversation = bridge.getActiveConv?.();
     if (conversation) bridge.requestAuthoritativeConversationRender?.(conversation.id, {forceScroll: true});
   }
-  if (flag === 'optimizer_enabled') {
-    const badge = document.getElementById('optimizerBadge');
-    if (badge) badge.style.display = value ? 'inline-flex' : 'none';
-  }
 }
 
 async function saveSettingsBody(
@@ -180,8 +174,7 @@ async function saveSettingsBody(
   applyLocalSettingsInput();
   for (const {flag, value} of input.flags) {
     const current = bridge._featureFlags?.[flag];
-    const previous = flag === 'optimizer_enabled' && current === undefined ? true : !!current;
-    if (value !== previous) await persistFeatureFlag(flag, value, () => applyFeatureFlag(flag, value));
+    if (value !== !!current) await persistFeatureFlag(flag, value, () => applyFeatureFlag(flag, value));
   }
   if (input.server) {
     // Routing retains its common draft/CAS queue and credential settlement.

@@ -4,7 +4,7 @@
 //! `providers`, `site_packs`, `auth_sources`, `mcp`, `client_support`,
 //! `turn_review`, `proof`, `agents`, `oauth_accounts`, `user_context`) and 22
 //! expanded Wave 1–4 modules (`meta`, `users`, `credentials`, `browser`,
-//! `daily_report`, `optimizer`, `config_surface`, `research`, `channels`,
+//! `daily_report`, `config_surface`, `research`, `channels`,
 //! `myday`, `artifacts`, `orchestrations`, `devices`, `automations`, `router`,
 //! `tasks`, `mobile`, `logs`, `memory`, `conversations`, `paper`, `projects`):
 //! - Full CRUD read/write lifecycles with zero upstream hits
@@ -51,7 +51,6 @@ struct Wave5MockStore {
     paper_reports: Mutex<HashMap<(i64, String, String), Value>>,
     paper_identities: Mutex<HashMap<(i64, String), Value>>,
     model_routing: Mutex<HashMap<i64, Value>>,
-    optimizer_proposals: Mutex<HashMap<(i64, String), Value>>,
     credentials: Mutex<HashMap<String, Value>>,
     task_results: Mutex<HashMap<(i64, String), Value>>,
     events: Mutex<HashMap<String, Vec<Value>>>,
@@ -557,20 +556,6 @@ impl ApiStoragePort for Wave5MockStore {
                     .cloned()
                     .unwrap_or(Value::Null))
             }
-            "optimizer.proposal.get" => {
-                let pid = payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                Ok(self
-                    .optimizer_proposals
-                    .lock()
-                    .unwrap()
-                    .get(&(owner, pid))
-                    .cloned()
-                    .unwrap_or(Value::Null))
-            }
             "credential.get" => {
                 let kid = payload
                     .get("credential_id")
@@ -1054,25 +1039,6 @@ impl ApiStoragePort for Wave5MockStore {
                     "retained": op != "release",
                     "receipt": receipt,
                 }))
-            }
-            "optimizer.proposal.set_status" => {
-                let pid = payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let status = payload
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("approved");
-                let mut guard = self.optimizer_proposals.lock().unwrap();
-                let Some(prop) = guard.get_mut(&(owner, pid)) else {
-                    return Ok(json!({"updated": false}));
-                };
-                prop.as_object_mut()
-                    .unwrap()
-                    .insert("status".to_owned(), Value::String(status.to_owned()));
-                Ok(json!({"updated": true}))
             }
             "credential.revoke" => {
                 let kid = payload.get("key_id").and_then(Value::as_str).unwrap_or("");
@@ -2468,7 +2434,7 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
 }
 
 #[tokio::test]
-async fn wave5_expanded_meta_users_credentials_browser_daily_report_optimizer_config_research_channels_myday_artifacts(
+async fn wave5_expanded_meta_users_credentials_browser_daily_report_config_research_channels_myday_artifacts(
 ) {
     let store = Wave5MockStore::new();
     let (server, data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
@@ -2611,32 +2577,7 @@ async fn wave5_expanded_meta_users_credentials_browser_daily_report_optimizer_co
     .await;
     assert_eq!(r.status, 200, "post del inherited: {}", r.text());
 
-    // 6. optimizer: approve / revert missing -> 404 (disabled -> 403/404; enable optimizer first)
-    std::fs::write(
-        data_dir.join("config").join("optimizer.json"),
-        r#"{"enabled":true}"#,
-    )
-    .unwrap();
-    let r = send_body(
-        server.addr,
-        "POST",
-        "/api/v4/optimizer/proposals/prop_missing/approve",
-        &[ADMIN, JSON_CT],
-        b"{}",
-    )
-    .await;
-    assert_eq!(r.status, 404);
-    let r = send_body(
-        server.addr,
-        "POST",
-        "/api/v4/optimizer/proposals/prop_missing/revert",
-        &[ADMIN, JSON_CT],
-        b"{}",
-    )
-    .await;
-    assert_eq!(r.status, 404);
-
-    // 7. config_surface: POST /api/v4/update/lifecycle-approvals/{id}/decide (non-admin 403, missing 404)
+    // 6. config_surface: POST /api/v4/update/lifecycle-approvals/{id}/decide (non-admin 403, missing 404)
     let r = send_body(
         server.addr,
         "POST",

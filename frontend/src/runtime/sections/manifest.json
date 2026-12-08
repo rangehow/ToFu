@@ -881,10 +881,6 @@
    ],
    "sections": [
     {
-     "source": "optimizer.js",
-     "path": "optimizer.js"
-    },
-    {
      "source": "update.js",
      "path": "update.js"
     },
@@ -894,10 +890,9 @@
     }
    ],
    "runtimeExports": [
-    "_refreshOptimizerPanel",
     "_refreshTimerPanel",
     "_renderSettingsUpdatePill",
-    "toggleOptimizerPanel"
+    "toggleTimerPanel"
    ],
    "runtimeBindings": []
   },

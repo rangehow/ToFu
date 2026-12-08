@@ -493,54 +493,6 @@ pub fn compose_with_resident(
 }
 
 impl Composition {
-    pub(crate) async fn run_optimizer_schedule(
-        &self,
-        logger: &crate::logging::Logger,
-        stop: Arc<crate::timer_schedule::Stop>,
-    ) {
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
-        use tofu_core_rs::engine::serve::HORIZON_REANCHOR_MS;
-        use tofu_front_host::routes::optimizer::{
-            daily_optimizer_catchup_date, daily_optimizer_clock, run_scheduled_optimizer,
-        };
-
-        let Some(owner) = self.storage_owner_id else {
-            return;
-        };
-        let now_unix_seconds = || {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
-        };
-        let mut attempted = None;
-        while !stop.is_cancelled() {
-            let Some((now, clock)) = now_unix_seconds()
-                .and_then(|now| daily_optimizer_clock(now).map(|clock| (now, clock)))
-            else {
-                logger.warn(
-                    "server.optimizer_schedule",
-                    &[("code", "optimizer_clock_unavailable".into())],
-                );
-                return;
-            };
-            let due_or_catchup = clock.due_date.or_else(|| daily_optimizer_catchup_date(now));
-            if let Some(date) = due_or_catchup.filter(|date| attempted.as_ref() != Some(date)) {
-                if let Err(code) = run_scheduled_optimizer(&self.native_routes, owner, &date).await
-                {
-                    logger.warn("server.optimizer_schedule", &[("code", code)]);
-                }
-                attempted = Some(date);
-            }
-            let remaining = clock
-                .next_unix_seconds
-                .saturating_sub(now_unix_seconds().unwrap_or(now));
-            let delay = Duration::from_secs(u64::try_from(remaining).unwrap_or_default());
-            stop.wait(delay.min(Duration::from_millis(HORIZON_REANCHOR_MS)))
-                .await;
-        }
-    }
-
     pub(crate) async fn run_timer_schedule(
         &self,
         logger: &crate::logging::Logger,
@@ -569,7 +521,10 @@ impl Composition {
         let Some(storage) = self._storage.client.clone() else {
             return;
         };
-        stop.wait(INITIAL_DELAY).await;
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(INITIAL_DELAY) => {}
+        }
         while !stop.is_cancelled() {
             let now_secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -599,7 +554,10 @@ impl Composition {
                     );
                 }
             }
-            stop.wait(SWEEP_INTERVAL).await;
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(SWEEP_INTERVAL) => {}
+            }
         }
     }
 

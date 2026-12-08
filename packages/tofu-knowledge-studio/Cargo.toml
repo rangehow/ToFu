@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "First-party translation, skills, knowledge, daily-report and optimizer studio engine."
+description = "First-party translation, skills, knowledge and daily-report studio engine."
 publish = false
 
 [lib]

@@ -32,13 +32,6 @@ impl Stop {
             self.changed.notified().await;
         }
     }
-
-    pub(crate) async fn wait(&self, delay: Duration) {
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = self.changed.notified() => {}
-        }
-    }
 }
 
 pub(crate) async fn run(

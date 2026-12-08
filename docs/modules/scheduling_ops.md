@@ -21,10 +21,8 @@ click, so authority, idempotency, and blast-radius controls are contractual.
 | Process runner | `packages/tofu-scheduler/` |
 | Daily report (archived day recap) | `packages/tofu-knowledge-studio/` |
 | My Day goals, items, progress, request evidence | `packages/tofu-business-domains/`, [contract](../../contracts/myday_goals_v1.schema.json) |
-| Optimizer analysis/proposals | lib/optimizer/analyzer/, `proposer.py` |
-| Optimizer application policy | lib/optimizer/applier.py, `actions/` |
-| Durable state | owner-scoped Sidecar scheduler/optimizer operations |
-| HTTP adapters | `packages/tofu-front-rs/host/src/routes/`, `scheduler.py`, `daily_report.py`, `myday.py`, `optimizer.py` |
+| Durable state | owner-scoped Sidecar scheduler operations |
+| HTTP adapters | `packages/tofu-front-rs/host/src/routes/`, `scheduler.py`, `daily_report.py`, `myday.py` |
 | Browser My Day goal board and day recap | `frontend/src/features/myday/goal-board.ts`, `goal-model.ts` |
 | Browser My Day owner-scoped read cache | `frontend/src/features/myday/report-cache.ts` |
 | Browser My Day digest/reminder lifecycle | `frontend/src/features/myday/background-controller.ts`, composed by `features/background.ts` |
@@ -39,12 +37,6 @@ A missing, foreign or already settled timer returns `404`. The single
 storage command resolves races with poll settlement without a separate
 status read. Live readiness checks and manual triggering still require
 their resident execution path.
-
-The native Daily Optimizer uses the built-in Scheduler row and records an
-outcome for each completed local date. The Features switch gates new runs.
-Scheduler Pause and Resume retain their own task state across feature changes.
-The Optimizer settles model admission and proposals through its existing
-execution owner. See [Daily Optimizer proposal history](../LLM_COST_OPTIMIZATION.md#daily-optimizer-proposal-history).
 
 The SQLite owner session also reads scheduled-task lists, details and
 proactive poll history under the configured owner. The proactive summary
@@ -229,7 +221,7 @@ Worker wakes are one-shot and each needs an explicit call inside a live grant.
 | Mechanism | Fires from | Persistence and restart | Duplicate/loss | Control |
 |---|---|---|---|---|
 | Scheduler rows (cron/`once:`) | 30 s tick, `manager.py:1041`, `:1619` | rows; `once:` past due fires on first tick; missed cron minutes are not replayed | claim CAS per 55 s window; crash after claim loses the occurrence | per scope above |
-| Built-ins: backup 02:00, optimizer 03:30, provider probe 08:00, model intelligence 08:30, report backfill every 6 h, reserve reclaim every 5 min, digest 21:00, quiet release 08:00 | the tick | keyed `scheduler.task.ensure` at boot (`manager.py:233`); a pause survives restarts unless `reconcile_enabled` | as rows | owner panel/admin routes; Router under R9 |
+| Built-ins: backup 02:00, provider probe 08:00, model intelligence 08:30, report backfill every 6 h, reserve reclaim every 5 min, digest 21:00, quiet release 08:00 | the tick | keyed `scheduler.task.ensure` at boot (`manager.py:233`); a pause survives restarts unless `reconcile_enabled` | as rows | owner panel/admin routes; Router under R9 |
 | Watchdog review and re-checks | `router_watchdog_review` rows, `router/watchdog/review.py` | rows | command id per row and scheduler occurrence (retries of one occurrence replay the first Turn) | Watchdog service; owner via `watchdog_configure_review` |
 | Coordinator commitment wakes | `coordinator_commitment_due` `once:` rows, `coordinator_commitments.py:214`, `:251` | rows, deterministic ids | delivery keyed by commitment identity | commitment service |
 | Coordinator timed wake | process-local `threading.Timer`, `project_dispatch/continuation.py:378` | none; boot and settlement recovery re-derive it | lost on restart, recovered | none |
@@ -451,7 +443,7 @@ Worker with the poll and continuation untouched.
 
 **Problem:** a scheduled agent's `command` was both the poll LLM's standing instruction and the instruction executed when ready. The schema told callers to pass an empty `command` for a pure-code agent, which `execute_proactive_task` cannot run (both storage authorities also reject an empty `command` at creation, with an opaque protocol error), while `command` plus `condition_command` derived `hybrid`: the poll LLM, prompted to prefer acting when unsure, stayed authoritative until enough agreements promoted the predicate, so an agent ran although its decisive predicate exited 1. **Decision:** for `task_type='agent'`, `command` is always the instruction executed when ready. `create_task`, and every `update_task` that would leave an agent's `command` empty or whitespace, raise `ValueError` before storage; `schedule_create` and the `schedule_manage` update return it as `Error:`. `derive_scheduled_condition_kind` makes an agent with a non-empty `condition_command` `code` from creation: the predicate decides every poll with zero LLM calls, a match dispatches `command`, exit 1 waits, and an ambiguous or errored predicate never triggers. `hybrid` is reached only by the existing ambiguity demotion (sustained predicate errors in `reconcile_and_decide`), whose poll LLM reads `command` as its standing instruction. Without a predicate the agent stays `llm`. `update_task` cannot change the predicate; a real `task_type` change re-derives the kind as creation would, and otherwise stored rows keep their kind (no migration). Timers keep `derive_condition_kind`: their check instruction and continuation are separate fields. **Alternatives rejected:** a persisted `check_instruction` column for scheduled tasks adds a field across the SQL and TofuDB storage authorities and their migrations to separate roles the predicate already decides; keeping hybrid-at-creation with an LLM veto still puts two roles in one field and pays an LLM call per poll. Specification: the owning crate's test suite.
 
-**Problem:** a row's `task_type` selects the authority its execution runs with: built-in types (`optimizer`, `provider_probe_daily`, `model_intelligence_daily`, `storage_backup`, `reserve_reclaim`, `daily_report_backfill`) mint system-scoped principals or sweep the whole deployment, and `router_watchdog_review` belongs to the Router Watchdog. `schedule_manage` update forwarded any `updates` object, and `update_task` accepted `task_type`, so a model could turn its own row into a built-in type (or set poll/execution bookkeeping, conversation routing and agent tool settings); `schedule_create` never checked `task_type` server-side; and an agent's `condition_regex` was not validated as a timer's is, so an invalid one kept every code-tier poll ambiguous. **Decision:** `tool_defs` declares `SCHEDULABLE_TASK_TYPES` (command, python, prompt, agent) and `TOOL_UPDATABLE_FIELDS`, and the published schemas are built from them. The tool boundary refuses other create types and other update fields by name; `update_task` lets a row switch only among the schedulable types and applies the code-execution gate to the new type, so built-in and service rows keep the type their owner created whatever the caller. Agents and timers share `validate_condition_regex`. **Alternatives rejected:** an execution-time owner check per built-in handler (each new handler must remember it, and the row is already corrupted); refusing service types in `create_task` (the Router Watchdog legitimately creates its review rows with an owner principal). Specification: the owning crate's test suite.
+**Problem:** a row's `task_type` selects the authority its execution runs with: built-in types (`provider_probe_daily`, `model_intelligence_daily`, `storage_backup`, `reserve_reclaim`, `daily_report_backfill`) mint system-scoped principals or sweep the whole deployment, and `router_watchdog_review` belongs to the Router Watchdog. `schedule_manage` update forwarded any `updates` object, and `update_task` accepted `task_type`, so a model could turn its own row into a built-in type (or set poll/execution bookkeeping, conversation routing and agent tool settings); `schedule_create` never checked `task_type` server-side; and an agent's `condition_regex` was not validated as a timer's is, so an invalid one kept every code-tier poll ambiguous. **Decision:** `tool_defs` declares `SCHEDULABLE_TASK_TYPES` (command, python, prompt, agent) and `TOOL_UPDATABLE_FIELDS`, and the published schemas are built from them. The tool boundary refuses other create types and other update fields by name; `update_task` lets a row switch only among the schedulable types and applies the code-execution gate to the new type, so built-in and service rows keep the type their owner created whatever the caller. Agents and timers share `validate_condition_regex`. **Alternatives rejected:** an execution-time owner check per built-in handler (each new handler must remember it, and the row is already corrupted); refusing service types in `create_task` (the Router Watchdog legitimately creates its review rows with an owner principal). Specification: the owning crate's test suite.
 
 The production admin route `POST /api/v4/scheduler/tasks/{task_id}/trigger`
 invokes the Rust storage transaction. Contended deliveries report HTTP 409.
@@ -607,7 +599,7 @@ provider cells do not start another attempt after observing probe abort.
 Probe-cache progress is diagnostic, not a recommendation or scheduler result.
 Shards never install a scheduler principal or attempt local Detect as a fallback.
 
-The billing-reserve built-in is the sole periodic recovery owner and is policy reconciled disabled unless multi-user relay billing is active. The scheduler's durable claim prevents duplicate sweeps; request-worker startup creates no parallel janitor. Daily-report backfill also uses this worker: it runs every six hours, queues a startup hint only when yesterday is absent, and has no second six-hour sleeper. Optimizer and backup built-ins preserve user-controlled enablement during definition reconciliation. The personal backup's finite `max_runtime` derives from the launch-probed recovery-copy budget (30 minutes..6 hours by default, explicit ceiling 24 hours). If retained recovery points make only the transient peak exceed the copy budget, a fastpath run may hard-link and fully publish the new point before budget-retiring older verified backups; it never rotates the unique deep-clean rollback or falls back to a full copy for that exception.
+The billing-reserve built-in is the sole periodic recovery owner and is policy reconciled disabled unless multi-user relay billing is active. The scheduler's durable claim prevents duplicate sweeps; request-worker startup creates no parallel janitor. Daily-report backfill also uses this worker: it runs every six hours, queues a startup hint only when yesterday is absent, and has no second six-hour sleeper. Backup built-ins preserve user-controlled enablement during definition reconciliation. The personal backup's finite `max_runtime` derives from the launch-probed recovery-copy budget (30 minutes..6 hours by default, explicit ceiling 24 hours). If retained recovery points make only the transient peak exceed the copy budget, a fastpath run may hard-link and fully publish the new point before budget-retiring older verified backups; it never rotates the unique deep-clean rollback or falls back to a full copy for that exception.
 
 Personal built-ins have an owner-scoped `system_key`; display names are not
 their authority. During reconciliation, an exact-name-and-type row created
@@ -625,35 +617,6 @@ ambient registry.
 
 One proactive status snapshot feeds both LLM dispatch and audit; its two-message
 tail and scheduler/project settings/existence probes never hydrate full transcripts; frozen legacy suffix scans have a 128 KiB work budget before authoritative full decode.
-
-Optimizer analysis is read-only. One run snapshots each eligible bounded log tail once; distributed mode still excludes raw application/error lines and audit rows remain owner-filtered. The one exception to the tail is prompt-cache split evidence (`analyzer/_cache.py`): in personal mode it streams the window's `[CacheRoundRecord]` lines from `app.log` and its plain rotated siblings into per-group counters, because a busy log's 4 MiB tail covers only a few hours (docs/LLM_COST_OPTIMIZATION.md section 6). Each audit/error snapshot streams once into all projections without retaining parsed entries; application lines without a possible signal skip timestamp/regex work, with an 8,192-character fast-path ceiling.
-All block-domain post-apply metrics share one application-log pass. Transcript-derived signals select owner-scoped metadata, then use bounded repository hydration; a transcript too large for one response is read back to the signal's cutoff in repository windows, and a scan the authority still cannot serve is recorded on the bundle as unavailable evidence, which the proposer prompt names explicitly (unknown, never a zero count). Proposals are durable facts. Automatic application is
-limited to reversible actions with a bounded verified write set. High-impact or
-unknown proposals require human approval and never fall through to execution.
-The optional LLM proposer uses request-local strict billing-stop admission: a
-recorded 402/quota stop cannot be retried through a stale manual ON or direct
-fallback. It also shares the finite optional-enrichment 429 allowance (personal
-2, distributed 8, hard ceiling 16); failure leaves the evidence intact with
-zero proposals.
-
-Every optimizer run receives a principal with `optimizer:maintain` (an admin
-request satisfies that scope) and a positive owner. Sidecar proposal/action
-identities, joins, status changes, expiry scans, and indexes are keyed by
-`(user_id, id)`. Schema v37 assigns historical personal rows to owner 1 only
-during migration; new operation payloads have no owner default. In distributed
-mode structured audit evidence is filtered to the run owner and unowned raw
-application/error logs are excluded. The current file-backed
-`block_search_domain` action is personal-only, so distributed runs stage it for
-review instead of mutating deployment-global configuration. It writes
-`search.fetch_skip_domains`, a fetch-quality skip rather than an operator ban:
-search listings, the browser tools and `run_command` still reach the domain
-(`docs/contracts/TOOL_EXECUTION_POLICY.md`).
-
-Optimizer package and HTTP discovery do not initialize the analysis pipeline.
-The route retains only its narrow storage/action authorities; analyzer,
-proposer, applier, and orchestrator modules resolve when an authorized run
-starts. Package-level compatibility exports must remain lazy so a storage-only
-consumer cannot accidentally initialize autonomous execution.
 
 ## Daily report
 
@@ -860,18 +823,17 @@ per goal; about 200 KB per record at the worst case, 1–5 KB in practice.
 - Action failure: record typed terminal outcome and apply bounded retry policy.
 - Process crash: lease/claim expires and a later poll safely resumes.
 - Owner/resource missing: terminal non-retryable outcome unless the contract
-  declares temporary unavailability. Optimizer verification failure rolls back/
-  rejects the action and retains the proposal plus diagnostics.
+  declares temporary unavailability.
 
 ## Invariants
 
 - Sidecar state is authoritative; polling memory is a cache. Timer, occurrence,
   and report identities are idempotent. Owner/tenant identity is explicit from
-  storage through execution; a missing owner or scope fails before a scheduler/
-  optimizer storage call.
+  storage through execution; a missing owner or scope fails before a scheduler
+  storage call.
 - Only registered actions run autonomously. Claims/leases have bounded lifetimes
   and recovery semantics. Retry loops are capped and never duplicate completed
-  side effects. Optimizer writes are allow-listed, reversible, and post-verified.
+  side effects.
 - Notifications reflect stored outcomes; they do not define completion.
 - My Day item state belongs to the owner: a manual status is never changed by
   regeneration or evidence; adopted, dismissed and completed items are never
@@ -893,8 +855,7 @@ per goal; about 200 KB per record at the worst case, 1–5 KB in practice.
 | My Day request evidence | `packages/tofu-business-domains/` | worker state mapping, one cohort read, unavailable evidence |
 | My Day board | `features/myday/goal-board.ts` | one load per page, stale-load guard, joined decomposition, read-only recap |
 | My Day cache/background | `features/myday/{report-cache,background-controller}.ts` | owner isolation, byte/entry ceilings, single probe/reminder, teardown |
-| Optimizer signal | analyzer | proposal determinism |
-| Auto-applied action | `actions/`, applier | write set, rollback, verification |
+
 
 ## Test map
 > Historical Python verification command (retired 2026-12-04).
@@ -905,7 +866,7 @@ per goal; about 200 KB per record at the worst case, 1–5 KB in practice.
 
 Problem: owner creation/migration stopped at 100 definitions, and the runtime read only a 1,000-task prefix. Decision: exact native counts observe integrity; SQL creation keeps identity locking without quota-only owner locking. Native count overflow fails before staging documents, claims or indexes. Internal owner/global list limit=0 reads every matching definition; positive limits are explicit projections without a separate 2,000-row ceiling. Native traversal uses bounded index windows in one snapshot and retains every OCC witness; built-in adoption traverses the complete owner catalog. Migration preserves its explicit cursor pages. Due claims remain atomic and owner-scoped, so the complete feed does not duplicate occurrences. Alternatives: larger caps or restoring only a prefix still strand accepted work; weakening identity/claim fences introduces duplicate effects. Gates: native scheduler demand/migration and semantic tests, SQL scheduler contract and due-feed reconciliation tests.
 
-Problem: the 30-second tick ran command, python, prompt, optimizer and proactive-agent tasks inline (only four maintenance types had their own thread), so one slow task delayed every other due task, and because a cron expression matches only the current minute, occurrences that came due while the tick was blocked were lost. Decision: `_dispatch_claimed_task` runs every claimed occurrence on its task's own thread and returns; the tick only lists, claims and dispatches. Runs are single-flight per task id: an occurrence claimed while the same task still runs becomes one pending rerun (further claims coalesce into it) that starts when the run ends, so a task neither overlaps itself nor silently drops due work. Stop joins runs by its deadline and drops pending reruns. Threads follow claimed occurrences; there is no worker pool or concurrency ceiling. Alternatives rejected: a bounded pool reintroduces cross-task waiting; dropping the occurrence while the task runs (the old maintenance policy) loses claimed work; allowing self-overlap lets stateful tasks race themselves; queueing every missed occurrence grows without bound for a fast cron. Gate: the owning crate's test suite.
+Problem: the 30-second tick ran command, python, prompt and proactive-agent tasks inline (only four maintenance types had their own thread), so one slow task delayed every other due task, and because a cron expression matches only the current minute, occurrences that came due while the tick was blocked were lost. Decision: `_dispatch_claimed_task` runs every claimed occurrence on its task's own thread and returns; the tick only lists, claims and dispatches. Runs are single-flight per task id: an occurrence claimed while the same task still runs becomes one pending rerun (further claims coalesce into it) that starts when the run ends, so a task neither overlaps itself nor silently drops due work. Stop joins runs by its deadline and drops pending reruns. Threads follow claimed occurrences; there is no worker pool or concurrency ceiling. Alternatives rejected: a bounded pool reintroduces cross-task waiting; dropping the occurrence while the task runs (the old maintenance policy) loses claimed work; allowing self-overlap lets stateful tasks race themselves; queueing every missed occurrence grows without bound for a fast cron. Gate: the owning crate's test suite.
 
 ## Atomic execution settlement
 

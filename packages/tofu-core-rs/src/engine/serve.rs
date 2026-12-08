@@ -460,7 +460,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         search_endpoint: config.search_endpoint.clone(),
         proxy_url: config.proxy_url.clone(),
         fetch_quality_settings: Some(config_dir.join("server_config.json")),
-        fetch_quality_storage: Some(Arc::clone(&authority.client)),
         ..WebToolConfig::default()
     };
     let oauth_transport = Arc::new(RustlsOAuthRefreshTransport {

@@ -81,7 +81,7 @@ const _FEATURE_ENTRY_POINTS = [
   'selectBatchChoice', 'submitBatchAnswers',
   'openApplyModal', 'closeApplyModal', 'confirmApplyCode',
   '_toggleCostPopover',
-  'openUpdateDialog', 'toggleTimerPanel', 'toggleOptimizerPanel',
+  'openUpdateDialog', 'toggleTimerPanel',
   'toggleMemory', 'openMemoryModal', 'closeMemoryModal',
   'toggleMemoryAddForm', 'toggleMemoryFromModal',
   'installSkillFromFileInput', '_openSkillsStoreFromMemory',

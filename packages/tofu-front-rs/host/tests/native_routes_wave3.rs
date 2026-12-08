@@ -2,7 +2,7 @@
 //! write mutations — covering all 92 newly migrated API v4 endpoints across 13
 //! modules (`folders`, `conversations`, `memory`, `users`, `channels`,
 //! `automations`, `orchestrations`, `router`, `artifacts`, `paper`, `myday`,
-//! `optimizer`, `daily_report`):
+//! `daily_report`):
 //! - Full CRUD read/write lifecycles with zero upstream hits
 //! - Multi-owner isolation & fail-closed AuthGate scope/role checks (401/403)
 //! - RFC 7807 error envelopes, strong vs weak ASCII-escaped ETags (`304`)
@@ -64,8 +64,6 @@ struct Wave3MockStore {
     artifacts: Mutex<HashMap<String, Value>>,
     paper_library: Mutex<HashMap<(i64, String), Value>>,
     paper_notes: Mutex<HashMap<(i64, String), Value>>,
-    optimizer_proposals: Mutex<HashMap<(i64, String), Value>>,
-    optimizer_actions: Mutex<HashMap<(i64, String), Value>>,
     activity_counts: Mutex<HashMap<i64, Vec<i64>>>,
 }
 
@@ -492,52 +490,6 @@ impl ApiStoragePort for Wave3MockStore {
                     .map(|(_, v)| v.clone())
                     .collect();
                 Ok(Value::Array(rows))
-            }
-            "optimizer.proposal.list" => {
-                let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
-                let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                let mut rows: Vec<Value> = self
-                    .optimizer_proposals
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|((u, _), v)| {
-                        *u == owner
-                            && (status.is_empty()
-                                || v.get("status").and_then(Value::as_str) == Some(status))
-                    })
-                    .map(|(_, v)| v.clone())
-                    .collect();
-                rows.truncate(limit);
-                Ok(Value::Array(rows))
-            }
-            "optimizer.proposal.get" => {
-                let pid = payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                Ok(self
-                    .optimizer_proposals
-                    .lock()
-                    .unwrap()
-                    .get(&(owner, pid))
-                    .cloned()
-                    .unwrap_or(Value::Null))
-            }
-            "optimizer.action.for_proposal" => {
-                let pid = payload
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                Ok(self
-                    .optimizer_actions
-                    .lock()
-                    .unwrap()
-                    .get(&(owner, pid))
-                    .cloned()
-                    .unwrap_or(Value::Null))
             }
             "conversation.activity_dates" => {
                 let counts = self
@@ -3535,30 +3487,11 @@ async fn myday_goals_full_crud_and_unavailable_linked_evidence() {
     assert!(unlinked.json()["data"]["goal"]["link"].is_null());
 }
 
-// ── Test 10: Optimizer & Daily Report (ASCII-Escaped ETag + Fallthrough)
+// ── Test 10: Daily Report (ASCII-Escaped ETag + Fallthrough)
 
 #[tokio::test]
-async fn optimizer_and_daily_report_reads_ascii_etag_and_fallthrough() {
+async fn daily_report_reads_ascii_etag_and_fallthrough() {
     let store = Wave3MockStore::new();
-    store.optimizer_proposals.lock().unwrap().insert(
-        (1, "prop_1".to_owned()),
-        json!({
-            "id": "prop_1",
-            "title": "Tune cache",
-            "status": "pending_review",
-            "action_args": "{\"size\":128}",
-            "evidence": "[{\"metric\":\"latency\"}]",
-        }),
-    );
-    store.optimizer_actions.lock().unwrap().insert(
-        (1, "prop_1".to_owned()),
-        json!({
-            "id": "act_1",
-            "proposal_id": "prop_1",
-            "pre_metric": "{\"p95\":42}",
-            "outcome_metric": "{\"p95\":20}",
-        }),
-    );
     store.activity_counts.lock().unwrap().insert(1, vec![7]);
 
     let (server, data_dir, _) = start_wave3_server(store, None).await;
@@ -3576,32 +3509,6 @@ async fn optimizer_and_daily_report_reads_ascii_etag_and_fallthrough() {
     .unwrap();
 
     let auth1 = &[("Authorization", "Bearer tofu_live_owner1")];
-
-    // Optimizer list & detail decode JSON columns.
-    let plist = send_req(
-        server.addr,
-        "GET",
-        "/api/v4/optimizer/proposals",
-        auth1,
-        b"",
-    )
-    .await;
-    assert_eq!(plist.status, 200);
-    assert_eq!(
-        plist.json()["data"]["proposals"][0]["action_args"]["size"],
-        128
-    );
-
-    let pget = send_req(
-        server.addr,
-        "GET",
-        "/api/v4/optimizer/proposals/prop_1",
-        auth1,
-        b"",
-    )
-    .await;
-    assert_eq!(pget.status, 200);
-    assert_eq!(pget.json()["data"]["action_log"]["pre_metric"]["p95"], 42);
 
     // Daily report conv-count.
     let cc = send_req(

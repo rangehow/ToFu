@@ -255,46 +255,13 @@ pub(crate) fn read_features_flags(routes: &NativeRoutes) -> Map<String, Value> {
     out.insert("pptx_translate_enabled".to_owned(), Value::Bool(pptx));
     out.insert("cache_extended_ttl".to_owned(), Value::Bool(cache_ext));
     out.insert("debug_mode".to_owned(), Value::Bool(debug_mode));
-    out.insert(
-        "optimizer_enabled".to_owned(),
-        Value::Bool(resolve_optimizer_enabled(routes, saved.as_ref())),
-    );
     out.insert("artifacts_enabled".to_owned(), Value::Bool(artifacts));
     out
-}
-
-pub(crate) fn optimizer_enabled(routes: &NativeRoutes) -> bool {
-    let saved = read_features_file(&routes.config_dir().join("features.json"));
-    resolve_optimizer_enabled(routes, saved.as_ref())
 }
 
 fn read_features_file(path: &Path) -> Option<Map<String, Value>> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
-}
-
-fn resolve_optimizer_enabled(routes: &NativeRoutes, saved: Option<&Map<String, Value>>) -> bool {
-    if let Ok(raw) = std::env::var("TOFU_OPTIMIZER_ENABLED") {
-        let raw = raw.trim().to_ascii_lowercase();
-        if !raw.is_empty() {
-            return !matches!(raw.as_str(), "0" | "false" | "no" | "off");
-        }
-    }
-    if let Ok(raw) = std::env::var("OPTIMIZER_ENABLED") {
-        let raw = raw.trim().to_ascii_lowercase();
-        if !raw.is_empty() {
-            return matches!(raw.as_str(), "1" | "true" | "yes" | "on");
-        }
-    }
-    saved
-        .and_then(|saved| saved.get("optimizer_enabled"))
-        .and_then(Value::as_bool)
-        .or_else(|| {
-            // Older Rust versions read the switch from config.json.
-            let legacy = read_features_file(&routes.config_dir().join("config.json"))?;
-            legacy.get("optimizer_enabled")?.as_bool()
-        })
-        .unwrap_or(true)
 }
 
 fn read_relay_summary(routes: &NativeRoutes) -> Value {
@@ -369,11 +336,7 @@ pub async fn handle(
             );
             let all_feats = read_features_flags(routes);
             let mut cap_feats = Map::new();
-            for k in [
-                "optimizer_enabled",
-                "artifacts_enabled",
-                "pptx_translate_enabled",
-            ] {
+            for k in ["artifacts_enabled", "pptx_translate_enabled"] {
                 if let Some(v) = all_feats.get(k) {
                     cap_feats.insert(k.to_owned(), v.clone());
                 }

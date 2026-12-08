@@ -596,7 +596,7 @@ window.addEventListener('resize', (function() {
   /* A bottom sheet / portaled panel is a modal surface: a horizontal swipe on
    * it must NOT reach the sidebar-drawer gesture, otherwise the drawer opens
    * BEHIND the sheet. Covers #mobileSheet, #mobileFlowSheet, the portaled
-   * timer/optimizer panels, and their shared backdrops. */
+   * timer panel and its shared backdrop. */
   function _isMobileOverlayOpen() {
     return !!document.querySelector(
       ".mobile-bottom-sheet.open, .mobile-panel-portaled.visible, " +

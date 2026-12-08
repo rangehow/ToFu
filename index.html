@@ -247,13 +247,16 @@
   <div class="sidebar-header" data-part="header">
     <h1><img class="sidebar-tofu-icon" src="static/icons/tofu-welcome.svg?v=0.19.4" data-brand-logo="1" alt="Tofu" width="22" height="22"><span class="sidebar-brand"><span class="sidebar-brand-t">T</span><span class="sidebar-brand-o">o</span><span class="sidebar-brand-f">f</span><span class="sidebar-brand-u">u</span></span></h1>
     <div class="sidebar-header-actions">
-      <!-- Calm sidebar header: Search and Settings only. Debug mode lives inside
-           the Topbar System Status popover so everyday chrome stays quiet. -->
+      <!-- Sidebar header: command palette, search, debug, and settings. Network
+           latency stays visible in the topbar instead of hiding behind a menu. -->
       <button class="action-btn" id="commandPaletteBtn" data-tofu-action="openCommandPalette()" title="命令面板 (⌘K / Ctrl+K)" aria-label="Command Palette">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
       </button>
       <button class="action-btn" id="sidebarSearchToggle" aria-controls="sidebarSearchWrapper" aria-expanded="false" data-tofu-action="toggleSidebarSearch()" title="搜索对话" data-i18n-title="sidebar.search">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
+      </button>
+      <button class="action-btn" id="debugToggle" data-tofu-action="toggleDebug()" title="Debug" aria-label="Debug">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9V8a3 3 0 0 1 6 0v1"/><path d="M8 9h8a1 1 0 0 1 1 1v5a5 5 0 0 1-10 0v-5a1 1 0 0 1 1-1"/><path d="M12 14v6"/><path d="M3 13h4M17 13h4M4 19l3.35-2M20 19l-3.35-2M4 7l3.75 2.4M20 7l-3.75 2.4"/></svg>
       </button>
       <button class="action-btn" data-tofu-action="openSettings()" title="设置" data-i18n-title="sidebar.settings">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -380,37 +383,14 @@
           <div id="timerPanelContent"><div class="timer-panel-empty" data-i18n="timer.empty">No timers. The AI can create one with timer_create during a task.</div></div>
         </div>
       </span>
+      <!-- Real-time network latency signal indicator (driven by push.js RTT probe).
+           Kept in the topbar so the current connection quality is visible at a
+           glance; it is not folded into a status menu. -->
+      <span class="net-latency-badge" id="netLatencyBadge" data-state="unknown" title="网络延迟">
+        <span class="net-bars"></span>
+        <span class="net-ms">—</span>
+      </span>
     </div>
-    <!-- Quiet system status popover: consolidates network latency, Daily Optimizer,
-         and Debug mode behind one calm status dot so topbar chrome stays focused. -->
-    <details class="topbar-status-menu" id="systemStatusMenu" data-surface="system-status" data-surface-owner="frontend/src/network-indicator.ts">
-      <summary class="topbar-status-trigger" data-part="trigger" aria-label="System status" title="System status">
-        <span class="topbar-status-dot" aria-hidden="true"></span>
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-      </summary>
-      <div class="topbar-status-popover" data-part="popover">
-        <div class="topbar-status-row">
-          <span class="net-latency-badge" id="netLatencyBadge" data-state="unknown" title="网络延迟">
-            <span class="net-bars"></span>
-            <span class="net-ms">—</span>
-          </span>
-        </div>
-        <div class="topbar-status-row">
-          <span class="optimizer-badge" id="optimizerBadge" data-tofu-action="toggleOptimizerPanel(event)" data-i18n-title="optimizer.badgeTitle" title="Daily Optimizer — autonomous improvement proposals"><span class="opt-dot"></span>OPTIMIZER<span class="optimizer-count" id="optimizerCount" style="display:none">0</span>
-            <div class="optimizer-panel" id="optimizerPanel">
-              <div class="optimizer-panel-title"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px"><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/><circle cx="12" cy="12" r="10"/></svg> <span data-i18n="optimizer.panelTitle">Daily Optimizer</span></div>
-              <div id="optimizerPanelContent"><div class="optimizer-panel-empty" data-i18n="optimizer.loading">Loading…</div></div>
-            </div>
-          </span>
-        </div>
-        <div class="topbar-status-row">
-          <button class="action-btn topbar-status-debug-btn" id="debugToggle" data-tofu-action="toggleDebug()" title="Debug">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 9V8a3 3 0 0 1 6 0v1"/><path d="M8 9h8a1 1 0 0 1 1 1v5a5 5 0 0 1-10 0v-5a1 1 0 0 1 1-1"/><path d="M12 14v6"/><path d="M3 13h4M17 13h4M4 19l3.35-2M20 19l-3.35-2M4 7l3.75 2.4M20 7l-3.75 2.4"/></svg>
-            <span>Debug</span>
-          </button>
-        </div>
-      </div>
-    </details>
   </div>
   <!-- APPLICATION_SHELL_FRAGMENT:paper_workspace -->
   <!-- Project Collaboration Bar — a slim line under the top bar (project mode
@@ -1596,14 +1576,6 @@
       <span class="mobile-sheet-item-text">
         <span class="mobile-sheet-item-name" data-i18n="topbar.timer">Active Counter</span>
         <span class="mobile-sheet-item-desc" data-i18n="mobile.timerDesc">后台定时观察器</span>
-      </span>
-      <span class="mobile-sheet-item-check icon-box" style="opacity:0"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
-    </div>
-    <div class="mobile-sheet-item" id="mobileOptimizer" data-tofu-action="openMobileOptimizer()">
-      <span class="mobile-sheet-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/><circle cx="12" cy="12" r="10"/></svg></span>
-      <span class="mobile-sheet-item-text">
-        <span class="mobile-sheet-item-name" data-i18n="optimizer.panelTitle">Daily Optimizer</span>
-        <span class="mobile-sheet-item-desc" data-i18n="mobile.optimizerDesc">自主改进提案</span>
       </span>
       <span class="mobile-sheet-item-check icon-box" style="opacity:0"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></span>
     </div>

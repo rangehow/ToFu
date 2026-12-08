@@ -99,7 +99,11 @@ pub(super) fn coordinator_session_role(
     .to_string_lossy()
     .into_owned();
     let watchdog_home = crate::routes::resolve_realpath_lexical(
-        &routes.data_dir().join("watchdog").join(owner.to_string()),
+        &routes
+            .data_dir()
+            .join("router")
+            .join(owner.to_string())
+            .join(".tofu-watchdog"),
     )
     .to_string_lossy()
     .into_owned();

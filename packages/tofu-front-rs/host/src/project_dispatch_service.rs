@@ -2078,13 +2078,22 @@ pub async fn sweep_due_router_scheduler_tasks(
             continue;
         }
 
-        let target_conv = if is_watchdog {
-            let watchdog_path = crate::routes::resolve_realpath_lexical(
-                &routes.data_dir().join("watchdog").join(user_id.to_string()),
-            )
-            .to_string_lossy()
-            .into_owned();
-            let norm = crate::routes::normalize_project_path(&watchdog_path);
+        let router_home = crate::routes::resolve_realpath_lexical(
+            &routes.data_dir().join("router").join(user_id.to_string()),
+        )
+        .to_string_lossy()
+        .into_owned();
+        let watchdog_home = crate::routes::resolve_realpath_lexical(
+            &routes
+                .data_dir()
+                .join("router")
+                .join(user_id.to_string())
+                .join(".tofu-watchdog"),
+        )
+        .to_string_lossy()
+        .into_owned();
+        let (target_conv, wake_project) = if is_watchdog {
+            let norm = crate::routes::normalize_project_path(&watchdog_home);
             let digest = crate::routes::sha256_hex(norm.as_bytes());
             let mut q = Map::new();
             q.insert(
@@ -2105,11 +2114,17 @@ pub async fn sweep_due_router_scheduler_tasks(
                     .map(str::to_owned)
             });
             match wd_conv {
-                Some(id) => Some(id),
-                None => crate::routes::router::global_router_conversation_id(routes, user_id).await,
+                Some(id) => (Some(id), watchdog_home),
+                None => (
+                    crate::routes::router::global_router_conversation_id(routes, user_id).await,
+                    router_home,
+                ),
             }
         } else {
-            crate::routes::router::global_router_conversation_id(routes, user_id).await
+            (
+                crate::routes::router::global_router_conversation_id(routes, user_id).await,
+                router_home,
+            )
         };
         let Some(router_conv) = target_conv else {
             continue;
@@ -2127,13 +2142,6 @@ pub async fn sweep_due_router_scheduler_tasks(
             .to_owned();
         let wake_port = Arc::clone(&port);
         let wake_conv = router_conv.clone();
-        let wake_subdir = if is_watchdog { "watchdog" } else { "router" };
-        let wake_project = routes
-            .data_dir()
-            .join(wake_subdir)
-            .join(user_id.to_string())
-            .to_string_lossy()
-            .into_owned();
         let wake_res = tokio::task::spawn_blocking(move || {
             wake_port.wake_coordinator(user_id, &wake_project, &wake_conv, &wake_key, &brief)
         })

@@ -81,8 +81,9 @@ pub(super) fn router_home_path(data_root: &Path, owner: u64) -> String {
 pub(super) fn watchdog_home_path(data_root: &Path, owner: u64) -> String {
     normalize_project_path(
         &data_root
-            .join("watchdog")
+            .join("router")
             .join(owner.to_string())
+            .join(".tofu-watchdog")
             .to_string_lossy(),
     )
 }

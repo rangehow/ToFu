@@ -2,19 +2,20 @@
 
 ## Unreleased
 
-- The managed search now uses keyless Exa MCP as a **coverage-driven content
-  supplement**: free discovery runs first, and `web_search_exa` is called only
-  when the free rows' content does not cover every query facet. The owner
-  evidence archive is checked before any network call; complete prior coverage
-  returns the exact archived dossier. A first broad run raced the two lanes,
-  but it lost evidence quality (EU 3/8 coverage, WHO/SEC host hints) and was
-  reverted. The live harness loads a frozen manifest via `TOFU_LIVE_MANIFEST`;
-  `free-depth-cases-v2` adds six cases (RFC 9110, Python 3.13, WHO malaria, NTA
-  Japan, Grundgesetz Art. 1, SEC Rule 10b-5) and supports a repeat pass.
-  Result: 24/24 facts, 0 errors, 3,388 ms mean versus Pi 2,709 ms, with 12/12
-  authority hosts; EU is 8/8 at 2.4 s and WCAG is 6.8 s. Repeat queries reuse
-  exact archived evidence (EU 466 ms, PostgreSQL 46 ms). Raw records:
-  `packages/tofu-core-rs/tests/fixtures/free-depth-cases-v2.json`.
+- Free discovery and keyless Exa MCP now race under a **coverage gate**: the
+  content lane wins only when its text covers every query facet; otherwise the
+  free/official rows are kept and merged. Page titles and exact headings now
+  count as document-level coverage, so a document identifier such as `2.5.8`
+  is supported by the heading that introduces its passage. The owner evidence
+  archive is checked before any network call; complete prior coverage returns
+  the exact archived dossier. The live harness loads a frozen manifest via
+  `TOFU_LIVE_MANIFEST`; `free-depth-cases-v2` adds six cases (RFC 9110, Python
+  3.13, WHO malaria, NTA Japan, Grundgesetz Art. 1, SEC Rule 10b-5) and
+  supports a repeat pass. Result: 24/24 facts, 0 errors, **1,806 ms mean**
+  versus Pi 2,709 ms, with 12/12 authority hosts; WCAG is 1.8 s at 10/10, EU
+  1.3 s at 8/8, and BOE 4.5 s at 8/9 is the remaining slow case. Repeat queries
+  reuse exact archived evidence (EU 466 ms, PostgreSQL 46 ms). The frozen
+  manifests live under `packages/tofu-core-rs/tests/fixtures/`.
 - `web_fetch` now supports `outline: true` and `sections: [n]` for
   heading-addressed page reads. Section text stays exact and shares the output
   budget; no extra network or model call is made.

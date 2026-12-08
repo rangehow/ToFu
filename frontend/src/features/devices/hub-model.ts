@@ -1,0 +1,358 @@
+/** Unified Resource Hub wire types and pure client-side synthesis helpers.
+ *
+ * Mirrors `packages/tofu-resource-fabric/src/hub.rs` (`tofu.resource-hub/v1`).
+ * When a Home serves `GET /api/v4/resources/hub`, the hub surface consumes its
+ * snapshot directly (and enriches live fleet RTT/pending/conflict flags from
+ * `DevicesSnapshot.fleet`). On older Homes where `/hub` is absent, a pure
+ * fallback projects only the already-read `FleetSources` without inventing facts.
+ */
+import type { DevicesSnapshot } from './live';
+import type { FabricResourceCenter } from './model';
+
+export const HUB_CATEGORIES = ['nodes', 'compute', 'network', 'storage', 'subscriptions'] as const;
+export type HubCategory = typeof HUB_CATEGORIES[number];
+
+export type HubHealthStatus = 'online' | 'ready' | 'degraded' | 'offline' | 'attention' | 'unconfigured';
+
+export type HubSourceKind =
+  | 'fabric' | 'colab' | 'cloud_registry' | 'local_serve' | 'network_config'
+  | 'oauth' | 'providers' | 'mcp' | 'database' | 'browser' | 'channels';
+
+export type HubAccessMode = 'read_only' | 'read_write';
+
+export interface HubMetric {
+  label: string;
+  value: string;
+  tone?: string;
+  ratio?: number;
+}
+
+export interface HubProbeSnapshot {
+  status: HubHealthStatus;
+  probed_at_ms: number;
+  latency_ms?: number;
+  http_status?: number;
+  detail?: string;
+}
+
+export interface HubActionHint {
+  kind: string;
+  target?: string;
+}
+
+export interface HubResourceItem {
+  id: string;
+  category: HubCategory;
+  subtype: string;
+  name: string;
+  provider?: string;
+  status: HubHealthStatus;
+  summary: string;
+  location?: string;
+  endpoint?: string;
+  mount_path?: string;
+  access_mode?: HubAccessMode;
+  linked_subscription?: string;
+  metrics?: HubMetric[];
+  tags?: string[];
+  notes?: string;
+  source: HubSourceKind;
+  managed?: boolean;
+  enabled?: boolean;
+  has_secret?: boolean;
+  version?: number;
+  last_probe?: HubProbeSnapshot;
+  action?: HubActionHint;
+  meta?: Record<string, unknown>;
+}
+
+export interface HubCategoryCount {
+  total: number;
+  online: number;
+  attention: number;
+}
+
+export interface HubHighlights {
+  gpu_count: number;
+  colab_configured: boolean;
+  colab_connected: boolean;
+  cloud_drives: number;
+  workspaces: number;
+  proxies: number;
+  browsers: number;
+  mcp_servers: number;
+  subscriptions: number;
+  model_providers: number;
+}
+
+export interface HubSummary {
+  total: number;
+  online: number;
+  attention: number;
+  by_category: Record<HubCategory, HubCategoryCount>;
+  highlights: HubHighlights;
+}
+
+export interface HubPresetBlueprint {
+  id: string;
+  category: HubCategory;
+  subtype: string;
+  name: string;
+  provider: string;
+  action_kind: string;
+  supports_endpoint: boolean;
+  supports_mount: boolean;
+  supports_secret: boolean;
+  endpoint_placeholder?: string;
+  mount_placeholder?: string;
+  default_subscription?: string;
+}
+
+export interface HubSnapshot {
+  schema: string;
+  generated_at_ms: number;
+  rev: number;
+  can_manage: boolean;
+  summary: HubSummary;
+  sources: Record<string, string>;
+  items: HubResourceItem[];
+  presets: HubPresetBlueprint[];
+}
+
+export interface CustomResourceCreatePayload {
+  id?: string;
+  category: HubCategory;
+  subtype: string;
+  name: string;
+  provider?: string;
+  endpoint?: string;
+  mount_path?: string;
+  region?: string;
+  access_mode?: HubAccessMode;
+  linked_subscription?: string;
+  tags?: string[];
+  notes?: string;
+  enabled?: boolean;
+  secret?: string;
+}
+
+export interface CustomResourcePatchPayload extends Partial<Omit<CustomResourceCreatePayload, 'id'>> {
+  clear_secret?: boolean;
+  expected_version?: number;
+}
+
+export const CLOUD_DRIVE_SUBTYPES = new Set([
+  'cloud_drive', 'google_drive', 'webdav', 's3_oss', 'onedrive', 'dropbox', 'rclone', 'nfs_smb',
+]);
+
+export function isAvailableStatus(status: HubHealthStatus): boolean {
+  return status === 'online' || status === 'ready';
+}
+
+export function needsAttentionStatus(status: HubHealthStatus): boolean {
+  return status === 'attention' || status === 'degraded';
+}
+
+export function emptyCategoryCounts(): Record<HubCategory, HubCategoryCount> {
+  return {
+    nodes: { total: 0, online: 0, attention: 0 },
+    compute: { total: 0, online: 0, attention: 0 },
+    network: { total: 0, online: 0, attention: 0 },
+    storage: { total: 0, online: 0, attention: 0 },
+    subscriptions: { total: 0, online: 0, attention: 0 },
+  };
+}
+
+export function emptyHighlights(): HubHighlights {
+  return {
+    gpu_count: 0,
+    colab_configured: false,
+    colab_connected: false,
+    cloud_drives: 0,
+    workspaces: 0,
+    proxies: 0,
+    browsers: 0,
+    mcp_servers: 0,
+    subscriptions: 0,
+    model_providers: 0,
+  };
+}
+
+export function summarizeHubItems(items: readonly HubResourceItem[], baseHighlights?: Partial<HubHighlights>): HubSummary {
+  const by_category = emptyCategoryCounts();
+  const highlights: HubHighlights = { ...emptyHighlights(), ...baseHighlights };
+  let total = 0;
+  let online = 0;
+  let attention = 0;
+  let drives = 0;
+
+  for (const item of items) {
+    total += 1;
+    const ok = isAvailableStatus(item.status);
+    const att = needsAttentionStatus(item.status);
+    if (ok) online += 1;
+    if (att) attention += 1;
+    const bucket = by_category[item.category];
+    if (bucket) {
+      bucket.total += 1;
+      if (ok) bucket.online += 1;
+      if (att) bucket.attention += 1;
+    }
+    if (item.category === 'storage' && CLOUD_DRIVE_SUBTYPES.has(item.subtype)) {
+      drives += 1;
+    }
+  }
+  if (!baseHighlights?.cloud_drives) highlights.cloud_drives = drives;
+
+  return { total, online, attention, by_category, highlights };
+}
+
+export function isValidHubSnapshot(value: unknown): value is HubSnapshot {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<HubSnapshot>;
+  return Array.isArray(candidate.items)
+    && Boolean(candidate.summary)
+    && typeof candidate.summary === 'object'
+    && Boolean(candidate.summary?.by_category);
+}
+
+/** Pure fallback projection when a Home does not yet serve `GET /api/v4/resources/hub`. */
+export function projectHubFromDevicesSnapshot(snapshot: DevicesSnapshot): HubSnapshot {
+  const rawHub = snapshot.sources?.hub?.state === 'ok' ? snapshot.sources.hub.value : null;
+  const serverHub = isValidHubSnapshot(rawHub) ? rawHub : null;
+  if (serverHub) {
+    // Reconcile pending/conflict paired nodes from the live fleet so attention counts never lag.
+    const existingIds = new Set(serverHub.items.map(item => item.id));
+    const extra: HubResourceItem[] = [];
+    for (const row of snapshot.fleet?.rows ?? []) {
+      if (row.kind === 'self' || row.kind === 'browser') continue;
+      if (!row.nodeId) continue;
+      const itemId = `node:${row.nodeId}`;
+      if (existingIds.has(itemId)) continue;
+      const status: HubHealthStatus = row.state === 'online' ? 'online'
+        : row.state === 'pending' || row.state === 'conflict' ? 'attention' : 'offline';
+      extra.push({
+        id: itemId,
+        category: 'nodes',
+        subtype: row.kind === 'server' ? 'paired_server' : 'paired_computer',
+        name: row.name,
+        provider: 'Tofu Node',
+        status,
+        summary: row.system || row.route || row.state,
+        location: row.route || undefined,
+        metrics: row.rttMs !== null ? [{ label: 'RTT', value: `${Math.round(row.rttMs)} ms` }] : [],
+        tags: [row.kind],
+        source: 'fabric',
+        managed: false,
+        enabled: true,
+        action: { kind: 'open_device', target: row.key },
+      });
+    }
+    if (!extra.length) return serverHub;
+    const mergedItems = [...serverHub.items, ...extra];
+    return {
+      ...serverHub,
+      items: mergedItems,
+      summary: summarizeHubItems(mergedItems, serverHub.summary.highlights),
+    };
+  }
+
+  const items: HubResourceItem[] = [];
+  const highlights = emptyHighlights();
+  const fabric = snapshot.sources?.fabric?.state === 'ok' ? snapshot.sources.fabric.value : null;
+  const center: FabricResourceCenter | null = fabric?.resource_center ?? null;
+
+  for (const row of snapshot.fleet?.rows ?? []) {
+    const status: HubHealthStatus = row.state === 'online' ? 'online'
+      : row.state === 'pending' || row.state === 'conflict' ? 'attention' : 'offline';
+    if (row.kind === 'browser') highlights.browsers += 1;
+    items.push({
+      id: row.key === 'self' ? 'node:home' : row.key,
+      category: 'nodes',
+      subtype: row.kind === 'self' ? 'home_host' : row.kind === 'browser' ? 'browser_extension' : `paired_${row.kind}`,
+      name: row.name,
+      provider: row.kind === 'self' ? 'Tofu Home' : row.kind === 'browser' ? 'Browser Bridge' : 'Tofu Node',
+      status,
+      summary: [row.system, row.route].filter(Boolean).join(' · ') || row.state,
+      location: row.route || undefined,
+      metrics: row.rttMs !== null ? [{ label: 'RTT', value: `${Math.round(row.rttMs)} ms` }] : [],
+      tags: [row.kind],
+      source: row.kind === 'browser' ? 'browser' : 'fabric',
+      managed: false,
+      enabled: true,
+      action: { kind: 'open_device', target: row.key },
+    });
+  }
+
+  if (center) {
+    for (const node of center.nodes) {
+      for (const [idx, acc] of (node.compute?.accelerators ?? []).entries()) {
+        highlights.gpu_count += acc.count;
+        items.push({
+          id: `gpu:${node.id}:${idx}`,
+          category: 'compute',
+          subtype: 'gpu_accelerator',
+          name: `${acc.count}× ${acc.model || acc.kind}`,
+          provider: node.name,
+          status: node.online ? 'online' : 'offline',
+          summary: acc.memory_gib_per_device ? `${acc.kind.toUpperCase()} · ${acc.memory_gib_per_device} GiB` : acc.kind,
+          location: node.name,
+          source: 'fabric',
+          managed: false,
+          enabled: true,
+          tags: ['gpu'],
+          action: { kind: 'observe_node', target: node.id },
+        });
+      }
+    }
+    for (const ws of center.workspaces) {
+      highlights.workspaces += 1;
+      const primary = ws.bindings.find(b => b.primary) ?? ws.bindings[0];
+      items.push({
+        id: `workspace:${ws.id}`,
+        category: 'storage',
+        subtype: 'workspace',
+        name: ws.name,
+        provider: 'Tofu Workspace',
+        status: 'online',
+        summary: `${ws.bindings.length} binding(s)`,
+        endpoint: primary?.uri,
+        access_mode: ws.bindings.some(b => b.mode === 'read_write') ? 'read_write' : 'read_only',
+        source: 'fabric',
+        managed: false,
+        enabled: true,
+        tags: ['workspace'],
+        action: { kind: 'ask_chat', target: primary?.uri ?? ws.name },
+      });
+    }
+    for (const net of center.network_resources ?? []) {
+      const online = (net.providers ?? []).filter(p => p.online).length;
+      items.push({
+        id: `network:${net.kind}:${net.id}`,
+        category: 'network',
+        subtype: net.kind,
+        name: net.name,
+        provider: 'Tofu Network',
+        status: online > 0 || net.access.length > 0 ? 'online' : 'offline',
+        summary: net.address,
+        endpoint: net.address,
+        source: 'fabric',
+        managed: false,
+        enabled: true,
+        tags: ['fabric_network'],
+        action: { kind: 'ask_chat', target: net.address },
+      });
+    }
+  }
+
+  return {
+    schema: 'tofu.resource-hub/v1',
+    generated_at_ms: snapshot.syncedAt ?? Date.now(),
+    rev: fabric?.rev ?? 0,
+    can_manage: fabric?.can_manage === true,
+    summary: summarizeHubItems(items, highlights),
+    sources: {},
+    items,
+    presets: [],
+  };
+}

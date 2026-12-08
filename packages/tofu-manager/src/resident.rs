@@ -246,6 +246,17 @@ fn canonical_executable(path: &Path) -> Option<PathBuf> {
     Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
+/// Native ELF executables can be proven through `/proc/<pid>/exe`; shell
+/// wrappers in fixtures cannot and are left to their own readiness handshake.
+fn is_native_executable(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+}
+
 fn storage_invocation_matches(args: &[Vec<u8>], plan: &Object) -> bool {
     if plan.str_of("backend") != "sqlite" {
         return args.iter().any(|arg| arg.as_slice() == b"--data-dir");
@@ -260,8 +271,22 @@ fn storage_invocation_matches(args: &[Vec<u8>], plan: &Object) -> bool {
             .any(|pair| pair[0] == b"--backend" && pair[1] == b"sqlite")
 }
 
-fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBuf, String> {
+pub fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBuf, String> {
     let name = "tofu-sql-authority";
+    if let Some(raw) = environment
+        .get("TOFU_SQL_AUTHORITY_BIN")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        let candidate = Path::new(raw);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            project.join(candidate)
+        };
+        return canonical_executable(&resolved)
+            .ok_or_else(|| format!("TOFU_SQL_AUTHORITY_BIN is not an executable file: {raw}"));
+    }
     let local = [
         project.join("target/release").join(name),
         project.join("target/debug").join(name),
@@ -384,6 +409,14 @@ fn configuration_sha256(environment: &Env) -> String {
     automatic.insert(crate::resource_policy::RESOURCE_BUDGET_AUTOMATIC_ENV);
     automatic.insert(crate::resource_policy::RESOURCE_BUDGET_POLICY_ENV);
     automatic.insert("TOFU_STORAGE_RETAINED_ENGINE_SHA256");
+    // The generation digest and source revision describe the build that
+    // produced the selected binary; the binary's own SHA-256 already tells the
+    // resident plan whether it changed. Keeping the revision out of the
+    // configuration digest avoids replacing an unchanged engine on every
+    // application-only commit.
+    automatic.insert(crate::runtime_binaries::GENERATION_ENV);
+    automatic.insert(crate::runtime_binaries::SOURCE_REVISION_ENV);
+    automatic.insert(crate::runtime_binaries::ENGINE_SOURCE_ROOT_ENV);
     let filtered: Object = environment
         .iter()
         .filter(|(key, _)| !automatic.contains(key.as_str()))
@@ -1409,6 +1442,16 @@ impl ResidentService {
                 *self.process.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(ManagedChild(raw_pid));
                 self.wait_for_rust_ready(raw_pid, &service_id)?;
+                if let Err(error) = self.verify_running_binary(raw_pid, plan) {
+                    unsafe {
+                        libc::kill(raw_pid, libc::SIGKILL);
+                    }
+                    self.reap_process();
+                    if self.record().str_of("serviceId") == service_id {
+                        let _ = std::fs::remove_file(&self.state_path);
+                    }
+                    return Err(error);
+                }
                 published = true;
                 Ok(self.result_path())
             } else {
@@ -1514,7 +1557,9 @@ impl ResidentService {
                                 self.service_name()
                             ))
                         },
-                    )
+                    )?;
+                    self.verify_running_binary(raw_pid, plan)?;
+                    Ok(())
                 };
                 if let Err(error) = publish_ready() {
                     if let Some(child) = self
@@ -1544,6 +1589,34 @@ impl ResidentService {
             }
         }
         result
+    }
+
+    /// Prove the ready process is the executable the plan selected. Script
+    /// fixtures (whose `/proc/<pid>/exe` is the interpreter) are skipped.
+    fn verify_running_binary(&self, pid: libc::pid_t, plan: &Value) -> Result<(), ServiceError> {
+        let expected = plan
+            .get("binarySha256")
+            .and_then(Value::as_str)
+            .filter(|sha| !sha.is_empty());
+        let binary = plan.get("binary").and_then(Value::as_str).map(Path::new);
+        let (Some(expected), Some(binary)) = (expected, binary) else {
+            return Ok(());
+        };
+        if !is_native_executable(binary) {
+            return Ok(());
+        }
+        let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        match crate::certification::sha256_file(&exe) {
+            Ok(observed) if observed == expected => Ok(()),
+            Ok(observed) => Err(ServiceError::Failed(format!(
+                "{} host pid={pid} is running {observed}, not the prepared {expected}",
+                self.service_name()
+            ))),
+            Err(error) => Err(ServiceError::Failed(format!(
+                "{} host pid={pid} executable identity could not be verified: {error}",
+                self.service_name()
+            ))),
+        }
     }
 
     fn wait_for_rust_ready(&self, pid: libc::pid_t, service_id: &str) -> Result<(), ServiceError> {
@@ -2187,6 +2260,35 @@ mod tests {
         assert!(err.contains(EXECUTION_ENGINE_BIN_ENV), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_sql_authority_env_selects_the_prepared_generation() {
+        let root = temp_dir("sql-authority-env");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("target/release")).unwrap();
+        let local = project.join("target/release/tofu-sql-authority");
+        write_executable(&local, "#!/bin/sh\nexit 0\n");
+        let prepared = root.join("generation/tofu-sql-authority");
+        write_executable(&prepared, "#!/bin/sh\nexit 0\n");
+
+        let mut env = Env::new();
+        env.insert(
+            "TOFU_SQL_AUTHORITY_BIN".into(),
+            prepared.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            resolve_sql_authority(&project, &env).unwrap(),
+            std::fs::canonicalize(&prepared).unwrap()
+        );
+
+        env.insert(
+            "TOFU_SQL_AUTHORITY_BIN".into(),
+            root.join("missing").to_string_lossy().into_owned(),
+        );
+        let error = resolve_sql_authority(&project, &env).unwrap_err();
+        assert!(error.contains("TOFU_SQL_AUTHORITY_BIN"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

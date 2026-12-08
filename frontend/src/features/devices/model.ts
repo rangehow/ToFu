@@ -13,6 +13,8 @@
  * Entry points: projectFleet, tierChipState, capabilityAvailability, summarizeFleet. Dependencies: none.
  */
 
+import type { HubSnapshot } from './hub-model';
+
 export const TIERS = ['read', 'write', 'exec', 'gui', 'egress', 'codex_login'] as const;
 export type Tier = typeof TIERS[number];
 export type Tiers = Record<Tier, boolean>;
@@ -360,6 +362,7 @@ export interface FleetSources {
   waits: Source<WireWait[]>;
   home: Source<HomeFacts>;
   fabric?: Source<FabricSnapshot>;
+  hub?: Source<HubSnapshot>;
 }
 
 export type DeviceState = 'online' | 'offline' | 'never' | 'pending' | 'conflict';

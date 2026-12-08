@@ -20,7 +20,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check clean-caches retired-tests-check
+.PHONY: help build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check clean-caches retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -172,6 +172,9 @@ docs-paths-baseline: ## Tighten docs/stale_paths_baseline.json to the current st
 docs-paths-check: ## Check the docs path baseline and catalog references
 	$(CARGO) run --locked --offline -p tofu-xtask -- docs-paths --check
 
+architecture-check: ## Verify the normal dependency graph and storage-engine boundary
+	$(CARGO) run --locked --offline -p tofu-xtask -- architecture
+
 clean-caches: ## Remove stray Python-era cache directories (never touches durable stores)
 	@find tests -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/null || true
 	@rm -rf .pytest_cache .ruff_cache .hypothesis __pycache__ scripts/__pycache__ tests/__pycache__ tofu_agent.egg-info
@@ -194,7 +197,7 @@ healthcheck: ## Run the Rust healthcheck
 stop: ## Stop the running Tofu server through the Rust manager
 	$(TOFU) ctl stop
 
-ci: fmt check-rust-locks package-map-check docs-paths-check contracts-check test-full ## Run formatting, lock/map/doc/contract gates and full workspace tests
+ci: fmt check-rust-locks package-map-check docs-paths-check architecture-check contracts-check test-full ## Run formatting, lock/map/doc/contract gates and full workspace tests
 
 smoke: ## Rust smoke tests
 	$(CARGO) test --workspace --locked --offline -- smoke

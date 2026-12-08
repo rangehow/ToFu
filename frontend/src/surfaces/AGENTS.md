@@ -26,8 +26,8 @@ frontend/src/surfaces/<surface-name>/
    (declarative `.ui-*` kit helpers) are imported ONLY by lazy/deferred feature
    surfaces (`world`, `onboarding`, `settings`, `paper`, `devices`,
    `command-palette`) so the `main.ts` startup bundle stays under
-   `BUILD_MAIN_MAX_KIB`. Always-loaded shell adapters (`topbar-status`,
-   `composer-bar`, `welcome`, `connectivity-status`) use the zero-dependency
+   `BUILD_MAIN_MAX_KIB`. Always-loaded shell adapters (`composer-bar`,
+   `welcome`, `connectivity-status`) use the zero-dependency
    `provenance.ts` helper (< 0.5 KiB).
 4. **Token-only CSS**: surface stylesheets consume `00-design-tokens.css` tokens
    exclusively — never hardcode hex colors, `rgba()`, raw px spacing, or

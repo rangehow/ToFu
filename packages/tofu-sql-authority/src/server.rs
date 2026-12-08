@@ -737,14 +737,6 @@ impl Server {
         if device_wait && self.backend.backend_name() != "sqlite" {
             return Err(StorageError::new("database_forbidden", "Invalid native desktop wait scope"));
         }
-        let optimizer_run =
-            payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::optimizer_run::NAMESPACE);
-        if (optimizer_run || payload.contains_key(tofu_contracts::optimizer_run::SQLITE_SCOPE))
-            && (self.backend.backend_name() != "sqlite"
-                || !tofu_contracts::optimizer_run::owns_sqlite_record(&operation, payload))
-        {
-            return Err(StorageError::new("database_forbidden", "Optimizer run requires its scoped authority"));
-        }
         let draft_scope = payload.get("namespace").and_then(Value::as_str)
             == Some(tofu_contracts::research_protocol_draft::NAMESPACE)
             || (operation.starts_with("billing.")

@@ -190,10 +190,6 @@
       "responsibility": "Image and text attachment preview"
     },
     {
-      "path": "08-optimizer-panel.css",
-      "responsibility": "Daily optimizer badge and panel"
-    },
-    {
       "path": "08-conversation-signals.css",
       "responsibility": "Proactive, fallback and latency signals"
     },
@@ -394,8 +390,8 @@
       "responsibility": "File-change comparison overlay"
     },
     {
-      "path": "10-optimizer-preview.css",
-      "responsibility": "Optimizer preview and log-clean comparison"
+      "path": "10-log-clean.css",
+      "responsibility": "Log-clean banner and comparison"
     },
     {
       "path": "10-theme-pickers.css",
@@ -543,7 +539,7 @@
     },
     {
       "path": "39-shell-polish.css",
-      "responsibility": "Calm editorial shell chrome: topbar status popover, cohesive sidebar, focused welcome, idle composer collapse, and Paper button coherence"
+      "responsibility": "Calm editorial shell chrome: quiet topbar, cohesive sidebar, focused welcome, idle composer collapse, and Paper button coherence"
     },
     {
       "path": "38-tool-lifecycle-controls.css",

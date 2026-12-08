@@ -72,11 +72,11 @@ to the standalone package as `tofu_search/generated_url_blocklist.py` by
 * Settings and `update_search_settings` write the same operator list without
   stripping `www`, ports, path case, or single-label hosts. Unblock removes
   only the same rule scope (case and ignored scheme do not distinguish it).
-  The optimizer's separate fetch-quality list retains its own normalization.
+  The separate fetch-quality skip list retains its own normalization.
   A Settings Save of the whole Search tab preserves every saved `search`
   member its body omits: updating only `gateway` (an older client, or a
   partial save) must not silently delete `skip_domains`, its schema or the
-  optimizer-owned `fetch_skip_domains`. An omitted schema-1 list keeps its
+  fetch-quality `fetch_skip_domains` list. An omitted schema-1 list keeps its
   exact raw entries and missing schema, so its historical seeded fetch-quality
   defaults never become operator bans merely because an unrelated setting was
   saved; only an explicitly present list performs the documented schema-2
@@ -126,16 +126,15 @@ which would silently change what existing ``github.com/*/name`` entries mean.
 
 **Bans versus fetch-quality skips (2026-11-08).** *Problem:* the same list
 also carried fetch-quality skips — the nine JS/social hosts whose pages yield
-no extractable text, seeded into every saved list as defaults, and the Daily
-Optimizer's junk-domain blocks. Once the list became a ban on every surface,
+no extractable text, seeded into every saved list as defaults, and automatic
+junk-domain blocks. Once the list became a ban on every surface,
 those skips silently refused ordinary `run_command` and browser access to
 YouTube, X, TikTok and similar hosts, with a refusal claiming the operator
 chose it. *Decision:* the two intents are separate lists with separate
 enforcement. `search.skip_domains` holds operator bans only (Settings UI,
 `update_search_settings`, evaluation configs) and is empty by default.
 Fetch-quality skips are tofu-search's built-in `fetch.utils.NO_TEXT_DOMAINS`
-plus `search.fetch_skip_domains`, written only by the optimizer's
-`block_search_domain` action: the fetch gate refuses them (`reason:
+plus `search.fetch_skip_domains`: the fetch gate refuses them (`reason:
 fetch_skip`, after the reader tier and connected auth sources) and one-hop
 deepening skips them, but search listings, the browser tools and
 `run_command` still reach them. A `skip_domains` list saved before the split
@@ -143,8 +142,8 @@ deepening skips them, but search listings, the browser tools and
 write stores schema 2 (`packages/tofu-search/rust/`), so entries added
 afterwards are honoured as written. *Alternatives rejected:* dropping the nine
 hosts on every read would make a deliberate operator ban of them impossible;
-keeping the optimizer on the ban list would reproduce the same refusal for
-every domain it auto-blocks; telling a transfer from a mere mention in shell
+keeping skips on the ban list would reproduce the same refusal for
+every skipped domain; telling a transfer from a mere mention in shell
 text cannot be done reliably, so the hook refuses matching literal lowercase
 HTTP(S) URL tokens and is limited to the operator-ban list.
 
@@ -306,8 +305,8 @@ no error-text leakage, owner isolation, ordinary optional-hook tolerance, and a
 fail-open runner mutation that must make the new specification red),
 the owning crate's test suite (schema-1 read,
 import-time lists and the shell hook), the owning crate's test suite
-(entry normalisation), the owning crate's test suite (the optimizer
-writes fetch-quality skips only), the owning crate's test suite
+(entry normalisation), the owning crate's test suite (the fetch-quality
+skip list stays out of operator bans), the owning crate's test suite
 (the evaluation projection refuses exactly the URLs the other arms refuse),
 packages/tofu-search/tests/test_url_blocklist_canonical.py (original,
 Requests-prepared and WHATWG URL forms, ambiguous-path refusals, scoped
@@ -1946,15 +1945,6 @@ existing periodic evidence owner:
   digest and a `diagnosis`: `model_ignored_correction` when the contract
   named a correction the model ignored, `contract_gap` when it named none
   (there was nothing the model could have done differently).
-- **Periodic adjudication (not implemented; consumer exists).**
-  lib/optimizer/analyzer/_audit.py already clusters `tool_error` audit
-  events by fingerprint into `recurring_issues`, and the Daily Optimizer is
-  the existing periodic reviewer. Extending that projection with
-  `tool_rejection_repeated` is the natural home for “is the tool’s design
-  wrong?”. It is deliberately not wired yet: its prompt/action whitelist is
-  budgeted, its proposals are suggest-only for tools, and the event stream
-  must first show which patterns actually recur before changing what the
-  optimizer reads.
 - **Fault patrol is not the executor.** The Router Watchdog monitors
   infrastructure faults at Turn granularity (`docs/ROUTER.md` R7): failed
   Turns, dispatch recovery, outbox/channel health, storage fences, quota
@@ -2021,9 +2011,7 @@ Verification (implemented part): the owning crate's test suite
 covers the named repeat, byte-stable text across occurrences, different
 arguments and reordered keys, the single diagnosis event and its two
 `diagnosis` values, and a successful call that carries nothing. Neighboring
-suites: the owning crate's test suite. The periodic adjudication has no
-verification because it is not implemented; it would need optimizer evidence
-and its own spec.
+suites: the owning crate's test suite.
 
 ## Unified result surfaces and format policy
 

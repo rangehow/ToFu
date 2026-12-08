@@ -1019,8 +1019,8 @@ to another database creates a second conversation lifecycle authority.
 
 `GET /api/v4/server-config` carries a nested `feature_flags` object so the
 required first-screen config read is also the browser's normal flag read. The
-five core keys are `pptx_translate_enabled`, `cache_extended_ttl`,
-`debug_mode`, `optimizer_enabled`, and `artifacts_enabled`; registered plugin
+core keys are `pptx_translate_enabled`, `cache_extended_ttl`, `debug_mode`,
+and `artifacts_enabled`; registered plugin
 keys are additive booleans. `GET /api/v4/features` remains the compatibility
 and failure-isolation endpoint and returns the same live projection at the
 top level beside `ok`.

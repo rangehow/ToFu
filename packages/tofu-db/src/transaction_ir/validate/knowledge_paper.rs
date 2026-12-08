@@ -1,4 +1,4 @@
-//! Validation rules for paper, raw archive, research, optimizer, and knowledge domain steps.
+//! Validation rules for paper, raw archive, research, and knowledge domain steps.
 
 use super::super::helpers::{invalid_input, validate_worker_job_slot};
 use super::super::types::TransactionIrStep;
@@ -100,17 +100,6 @@ pub(super) fn validate_step(
             ctx.literal_bytes = ctx
                 .literal_bytes
                 .checked_add(request.validate()?)
-                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
-        }
-        TransactionIrStep::Optimizer { request, slot } => {
-            let initialized = ctx.initialized_slots.get_or_insert(*slot);
-            if *initialized {
-                return Err(invalid_input("Transaction IR initializes a slot twice"));
-            }
-            *initialized = true;
-            ctx.literal_bytes = ctx
-                .literal_bytes
-                .checked_add(request.validate(ctx.ir.owner_user_id)?)
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::Knowledge { request, slot } => {

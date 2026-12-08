@@ -86,7 +86,6 @@ mod oauth_device;
 pub mod oauth_ext;
 pub mod oauth_local_tokens;
 pub mod oauth_reachability;
-pub mod optimizer;
 pub mod orchestrations;
 pub mod orchestrations_ext;
 pub mod pages;

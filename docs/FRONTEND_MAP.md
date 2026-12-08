@@ -39,7 +39,7 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 
 ## Typed Endpoint Registry (`frontend/src/api/endpoint-registry/`)
 
-66 domain modules (all HTTP calls route through `frontend/src/api/transport.ts`):
+65 domain modules (all HTTP calls route through `frontend/src/api/transport.ts`):
 
 - `activity` — `frontend/src/api/endpoint-registry/activity.ts`
 - `artifacts` — `frontend/src/api/endpoint-registry/artifacts.ts`
@@ -76,7 +76,6 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 - `motion` — `frontend/src/api/endpoint-registry/motion.ts`
 - `network` — `frontend/src/api/endpoint-registry/network.ts`
 - `oauth` — `frontend/src/api/endpoint-registry/oauth.ts`
-- `optimizer` — `frontend/src/api/endpoint-registry/optimizer.ts`
 - `orchestrations` — `frontend/src/api/endpoint-registry/orchestrations.ts`
 - `paper-folders` — `frontend/src/api/endpoint-registry/paper-folders.ts`
 - `paper` — `frontend/src/api/endpoint-registry/paper.ts`
@@ -118,7 +117,7 @@ All 25 panel fragments are authored here and published verbatim to `static/setti
 
 | Sheet | Source Manifest | Critical Sections | Deferred Feature Sections | Frozen Legacy SHA Copies |
 | --- | --- | --- | --- | --- |
-| `static/styles.css` | `frontend/src/styles/application/manifest.json` | 142 | 46 | 10 |
+| `static/styles.css` | `frontend/src/styles/application/manifest.json` | 141 | 46 | 10 |
 | `static/settings.css` | `frontend/src/styles/settings/manifest.json` | 17 | 0 | 0 |
 
 See `frontend/src/styles/application/AGENTS.md` for the domain-to-file cascade map and `docs/DESIGN_SYSTEM.md` for tokens and `30-ui-kit.css` (`frontend/src/ui/index.ts` imperative / `frontend/src/ui/lit.ts` declarative).

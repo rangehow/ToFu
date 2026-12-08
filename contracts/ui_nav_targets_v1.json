@@ -325,19 +325,6 @@
       }
     },
     {
-      "key": "optimizer",
-      "scheme": "setting",
-      "tab": "general",
-      "name": {
-        "zh": "每日优化器",
-        "en": "Daily Optimizer"
-      },
-      "description": {
-        "zh": "检查已保存的运行证据并提出改进建议。",
-        "en": "Reviews saved operational evidence and suggests improvements."
-      }
-    },
-    {
       "key": "trading",
       "scheme": "setting",
       "tab": "general",

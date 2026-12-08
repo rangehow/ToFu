@@ -209,8 +209,6 @@ pub struct WebToolConfig {
     pub home_resources: Option<HomeResourceEndpoint>,
     /// Owner Settings used for the public reader's fetch-quality policy.
     pub fetch_quality_settings: Option<PathBuf>,
-    /// Selected storage authority for this owner's approved fetch-quality rules.
-    pub fetch_quality_storage: Option<Arc<tofu_storage_client::StorageV2Client>>,
     /// Keyless Internet Archive availability endpoint, overridable by the
     /// operator or a test fixture.
     pub wayback_endpoint: String,
@@ -244,7 +242,6 @@ impl Default for WebToolConfig {
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
             home_resources: None,
             fetch_quality_settings: None,
-            fetch_quality_storage: None,
             wayback_endpoint: "https://archive.org/wayback/available".into(),
             wayback_cdx_endpoint: "https://web.archive.org/cdx/search/cdx".into(),
             wayback_web_base: "https://web.archive.org/web".into(),
@@ -3544,29 +3541,17 @@ mod evidence_tests {
 }
 
 fn fetch_quality_rules(config: &WebToolConfig) -> Option<Vec<String>> {
-    use tofu_contracts::optimizer_fetch_quality as quality;
-
-    let mut rules = config
-        .fetch_quality_settings
-        .as_ref()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|source| tofu_search_native::json_lite::parse(&source).ok())
-        .map(|settings| {
-            tofu_search_native::host_search::saved_fetch_skip_domains(settings.get("search"))
-        })
-        .unwrap_or_default();
-    if let Some(storage) = &config.fetch_quality_storage {
-        let payload = json!({"user_id":storage.owner_id(),(quality::FLAG):true});
-        let stored = storage
-            .query(quality::ACTIVE, payload.as_object(), None, None)
-            .ok()?;
-        for domain in stored.as_array()? {
-            rules.push(domain.as_str()?.to_owned());
-        }
-        rules.sort_unstable();
-        rules.dedup();
-    }
-    Some(rules)
+    Some(
+        config
+            .fetch_quality_settings
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|source| tofu_search_native::json_lite::parse(&source).ok())
+            .map(|settings| {
+                tofu_search_native::host_search::saved_fetch_skip_domains(settings.get("search"))
+            })
+            .unwrap_or_default(),
+    )
 }
 
 /// Built-in `web_fetch` / `fetch_url` handler. Supports single `url` or

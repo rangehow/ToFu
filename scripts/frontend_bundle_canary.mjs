@@ -153,7 +153,7 @@ function apiPayload(requestPath) {
   if (requestPath.endsWith('/users/me')) return { ok: true, id: 1, userId: 1 };
   if (requestPath.endsWith('/health')) return { ok: true, storage: { ready: true } };
   if (requestPath.endsWith('/features')) {
-    return { ok: true, debug_mode: false, optimizer_enabled: false };
+    return { ok: true, debug_mode: false };
   }
   if (requestPath.endsWith('/router/owner-delegation')) {
     return {

@@ -160,7 +160,6 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
             "oauth" => {
                 oauth::claims_mutation(method, path) || oauth_ext::claims_mutation(method, path)
             }
-            "optimizer" => optimizer::claims_mutation(method, path),
             "orchestrations" => {
                 orchestrations::claims_mutation(method, path)
                     || orchestrations_ext::claims_mutation(method, path)
@@ -447,9 +446,6 @@ fn dispatch_v4<'a>(
             }
             oauth_accounts::handle(routes, m, p, q, h, auth, rid).await
         })),
-        "optimizer" => Some(Box::pin(optimizer::handle(
-            routes, m, p, q, h, b, auth, rid,
-        ))),
         "orchestrations" => Some(Box::pin(async move {
             if let Some(resp) = orchestrations_ext::poll_completed(routes, m, p, q, auth, rid).await
             {

@@ -523,7 +523,7 @@ Use it for client auto-config.
   "ok": true,
   "tofu_version": "1.x.x",
   "api_version": "v1",
-  "features": {"trading_enabled": false, "optimizer_enabled": true, …},
+  "features": {"trading_enabled": false, …},
   "models": [
     {"id":"claude-opus-4-7", "provider":"openrouter", "thinking":true,
      "vision":true, "capabilities":["text","vision","thinking"], …}

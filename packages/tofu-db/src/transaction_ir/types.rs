@@ -1318,10 +1318,6 @@ pub enum TransactionIrStep {
         request: crate::research::ResearchRequest,
         slot: usize,
     },
-    Optimizer {
-        request: crate::optimizer::Request,
-        slot: usize,
-    },
     Knowledge {
         request: crate::knowledge::KnowledgeRequest,
         slot: usize,

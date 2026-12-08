@@ -15,7 +15,6 @@ import { createTimerEndpoints } from './timer';
 import { createSchedulerEndpoints } from './scheduler';
 import { createTasksEndpoints } from './tasks';
 import { createResearchEndpoints } from './research';
-import { createOptimizerEndpoints } from './optimizer';
 import { createCompactionsEndpoints } from './compactions';
 import { createConversationsEndpoints } from './conversations';
 import { createTextEndpoints } from './text';
@@ -78,7 +77,6 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     scheduler: createSchedulerEndpoints(ports),
     tasks: createTasksEndpoints(ports),
     research: createResearchEndpoints(ports),
-    optimizer: createOptimizerEndpoints(ports),
     compactions: createCompactionsEndpoints(ports),
     conversations: createConversationsEndpoints(ports),
     text: createTextEndpoints(ports),

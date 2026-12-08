@@ -4224,7 +4224,7 @@ const _FEATURE_ENTRY_POINTS = [
   'selectBatchChoice', 'submitBatchAnswers',
   'openApplyModal', 'closeApplyModal', 'confirmApplyCode',
   '_toggleCostPopover',
-  'openUpdateDialog', 'toggleTimerPanel', 'toggleOptimizerPanel',
+  'openUpdateDialog', 'toggleTimerPanel',
   'toggleMemory', 'openMemoryModal', 'closeMemoryModal',
   'toggleMemoryAddForm', 'toggleMemoryFromModal',
   'installSkillFromFileInput', '_openSkillsStoreFromMemory',
@@ -15963,7 +15963,7 @@ window.addEventListener('resize', (function() {
   /* A bottom sheet / portaled panel is a modal surface: a horizontal swipe on
    * it must NOT reach the sidebar-drawer gesture, otherwise the drawer opens
    * BEHIND the sheet. Covers #mobileSheet, #mobileFlowSheet, the portaled
-   * timer/optimizer panels, and their shared backdrops. */
+   * timer panel and its shared backdrop. */
   function _isMobileOverlayOpen() {
     return !!document.querySelector(
       ".mobile-bottom-sheet.open, .mobile-panel-portaled.visible, " +
@@ -20261,13 +20261,12 @@ let backgroundConversationActivity = new Map();
 
    Two problems this solves on mobile (≤768px):
 
-   1. The Timer (#timerPanel) and Optimizer (#optimizerPanel) panels are
-      DOM CHILDREN of their topbar badges (#timerBadge / #optimizerBadge),
-      which are `display:none` on mobile. A child of a display:none parent
-      never renders, so toggling `.visible` showed NOTHING. We PORTAL the
-      panel element to <body> and present it as a bottom sheet with a
-      backdrop. The panels' refresh-by-id logic (_refreshTimerPanel /
-      _refreshOptimizerPanel look the content up by id) is untouched, so
+   1. The Timer (#timerPanel) panel is a DOM CHILD of its topbar badge
+      (#timerBadge), which is `display:none` on mobile. A child of a
+      display:none parent never renders, so toggling `.visible` showed
+      NOTHING. We PORTAL the panel element to <body> and present it as a
+      bottom sheet with a backdrop. The panel's refresh-by-id logic
+      (_refreshTimerPanel looks the content up by id) is untouched, so
       data still loads correctly wherever the panel lives.
 
    2. The Orchestration Flow selector (#flowToggle → #flowMenu radio list)
@@ -20275,8 +20274,8 @@ let backgroundConversationActivity = new Map();
       picker that reuses the SAME item set as the desktop _populateFlowMenu
       and the SAME setActiveFlow() state machine — no duplicated logic.
 
-   Loaded after timer.js / optimizer.js / main_toolbar_ui.js (it wraps
-   their globals); registered in Vite's module graph the migrated module graph.
+   Loaded after timer.js / main_toolbar_ui.js (it wraps their globals);
+   registered in Vite's module graph the migrated module graph.
    ═══════════════════════════════════════════════════════════════════ */
 
 (function () {
@@ -20349,16 +20348,11 @@ let backgroundConversationActivity = new Map();
 
   function _closeAllMobilePanels() {
     _flowPickerGeneration++;
-    // Timer / optimizer portaled panels
+    // Timer portaled panel
     var t = document.getElementById("timerPanel");
     if (t && t.classList.contains("mobile-panel-portaled")) {
       t.classList.remove("visible");
       if (typeof runtimeScope._setTimerPanelOpen === "function") runtimeScope._setTimerPanelOpen(false);
-    }
-    var o = document.getElementById("optimizerPanel");
-    if (o && o.classList.contains("mobile-panel-portaled")) {
-      o.classList.remove("visible");
-      if (typeof runtimeScope._setOptimizerPanelOpen === "function") runtimeScope._setOptimizerPanelOpen(false);
     }
     // Flow sheet
     var fs = document.getElementById("mobileFlowSheet");
@@ -20379,9 +20373,9 @@ let backgroundConversationActivity = new Map();
     }
   }
 
-  // ── Timer/Optimizer: wrap the panel toggles for mobile ─────────────
-  /* The wrap is re-runnable and identity-tracked: timer.js / optimizer.js are
-   * retained runtime islands, so at boot the runtime service is the bridge stub.
+  // ── Timer: wrap the panel toggle for mobile ─────────────────────────
+  /* The wrap is re-runnable and identity-tracked: timer.js is a retained
+   * runtime island, so at boot the runtime service is the bridge stub.
    * The domain-loaded event re-captures the real implementation after its
    * explicit Vite owner has prepared the island. */
   var _capturedImpl = {};
@@ -20424,7 +20418,6 @@ let backgroundConversationActivity = new Map();
 
   function _wrapPanelToggles() {
     _wrapOne("toggleTimerPanel", "timerPanel", "_refreshTimerPanel", "_setTimerPanelOpen");
-    _wrapOne("toggleOptimizerPanel", "optimizerPanel", "_refreshOptimizerPanel", "_setOptimizerPanelOpen");
   }
   _wrapPanelToggles();
   document.addEventListener("tofu:feature-domain-loaded", _wrapPanelToggles);
@@ -20433,10 +20426,6 @@ let backgroundConversationActivity = new Map();
   runtimeScope.openMobileTimer = function () {
     if (typeof closeMobileSheet === "function") closeMobileSheet();
     runtimeScope.toggleTimerPanel();
-  };
-  runtimeScope.openMobileOptimizer = function () {
-    if (typeof closeMobileSheet === "function") closeMobileSheet();
-    runtimeScope.toggleOptimizerPanel();
   };
 
   // ── Mobile saved-workflow picker (Debug-only) ───────────────────────
@@ -20533,11 +20522,10 @@ let backgroundConversationActivity = new Map();
   window.addEventListener("resize", function () {
     if (_isMobileView()) return;
     // Returned to desktop — close any mobile presentation and restore the
-    // portaled panels to their original badge parents so the desktop
+    // portaled timer panel to its original badge parent so the desktop
     // popover positioning works again.
     _closeAllMobilePanels();
     _restoreFromBody("timerPanel");
-    _restoreFromBody("optimizerPanel");
   });
 
   // ── Escape closes the topmost mobile panel ──────────────────────────
@@ -22355,8 +22343,6 @@ function _commitFeatureFlags(nextFlags) {
   } else {
     _featureFlags = nextFlags;
   }
-  const badge = document.getElementById('optimizerBadge');
-  if (badge) badge.style.display = _featureFlags.optimizer_enabled === false ? 'none' : 'inline-flex';
   runtimeScope._applyDebugModeVisibility?.();
   runtimeScope._applyTradingVisibility?.();
   if (typeof renderConversationList === 'function') renderConversationList();

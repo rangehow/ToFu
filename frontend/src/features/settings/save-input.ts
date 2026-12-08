@@ -53,7 +53,6 @@ const featureFields = [
   ['settingTradingEnabled', 'trading_enabled'],
   ['settingPptxTranslateEnabled', 'pptx_translate_enabled'],
   ['settingDebugMode', 'debug_mode'],
-  ['settingOptimizerEnabled', 'optimizer_enabled'],
 ] as const;
 export type SettingsFeatureFlag = typeof featureFields[number][1];
 export interface SettingsSaveInput {

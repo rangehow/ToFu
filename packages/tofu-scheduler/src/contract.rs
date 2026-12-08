@@ -35,8 +35,7 @@ pub const ROLE_MANAGE_ACTIONS: [&str; 6] = ["disable", "enable", "delete", "run"
 pub const ROLE_UPDATABLE_FIELDS: [&str; 3] = ["name", "schedule", "description"];
 pub const DELEGATED_MANAGE_ACTIONS: [&str; 2] = ["disable", "enable"];
 
-pub const BUILTIN_TASK_TYPES: [&str; 8] = [
-    "optimizer",
+pub const BUILTIN_TASK_TYPES: [&str; 7] = [
     "storage_backup",
     "provider_probe_daily",
     "model_intelligence_daily",

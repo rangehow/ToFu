@@ -11,7 +11,7 @@
     "slotAdmission": "sparse-usize-identifiers-without-slot-count-quota",
     "literalAdmission": "checked-size-without-aggregate-byte-quota",
     "maximumLegacyDocumentBytes": 8388608,
-    "maximumExecutableOperations": 404
+    "maximumExecutableOperations": 394
   },
   "physicalBounds": {
     "maximumEntityKeyBytes": 3072,
@@ -296,12 +296,6 @@
         "migration.project.brain.project.scan"
       ],
       "projectBrainSnapshot": "exact-projection-json-head-checkpoint-sequences-and-timestamp;insert-or-match;atomic-updated-index;independent-key-catalog",
-      "optimizerOperations": [
-        "migration.optimizer.restore",
-        "migration.optimizer.get",
-        "migration.optimizer.scan"
-      ],
-      "optimizerSnapshot": "exact-proposal-and-action-fields;insert-or-match;atomic-created-status-proposal-applied-active-and-expiry-indexes-and-owner-counts;independent-id-catalogs",
       "logAggregateOperations": [
         "migration.log.aggregate.restore",
         "migration.log.aggregate.get",
@@ -2806,166 +2800,6 @@
       ]
     },
     {
-      "name": "optimizer_actions",
-      "ownerKey": "authenticated_tenant_and_owner",
-      "physicalFamily": "entity+blob",
-      "physicalNamespace": "optimizer_action_documents",
-      "appliedIndexNamespace": "optimizer_actions_by_applied_desc",
-      "activeAppliedIndexNamespace": "optimizer_active_actions_by_applied_desc",
-      "proposalIndexNamespace": "optimizer_actions_by_proposal_applied_desc",
-      "expiryIndexNamespace": "optimizer_actions_by_expiry",
-      "countNamespace": "optimizer_action_counts",
-      "lifecycle": "durable-user-state",
-      "constraints": [
-        "action identities and proposal references are scoped to the authenticated tenant and owner",
-        "record verifies the owner-scoped proposal and atomically publishes the document plus applied proposal and expiry indexes",
-        "list and latest-per-proposal use covering order indexes and honor the requested positive row count without scanning unrelated document blobs",
-        "expiry inspection is exact over complete owner history and never returns reverted or non-applied actions",
-        "outcome and revert replace one blob-backed document while preserving immutable application identity and metrics"
-      ],
-      "fields": [
-        {
-          "name": "id",
-          "type": "utf8",
-          "maximumCharacters": 128,
-          "nullable": false
-        },
-        {
-          "name": "proposal_id",
-          "type": "utf8",
-          "maximumCharacters": 128,
-          "nullable": false
-        },
-        {
-          "name": "applied_at",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "expires_at",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "pre_metric",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "outcome_metric",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "outcome_recorded_at",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "reverted_at",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "revert_reason",
-          "type": "utf8",
-          "nullable": false
-        }
-      ],
-      "rowAdmission": "owner-scoped-demand-without-count-quota",
-      "defaultListRows": 50,
-      "documentAdmission": "blob-backed-without-private-byte-quota",
-      "responseAdmission": "complete-requested-rows-without-private-byte-quota"
-    },
-    {
-      "name": "optimizer_proposals",
-      "ownerKey": "authenticated_tenant_and_owner",
-      "physicalFamily": "entity+blob",
-      "physicalNamespace": "optimizer_proposal_documents",
-      "createdIndexNamespace": "optimizer_proposals_by_created_desc",
-      "statusCreatedIndexNamespace": "optimizer_proposals_by_status_created_desc",
-      "statusNamespace": "optimizer_proposal_status",
-      "countNamespace": "optimizer_proposal_counts",
-      "lifecycle": "durable-user-state",
-      "constraints": [
-        "proposal identities are scoped to the authenticated tenant and owner and duplicate creation conflicts",
-        "large action arguments and evidence spill to immutable owner-bound blobs while the created-order index commits atomically",
-        "list walks at most 4096 compact index entries and materializes at most 500 matching documents",
-        "status filtering and updates never create an owner-crossing lookup or mutation channel",
-        "all response construction is capped at 8 MiB and rejects resource exhaustion without partial success"
-      ],
-      "fields": [
-        {
-          "name": "id",
-          "type": "utf8",
-          "maximumCharacters": 128,
-          "nullable": false
-        },
-        {
-          "name": "created_at",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "title",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "rationale",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "action_type",
-          "type": "utf8",
-          "maximumCharacters": 256,
-          "nullable": false
-        },
-        {
-          "name": "action_args",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "severity",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "confidence",
-          "type": "f64-bounded-0-1",
-          "nullable": false
-        },
-        {
-          "name": "evidence",
-          "type": "utf8",
-          "nullable": false
-        },
-        {
-          "name": "status",
-          "type": "utf8",
-          "maximumCharacters": 64,
-          "nullable": false
-        },
-        {
-          "name": "status_reason",
-          "type": "utf8",
-          "nullable": false
-        }
-      ],
-      "rowAdmission": "owner-scoped-demand-without-count-quota",
-      "defaultListRows": 50,
-      "documentAdmission": "blob-backed-without-private-byte-quota",
-      "responseAdmission": "complete-requested-rows-without-private-byte-quota"
-    },
-    {
       "name": "model_routing",
       "ownerKey": "owner_user_id",
       "physicalFamily": "entity+blob",
@@ -4597,66 +4431,6 @@
       "name": "model_routing.secret.put",
       "kind": "command",
       "table": "model_routing",
-      "receiptRequired": true
-    },
-    {
-      "name": "optimizer.action.expired",
-      "kind": "query",
-      "table": "optimizer_actions",
-      "receiptRequired": false
-    },
-    {
-      "name": "optimizer.action.for_proposal",
-      "kind": "query",
-      "table": "optimizer_actions",
-      "receiptRequired": false
-    },
-    {
-      "name": "optimizer.action.list",
-      "kind": "query",
-      "table": "optimizer_actions",
-      "receiptRequired": false
-    },
-    {
-      "name": "optimizer.action.outcome",
-      "kind": "command",
-      "table": "optimizer_actions",
-      "receiptRequired": true
-    },
-    {
-      "name": "optimizer.action.record",
-      "kind": "command",
-      "table": "optimizer_actions",
-      "receiptRequired": true
-    },
-    {
-      "name": "optimizer.action.revert",
-      "kind": "command",
-      "table": "optimizer_actions",
-      "receiptRequired": true
-    },
-    {
-      "name": "optimizer.proposal.create",
-      "kind": "command",
-      "table": "optimizer_proposals",
-      "receiptRequired": true
-    },
-    {
-      "name": "optimizer.proposal.get",
-      "kind": "query",
-      "table": "optimizer_proposals",
-      "receiptRequired": false
-    },
-    {
-      "name": "optimizer.proposal.list",
-      "kind": "query",
-      "table": "optimizer_proposals",
-      "receiptRequired": false
-    },
-    {
-      "name": "optimizer.proposal.update",
-      "kind": "command",
-      "table": "optimizer_proposals",
       "receiptRequired": true
     },
     {

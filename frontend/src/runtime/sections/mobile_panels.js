@@ -4,13 +4,12 @@
 
    Two problems this solves on mobile (≤768px):
 
-   1. The Timer (#timerPanel) and Optimizer (#optimizerPanel) panels are
-      DOM CHILDREN of their topbar badges (#timerBadge / #optimizerBadge),
-      which are `display:none` on mobile. A child of a display:none parent
-      never renders, so toggling `.visible` showed NOTHING. We PORTAL the
-      panel element to <body> and present it as a bottom sheet with a
-      backdrop. The panels' refresh-by-id logic (_refreshTimerPanel /
-      _refreshOptimizerPanel look the content up by id) is untouched, so
+   1. The Timer (#timerPanel) panel is a DOM CHILD of its topbar badge
+      (#timerBadge), which is `display:none` on mobile. A child of a
+      display:none parent never renders, so toggling `.visible` showed
+      NOTHING. We PORTAL the panel element to <body> and present it as a
+      bottom sheet with a backdrop. The panel's refresh-by-id logic
+      (_refreshTimerPanel looks the content up by id) is untouched, so
       data still loads correctly wherever the panel lives.
 
    2. The Orchestration Flow selector (#flowToggle → #flowMenu radio list)
@@ -18,8 +17,8 @@
       picker that reuses the SAME item set as the desktop _populateFlowMenu
       and the SAME setActiveFlow() state machine — no duplicated logic.
 
-   Loaded after timer.js / optimizer.js / main_toolbar_ui.js (it wraps
-   their globals); registered in Vite's module graph the migrated module graph.
+   Loaded after timer.js / main_toolbar_ui.js (it wraps their globals);
+   registered in Vite's module graph the migrated module graph.
    ═══════════════════════════════════════════════════════════════════ */
 
 (function () {
@@ -92,16 +91,11 @@
 
   function _closeAllMobilePanels() {
     _flowPickerGeneration++;
-    // Timer / optimizer portaled panels
+    // Timer portaled panel
     var t = document.getElementById("timerPanel");
     if (t && t.classList.contains("mobile-panel-portaled")) {
       t.classList.remove("visible");
       if (typeof runtimeScope._setTimerPanelOpen === "function") runtimeScope._setTimerPanelOpen(false);
-    }
-    var o = document.getElementById("optimizerPanel");
-    if (o && o.classList.contains("mobile-panel-portaled")) {
-      o.classList.remove("visible");
-      if (typeof runtimeScope._setOptimizerPanelOpen === "function") runtimeScope._setOptimizerPanelOpen(false);
     }
     // Flow sheet
     var fs = document.getElementById("mobileFlowSheet");
@@ -122,9 +116,9 @@
     }
   }
 
-  // ── Timer/Optimizer: wrap the panel toggles for mobile ─────────────
-  /* The wrap is re-runnable and identity-tracked: timer.js / optimizer.js are
-   * retained runtime islands, so at boot the runtime service is the bridge stub.
+  // ── Timer: wrap the panel toggle for mobile ─────────────────────────
+  /* The wrap is re-runnable and identity-tracked: timer.js is a retained
+   * runtime island, so at boot the runtime service is the bridge stub.
    * The domain-loaded event re-captures the real implementation after its
    * explicit Vite owner has prepared the island. */
   var _capturedImpl = {};
@@ -167,7 +161,6 @@
 
   function _wrapPanelToggles() {
     _wrapOne("toggleTimerPanel", "timerPanel", "_refreshTimerPanel", "_setTimerPanelOpen");
-    _wrapOne("toggleOptimizerPanel", "optimizerPanel", "_refreshOptimizerPanel", "_setOptimizerPanelOpen");
   }
   _wrapPanelToggles();
   document.addEventListener("tofu:feature-domain-loaded", _wrapPanelToggles);
@@ -176,10 +169,6 @@
   runtimeScope.openMobileTimer = function () {
     if (typeof closeMobileSheet === "function") closeMobileSheet();
     runtimeScope.toggleTimerPanel();
-  };
-  runtimeScope.openMobileOptimizer = function () {
-    if (typeof closeMobileSheet === "function") closeMobileSheet();
-    runtimeScope.toggleOptimizerPanel();
   };
 
   // ── Mobile saved-workflow picker (Debug-only) ───────────────────────
@@ -276,11 +265,10 @@
   window.addEventListener("resize", function () {
     if (_isMobileView()) return;
     // Returned to desktop — close any mobile presentation and restore the
-    // portaled panels to their original badge parents so the desktop
+    // portaled timer panel to its original badge parent so the desktop
     // popover positioning works again.
     _closeAllMobilePanels();
     _restoreFromBody("timerPanel");
-    _restoreFromBody("optimizerPanel");
   });
 
   // ── Escape closes the topmost mobile panel ──────────────────────────

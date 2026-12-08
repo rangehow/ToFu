@@ -2037,17 +2037,6 @@
       }
     },
     {
-      "term": "Daily Optimizer",
-      "note": "feature name: daily automated analysis that proposes improvements",
-      "translations": {
-        "ko": "일일 최적화 도구",
-        "ja": "デイリーオプティマイザー",
-        "de": "Täglicher Optimierer",
-        "ru": "Ежедневный оптимизатор",
-        "fr": "Optimiseur quotidien"
-      }
-    },
-    {
       "term": "My Day",
       "note": "feature name: daily activity report page",
       "translations": {

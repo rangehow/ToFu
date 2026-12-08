@@ -41,7 +41,6 @@
     {"name":"plugin_store","tables":["storage_plugin_manifests","storage_plugin_rows","storage_plugin_unique_values"]},
     {"name":"project_brain_legacy_cutover","tables":[]},
     {"name":"project_brain_projects","tables":["storage_project_brain_projects"]},
-    {"name":"optimizer","tables":["optimizer_proposals","optimizer_action_log"]},
     {"name":"log_aggregates","tables":["log_aggregates"]},
     {"name":"billing_payments","tables":["billing_payments"]},
     {"name":"billing_redeem_codes","tables":["billing_redeem_codes"]},

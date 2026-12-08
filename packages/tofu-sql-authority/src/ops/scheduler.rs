@@ -238,11 +238,6 @@ pub(crate) fn scheduler_create(session: &Session<'_>, payload: &Payload) -> OpRe
 }
 
 fn scheduler_ensure(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    use tofu_contracts::optimizer_run::{builtin_ensure, BUILTIN_FIELD};
-    let optimizer_builtin = payload.contains_key(BUILTIN_FIELD);
-    if optimizer_builtin && !builtin_ensure(payload) {
-        return fail("database_forbidden", "Invalid optimizer scheduler definition");
-    }
     let user_id = owner(payload)?;
     let system_key = required_text(payload, "system_key", 128)?;
     let name = required_text(payload, "name", 512)?;
@@ -278,21 +273,14 @@ fn scheduler_ensure(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         &format!("SELECT {columns} FROM storage_scheduled_tasks WHERE user_id=? AND system_key=?"),
         &params![user_id, &system_key],
     )?;
-    let legacy_rows = if optimizer_builtin && row.is_some() {
-        Vec::new()
-    } else {
-        session.fetch_all(
-            &format!(
-                "SELECT {columns} FROM storage_scheduled_tasks \
+    let legacy_rows = session.fetch_all(
+        &format!(
+            "SELECT {columns} FROM storage_scheduled_tasks \
              WHERE user_id=? AND system_key='' AND name=? AND task_type=? \
              ORDER BY created_at, id"
-            ),
-            &params![user_id, &name, &task_type],
-        )?
-    };
-    if optimizer_builtin && legacy_rows.len() > 1 {
-        return fail("database_conflict", "Multiple legacy optimizer schedules need reconciliation");
-    }
+        ),
+        &params![user_id, &name, &task_type],
+    )?;
     let updated_at = text_or(payload, "updated_at", "", None);
     if let Some(keeper) = legacy_rows.first() {
         let mut duplicates: Vec<&Row> = legacy_rows[1..].iter().collect();
@@ -453,11 +441,6 @@ fn scheduler_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
 }
 
 fn scheduler_record_result(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    use tofu_contracts::optimizer_run::{BUILTIN_FIELD, DAILY_OPTIMIZER_KEY};
-    let optimizer_builtin = payload.contains_key(BUILTIN_FIELD);
-    if optimizer_builtin && payload[BUILTIN_FIELD].as_bool() != Some(true) {
-        return fail("database_forbidden", "Invalid optimizer scheduler result");
-    }
     let task_id = task_id(payload)?;
     let user_id = owner(payload)?;
     session.lock_key("scheduler_task", &task_id);
@@ -471,14 +454,6 @@ fn scheduler_record_result(session: &Session<'_>, payload: &Payload) -> OpResult
     else {
         return Ok(json!({"changed": false}));
     };
-    if optimizer_builtin {
-        if py::column_str(current.require("system_key")?) != DAILY_OPTIMIZER_KEY {
-            return fail("database_forbidden", "Optimizer result belongs to a different schedule");
-        }
-        if py::column_str(current.require("last_run")?).as_str() >= now.as_str() {
-            return Ok(json!({"changed":false,"already_recorded":true}));
-        }
-    }
     let witness = document(
         &current,
         &["id", "user_id", "name", "run_count", "last_run", "last_result", "last_status"],

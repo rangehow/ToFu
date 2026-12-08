@@ -29,8 +29,6 @@ function _commitFeatureFlags(nextFlags) {
   } else {
     _featureFlags = nextFlags;
   }
-  const badge = document.getElementById('optimizerBadge');
-  if (badge) badge.style.display = _featureFlags.optimizer_enabled === false ? 'none' : 'inline-flex';
   runtimeScope._applyDebugModeVisibility?.();
   runtimeScope._applyTradingVisibility?.();
   if (typeof renderConversationList === 'function') renderConversationList();

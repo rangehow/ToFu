@@ -188,14 +188,6 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
             session.execute(&render_for_backend(session.backend, statement), &[])?;
         }
     }
-    if current_version.is_none() && !all_have_user_id(session, &["optimizer_proposals", "optimizer_action_log"])? {
-        for statement in migration(37) {
-            if statement_already_applied(session, statement)? {
-                continue;
-            }
-            session.execute(&render_for_backend(session.backend, statement), &[])?;
-        }
-    }
     if current_version.is_none() {
         for statement in migration(64) {
             if !statement_already_applied(session, statement)? {

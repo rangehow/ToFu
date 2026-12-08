@@ -567,8 +567,8 @@ by hand from the test suite's temporary directories has no stable, reviewable ow
 four competing visual eras: Settings and Onboarding hardcoded light `--s-*`
 tokens (blinding white cards in Dark mode) alongside legacy teal `#0c8a80`
 toggles and SNES/3D-bevel Tofu overrides; the Topbar surfaced low-value ops
-widgets (`netLatencyBadge`, neon `OPTIMIZER` pill, sidebar bug icon) at
-primary hierarchy; empty chats showed a duplicate `添加项目` control and dead
+widgets (neon `OPTIMIZER` pill, sidebar bug icon) at primary hierarchy; empty
+chats showed a duplicate `添加项目` control and dead
 `上下文 — / 轮次 —/—` placeholders; Paper Reader's Dark mode kept an old
 midnight-purple aurora palette while its Tofu landing mixed 3D tan buttons with
 flat accent buttons; and visual iteration required booting the full backend.
@@ -583,9 +583,9 @@ flat accent buttons; and visual iteration required booting the full backend.
   neo-brutalist comic bevels, SNES cartridge modal skins, and Paper Reader's
   midnight-purple / 3D-tan theme overrides so every surface inherits one flat
   editorial grammar.
-- Consolidate `#netLatencyBadge`, `#optimizerBadge`, and `#debugToggle` into one
-  native `<details class="topbar-status-menu">` popover in `.topbar`, preserving
-  all existing element IDs and delegated `data-tofu-action` handlers.
+- Keep `#netLatencyBadge` directly in `.topbar` so connection quality is visible
+  without opening a menu; the debug toggle lives in the sidebar header. The
+  Daily Optimizer badge, panel, and status popover were removed entirely.
 - Auto-collapse idle `.conv-status-strip` via CSS `:has()` whenever
   `#projectBar[data-active="false"]` and `#turnNav[data-empty="true"]`, and
   hide `.paper-pdf-toolbar` automatically when `#paperPdfViewer > .paper-landing`
@@ -624,9 +624,8 @@ contracts and drifts past the `1,500,000 B` stylesheet budget; keeping separate
 per-theme override blocks in `11/12/13-tofu-theme-*.css` and
 `04-paper-reader-themes.css` caused the multi-era drift in the first place;
 keeping `.welcome-browser-install__action` as a primary accent fill created a
-competing CTA below the Launchpad; removing `#debugToggle` or `#optimizerBadge`
-from DOM instead of folding them into a native `<details>` popover would break
-keyboard/diagnostic flows and existing tests; refreshing `legacyTokenSha256`
+competing CTA below the Launchpad; removing `#debugToggle` from the DOM would
+break keyboard and diagnostic flows; refreshing `legacyTokenSha256`
 digests to hide raw hex colors would defeat the style-token ratchet.
 
 ## UI/UX & LLM-maintainability overhaul (2026-12-07)
@@ -638,7 +637,7 @@ digests to hide raw hex colors would defeat the style-token ratchet.
 4. Visual regression tooling referenced retired Python scripts (`audit.py` / `ui_inspect.py`), and `lit-html` surfaces under `frontend/src/surfaces/` had no declarative adapter over `30-ui-kit.css`.
 
 **Decision:**
-- Fix dark-mode contrast and modal parity via shared semantic tokens (`--text-on-accent`, dark `--success-text`, `--project-frame-width: 1px`, calm editorial borders/shadows), confine model brand tints in `.preset-toggle` to `.ps-icon`, migrate 8 additional frozen-SHA stylesheets (`08-app-dialogs`, `08-optimizer-panel`, `08-timer-panels`, `09-tool-approval`, `09-guidance-question`, `10-light-chrome`, `14-memory-shell`, `14-memory-panel`) to strict tokens, and delete competing Tofu overrides plus dead `08-scheduler-panel.css` (`legacyTokenSha256`: 46 → 37).
+- Fix dark-mode contrast and modal parity via shared semantic tokens (`--text-on-accent`, dark `--success-text`, `--project-frame-width: 1px`, calm editorial borders/shadows), confine model brand tints in `.preset-toggle` to `.ps-icon`, migrate 7 additional frozen-SHA stylesheets (`08-app-dialogs`, `08-timer-panels`, `09-tool-approval`, `09-guidance-question`, `10-light-chrome`, `14-memory-shell`, `14-memory-panel`) to strict tokens, and delete competing Tofu overrides plus dead `08-scheduler-panel.css` (`legacyTokenSha256`: 46 → 37).
 - Move `00-design-tokens.css` to index 0 of `application/manifest.json` and move `33-project-coordination.css`, `34-working-facts.css`, and the 7 Paper Reader stylesheets into `deferredSections` statically imported by their lazy TS owners, reclaiming ~141 KB of critical startup CSS (`1,476 KB` → `1,335 KB`, 89.0% of budget).
 - Add a lazy declarative `lit-html` Command Palette surface (`frontend/src/surfaces/command-palette/`, `⌘K`), live Settings sidebar filter (`features/settings/tab-filter.ts`), composer `#presetEffortBadge`, `[role="button"]` Enter/Space activation in `action-registry.ts`, and `frontend/src/ui/lit.ts` declarative `.ui-*` helpers (kept out of `ui/index.ts` to protect `BUILD_MAIN_MAX_KIB`).
 - Ship a pure-Node headless Chromium CDP visual & WCAG audit harness (`scripts/ui_lab_audit.mjs`, `npm run audit:ui`) replacing the removed Python scripts, with expanded `agent-harness` and `modals-parity` UI Lab scenes.

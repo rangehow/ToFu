@@ -157,7 +157,6 @@ fn step_mutates_state(step: &TransactionIrStep) -> bool {
         || matches!(step, TransactionIrStep::PaperPodcast { request, .. } if request.mutates_state())
         || matches!(step, TransactionIrStep::RawArchive { request, .. } if request.mutates_state())
         || matches!(step, TransactionIrStep::Research { request, .. } if request.mutates_state())
-        || matches!(step, TransactionIrStep::Optimizer { request, .. } if request.mutates_state())
         || matches!(step, TransactionIrStep::Knowledge { request, .. } if request.mutates_state())
         || matches!(
             step,

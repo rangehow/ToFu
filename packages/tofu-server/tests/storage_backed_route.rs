@@ -91,8 +91,6 @@ mod mcp_settings_save;
 mod myday_linked;
 #[path = "support/myday_sqlite.rs"]
 mod myday_sqlite;
-#[path = "support/optimizer_reads.rs"]
-mod optimizer_reads;
 #[path = "support/orchestration_control.rs"]
 mod orchestration_control;
 #[path = "support/orchestration_historical_layout.rs"]

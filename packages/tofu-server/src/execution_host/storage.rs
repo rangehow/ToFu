@@ -18,6 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
+use tofu_core_rs::engine::context::{
+    estimate_tool_schemas_tokens, ArtifactOffloadPort, ContextBudgetConfig,
+    DEFAULT_MAX_INLINE_TOOL_CHARS,
+};
 use tofu_core_rs::engine::memory_store::MemoryStore;
 use tofu_core_rs::engine::ports::{DurableStore, StoreError};
 use tofu_core_rs::engine::provider_adapters::ProviderVendor;
@@ -29,7 +33,7 @@ use tofu_core_rs::engine::provider_wire::{
 };
 use tofu_core_rs::engine::redaction::{ExactValueRedactor, SettlementRedactor};
 use tofu_core_rs::engine::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
-use tofu_core_rs::engine::serve::LiveProjection;
+use tofu_core_rs::engine::serve::{LiveProjection, StorageArtifactOffloader};
 use tofu_core_rs::engine::storage_v2::{
     CheckpointArchive, PaidHeadlessRoute, SteerRequeue, StorageCredentialRedactor, StorageIdentity,
     StorageV2DurableStore,
@@ -161,7 +165,11 @@ impl NativeEnginePortsFactory {
                 .map(|routes| (model.to_owned(), routes))
         } else {
             resolver
-                .resolve_cheap_compaction_routes(task.identity.owner_user_id, &tenant)
+                .resolve_cheap_compaction_routes_vs_main(
+                    task.identity.owner_user_id,
+                    &tenant,
+                    Some(&task.model),
+                )
                 .ok()
                 .flatten()
         };
@@ -221,16 +229,40 @@ impl NativeEnginePortsFactory {
         };
         let owner = task.identity.owner_user_id;
         let conv = task.identity.conversation_id.clone();
+        let task_id = task.identity.task_id.clone();
+        let usage_client = Arc::clone(client);
         Ok(Arc::new(
             ProviderCompactionSummarizer::new(summary_provider, summary_model).with_usage_hook(
                 Arc::new(move |used_model, usage| {
-                    let prompt = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let prompt = usage
+                        .get("prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     let completion = usage
                         .get("completion_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    eprintln!(
-                        "tofu-server execution_host: ledger compaction usage owner={owner} conv={conv} model={used_model} prompt_tokens={prompt} completion_tokens={completion}"
+                    let ts_ms = now_unix_ms();
+                    let record_key = format!("u{owner}:{conv}:{ts_ms}");
+                    let put_payload = json!({
+                        "namespace": "compaction_usage_v1",
+                        "key": record_key,
+                        "value": {
+                            "ownerUserId": owner,
+                            "conversationId": conv,
+                            "taskId": task_id,
+                            "model": used_model,
+                            "promptTokens": prompt,
+                            "completionTokens": completion,
+                            "recordedAtMs": ts_ms,
+                        },
+                    });
+                    let cmd_id = format!("compaction-usage:{task_id}:{ts_ms}");
+                    let _ = usage_client.command(
+                        "record.put",
+                        put_payload.as_object(),
+                        Some(&cmd_id),
+                        None,
                     );
                 }),
             ),
@@ -325,6 +357,8 @@ impl NativeEnginePortsFactory {
             redactor: self.redactor(),
             ledger: None,
             compaction: None,
+            context_budget: None,
+            artifact_offloader: None,
         }
     }
 
@@ -863,7 +897,8 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             None,
         )
         .with_domain_cli(tofu_core_rs::engine::tools::DomainCliPool::new())
-        .with_data_root(self.config.data_root.clone());
+        .with_data_root(self.config.data_root.clone())
+        .with_read_before_edit(true);
         if let Some(ctx_obj) = task.context.as_object() {
             tools = tools.with_disabled_tools(
                 tofu_core_rs::engine::tools::surface::disabled_tool_set(ctx_obj),
@@ -1011,6 +1046,60 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             }
             None => (None, None),
         };
+        let context_budget = task
+            .context
+            .get("contextWindow")
+            .or_else(|| task.context.get("context_window"))
+            .or_else(|| {
+                task.context
+                    .get("provider")
+                    .and_then(|p| p.get("contextWindow").or_else(|| p.get("context_window")))
+            })
+            .and_then(Value::as_u64)
+            .filter(|window| *window > 0)
+            .map(|window| {
+                let max_output = task
+                    .context
+                    .get("maxTokens")
+                    .or_else(|| task.context.get("max_tokens"))
+                    .or_else(|| {
+                        task.context
+                            .get("provider")
+                            .and_then(|p| p.get("maxTokens").or_else(|| p.get("max_tokens")))
+                    })
+                    .and_then(Value::as_u64)
+                    .unwrap_or(4096);
+                let mut cfg =
+                    ContextBudgetConfig::new(&task.identity.conversation_id, window, max_output);
+                cfg.tool_schema_tokens = estimate_tool_schemas_tokens(
+                    task.context
+                        .get("provider")
+                        .and_then(|p| p.get("tools"))
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice),
+                );
+                cfg.max_inline_tool_chars = task
+                    .context
+                    .get("maxInlineToolChars")
+                    .or_else(|| task.context.get("max_inline_tool_chars"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(DEFAULT_MAX_INLINE_TOOL_CHARS);
+                cfg.is_dispatch_coordinator = matches!(
+                    role,
+                    SessionRole::GlobalRouterL0 | SessionRole::ProjectCoordinatorL1
+                );
+                cfg
+            });
+        let artifact_offloader = self.config.storage_client.as_ref().map(|client| {
+            Arc::new(StorageArtifactOffloader::new(
+                Arc::clone(client),
+                task.identity.owner_user_id,
+                &task.identity.conversation_id,
+                &task.identity.task_id,
+                &task.identity.attempt_id,
+            )) as Arc<dyn ArtifactOffloadPort>
+        });
         Ok(EnginePorts {
             provider,
             tools: Arc::new(tools),
@@ -1018,6 +1107,8 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             redactor: self.redactor(),
             ledger,
             compaction,
+            context_budget,
+            artifact_offloader,
         })
     }
 }

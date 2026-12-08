@@ -148,10 +148,36 @@ impl Default for LedgerStorageConfig {
     }
 }
 
+/// Pricing-tier cliff boundary (272K tokens): above this threshold, 1M-context
+/// frontier models double their per-token input rate, so the ledger caps
+/// working history comfortably below the cliff unless explicitly overridden.
+pub const LONG_CONTEXT_PRICE_CLIFF_TOKENS: u64 = 272_000;
+/// Dispatch-only coordinators (`GlobalRouterL0`, `ProjectCoordinatorL1`,
+/// `AttendedCoordinator`, `Watchdog`) stay bounded at 180K working history so
+/// long-horizon orchestration never bloats cost or degrades instruction recall.
+pub const DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS: u64 = 180_000;
+
+fn is_dispatch_coordinator_role(session_role: Option<&str>) -> bool {
+    matches!(
+        session_role,
+        Some(
+            "project_coordinator_l1"
+                | "l1"
+                | "project_coordinator"
+                | "attended_coordinator"
+                | "global_router_l0"
+                | "global_router"
+                | "l0"
+                | "watchdog"
+        )
+    )
+}
+
 impl LedgerStorageConfig {
     /// Compute the effective history budget (subtracting fixed overhead such
     /// as system prompt and tool schemas plus output reservation and 2% safety
-    /// margin) and select the matching shipped preset.
+    /// margin, guarded by the 272K pricing-tier cliff and 180K dispatch-only
+    /// coordinator ceiling) and select the matching shipped preset.
     pub fn select(
         context_window: Option<u64>,
         max_output_tokens: u64,
@@ -169,19 +195,39 @@ impl LedgerStorageConfig {
             is_autopilot,
             has_tools,
         );
+        let coordinator = is_dispatch_coordinator_role(session_role);
         let Some(window) = context_window.filter(|window| *window > 0) else {
+            let default_hist = if coordinator {
+                Self::default()
+                    .b_hist_tokens
+                    .min(DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS as u32)
+            } else {
+                Self::default().b_hist_tokens
+            };
             return Self {
-                b_hist_tokens: Self::default().b_hist_tokens,
+                b_hist_tokens: default_hist,
                 policy,
             };
         };
-        let safety = (window / 50).max(1024);
+        // Guard against 2× long-context pricing cliffs above 272K tokens on
+        // 1M-window models so proactive archival keeps steady-state requests in
+        // the standard-price tier.
+        let effective_window = if window > LONG_CONTEXT_PRICE_CLIFF_TOKENS {
+            LONG_CONTEXT_PRICE_CLIFF_TOKENS
+        } else {
+            window
+        };
+        let safety = (effective_window / 50).max(1024);
         let reserved = max_output_tokens
+            .min(effective_window / 2)
             .saturating_add(fixed_overhead_tokens)
             .saturating_add(1_200)
             .saturating_add(safety);
-        let b_hist_tokens =
-            u32::try_from(window.saturating_sub(reserved).max(4_096)).unwrap_or(u32::MAX);
+        let mut hist = effective_window.saturating_sub(reserved).max(4_096);
+        if coordinator {
+            hist = hist.min(DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS);
+        }
+        let b_hist_tokens = u32::try_from(hist).unwrap_or(u32::MAX);
         Self {
             b_hist_tokens,
             policy,

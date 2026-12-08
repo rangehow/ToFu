@@ -33,6 +33,7 @@ pub(super) struct ServeContext {
     #[cfg(target_os = "linux")]
     pub(super) skill_transfer_scratch: std::sync::OnceLock<Result<ScratchRoot, String>>,
     pub(super) compaction_pool: std::sync::OnceLock<Arc<ResidentCompactionWorker>>,
+    pub(super) auto_resume_pause_guard: Option<Value>,
     pub(super) shutdown: Arc<AtomicBool>,
 }
 
@@ -85,7 +86,7 @@ impl ServeContext {
                 .map(|routes| (explicit.to_owned(), routes))
         } else {
             resolver
-                .resolve_cheap_compaction_routes(self.owner_user_id, &tenant)
+                .resolve_cheap_compaction_routes_vs_main(self.owner_user_id, &tenant, Some(model))
                 .ok()
                 .flatten()
         };
@@ -134,15 +135,42 @@ impl ServeContext {
             wire_extras: None,
         });
         let owner = self.owner_user_id;
+        let usage_client = Arc::clone(&self.client);
+        let usage_conv = provider.lineage.clone();
+        let usage_task = trace_id.to_owned();
         let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
             .with_usage_hook(Arc::new(move |used_model, usage| {
-                let prompt = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let prompt = usage
+                    .get("prompt_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let completion = usage
                     .get("completion_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                eprintln!(
-                    "tofu-engine serve: ledger compaction usage owner={owner} model={used_model} prompt_tokens={prompt} completion_tokens={completion}"
+                let ts_ms = now_unix_ms();
+                // Persist background compaction spend durably so cost telemetry
+                // accounts for L2/L3 archival calls instead of only logging stderr.
+                let record_key = format!("u{owner}:{usage_conv}:{ts_ms}");
+                let put_payload = json!({
+                    "namespace": "compaction_usage_v1",
+                    "key": record_key,
+                    "value": {
+                        "ownerUserId": owner,
+                        "conversationId": usage_conv,
+                        "taskId": usage_task,
+                        "model": used_model,
+                        "promptTokens": prompt,
+                        "completionTokens": completion,
+                        "recordedAtMs": ts_ms,
+                    },
+                });
+                let cmd_id = format!("compaction-usage:{usage_task}:{ts_ms}");
+                let _ = usage_client.command(
+                    "record.put",
+                    put_payload.as_object(),
+                    Some(&cmd_id),
+                    None,
                 );
             }));
         Some(Arc::new(summarizer))
@@ -1149,6 +1177,13 @@ pub(super) fn recover_crashed_running_attempt(
         || worker_cancellation_requested(&closed)
         || ctx.shutdown.load(Ordering::SeqCst)
     {
+        return;
+    }
+
+    if let Some(ref guard) = ctx.auto_resume_pause_guard {
+        eprintln!(
+            "tofu-engine serve: auto-resume standing down for {attempt_id} ({guard}); waiting for manual Continue"
+        );
         return;
     }
 

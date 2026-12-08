@@ -168,7 +168,20 @@ pub fn compose_system_prompt(
                 || config.get("dagNodeId").is_some()
                 || config.get("dag_node_id").is_some()
             {
-                sections.push(DELEGATED_WORKER_ROLE_GUIDANCE.to_owned());
+                let sibling_tag = config
+                    .get("_delegatedWorkerScope")
+                    .and_then(|s| s.get("assignmentId").or_else(|| s.get("assignment_id")))
+                    .or_else(|| config.get("dagNodeId"))
+                    .or_else(|| config.get("dag_node_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if let Some(tag) = sibling_tag {
+                    sections.push(format!(
+                        "{DELEGATED_WORKER_ROLE_GUIDANCE}\n[Worker Assignment Scope: {tag}]"
+                    ));
+                } else {
+                    sections.push(DELEGATED_WORKER_ROLE_GUIDANCE.to_owned());
+                }
             }
         }
         SessionRole::Unspecified => {}

@@ -1327,21 +1327,17 @@ fn execute_conversation_attempt(
             .and_then(Value::as_str)
             .is_some_and(is_external_project_path);
     let has_git_workspace = workspace_preview.join(".git").exists();
-    let explicit_ledger_policy =
-        attempt_config.contains_key("ledgerPolicy") || attempt_config.contains_key("ledger_policy");
-    let ledger_operation_eligible = !has_resume_source
-        && !matches!(
+    let is_ledger_cold_resume = has_resume_source
+        || matches!(
             attempt["operation"].as_str(),
-            Some("regenerate" | "checkpoint_resume" | "answer_guidance" | "continue")
+            Some("checkpoint_resume" | "continue")
         );
-    let working_view_candidate = consultation.is_none()
-        && file_worker.is_none()
-        && session_role == super::super::tools::SessionRole::Unspecified
-        && !has_project_workspace
-        && !explicit_ledger_policy;
+    let ledger_operation_eligible = !matches!(
+        attempt["operation"].as_str(),
+        Some("regenerate" | "answer_guidance")
+    );
     let ledger_will_be_active = ctx.client.backend() == StorageBackend::TofuDb
         && ledger_operation_eligible
-        && !working_view_candidate
         && !conversation_id.is_empty()
         && consultation.is_none()
         && file_worker.is_none()
@@ -1839,6 +1835,11 @@ fn execute_conversation_attempt(
                 .map(Vec::as_slice),
         );
         cfg.max_inline_tool_chars = max_inline_tool_chars;
+        cfg.is_dispatch_coordinator = matches!(
+            session_role,
+            super::super::tools::SessionRole::GlobalRouterL0
+                | super::super::tools::SessionRole::ProjectCoordinatorL1
+        );
         cfg
     });
 
@@ -2080,22 +2081,23 @@ fn execute_conversation_attempt(
                     .get("projectionRevision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                // Keep legacy `WorkingView` ONLY for plain text-only non-project
-                // conversations without role prompts or explicit ledger policy;
-                // coordination roles, workers, and project chats always run on
-                // TofuDB's unified `turn.ledger.*` context ledger.
-                let working_view = if working_view_candidate {
-                    working_view::WorkingView::read(
-                        &ctx.client,
-                        &identity,
-                        &attempt,
-                        &turn,
-                        &attempt_config,
-                        &model,
-                    )
-                } else {
-                    None
-                };
+                // Legacy `WorkingView` is used only when the TofuDB unified
+                // context ledger is not active (e.g., SQLite fallback or
+                // explicit edited/rewound turn); otherwise `turn.ledger.*` is
+                // the single context authority.
+                let working_view =
+                    if !ledger_eligible && consultation.is_none() && file_worker.is_none() {
+                        working_view::WorkingView::read(
+                            &ctx.client,
+                            &identity,
+                            &attempt,
+                            &turn,
+                            &attempt_config,
+                            &model,
+                        )
+                    } else {
+                        None
+                    };
                 let (working_view, messages) = if let Some((scope, view)) = working_view {
                     (Some(scope), Ok(view))
                 } else if let Some(admission) = &consultation {
@@ -2372,8 +2374,8 @@ fn execute_conversation_attempt(
                                             }),
                                             conversation_id: conversation_id.to_owned(),
                                             frame_id,
-                                            append_initial: true,
-                                            cold_resume: false,
+                                            append_initial: !is_ledger_cold_resume,
+                                            cold_resume: is_ledger_cold_resume,
                                         }),
                                     ..runtime_opts
                                 };

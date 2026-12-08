@@ -354,10 +354,7 @@ impl Loop<'_> {
             let mut compacted = false;
             if self.runtime.ledger.is_some() {
                 if let Some(budget_cfg) = self.runtime.context_budget.as_ref() {
-                    let admission_budget = super::compaction::AdmissionBudget::resolve(
-                        budget_cfg.context_window,
-                        budget_cfg.max_output_tokens,
-                    );
+                    let admission_budget = budget_cfg.admission_budget();
                     if budget_cfg.tool_schema_tokens >= admission_budget.hard_ceiling {
                         let refusal = super::compaction::Refusal::ToolSchemaFloor {
                             tool_schema_tokens: budget_cfg.tool_schema_tokens,
@@ -998,10 +995,7 @@ impl Loop<'_> {
             let fact_input = {
                 let headroom = match self.runtime.context_budget.as_ref() {
                     Some(cfg) => {
-                        let budget = super::compaction::AdmissionBudget::resolve(
-                            cfg.context_window,
-                            cfg.max_output_tokens,
-                        );
+                        let budget = cfg.admission_budget();
                         let used = super::context::estimate_messages_tokens(&request.messages)
                             .saturating_add(cfg.tool_schema_tokens);
                         budget.hard_ceiling.saturating_sub(used)
@@ -1013,13 +1007,26 @@ impl Loop<'_> {
                     .select_working_fact_input(headroom, self.cancel)
             };
             let fact_position = fact_input.as_ref().map(|input| {
-                let boundary = request
+                // Inject mutable working_facts at Layer 4 tail (right before the
+                // current user message, never between Layer 1 system and Layer 2/3
+                // cached history, and never splitting an assistant+tool run).
+                let insert_at = if input.message.role == Role::System {
+                    request
+                        .messages
+                        .iter()
+                        .take_while(|message| message.role == Role::System)
+                        .count()
+                } else if let Some(last_user) = request
                     .messages
                     .iter()
-                    .take_while(|message| message.role == Role::System)
-                    .count();
-                request.messages.insert(boundary, input.message.clone());
-                boundary
+                    .rposition(|message| message.role == Role::User)
+                {
+                    last_user
+                } else {
+                    request.messages.len()
+                };
+                request.messages.insert(insert_at, input.message.clone());
+                insert_at
             });
             self.trace.requests.push(request.clone());
             // Everything emitted so far is durable before the paid request.
@@ -1981,18 +1988,95 @@ impl Loop<'_> {
         self.checkpoint_with_guidance(abort_reason, None);
     }
 
+    fn repeatable_cut_call_ids(&self, abort_reason: Option<&str>) -> Vec<String> {
+        if !abort_reason.is_some_and(super::abort::is_pause) {
+            return Vec::new();
+        }
+        let spans = super::checkpoint::tool_round_spans(&self.trace.messages);
+        let Some(&(start, end)) = spans.last() else {
+            return Vec::new();
+        };
+        if end != self.trace.messages.len() {
+            return Vec::new();
+        }
+        let announced = &self.trace.messages[start].tool_calls;
+        if announced.is_empty() {
+            return Vec::new();
+        }
+        // Only treat the final batch as cut if at least one call did not finish
+        // cleanly (missing tool result, non-Returned effect, or pause/cancel error).
+        let answered_ids: std::collections::HashSet<&str> = self.trace.messages[start + 1..end]
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        let mut any_cut = false;
+        let mut ids = Vec::with_capacity(announced.len());
+        for call in announced {
+            let record = self.trace.tools.iter().rev().find(|r| r.call.id == call.id);
+            let committed_state = record.and_then(|r| r.effect.as_ref()).map(|e| e.state);
+            let call_was_cut = !answered_ids.contains(call.id.as_str())
+                || matches!(
+                    committed_state,
+                    Some(
+                        super::tool_effect::EffectState::Entered
+                            | super::tool_effect::EffectState::Unknown
+                            | super::tool_effect::EffectState::NotStarted
+                    )
+                )
+                || record.is_some_and(|r| {
+                    r.is_error
+                        && (r.result.contains("interrupted")
+                            || r.result.contains("cancelled")
+                            || r.result.contains("paused"))
+                });
+            if call_was_cut {
+                any_cut = true;
+            }
+            let declared = self.ports.tools.recovery_policy(&call.name);
+            let run_cmd_repeatable = if call.name == "run_command" {
+                serde_json::from_str::<Value>(&call.arguments)
+                    .ok()
+                    .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned))
+                    .is_some_and(|cmd| {
+                        matches!(
+                            super::tool_effect::run_command_effect_class(&cmd),
+                            super::tool_effect::CutEffectClass::ReadOnly
+                                | super::tool_effect::CutEffectClass::Idempotent
+                        )
+                    })
+            } else {
+                false
+            };
+            if !super::tool_effect::repeatable_cut_call(
+                &call.name,
+                committed_state,
+                declared,
+                run_cmd_repeatable,
+            ) {
+                return Vec::new();
+            }
+            ids.push(call.id.clone());
+        }
+        if any_cut {
+            ids
+        } else {
+            Vec::new()
+        }
+    }
+
     fn checkpoint_with_guidance(
         &mut self,
         abort_reason: Option<&str>,
         pending_guidance: Option<tofu_contracts::pending_guidance::PendingGuidanceWitness>,
     ) {
+        let repeatable_cut = self.repeatable_cut_call_ids(abort_reason);
         let input = CheckpointInput {
             turn_id: &self.config.turn_id,
             attempt_id: &self.config.attempt_id,
             messages: &self.trace.messages,
             includes_current_run: true,
             unverified_inbox_delivery: !self.ledger.pending().is_empty(),
-            repeatable_cut_call_ids: &[],
+            repeatable_cut_call_ids: &repeatable_cut,
             content: &self.trace.content,
             thinking: "",
         };

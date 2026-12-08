@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tofu_core_rs::engine::cancel::CancelToken;
+use tofu_core_rs::engine::context::{ArtifactOffloadPort, ContextBudgetConfig};
 use tofu_core_rs::engine::ports::{
     CompactionWorkerPort, ContextLedgerPort, DurableStore, EventSink, ProviderPort, StoreError,
     ToolPort,
@@ -42,6 +43,10 @@ pub struct EnginePorts {
     pub ledger: Option<Arc<dyn ContextLedgerPort>>,
     /// Resident archive worker for the tickets the ledger returns.
     pub compaction: Option<Arc<dyn CompactionWorkerPort>>,
+    /// Context admission and price-cliff / coordinator cap budget.
+    pub context_budget: Option<ContextBudgetConfig>,
+    /// Durable artifact offloader for oversized tool results (`read_artifact`).
+    pub artifact_offloader: Option<Arc<dyn ArtifactOffloadPort>>,
 }
 
 /// Builds the engine ports for one accepted task. Composition owns provider
@@ -173,9 +178,9 @@ impl SessionLauncher for CoreSessionLauncher {
         ) || task.context.get("dagCoordinatorWake")
             == Some(&Value::Bool(true));
         let runtime = RuntimeOptions {
-            context_budget: None,
+            context_budget: ports.context_budget.clone(),
             scheduled_summary: None,
-            artifact_offloader: None,
+            artifact_offloader: ports.artifact_offloader.as_deref(),
             enable_tool_input_repair: true,
             tool_schemas: None,
             enable_streaming_tool_exec: true,

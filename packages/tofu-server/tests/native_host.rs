@@ -166,6 +166,8 @@ impl EnginePortsFactory for ScriptFactory {
                 as Arc<dyn SettlementRedactor>,
             ledger: None,
             compaction: None,
+            context_budget: None,
+            artifact_offloader: None,
         })
     }
 }
@@ -353,6 +355,8 @@ fn abort_accepts_a_stop_and_settles_the_active_provider_wait() {
                 redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
                 ledger: None,
                 compaction: None,
+                context_budget: None,
+                artifact_offloader: None,
             })
         }
     }
@@ -475,6 +479,8 @@ fn start_is_owner_scoped_and_idempotent() {
                 redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
                 ledger: None,
                 compaction: None,
+                context_budget: None,
+                artifact_offloader: None,
             })
         }
     }
@@ -567,6 +573,8 @@ fn unsupported_operations_are_typed_and_never_fall_back() {
                 redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
                 ledger: None,
                 compaction: None,
+                context_budget: None,
+                artifact_offloader: None,
             })
         }
     }
@@ -672,6 +680,8 @@ fn shutdown_cancels_and_joins_every_active_task() {
                 redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
                 ledger: None,
                 compaction: None,
+                context_budget: None,
+                artifact_offloader: None,
             })
         }
     }

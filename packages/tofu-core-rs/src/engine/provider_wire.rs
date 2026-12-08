@@ -2521,10 +2521,12 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 "1" | "true" | "yes" | "on"
             )
         });
+        let default_profiles =
+            default_gateway_profiles(&target.base_url, target.protocol, &target.wire_model_id);
         let route = RouteSpec {
             base_url: &target.base_url,
             api_key: &target.api_key,
-            gateway_profiles: &[],
+            gateway_profiles: &default_profiles,
             inference_profile: target.inference_profile.as_ref(),
             extended_cache_ttl,
             lineage: &self.lineage,
@@ -2538,7 +2540,25 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             tools: self.tools.as_deref(),
             reasoning: self.reasoning.as_ref(),
         };
-        let mut prepared = prepare_with_extras(&wire_request, &options, self.wire_extras.as_ref())
+        let mut merged_extras = self.wire_extras.clone().unwrap_or_default();
+        if !self.lineage.is_empty()
+            && !merged_extras.contains_key("_prompt_cache_key")
+            && supports_openai_prompt_cache_key(
+                target.protocol,
+                &target.base_url,
+                &target.wire_model_id,
+            )
+        {
+            merged_extras.insert(
+                "_prompt_cache_key".into(),
+                json!(derive_prompt_cache_key(
+                    &self.lineage,
+                    &target.wire_model_id
+                )),
+            );
+        }
+        let extras_ref = (!merged_extras.is_empty()).then_some(&merged_extras);
+        let mut prepared = prepare_with_extras(&wire_request, &options, extras_ref)
             .map_err(|err| err.to_string())?;
         let vendor = ProviderVendor::detect("", &target.base_url, &target.wire_model_id);
         apply_vendor_adaptations(
@@ -2933,6 +2953,58 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
     }
 }
 
+fn default_gateway_profiles(base_url: &str, protocol: Protocol, wire_model_id: &str) -> Vec<Value> {
+    if protocol == Protocol::Anthropic || crate::route::is_claude(wire_model_id) {
+        let host = url::Url::parse(base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        if !host.is_empty() {
+            return vec![json!({
+                "match": {"host": host},
+                "traits": {
+                    "tool_name_budget_bytes": {
+                        "anthropic": {"claude": 448}
+                    }
+                }
+            })];
+        }
+    }
+    Vec::new()
+}
+
+fn supports_openai_prompt_cache_key(
+    protocol: Protocol,
+    base_url: &str,
+    wire_model_id: &str,
+) -> bool {
+    if protocol == Protocol::Responses {
+        return true;
+    }
+    if protocol != Protocol::OpenAi {
+        return false;
+    }
+    let lower_url = base_url.to_ascii_lowercase();
+    let lower_model = wire_model_id.to_ascii_lowercase();
+    lower_url.contains("openai.com")
+        || lower_url.contains("chatgpt.com")
+        || lower_model.starts_with("gpt-")
+        || lower_model.contains("/gpt-")
+        || lower_model.starts_with("o1")
+        || lower_model.starts_with("o3")
+        || lower_model.starts_with("o4")
+}
+
+fn derive_prompt_cache_key(lineage: &str, model: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(lineage.as_bytes());
+    hasher.update(b":");
+    hasher.update(model.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("tofu:{}", &digest[..24])
+}
+
 fn contains_system_section(payload: &[u8], section: &str) -> bool {
     let Ok(body) = serde_json::from_slice::<Value>(payload) else {
         return false;
@@ -2954,10 +3026,17 @@ fn contains_system_section(payload: &[u8], section: &str) -> bool {
             .any(|key| contains_parts(&body[key]["parts"]))
         || ["messages", "input"].into_iter().any(|key| {
             body[key].as_array().into_iter().flatten().any(|message| {
-                matches!(message["role"].as_str(), Some("system" | "developer"))
-                    && contains_parts(&message["content"])
+                matches!(
+                    message["role"].as_str(),
+                    Some("system" | "developer" | "user")
+                ) && contains_parts(&message["content"])
             })
         })
+        || body["contents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|content| contains_parts(&content["parts"]))
 }
 
 impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {

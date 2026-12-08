@@ -515,13 +515,32 @@ impl EventSink for ConversationWakeSink {
 
 /// Offloads oversized tool outputs directly to owner-scoped `subagent_artifact_v1`
 /// records readable via `read_artifact`.
-pub(super) struct StorageArtifactOffloader {
+pub struct StorageArtifactOffloader {
     pub(super) client: Arc<StorageV2Client>,
     pub(super) owner_user_id: u64,
     pub(super) conversation_id: String,
     pub(super) task_id: String,
     pub(super) attempt_id: String,
     pub(super) seq: AtomicU64,
+}
+
+impl StorageArtifactOffloader {
+    pub fn new(
+        client: Arc<StorageV2Client>,
+        owner_user_id: u64,
+        conversation_id: impl Into<String>,
+        task_id: impl Into<String>,
+        attempt_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            client,
+            owner_user_id,
+            conversation_id: conversation_id.into(),
+            task_id: task_id.into(),
+            attempt_id: attempt_id.into(),
+            seq: AtomicU64::new(1),
+        }
+    }
 }
 
 impl ArtifactOffloadPort for StorageArtifactOffloader {

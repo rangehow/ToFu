@@ -504,6 +504,63 @@ impl Composition {
         crate::timer_schedule::run(&self.native_routes, owner, storage, stop, logger).await;
     }
 
+    /// Periodic money-correctness janitor that releases stale billing wallet
+    /// reservations orphaned by crashes/aborts (older than 30 minutes).
+    pub(crate) async fn run_billing_reserve_reaper(
+        &self,
+        logger: &crate::logging::Logger,
+        stop: Arc<crate::timer_schedule::Stop>,
+    ) {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        const RESERVE_TTL_SECS: u64 = 30 * 60;
+        const SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
+        const INITIAL_DELAY: Duration = Duration::from_secs(15);
+        const BATCH_LIMIT: usize = 200;
+
+        let Some(storage) = self._storage.client.clone() else {
+            return;
+        };
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(INITIAL_DELAY) => {}
+        }
+        while !stop.is_cancelled() {
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let cutoff_ts = now_secs.saturating_sub(RESERVE_TTL_SECS);
+            let client = Arc::clone(&storage);
+            let sweep = tokio::task::spawn_blocking(move || {
+                reap_stale_billing_reserves(&client, cutoff_ts, BATCH_LIMIT)
+            })
+            .await;
+            match sweep {
+                Ok(Ok(reaped)) if reaped > 0 => {
+                    logger.info(
+                        "server.billing_reserve_reaper",
+                        &[("reaped", reaped.to_string())],
+                    );
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    logger.warn("server.billing_reserve_reaper", &[("error", err)]);
+                }
+                Err(err) => {
+                    logger.warn(
+                        "server.billing_reserve_reaper",
+                        &[("error", format!("join_error: {err}"))],
+                    );
+                }
+            }
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(SWEEP_INTERVAL) => {}
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn bind_resource_egress(
         &self,
@@ -554,6 +611,85 @@ impl Composition {
         self.log_file = path;
         self
     }
+}
+
+pub(crate) fn reap_stale_billing_reserves(
+    storage: &StorageV2Client,
+    cutoff_ts: u64,
+    limit: usize,
+) -> Result<usize, String> {
+    let query_payload = json!({
+        "cutoff_ts": cutoff_ts,
+        "limit": limit,
+    });
+    let stale = storage
+        .query(
+            "billing.reserve.stale",
+            query_payload.as_object(),
+            None,
+            None,
+        )
+        .map_err(|err| format!("{}: {}", err.code, err.message))?;
+    let Some(rows) = stale.as_array() else {
+        return Ok(0);
+    };
+    let mut reaped = 0usize;
+    for row in rows {
+        let Some(user_id) = row
+            .get("user_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(ref_id) = row
+            .get("ref_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        // Timer model-check reservations are reconciled by `timer_schedule` with
+        // timer-authorized evaluation proofs; leave them to that owner.
+        if ref_id.starts_with(tofu_contracts::timer_management::MODEL_CHECK_REQUEST_PREFIX) {
+            continue;
+        }
+        let Some(held_micro) = row
+            .get("held_micro")
+            .and_then(Value::as_i64)
+            .filter(|&v| v > 0)
+        else {
+            continue;
+        };
+        let settle_payload = json!({
+            "user_id": user_id,
+            "ref_id": ref_id,
+            "reserved_micro": held_micro,
+            "actual_micro": 0,
+            "release_id": format!("reap:{ref_id}:release"),
+            "debit_id": format!("reap:{ref_id}:debit"),
+            "note": "Reaped stale billing reservation orphaned past TTL",
+        });
+        let cmd_id = format!("billing.reap:{user_id}:{ref_id}");
+        match storage.command(
+            "billing.wallet.settle",
+            settle_payload.as_object(),
+            Some(&cmd_id),
+            None,
+        ) {
+            Ok(resp) if resp.get("applied") == Some(&Value::Bool(true)) => {
+                reaped += 1;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!(
+                    "tofu-server billing_reserve_reaper: settle failed for user={user_id} ref={ref_id}: {}: {}",
+                    err.code, err.message
+                );
+            }
+        }
+    }
+    Ok(reaped)
 }
 
 /// JSON-safe startup truth. Every field names a composed owner or an explicit

@@ -315,7 +315,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         temperature: None,
         tools: Some(Vec::new()),
         reasoning: None,
-        lineage: run.into(),
+        lineage: format!("{run}:{}", launch.agent_id),
         working_dir: ctx.data_root.to_string_lossy().into_owned(),
         trace_id: task_id.into(),
         sleep_fn: None,

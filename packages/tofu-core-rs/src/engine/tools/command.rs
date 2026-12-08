@@ -533,6 +533,143 @@ impl CommandHandoff {
     }
 }
 
+const FOREGROUND_COMMAND_DIR: &str = "foreground_commands";
+
+/// RAII guard for a persisted foreground child command record under
+/// `<data_root>/foreground_commands/`. Removing on normal exit or background
+/// handoff guarantees only truly orphaned process groups from a crashed parent
+/// remain on disk for the next boot's [`sweep_orphaned_foreground_commands`].
+struct ForegroundCommandRecordGuard {
+    path: PathBuf,
+}
+
+impl ForegroundCommandRecordGuard {
+    fn acquire(data_root: &Path, spec: &CommandSpec, pid: u32) -> Option<Self> {
+        let dir = data_root.join(FOREGROUND_COMMAND_DIR);
+        std::fs::create_dir_all(&dir).ok()?;
+        let owner_pid = std::process::id();
+        let owner_identity = tofu_process_identity::checkpoint_writer::capture();
+        let child_identity = tofu_process_identity::checkpoint_writer::capture_pid(pid);
+        let started_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let sanitized_call: String = spec
+            .tool_call_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(40)
+            .collect();
+        let filename = format!("{owner_pid}_{pid}_{sanitized_call}.json");
+        let path = dir.join(&filename);
+        let tmp = dir.join(format!(".{filename}.tmp"));
+        let cmd_preview: String = spec.command.chars().take(240).collect();
+        let payload = json!({
+            "version": 1,
+            "pid": pid,
+            "pgid": pid,
+            "ownerPid": owner_pid,
+            "ownerIdentity": owner_identity,
+            "childIdentity": child_identity,
+            "taskId": spec.task_id,
+            "toolCallId": spec.tool_call_id,
+            "command": cmd_preview,
+            "startedAtMs": started_at_ms,
+        });
+        let bytes = serde_json::to_vec(&payload).ok()?;
+        std::fs::write(&tmp, bytes).ok()?;
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        Some(Self { path })
+    }
+}
+
+impl Drop for ForegroundCommandRecordGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Reap orphaned foreground command process groups left behind by a crashed
+/// `tofu-engine` or `tofu-server` process. Verifies BOTH that the original
+/// owning server is dead AND that the child PID still matches its captured
+/// kernel process identity (`boot_id` + `start_ticks` + isolated `pgid == pid`)
+/// before sending `SIGTERM` -> grace -> `SIGKILL`, preventing any PID-reuse
+/// or cross-instance accidents.
+pub fn sweep_orphaned_foreground_commands(data_root: &Path) -> usize {
+    let dir = data_root.join(FOREGROUND_COMMAND_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let mut reaped = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<Value>(&raw) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let owner_pid = record
+            .get("ownerPid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        if owner_pid == Some(my_pid) {
+            continue;
+        }
+        // Never touch a record whose owning parent process is still alive.
+        if let Some(owner_id) = record.get("ownerIdentity").filter(|v| v.is_object()) {
+            match tofu_process_identity::checkpoint_writer::quiescent(owner_id) {
+                Ok(false) => continue,
+                Err(_) => continue,
+                Ok(true) => {}
+            }
+        }
+        let pid = record
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v > 1);
+        let child_id = record.get("childIdentity").filter(|v| v.is_object());
+        #[cfg(unix)]
+        if let (Some(pid), Some(expected_child)) = (pid, child_id) {
+            if tofu_process_identity::checkpoint_writer::capture_pid(pid).as_ref()
+                == Some(expected_child)
+            {
+                let pgid = pid as libc::pid_t;
+                // SAFETY: `getpgid` and `kill` are standard POSIX syscalls; we
+                // verified `expected_child` matches the live process identity
+                // and `getpgid(pid) == pid` (isolated setsid session leader).
+                let actual_pgid = unsafe { libc::getpgid(pgid) };
+                if actual_pgid == pgid {
+                    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+                    let deadline = Instant::now() + Duration::from_millis(150);
+                    while Instant::now() < deadline {
+                        if unsafe { libc::kill(-pgid, 0) } != 0 {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                    reaped += 1;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (pid, child_id);
+        let _ = std::fs::remove_file(&path);
+    }
+    reaped
+}
+
 /// Parameters for executing one command.
 pub struct CommandSpec {
     pub command: String,
@@ -659,7 +796,7 @@ pub(super) fn reap_process_group(
 /// process-group reaping, orthogonal outcome reporting, and optional live
 /// `command_control_v1` handoff support.
 pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutcome {
-    execute_shell(spec, cancel, None, None, None)
+    execute_shell(spec, cancel, None, None, None, None)
 }
 
 fn execute_shell(
@@ -668,6 +805,7 @@ fn execute_shell(
     services: Option<super::command_services::CommandServiceLease>,
     background: Option<super::command_background::Prepared>,
     sandbox: Option<&PreparedSandbox>,
+    data_root: Option<&Path>,
 ) -> CommandOutcome {
     let shell_script = background
         .as_ref()
@@ -706,6 +844,7 @@ fn execute_shell(
         services,
         background,
         sandbox,
+        data_root,
     )
 }
 
@@ -1033,9 +1172,11 @@ fn execute_prepared_command(
         services,
         None,
         None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_prepared_command_with_background(
     cmd: &mut Command,
     spec: &CommandSpec,
@@ -1044,6 +1185,7 @@ fn execute_prepared_command_with_background(
     mut services: Option<super::command_services::CommandServiceLease>,
     background: Option<super::command_background::Prepared>,
     sandbox: Option<&PreparedSandbox>,
+    data_root: Option<&Path>,
 ) -> CommandOutcome {
     if cancel.is_cancelled() {
         return CommandOutcome {
@@ -1189,6 +1331,8 @@ fn execute_prepared_command_with_background(
     if let Some(delivery) = background {
         return delivery.track(spec, cancel, child, stdout_handle, stderr_handle, services);
     }
+    let _fg_record_guard =
+        data_root.and_then(|root| ForegroundCommandRecordGuard::acquire(root, spec, pid));
     #[cfg(target_os = "linux")]
     let mut input = child
         .stdin
@@ -1582,6 +1726,7 @@ pub fn tool_run_command(
         None,
         false,
         &[],
+        None,
     )
 }
 
@@ -1601,6 +1746,7 @@ pub(super) fn tool_run_command_with_background(
     background: Option<super::command_background::Delivery>,
     expose_resource_reviews: bool,
     extra_writable_roots: &[PathBuf],
+    data_root: Option<&Path>,
 ) -> ToolRun {
     if args["background"] == true && background.is_none() {
         return super::command_background::missing_destination();
@@ -1797,7 +1943,14 @@ pub(super) fn tool_run_command_with_background(
         }
     };
     let directly_backgrounded = background.is_some();
-    let outcome = execute_shell(&spec, cancel, services, background, Some(&prepared_sandbox));
+    let outcome = execute_shell(
+        &spec,
+        cancel,
+        services,
+        background,
+        Some(&prepared_sandbox),
+        data_root,
+    );
     if let Some(target_key) = grep_circuit_target {
         let now = epoch_seconds_now();
         let owner_key = owner_user_id.to_string();
@@ -2116,5 +2269,90 @@ mod stdin_tests {
         assert!(!registry.respond_to_command_stdin(7, id, Some("too late")));
         let result = child.join().unwrap();
         assert!(result.cancelled);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreground_orphan_sweep_reaps_dead_owner_children_and_skips_live_owner() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-fg-orphan-sweep-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Live owner record must NEVER be reaped or removed.
+        let spec = CommandSpec {
+            command: "echo ok".into(),
+            cwd: dir.clone(),
+            timeout: Some(Duration::from_secs(5)),
+            extra_env: BTreeMap::new(),
+            owner_user_id: 1,
+            task_id: "t-live".into(),
+            tool_call_id: "call-live".into(),
+            registry: None,
+        };
+        let live_guard = ForegroundCommandRecordGuard::acquire(&dir, &spec, std::process::id())
+            .expect("record written");
+        assert!(live_guard.path.is_file());
+        assert_eq!(sweep_orphaned_foreground_commands(&dir), 0);
+        assert!(live_guard.path.is_file());
+        drop(live_guard);
+
+        // 2. Orphaned setsid child belonging to a dead owner must be reaped.
+        let mut orphan_cmd = Command::new("/bin/sh");
+        orphan_cmd
+            .arg("-c")
+            .arg("sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            orphan_cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut orphan = orphan_cmd.spawn().unwrap();
+        let orphan_pid = orphan.id();
+        // Wait briefly for setsid to take effect.
+        let child_identity = tofu_process_identity::checkpoint_writer::capture_pid(orphan_pid)
+            .expect("orphan identity");
+        let mut dead_owner = tofu_process_identity::checkpoint_writer::capture().unwrap();
+        dead_owner["pid"] = json!(999_999_999u64);
+        dead_owner["start_ticks"] = json!(1u64);
+        let rec_dir = dir.join(FOREGROUND_COMMAND_DIR);
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let orphan_rec = rec_dir.join(format!("999999999_{orphan_pid}_orphan.json"));
+        std::fs::write(
+            &orphan_rec,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "pid": orphan_pid,
+                "pgid": orphan_pid,
+                "ownerPid": 999_999_999u64,
+                "ownerIdentity": dead_owner,
+                "childIdentity": child_identity,
+                "taskId": "t-dead",
+                "toolCallId": "call-dead",
+                "command": "sleep 30",
+                "startedAtMs": 1u64,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let reaped = sweep_orphaned_foreground_commands(&dir);
+        assert_eq!(reaped, 1, "orphaned setsid child must be reaped");
+        assert!(!orphan_rec.exists(), "record must be removed after sweep");
+        let status = orphan.wait().unwrap();
+        assert!(!status.success());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

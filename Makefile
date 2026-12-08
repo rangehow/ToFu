@@ -23,7 +23,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help status deploy deploy-frontend build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
+.PHONY: help status deploy deploy-frontend build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -117,6 +117,12 @@ test-project: ## Run native Git workspace and publication tests
 
 test-contracts: ## Verify generated HTTP and event wire contracts
 	$(RUST_TEST) -p tofu-contracts
+
+test-contract-wiring: ## Verify indexed routes resolve through authz, strict storage ops and real storage
+	$(RUST_TEST) -p tofu-front-host --test contract_registration
+	$(RUST_TEST) -p tofu-front-host --test native_routes_wave7 audit_endpoint_coverage_inventory
+	$(RUST_TEST) -p tofu-front-host --test native_routes_wave8 audit_wave8_100pct_endpoint_coverage_v4_and_total
+	$(RUST_TEST) -p tofu-server --test storage_backed_route core_read_routes_are_storage_wired_on_a_fresh_authority
 
 test-mcp: ## Verify the native MCP client and recorded stdio sessions
 	$(RUST_TEST) -p tofu-mcp

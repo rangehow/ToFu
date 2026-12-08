@@ -15,6 +15,7 @@ this repository.
 | Resident engine and recovery | `packages/tofu-core-rs/tests/` | `make test-engine`, `make test-engine-recovery` |
 | HTTP, SSE and auth | `packages/tofu-front-rs/host/tests/` | `make test-api-core` |
 | Composed server | `packages/tofu-server/tests/` | `make test-server` |
+| Route/contract wiring | `packages/tofu-front-rs/host/tests/`, `packages/tofu-server/tests/storage_backed_route.rs` | `make test-contract-wiring` |
 | Storage crash recovery | `packages/tofu-db/tests/` | `make test-storage-recovery` |
 | Pure TypeScript module | co-located `frontend/src/**/*.test.ts` | `npm run test:unit` |
 | Retained browser harness | `tests/*.test.cjs`, `frontend/unit/*.test.cjs` | `npm run check:node-tests` |

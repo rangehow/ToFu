@@ -17,6 +17,8 @@ still govern the Rust and browser suites.
 - `make test` runs the root Cargo workspace offline.
 - `make test-full` adds the standalone runtime owners.
 - `make test-native` runs the focused standalone suites.
+- `make test-contract-wiring` runs the authz matcher, registration,
+  strict-storage and real-authority core-read audits together.
 - `make test-api`, `test-api-core`, `test-server`, `test-execution-host`,
   `test-engine`, `test-storage`, `test-project`, `test-contracts`,
   `test-mcp`, `test-harness-index` and the other `test-*` targets select one

@@ -18,7 +18,9 @@ const ts = require('typescript');
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const runtimeRoot = path.join(repositoryRoot, 'frontend/src/runtime');
 const manifestPath = path.join(runtimeRoot, 'sections/manifest.json');
-const unresolvedDiagnosticCodes = new Set([2304, 2503, 2552, 2580, 2591]);
+/* 2588: assignment to a const import alias is a click-time TypeError in a
+ * lazy retained runtime, not a build error. Keep it in the binding audit. */
+const unresolvedDiagnosticCodes = new Set([2304, 2503, 2552, 2580, 2591, 2588]);
 
 function lazyOutputPaths() {
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));

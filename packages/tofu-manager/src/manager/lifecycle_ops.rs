@@ -1202,6 +1202,7 @@ impl LifecycleManager {
             "runtimeSuspect": s.state.obj_of("runtimeSuspect"), "lastRecoveredAt": s.state.f64_of("lastRecoveredAt"),
             "lastRecoverySeconds": s.state.get("lastRecoverySeconds"), "nextRetryAt": s.state.f64_of("nextRetryAt"),
             "lastRestart": s.state.obj_of("lastRestart"), "storageRetention": s.state.obj_of("storageRetention"),
+            "prewarm": s.state.obj_of("prewarm"),
             "lastError": last_error, "environmentQuarantine": s.state.obj_of("environmentQuarantine"),
             "launchSource": s.state.str_of("launchSource"), "serverArgs": s.state.get("serverArgs").cloned().unwrap_or(json!([])),
             "serverEnv": s.state.obj_of("serverEnv"), "foreignListenerPids": foreign,

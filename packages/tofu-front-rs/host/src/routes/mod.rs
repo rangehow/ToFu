@@ -173,10 +173,10 @@ use crate::push::hub::PushHub;
 use crate::BoxBody;
 use bytes::Bytes;
 use http::{HeaderMap, Method, Response};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tofu_storage_client::StorageV2Client;
 
 const VERSION_FILE: &str = include_str!("../../../../../VERSION");
@@ -188,6 +188,13 @@ fn paper_build_instance() -> String {
         std::process::id(),
         now_millis(),
         COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+fn storage_error_marks_unavailable(error: &RouteStorageError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "database_unavailable" | "database_timeout" | "database_busy" | "database_protocol_error"
     )
 }
 
@@ -240,6 +247,11 @@ pub struct NativeRoutes {
     paper_build_settlements: Arc<tokio::sync::Notify>,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
     license_store: OnceLock<Arc<crate::licensing::LicenseStore>>,
+    /// Last exact storage outcome seen by a route, projected by `/api/health`
+    /// without ever waiting on the authority. `storage_ready` is the lock-free
+    /// fast path; the JSON carries the recovery timestamp and last cause.
+    storage_health: Mutex<Value>,
+    storage_ready: AtomicBool,
 }
 
 impl NativeRoutes {
@@ -299,6 +311,15 @@ impl NativeRoutes {
             paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
             dispatch_effects: None,
             license_store: OnceLock::new(),
+            storage_health: Mutex::new(json!({
+                "ready": true,
+                "state": "ready",
+                "unavailable_since": 0,
+                "last_error": "",
+                "degraded": false,
+                "host": Value::Null,
+            })),
+            storage_ready: AtomicBool::new(true),
         })
     }
 
@@ -705,7 +726,9 @@ impl NativeRoutes {
         operation: &'static str,
         payload: Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
-        self.store.query(operation, payload).await
+        let result = self.store.query(operation, payload).await;
+        self.note_storage_health(&result);
+        result
     }
 
     pub(crate) async fn query_many(
@@ -713,7 +736,9 @@ impl NativeRoutes {
         operation: &'static str,
         payloads: Vec<Map<String, Value>>,
     ) -> Result<Vec<Value>, RouteStorageError> {
-        self.store.query_many(operation, payloads).await
+        let result = self.store.query_many(operation, payloads).await;
+        self.note_storage_health(&result);
+        result
     }
 
     pub(crate) async fn command(
@@ -737,11 +762,74 @@ impl NativeRoutes {
         })
         .flatten()
         .and_then(Value::as_i64);
-        let result = self.store.command(operation, payload, command_id).await?;
+        let result = self.store.command(operation, payload, command_id).await;
+        self.note_storage_health(&result);
+        let value = result?;
         if let Some(wake) = queue_owner.and_then(|owner| self.knowledge_enrichment_wake(owner)) {
             wake.notify_one();
         }
-        Ok(result)
+        Ok(value)
+    }
+
+    /// Last observed storage availability. `/api/health` reads this cached
+    /// projection instead of issuing an authority RPC, so a slow or busy
+    /// storage host can never hold the browser's liveness probe past its
+    /// deadline. A successful route call clears the warning; an availability
+    /// failure stamps its first observation time and cause.
+    pub(crate) fn storage_health_snapshot(&self) -> Value {
+        self.storage_health
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_else(|error| error.into_inner().clone())
+    }
+
+    fn note_storage_health<T>(&self, result: &Result<T, RouteStorageError>) {
+        match result {
+            Ok(_) => self.mark_storage_ready(),
+            Err(error) if storage_error_marks_unavailable(error) => {
+                self.mark_storage_unavailable(error)
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn mark_storage_ready(&self) {
+        if self.storage_ready.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(mut value) = self.storage_health.lock() {
+            *value = json!({
+                "ready": true,
+                "state": "ready",
+                "unavailable_since": 0,
+                "last_error": "",
+                "degraded": false,
+                "host": Value::Null,
+            });
+        }
+    }
+
+    fn mark_storage_unavailable(&self, error: &RouteStorageError) {
+        self.storage_ready.store(false, Ordering::Release);
+        if let Ok(mut value) = self.storage_health.lock() {
+            let since = value
+                .get("unavailable_since")
+                .and_then(Value::as_f64)
+                .filter(|since| *since > 0.0)
+                .unwrap_or_else(now_seconds);
+            let cause: String = format!("{}: {}", error.code, error.message)
+                .chars()
+                .take(300)
+                .collect();
+            *value = json!({
+                "ready": false,
+                "state": "unavailable",
+                "unavailable_since": since,
+                "last_error": cause,
+                "degraded": false,
+                "host": Value::Null,
+            });
+        }
     }
 
     /// Maximum request body bytes collected for a claimed mutation route.
@@ -832,5 +920,95 @@ impl NativeRoutes {
             request_started_at_ms,
         };
         dispatcher::dispatch(self, &req).await
+    }
+}
+
+#[cfg(test)]
+mod storage_health_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptedStorage {
+        results: Mutex<VecDeque<Result<Value, RouteStorageError>>>,
+    }
+
+    impl ApiStoragePort for ScriptedStorage {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            self.results
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pop_front()
+                .expect("scripted storage result")
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            self.query("command", &Map::new())
+        }
+    }
+
+    fn unavailable() -> RouteStorageError {
+        RouteStorageError::new(
+            "database_unavailable",
+            "storage.v2 authority is unavailable",
+            true,
+            Some(100),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn health_projects_the_last_exact_storage_outcome_without_a_probe() {
+        let store = Arc::new(ScriptedStorage {
+            results: Mutex::new(VecDeque::from([
+                Err(unavailable()),
+                Ok(json!({"ok": true})),
+            ])),
+        });
+        let routes = NativeRoutes::with_store(store);
+
+        assert_eq!(routes.storage_health_snapshot()["ready"], true);
+        routes.query("test.read", Map::new()).await.unwrap_err();
+        let failed = routes.storage_health_snapshot();
+        assert_eq!(failed["ready"], false);
+        assert_eq!(failed["state"], "unavailable");
+        assert!(failed["unavailable_since"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(failed["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("storage.v2 authority is unavailable"));
+
+        routes.query("test.read", Map::new()).await.unwrap();
+        let recovered = routes.storage_health_snapshot();
+        assert_eq!(recovered["ready"], true);
+        assert_eq!(recovered["state"], "ready");
+        assert_eq!(recovered["unavailable_since"], 0);
+        assert_eq!(recovered["last_error"], "");
+    }
+
+    #[tokio::test]
+    async fn non_availability_storage_errors_do_not_flap_the_verdict() {
+        let store = Arc::new(ScriptedStorage {
+            results: Mutex::new(VecDeque::from([Err(RouteStorageError::new(
+                "database_not_found",
+                "missing",
+                false,
+                None,
+                None,
+            ))])),
+        });
+        let routes = NativeRoutes::with_store(store);
+        routes.query("test.read", Map::new()).await.unwrap_err();
+        let health = routes.storage_health_snapshot();
+        assert_eq!(health["ready"], true);
+        assert_eq!(health["state"], "ready");
     }
 }

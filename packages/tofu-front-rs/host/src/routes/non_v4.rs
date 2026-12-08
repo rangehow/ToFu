@@ -898,10 +898,10 @@ pub(crate) async fn handle(
     // ── Health / Readiness / Metrics / Client Error ───────────────────
     match (method, path) {
         (&Method::GET | &Method::HEAD, "/api/health") => {
-            // Liveness must not wait on a storage RPC whose result was always
-            // discarded (`|| true`). A slow authority used to hold this route
-            // past the browser's probe deadline while the process was healthy.
-            let storage_ok = true;
+            // Liveness must not wait on a storage RPC. The route projects the
+            // last exact storage outcome observed by a route call, so a busy
+            // authority is reported truthfully without holding the probe.
+            let storage = routes.storage_health_snapshot();
             return Some(raw_json_response(
                 method,
                 StatusCode::OK,
@@ -913,7 +913,7 @@ pub(crate) async fn handle(
                     "bootId": boot_id(),
                     "codeFingerprint": executable_digest().await.map(|digest| json!({"kind": "executable", "digest": digest})),
                     "service": "tofu-front-host",
-                    "storage": { "ready": storage_ok, "state": "ready" },
+                    "storage": storage,
                     "boot": { "ready": true, "phase": "ready", "status": "ready" },
                 }),
             ));

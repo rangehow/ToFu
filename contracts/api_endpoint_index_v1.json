@@ -30,8 +30,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "common.admin_page",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -51,8 +53,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "common.admin_page",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -94,8 +98,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "artifacts.api_export_artifact",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -114,8 +120,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "artifacts.api_get_artifact_raw",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -134,8 +142,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "artifacts.api_get_artifact_view",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -155,7 +165,9 @@
       "responseContract": null,
       "rawSuccess": true,
       "summary": "Download the paired browser extension",
-      "tags": [],
+      "tags": [
+        "legacy"
+      ],
       "scope": "chat",
       "public": false,
       "requiredScopes": [
@@ -173,11 +185,12 @@
       "path": "/api/browser/file-transfers/<transfer_id>",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "browser.browser_file_transfer_abort",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
-      "bridge": true,
       "requiredScopes": null,
       "documented": false,
       "owner": "packages/tofu-front-rs/host/src/routes/browser.rs",
@@ -193,11 +206,12 @@
       "path": "/api/browser/file-transfers/<transfer_id>/chunks/<int:sequence>",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "browser.browser_file_transfer_chunk",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
-      "bridge": true,
       "requiredScopes": null,
       "documented": false,
       "owner": "packages/tofu-front-rs/host/src/routes/browser.rs",
@@ -213,11 +227,12 @@
       "path": "/api/browser/file-transfers/<transfer_id>/complete",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "browser.browser_file_transfer_complete",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
-      "bridge": true,
       "requiredScopes": null,
       "documented": false,
       "owner": "packages/tofu-front-rs/host/src/routes/browser.rs",
@@ -233,11 +248,12 @@
       "path": "/api/browser/file-transfers/<transfer_id>/start",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "browser.browser_file_transfer_start",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
-      "bridge": true,
       "requiredScopes": null,
       "documented": false,
       "owner": "packages/tofu-front-rs/host/src/routes/browser.rs",
@@ -253,11 +269,12 @@
       "path": "/api/browser/poll",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "browser.browser_poll",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
-      "bridge": true,
       "requiredScopes": null,
       "documented": false,
       "owner": "packages/tofu-front-rs/host/src/routes/browser.rs",
@@ -273,15 +290,16 @@
       "path": "/api/browser/ws",
       "transport": "websocket",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "Browser extension bridge WebSocket",
+      "tags": [
+        "browser"
+      ],
       "scope": "agents:bridge",
       "public": false,
       "requiredScopes": [
         "agents:bridge"
       ],
       "documented": true,
-      "bridge": true,
       "owner": "packages/tofu-front-rs/host/src/routes/browser/ws.rs",
       "handler": "handle_upgrade",
       "nativeOwner": [
@@ -293,8 +311,10 @@
       "path": "/api/client-error",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "common.client_error",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -334,11 +354,12 @@
       "path": "/api/desktop/poll",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "desktop.desktop_poll",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
-      "bridge": true,
       "requiredScopes": null,
       "documented": false,
       "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
@@ -355,8 +376,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
+      "summary": "Read a web resource through an approved paired node",
+      "tags": [],
+      "scope": null,
       "public": false,
-      "bridge": true,
       "requiredScopes": [
         "agents:bridge"
       ],
@@ -373,8 +396,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
+      "summary": "Open an approved paired TCP service",
+      "tags": [],
+      "scope": null,
       "public": false,
-      "bridge": true,
       "requiredScopes": [
         "agents:bridge"
       ],
@@ -389,8 +414,11 @@
       "method": "GET",
       "path": "/api/desktop/workspace-stream/<transfer_id>",
       "transport": "http",
+      "responseContract": null,
+      "summary": "Stream an approved workspace to the paired node",
+      "tags": [],
+      "scope": null,
       "public": false,
-      "bridge": true,
       "requiredScopes": [
         "agents:bridge"
       ],
@@ -405,8 +433,11 @@
       "method": "PUT",
       "path": "/api/desktop/workspace-stream/<transfer_id>",
       "transport": "http",
+      "responseContract": null,
+      "summary": "Receive an approved workspace from the paired node",
+      "tags": [],
+      "scope": null,
       "public": false,
-      "bridge": true,
       "requiredScopes": [
         "agents:bridge"
       ],
@@ -422,8 +453,10 @@
       "path": "/api/doc/parse",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "upload.parse_document",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -461,8 +494,10 @@
       "path": "/api/health",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "common.health_check",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": true,
       "requiredScopes": null,
@@ -482,8 +517,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "upload.serve_image",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -501,8 +538,10 @@
       "path": "/api/images/upload",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "upload.upload_image",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -520,8 +559,10 @@
       "path": "/api/oauth/callback",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "oauth.oauth_callback",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -540,8 +581,10 @@
       "path": "/api/oauth/callback",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "oauth.oauth_callback",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -560,8 +603,10 @@
       "path": "/api/oauth/login",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "oauth.oauth_login",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -580,8 +625,10 @@
       "path": "/api/oauth/login",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "oauth.oauth_login",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -600,8 +647,10 @@
       "path": "/api/oauth/logout",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "oauth.oauth_logout",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -620,8 +669,10 @@
       "path": "/api/oauth/logout",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "oauth.oauth_logout",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -640,8 +691,10 @@
       "path": "/api/oauth/store-token",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "oauth.oauth_store_token",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -719,8 +772,10 @@
       "path": "/api/paper/fetch-arxiv-stream",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "paper.fetch_arxiv_stream",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -739,8 +794,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "paper.serve_paper_image",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -758,8 +815,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "paper.serve_paper_pdf",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -777,8 +836,10 @@
       "path": "/api/paper/upload",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "paper.upload_paper",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -795,8 +856,10 @@
       "path": "/api/pdf/parse",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "upload.parse_pdf",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -814,8 +877,10 @@
       "path": "/api/pdf/vlm-parse",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "upload.pdf_vlm_parse",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -833,8 +898,10 @@
       "path": "/api/push",
       "transport": "websocket",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "push.push_ws",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -851,8 +918,10 @@
       "path": "/api/push/debug/presence",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "push.debug_presence",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -869,8 +938,10 @@
       "path": "/api/push/front-door-bridge",
       "transport": "websocket",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "push.push_front_door_bridge",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -887,8 +958,10 @@
       "path": "/api/ready",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "common.readiness_check",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": true,
       "requiredScopes": null,
@@ -1015,8 +1088,10 @@
       "path": "/api/translate/pptx",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "translate.translate_pptx_upload",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -1037,8 +1112,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "translate.translate_pptx_download",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -2720,8 +2797,10 @@
       "path": "/api/v4/boot",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "api_v4.boot_status",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -2738,8 +2817,10 @@
       "path": "/api/v4/boot/retry",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "api_v4.boot_retry",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -3589,8 +3670,10 @@
       "path": "/api/v4/chat/abort-conv/<conv_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_abort_conv_11",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3610,8 +3693,10 @@
       "path": "/api/v4/chat/abort/<task_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_abort_12",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3631,8 +3716,10 @@
       "path": "/api/v4/chat/autopilot/arm",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_autopilot_arm_4",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3652,8 +3739,10 @@
       "path": "/api/v4/chat/autopilot/disarm",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_autopilot_disarm_5",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3673,8 +3762,10 @@
       "path": "/api/v4/chat/autopilot/kick",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_autopilot_kick_6",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3694,8 +3785,10 @@
       "path": "/api/v4/chat/autopilot/report",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_autopilot_report_7",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3761,8 +3854,10 @@
       "path": "/api/v4/chat/flow-trace/<task_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_flow_trace_15",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3782,8 +3877,10 @@
       "path": "/api/v4/chat/human-response",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_human_response_9",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3803,8 +3900,10 @@
       "path": "/api/v4/chat/interrupt-command/<task_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_interrupt_command_13",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3824,8 +3923,10 @@
       "path": "/api/v4/chat/queue/<conv_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_queue_clear_3",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3845,8 +3946,10 @@
       "path": "/api/v4/chat/queue/<conv_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_queue_get_1",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3866,8 +3969,10 @@
       "path": "/api/v4/chat/queue/<conv_id>/<queue_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_queue_remove_2",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3887,8 +3992,10 @@
       "path": "/api/v4/chat/stdin-response",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_stdin_response_8",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -3931,8 +4038,10 @@
       "path": "/api/v4/chat/tool-state/<conv_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_chat_v4.chat_tool_state_10",
+      "tags": [
+        "chat"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -4191,8 +4300,10 @@
       "path": "/api/v4/conversations/<conv_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_conversations_v4.get_conv_7",
+      "tags": [
+        "conversations"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -4279,8 +4390,10 @@
       "path": "/api/v4/conversations/<conv_id>/compactions",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_conversations_v4.list_compactions_20",
+      "tags": [
+        "conversations"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -4299,8 +4412,10 @@
       "path": "/api/v4/conversations/<conv_id>/compactions/<archive_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_conversations_v4.get_compaction_21",
+      "tags": [
+        "conversations"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -4319,8 +4434,10 @@
       "path": "/api/v4/conversations/<conv_id>/debug-messages",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_conversations_v4.debug_messages_10",
+      "tags": [
+        "conversations"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -4387,8 +4504,10 @@
       "path": "/api/v4/conversations/<conv_id>/generate-title",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_conversations_v4.generate_conv_title_15",
+      "tags": [
+        "conversations"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -4408,8 +4527,10 @@
       "path": "/api/v4/conversations/<conv_id>/messages/by-id/<msg_id>/activity",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_conversations_v4.get_message_activity_8",
+      "tags": [
+        "conversations"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -4429,8 +4550,10 @@
       "path": "/api/v4/conversations/<conv_id>/preview",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_conversations_v4.conv_preview_9",
+      "tags": [
+        "conversations"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -4473,8 +4596,10 @@
       "path": "/api/v4/conversations/<conv_id>/settings",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_conversations_v4.patch_conv_settings_12",
+      "tags": [
+        "conversations"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -4517,8 +4642,10 @@
       "path": "/api/v4/conversations/<conv_id>/title",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_conversations_v4.rename_conv_14",
+      "tags": [
+        "conversations"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -5200,8 +5327,10 @@
       "path": "/api/v4/conversations/search",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_conversations_v4.search_convs_19",
+      "tags": [
+        "conversations"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5240,8 +5369,10 @@
       "path": "/api/v4/cost-experiments/report",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_config_v4.cost_experiment_report_2",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5339,8 +5470,10 @@
       "path": "/api/v4/daily-report",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.generate_daily_report_0",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5357,8 +5490,10 @@
       "path": "/api/v4/daily-report/<date_str>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.get_cached_report_1",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5375,8 +5510,10 @@
       "path": "/api/v4/daily-report/backfill/<date_str>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.backfill_report_2",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5393,8 +5530,10 @@
       "path": "/api/v4/daily-report/calendar/<int:year>/<int:month>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.get_calendar_month_3",
+      "tags": [
+        "v4"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -5411,8 +5550,10 @@
       "path": "/api/v4/daily-report/conv-count/<date_str>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.get_conv_count_8",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5429,8 +5570,10 @@
       "path": "/api/v4/daily-report/generate",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.start_generation_11",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5447,8 +5590,10 @@
       "path": "/api/v4/daily-report/inherited-todo",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.delete_inherited_todo_7",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5465,8 +5610,10 @@
       "path": "/api/v4/daily-report/inherited-todo",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.delete_inherited_todo_7",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5483,8 +5630,10 @@
       "path": "/api/v4/daily-report/inherited-todo-toggle",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.toggle_inherited_todo_6",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5501,8 +5650,10 @@
       "path": "/api/v4/daily-report/status/<date_str>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.get_generation_status_12",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5519,8 +5670,10 @@
       "path": "/api/v4/daily-report/task",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.delete_manual_task_10",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5537,8 +5690,10 @@
       "path": "/api/v4/daily-report/task",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.add_manual_task_9",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5555,8 +5710,10 @@
       "path": "/api/v4/daily-report/task-status",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.update_task_status_4",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -5573,8 +5730,10 @@
       "path": "/api/v4/daily-report/todo-toggle",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_daily_report_v4.toggle_tomorrow_todo_5",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6087,8 +6246,10 @@
       "path": "/api/v4/desktop/streams/<cmd_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_desktop_v4.desktop_stream_10",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6285,8 +6446,10 @@
       "path": "/api/v4/dispatch/endpoint-metrics",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.dispatch_endpoint_metrics_5",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6305,8 +6468,10 @@
       "path": "/api/v4/dispatch/key-override",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.dispatch_key_override_8",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6325,8 +6490,10 @@
       "path": "/api/v4/dispatch/key-stats",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.dispatch_key_stats_7",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6345,8 +6512,10 @@
       "path": "/api/v4/dispatch/model-health",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.dispatch_model_health_6",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6365,8 +6534,10 @@
       "path": "/api/v4/dispatch/quota",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.dispatch_quota_4",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6385,8 +6556,10 @@
       "path": "/api/v4/experiments/capabilities",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_config_v4.experiment_capabilities_1",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6404,8 +6577,10 @@
       "path": "/api/v4/features",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.features_9",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6424,8 +6599,10 @@
       "path": "/api/v4/features",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.save_features_10",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": [
@@ -6446,8 +6623,10 @@
       "path": "/api/v4/feishu/status",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_config_v4.feishu_status_3",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6565,8 +6744,10 @@
       "path": "/api/v4/images/generate",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_uploads_v4.generate_image_route_0",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -6584,8 +6765,10 @@
       "path": "/api/v4/images/models",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_uploads_v4.list_image_models_1",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -7368,8 +7551,10 @@
       "path": "/api/v4/logs/compress",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.log_compress_0",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -8109,7 +8294,7 @@
       "path": "/api/v4/meta",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
+      "summary": "Report the server and minimum compatible client builds",
       "tags": [],
       "scope": null,
       "public": true,
@@ -8680,8 +8865,10 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_motion_v4.serve_motion_file_6",
+      "tags": [
+        "v4"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -8742,8 +8929,10 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_motion_v4.serve_scene_file_8",
+      "tags": [
+        "v4"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -9097,8 +9286,10 @@
       "path": "/api/v4/network/proxy-test",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_config_v4.test_network_proxy_4",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -9560,7 +9751,7 @@
       "path": "/api/v4/openapi.json",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
+      "summary": "Return this canonical OpenAPI document",
       "tags": [],
       "scope": null,
       "public": true,
@@ -10213,8 +10404,10 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_builds_v4.read_paper_build_artifact_20",
+      "tags": [
+        "v4"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": [
@@ -10437,8 +10630,10 @@
       "path": "/api/v4/paper/deepen/start",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.start_deepen_task_9",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10685,8 +10880,10 @@
       "path": "/api/v4/paper/extract-images",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.extract_images_8",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10703,8 +10900,10 @@
       "path": "/api/v4/paper/fetch-arxiv",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.fetch_arxiv_6",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10722,8 +10921,10 @@
       "path": "/api/v4/paper/library",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.list_library_0",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10740,8 +10941,10 @@
       "path": "/api/v4/paper/library/<paper_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.delete_library_entry_4",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10758,8 +10961,10 @@
       "path": "/api/v4/paper/library/<paper_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.get_library_entry_2",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10776,8 +10981,10 @@
       "path": "/api/v4/paper/library/<paper_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.upsert_library_entry_3",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10794,8 +11001,10 @@
       "path": "/api/v4/paper/library/prune-broken",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.prune_broken_library_rows_5",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10812,8 +11021,10 @@
       "path": "/api/v4/paper/library/summaries",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.list_library_summaries_1",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10830,8 +11041,10 @@
       "path": "/api/v4/paper/notes",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.list_paper_notes_10",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10848,8 +11061,10 @@
       "path": "/api/v4/paper/notes",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.create_paper_note_11",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10866,8 +11081,10 @@
       "path": "/api/v4/paper/notes/<note_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.delete_paper_note_13",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10884,8 +11101,10 @@
       "path": "/api/v4/paper/notes/<note_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.update_paper_note_12",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10902,8 +11121,10 @@
       "path": "/api/v4/paper/openreview/autofill",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.openreview_autofill_7",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10941,8 +11162,10 @@
       "path": "/api/v4/paper/podcast/audio/<paper_hash>/<mode>/<lang>/<voice>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.serve_podcast_audio_24",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10959,8 +11182,10 @@
       "path": "/api/v4/paper/podcast/lookup",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.lookup_podcast_22",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10977,8 +11202,10 @@
       "path": "/api/v4/paper/podcast/poll",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.poll_podcast_task_21",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -10995,8 +11222,10 @@
       "path": "/api/v4/paper/podcast/script",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.get_podcast_script_23",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11013,8 +11242,10 @@
       "path": "/api/v4/paper/podcast/start",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.start_podcast_task_18",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11031,8 +11262,10 @@
       "path": "/api/v4/paper/podcast/status",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.podcast_status_17",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11139,8 +11372,10 @@
       "path": "/api/v4/paper/qa/poll",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.poll_qa_task_32",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11158,8 +11393,10 @@
       "path": "/api/v4/paper/qa/start",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.start_qa_task_31",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11177,8 +11414,10 @@
       "path": "/api/v4/paper/recommend",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.recommend_papers_route_38",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11196,8 +11435,10 @@
       "path": "/api/v4/paper/recommend/abort",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.abort_recommend_task_41",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11215,8 +11456,10 @@
       "path": "/api/v4/paper/recommend/poll",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.poll_recommend_task_40",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11234,8 +11477,10 @@
       "path": "/api/v4/paper/recommend/start",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.start_recommend_task_39",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11253,8 +11498,10 @@
       "path": "/api/v4/paper/reparse",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.reparse_paper_14",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11293,8 +11540,10 @@
       "path": "/api/v4/paper/report/cache",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.get_report_cache_47",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11313,8 +11562,10 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.export_report_46",
+      "tags": [
+        "v4"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -11332,8 +11583,10 @@
       "path": "/api/v4/paper/report/lookup",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.lookup_report_task_45",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11351,8 +11604,10 @@
       "path": "/api/v4/paper/report/poll",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.poll_report_task_43",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11370,8 +11625,10 @@
       "path": "/api/v4/paper/report/start",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.start_report_task_42",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11389,8 +11646,10 @@
       "path": "/api/v4/paper/review/venues",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.list_review_venues_44",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11408,8 +11667,10 @@
       "path": "/api/v4/paper/search-arxiv",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.search_arxiv_route_37",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11448,8 +11709,10 @@
       "path": "/api/v4/paper/translate/cache",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.get_translate_cache_36",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11467,8 +11730,10 @@
       "path": "/api/v4/paper/translate/lookup",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.lookup_translate_task_35",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11487,8 +11752,10 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.translate_paper_pdf_16",
+      "tags": [
+        "v4"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -11506,8 +11773,10 @@
       "path": "/api/v4/paper/translate/pdf/status",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.paper_pdf_translation_status_15",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11525,8 +11794,10 @@
       "path": "/api/v4/paper/translate/poll",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.poll_translate_task_34",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11544,8 +11815,10 @@
       "path": "/api/v4/paper/translate/start",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.start_translate_task_33",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11563,8 +11836,10 @@
       "path": "/api/v4/paper/video/lookup",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.lookup_video_abstract_20",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11581,8 +11856,10 @@
       "path": "/api/v4/paper/video/start",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_paper_v4.start_video_abstract_task_19",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11599,8 +11876,10 @@
       "path": "/api/v4/pdf/vlm-parse/<task_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_uploads_v4.pdf_vlm_cancel_3",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11618,8 +11897,10 @@
       "path": "/api/v4/pdf/vlm-parse/<task_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_uploads_v4.pdf_vlm_status_2",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11637,8 +11918,10 @@
       "path": "/api/v4/pdf/vlm-tasks",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_uploads_v4.pdf_vlm_find_tasks_4",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11656,8 +11939,10 @@
       "path": "/api/v4/pricing",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.pricing_data_2",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11676,8 +11961,10 @@
       "path": "/api/v4/pricing/data",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.pricing_data_1",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -11696,8 +11983,10 @@
       "path": "/api/v4/pricing/refresh",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_common_v4.pricing_refresh_3",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -14464,10 +14753,10 @@
         "capabilities"
       ],
       "scope": "capabilities",
+      "public": false,
       "requiredScopes": [
         "capabilities"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
       "handler": "create",
@@ -14485,10 +14774,10 @@
         "capabilities"
       ],
       "scope": "capabilities",
+      "public": false,
       "requiredScopes": [
         "capabilities"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
       "handler": "view",
@@ -14506,10 +14795,10 @@
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
       "handler": "confirm",
@@ -14527,10 +14816,10 @@
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
       "handler": "prepare",
@@ -14548,10 +14837,10 @@
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
       "handler": "serve",
@@ -14569,10 +14858,10 @@
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
       "handler": "serve",
@@ -14590,10 +14879,10 @@
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
       "handler": "serve",
@@ -14611,10 +14900,10 @@
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
       "handler": "serve",
@@ -14632,10 +14921,10 @@
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
       "handler": "serve",
@@ -14653,10 +14942,10 @@
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/colab.rs",
       "handler": "serve",
@@ -14669,15 +14958,15 @@
       "path": "/api/v4/resources/hub",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Unified Resource Hub snapshot",
+      "summary": "Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions and connectors",
       "tags": [
         "capabilities"
       ],
       "scope": "capabilities",
+      "public": false,
       "requiredScopes": [
         "capabilities"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
       "handler": "handle",
@@ -14690,15 +14979,15 @@
       "path": "/api/v4/resources/hub/items",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "List owner-registered custom resources",
+      "summary": "List owner-registered custom resources (cloud drives, cloud compute, custom network endpoints)",
       "tags": [
         "capabilities"
       ],
       "scope": "capabilities",
+      "public": false,
       "requiredScopes": [
         "capabilities"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
       "handler": "handle",
@@ -14711,15 +15000,15 @@
       "path": "/api/v4/resources/hub/items",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Register a custom resource item",
+      "summary": "Register a custom cloud drive, compute endpoint, or network resource",
       "tags": [
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
       "handler": "handle",
@@ -14737,10 +15026,10 @@
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
       "handler": "handle",
@@ -14758,10 +15047,10 @@
         "capabilities"
       ],
       "scope": "capabilities",
+      "public": false,
       "requiredScopes": [
         "capabilities"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
       "handler": "handle",
@@ -14779,10 +15068,10 @@
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
       "handler": "handle",
@@ -14795,15 +15084,15 @@
       "path": "/api/v4/resources/hub/items/<item_id>/probe",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Probe a custom resource item",
+      "summary": "Probe connectivity or local mount reachability for a custom resource item",
       "tags": [
         "capabilities"
       ],
       "scope": "admin",
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
       "handler": "handle",
@@ -15566,8 +15855,10 @@
       "path": "/api/v4/server-config",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_config_v4.get_server_config_0",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -15585,8 +15876,10 @@
       "path": "/api/v4/server-config",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_config_v4.save_server_config_5",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -15905,8 +16198,10 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_slides_v4.serve_deck_file_0",
+      "tags": [
+        "v4"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -15923,8 +16218,10 @@
       "path": "/api/v4/slides/<task_id>/pages/<int:n>.html",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_slides_v4.serve_page_html_2",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -15942,8 +16239,10 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_slides_v4.serve_page_preview_1",
+      "tags": [
+        "v4"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -15960,8 +16259,10 @@
       "path": "/api/v4/slides/<task_id>/pages/<int:n>/elements",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_slides_v4.list_page_elements_3",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -15978,8 +16279,10 @@
       "path": "/api/v4/slides/<task_id>/pages/<int:n>/patch",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_slides_v4.patch_page_route_4",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -15996,8 +16299,10 @@
       "path": "/api/v4/slides/import-template",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_slides_v4.import_template_route_5",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -16649,10 +16954,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_cash.rs",
       "handler": "handle",
@@ -16670,10 +16975,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_cash.rs",
       "handler": "handle",
@@ -16691,10 +16996,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings.rs",
       "handler": "handle",
@@ -16712,10 +17017,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
       "handler": "handle",
@@ -16733,10 +17038,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
       "handler": "handle",
@@ -16754,10 +17059,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
       "handler": "handle",
@@ -16775,10 +17080,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_clear.rs",
       "handler": "handle",
@@ -16796,10 +17101,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_provider_history.rs",
       "handler": "handle",
@@ -16817,10 +17122,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_nav_history.rs",
       "handler": "handle",
@@ -16838,10 +17143,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
       "handler": "handle",
@@ -16859,10 +17164,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
       "handler": "handle",
@@ -16880,10 +17185,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
       "handler": "handle",
@@ -16901,10 +17206,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
       "handler": "handle",
@@ -16922,10 +17227,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
       "handler": "handle",
@@ -16943,10 +17248,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
       "handler": "handle",
@@ -16964,10 +17269,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
       "handler": "handle",
@@ -16985,10 +17290,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
       "handler": "handle",
@@ -17006,10 +17311,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_asset_search.rs",
       "handler": "handle",
@@ -17027,10 +17332,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs",
       "handler": "handle",
@@ -17048,10 +17353,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
       "handler": "handle",
@@ -17069,10 +17374,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
       "handler": "handle",
@@ -17090,10 +17395,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
       "handler": "handle",
@@ -17111,10 +17416,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_asset_search.rs",
       "handler": "handle",
@@ -17132,10 +17437,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
       "handler": "handle",
@@ -17153,10 +17458,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
       "handler": "handle",
@@ -17174,10 +17479,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_strategy_archive.rs",
       "handler": "handle",
@@ -17195,10 +17500,10 @@
         "trading"
       ],
       "scope": "tasks",
+      "public": false,
       "requiredScopes": [
         "tasks"
       ],
-      "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_transactions.rs",
       "handler": "handle",
@@ -17829,8 +18134,10 @@
       "path": "/api/v4/videos/<video_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_videos_v4.video_status_1",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -17847,8 +18154,10 @@
       "path": "/api/v4/videos/upload",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_videos_v4.upload_video_0",
+      "tags": [
+        "v4"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -17932,8 +18241,10 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "api_v1_videos_v4.serve_video_2",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": false,
       "requiredScopes": null,
@@ -17951,8 +18262,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "common.dashboard_page",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": true,
       "requiredScopes": null,
@@ -17972,8 +18285,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "common.dashboard_page",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": true,
       "requiredScopes": null,
@@ -18014,8 +18329,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "common.favicon",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": true,
       "requiredScopes": null,
@@ -18034,8 +18351,10 @@
       "path": "/health/live",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "common.liveness_check",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": true,
       "requiredScopes": null,
@@ -18054,8 +18373,10 @@
       "path": "/health/quiescence",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "common.quiescence_check",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": false,
       "requiredScopes": null,
@@ -18074,8 +18395,10 @@
       "path": "/health/ready",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "common.orchestrator_readiness_check",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": true,
       "requiredScopes": null,
@@ -18094,8 +18417,10 @@
       "path": "/health/startup",
       "transport": "http",
       "responseContract": null,
-      "summary": "",
-      "tags": [],
+      "summary": "common.startup_check",
+      "tags": [
+        "legacy"
+      ],
       "scope": null,
       "public": true,
       "requiredScopes": null,
@@ -18115,8 +18440,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "common.login_signup_page",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": true,
       "requiredScopes": null,
@@ -18136,8 +18463,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "common.login_signup_page",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": true,
       "requiredScopes": null,
@@ -18180,8 +18509,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "common.login_signup_page",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": true,
       "requiredScopes": null,
@@ -18201,8 +18532,10 @@
       "transport": "http",
       "responseContract": null,
       "rawSuccess": true,
-      "summary": "",
-      "tags": [],
+      "summary": "common.login_signup_page",
+      "tags": [
+        "legacy"
+      ],
       "scope": "",
       "public": true,
       "requiredScopes": null,

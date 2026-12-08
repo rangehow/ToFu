@@ -108,8 +108,6 @@ fn read(root: &Path, relative: &str) -> Result<String, String> {
 
 fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     let api = api_v1::load(&read(root, api_v1::CONTRACT)?)?;
-    let route_owners = api_v1::load_route_owners(&read(root, api_v1::ROUTE_OWNERS_CONTRACT)?)?;
-    api_v1::validate_route_owners(root, &route_owners)?;
     let events = events::load(&read(root, events::CONTRACT)?)?;
     let storage_ops = storage_operations::load(&read(root, storage_operations::CONTRACT)?)?;
     let storage_v2_doc = storage_v2::load(&read(root, storage_v2::CONTRACT)?)?;
@@ -153,12 +151,12 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             output::rustfmt(
                 root,
                 api_v1::RUST_OUTPUT,
-                api_v1::render_rust(&api, &route_owners)?,
+                api_v1::render_rust(&api, tofu_contracts::route_registry::ROUTES)?,
             )?,
         ),
         Output::borrowed(
             api_v1::INDEX_OUTPUT,
-            api_v1::render_index(&api, &route_owners)?,
+            api_v1::render_index(&api, tofu_contracts::route_registry::ROUTES)?,
         ),
         // Events v1
         Output::borrowed(

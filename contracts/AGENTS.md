@@ -16,16 +16,16 @@ files are byte-for-byte fresh against their canonical contracts.
 Authority by surface:
 
 - **HTTP surface (`contracts/api_v1.yaml`)**: canonical for every registered
-  first-party HTTP/WebSocket operation (OpenAPI operation plus its
-  `x-tofu-route` record). OpenAPI paths use `{parameter}`; native
-  `x-tofu-route.rule` captures use `<parameter>`, verified by `tofu-xtask`
-  before emission. Generated `OPERATIONS` is the runtime registration table
-  consumed by authz and the debug dispatch fence.
-- **Native route owners (`contracts/route_owners_v1.json`)**: canonical map
-  from a legacy `api_v1.yaml` owner to the Rust module(s) that implement it.
-  `tofu-xtask contracts` rewrites the endpoint index `owner` to the first
-  native module, keeps the historical path in `legacyOwner`, emits
-  `nativeOwner`, and fails when a mapped module is missing.
+  first-party HTTP/WebSocket operation's OpenAPI schema and documentation.
+  OpenAPI paths use `{parameter}`; native `x-tofu-route.rule` captures use
+  `<parameter>`, verified by `tofu-xtask` before emission. Generated
+  `OPERATIONS` is the runtime registration table consumed by authz and the
+  debug dispatch fence.
+- **Route registration (`packages/tofu-contracts/src/route_registry.rs`)**:
+  hand-authored single source for method, rule, transport, scopes, owner and
+  handler. `tofu-xtask contracts` generates `OPERATIONS` and
+  `contracts/api_endpoint_index_v1.json` from it; `api_v1.yaml` is checked
+  against the table.
 - **API v4 bootstrap & SDK (`contracts/api_v4.yaml`)**: canonical for the
   v4 bootstrap metadata, minimum desktop/Android builds, SSE streaming byte
   budgets, and v4 product paths. Generates TypeScript, Kotlin, and Swift SDK
@@ -58,7 +58,7 @@ Authority by surface:
 
 | Canonical contract(s) | Generated consumer(s) |
 |---|---|
-| `contracts/api_v1.yaml` | `packages/tofu-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` (owners resolved through `contracts/route_owners_v1.json`) |
+| `contracts/api_v1.yaml` | `packages/tofu-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` (route rows from `packages/tofu-contracts/src/route_registry.rs`) |
 | `contracts/events_v1.json` | `packages/tofu-contracts/src/generated_events_v1.rs`, `frontend/src/api/event-contract.generated.ts` |
 | `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` | `contracts/fixtures/events/*.json` (71), `contracts/fixtures/push/*.json` (26), `contracts/fixtures/sync_v3/*.json` (9) |
 | `contracts/storage_operations_v1.json` | `packages/tofu-contracts/src/generated_storage_operations.rs` |

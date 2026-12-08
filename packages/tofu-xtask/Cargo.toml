@@ -17,6 +17,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
 sha2 = "0.10"
 tempfile = "3"
+tofu-contracts = { path = "../tofu-contracts" }
 
 [lints.rust]
 unsafe_code = "forbid"

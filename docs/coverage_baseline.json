@@ -1,0 +1,11 @@
+{
+  "contract": "tofu.coverage-baseline/v1",
+  "package": "tofu-front-host",
+  "command": "cargo llvm-cov --locked --offline -p tofu-front-host --tests --summary-only --fail-under-lines 54 --fail-under-functions 55",
+  "recordedAt": "2026-12-09",
+  "linesPercent": 54.31,
+  "functionsPercent": 55.45,
+  "regionsPercent": 55.89,
+  "minimumLinesPercent": 54,
+  "minimumFunctionsPercent": 55
+}

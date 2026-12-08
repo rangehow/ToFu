@@ -195,20 +195,45 @@ if [ "$RELOAD_OK" -eq 0 ]; then
     done
 fi
 
-say "Restarting tofu-server onto published release $EXPECTED_SHA..."
-RESTART_PAYLOAD="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server" }))' "$PROJECT")"
-curl -fsS -m 600 -X POST "$SUPERVISOR/restart" \
-    -H 'content-type: application/json' \
-    --data-binary "$RESTART_PAYLOAD" >/dev/null
+live_binary_sha() {
+    curl -fsS -m 3 "$SERVER/api/health" 2>/dev/null | node -e '
+      let s = ""; process.stdin.on("data", c => s += c).on("end", () => {
+        try { console.log(JSON.parse(s)?.codeFingerprint?.digest || ""); } catch {}
+      });
+    ' || true
+}
+
+CURRENT_LIVE_SHA="$(live_binary_sha)"
+if [ "$CURRENT_LIVE_SHA" = "$EXPECTED_SHA" ]; then
+    say "tofu-server is already serving published release $EXPECTED_SHA (skipping redundant restart)."
+else
+    say "Restarting tofu-server onto published release $EXPECTED_SHA..."
+    RESTART_PAYLOAD="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server" }))' "$PROJECT")"
+    RESTART_STATUS="$(curl -sS -m 600 -o /tmp/tofu_deploy_restart.out -w "%{http_code}" -X POST "$SUPERVISOR/restart" \
+        -H 'content-type: application/json' \
+        --data-binary "$RESTART_PAYLOAD" || echo 000)"
+    if [ "$RESTART_STATUS" != "200" ] && [ "$RESTART_STATUS" != "202" ]; then
+        if [ "$RESTART_STATUS" = "409" ] && [ "$(live_binary_sha)" = "$EXPECTED_SHA" ]; then
+            say "Restart returned 409 because the manager already transitioned tofu-server to $EXPECTED_SHA."
+        elif [ "$RESTART_STATUS" = "409" ]; then
+            say "Restart returned 409 (worker lifecycle busy); retrying once after 2s..."
+            sleep 2
+            curl -fsS -m 600 -X POST "$SUPERVISOR/restart" \
+                -H 'content-type: application/json' \
+                --data-binary "$RESTART_PAYLOAD" >/dev/null
+        else
+            cat /tmp/tofu_deploy_restart.out >&2 || true
+            rm -f /tmp/tofu_deploy_restart.out
+            die "Supervisor /restart failed with HTTP $RESTART_STATUS"
+        fi
+    fi
+    rm -f /tmp/tofu_deploy_restart.out
+fi
 
 # Verify the live server serves the exact published binary digest.
 MATCHED=0
 for _ in $(seq 1 60); do
-    LIVE_SHA="$(curl -fsS -m 3 "$SERVER/api/health" 2>/dev/null | node -e '
-      let s = ""; process.stdin.on("data", c => s += c).on("end", () => {
-        try { console.log(JSON.parse(s)?.codeFingerprint?.digest || ""); } catch {}
-      });
-    ' || true)"
+    LIVE_SHA="$(live_binary_sha)"
     if [ "$LIVE_SHA" = "$EXPECTED_SHA" ]; then
         MATCHED=1
         break

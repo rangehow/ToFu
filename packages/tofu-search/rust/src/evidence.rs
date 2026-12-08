@@ -441,6 +441,22 @@ pub fn build_dossier(query: &str, pages: &[EvidencePage], max_chars: usize) -> D
             *counts.entry(facet).or_default() += 1;
         }
     }
+    // A page title is exact source text and is displayed above its passages.
+    // It can establish a document-level identifier even when the selected
+    // body passage does not repeat it.
+    let mut title_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for page in pages.iter().filter(|page| page.text.is_some()) {
+        let title_match = lexical::matching_text(&page.title);
+        if title_match.trim().is_empty() {
+            continue;
+        }
+        let title_terms: HashSet<String> = lexical::tokenize(&page.title).into_iter().collect();
+        for (index, facet) in dossier.facets.iter().enumerate() {
+            if facet_supports(facet, &title_match, &title_terms) {
+                *title_counts.entry(index).or_default() += 1;
+            }
+        }
+    }
     dossier.coverage = dossier
         .facets
         .iter()
@@ -448,7 +464,11 @@ pub fn build_dossier(query: &str, pages: &[EvidencePage], max_chars: usize) -> D
         .map(|(index, facet)| {
             (
                 facet.label.clone(),
-                counts.get(&index).copied().unwrap_or(0),
+                counts
+                    .get(&index)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(title_counts.get(&index).copied().unwrap_or(0)),
             )
         })
         .collect();
@@ -902,12 +922,35 @@ fn text_blocks(text: &str) -> Vec<TextBlock> {
             if let Some(start) = paragraph_start.take() {
                 push_blocks(&chars, start, paragraph_end, &heading, &mut out);
             }
-            let content = trimmed
-                .iter()
-                .skip_while(|&&c| c == '#')
-                .copied()
-                .collect::<Vec<char>>();
-            heading = chars::strip(&content).iter().collect();
+            let mut start = index;
+            while start < line_end && chars[start].is_whitespace() {
+                start += 1;
+            }
+            while start < line_end && chars[start] == '#' {
+                start += 1;
+            }
+            while start < line_end && chars[start].is_whitespace() {
+                start += 1;
+            }
+            let mut end = line_end;
+            while end > start && chars[end - 1].is_whitespace() {
+                end -= 1;
+            }
+            if start < end {
+                // A heading is exact source text, not just a location hint.
+                // Keeping it as a block lets an identifier such as `2.5.8`
+                // be covered by the heading that introduces the passage.
+                let heading_text: String = chars[start..end].iter().collect();
+                out.push(TextBlock {
+                    text: heading_text.clone(),
+                    start,
+                    end,
+                    heading: heading_text.clone(),
+                });
+                heading = heading_text;
+            } else {
+                heading.clear();
+            }
         } else if line.iter().all(|&c| chars::is_space(c)) {
             if let Some(start) = paragraph_start.take() {
                 push_blocks(&chars, start, paragraph_end, &heading, &mut out);
@@ -1349,6 +1392,47 @@ mod tests {
             "The official target fact is 42 units.",
         )];
         assert!(coverage_complete("official target fact", &linked, 8_000));
+    }
+
+    #[test]
+    fn heading_identifiers_are_exact_coverage() {
+        let text = "# Understanding Success Criterion 2.5.8: Target Size (Minimum)\n\nThe target is at least 24 by 24 CSS pixels.";
+        let dossier = build_dossier(
+            "2.5.8 target size 24 by 24 CSS pixels",
+            &[page(
+                "https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum",
+                text,
+            )],
+            8_000,
+        );
+        assert!(dossier.gaps.is_empty(), "{:?}", dossier.gaps);
+        assert!(dossier
+            .units
+            .iter()
+            .any(|unit| unit.quote.contains("2.5.8")));
+        for unit in &dossier.units {
+            let quoted: String = text
+                .chars()
+                .skip(unit.start)
+                .take(unit.end - unit.start)
+                .collect();
+            assert_eq!(quoted, unit.quote);
+        }
+    }
+
+    #[test]
+    fn page_titles_cover_document_identifiers() {
+        let pages = [EvidencePage {
+            url: "https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum".into(),
+            title: "Understanding Success Criterion 2.5.8: Target Size (Minimum)".into(),
+            text: Some("The target is at least 24 by 24 CSS pixels.".into()),
+            ..EvidencePage::default()
+        }];
+        assert!(coverage_complete(
+            "2.5.8 target size 24 by 24 CSS pixels",
+            &pages,
+            8_000
+        ));
     }
 
     #[test]

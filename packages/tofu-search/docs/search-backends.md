@@ -86,17 +86,17 @@ no API keys answered the twelve-case v2 cohort through Exa MCP. A single
 `web_search` per case with `numResults=6` and `includeContent=true` returned
 24/24 literal facts, 11/12 authority-host hints, 0 errors, declared cost $0 and
 a mean tool time of 2,709 ms. Tofu returned 24/24 facts, 12/12 host hints, 0
-errors and $0 at 3,388 ms mean; the v1 subset is 12/12 facts and 6/6 hosts at
-3,970 ms versus Pi 2,714 ms. EU is 8/8 at 2.4 s; WCAG is the slow case at 6.8 s
-with 9/10 coverage. A repeat query reuses exact archived evidence: EU 466 ms,
-PostgreSQL 46 ms. Raw records:
-`packages/tofu-core-rs/tests/fixtures/free-depth-cases-v2.json`.
+errors and $0 at **1,806 ms mean**; the v1 subset is 12/12 facts and 6/6 hosts
+at 2,135 ms versus Pi 2,714 ms. WCAG is 1.8 s at 10/10, EU 1.3 s at 8/8, and
+BOE 4.5 s at 8/9 is the remaining slow case. A repeat query reuses exact
+archived evidence: EU 466 ms, PostgreSQL 46 ms. Frozen manifests live under
+`packages/tofu-core-rs/tests/fixtures/`.
 
-**Coverage-driven content supplement (2026-12-08).** Keyless Exa MCP
-(`web_search_exa`) is called only when the free rows' content does not cover
-every query facet, using the same coverage function as the resident reader.
-It is a content supplement, not the ranking authority, and explicit engine
-selections never use it. Before any network call, the owner evidence archive is
+**Coverage-gated content race (2026-12-08).** Free discovery and keyless Exa
+MCP (`web_search_exa`) start together. The content lane wins only when its text
+covers every facet; otherwise the free/official rows are kept and the lane's
+text is merged as a supplement. Page titles and exact headings count as
+document-level coverage. Before any network call, the owner evidence archive is
 checked; a query with complete prior coverage returns the exact archived
 dossier. A latency-first hosted
 lane that becomes the primary path for deployments with a BYOK/gateway

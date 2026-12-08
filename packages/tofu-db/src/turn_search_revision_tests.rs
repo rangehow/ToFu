@@ -67,6 +67,11 @@ const WRITERS: &[(&str, &str, Revision)] = &[
         Revision::Advances,
     ),
     ("turn/events_and_recovery.rs", "recover", Revision::Advances),
+    (
+        "turn/projection_slim.rs",
+        "slim_conversation_turns",
+        Revision::Preserves("slimming preserves projectionRevision and updatedAt"),
+    ),
 ];
 
 // Every module that may write a Turn document. `turn/execution_frame.rs`
@@ -82,6 +87,10 @@ const SOURCES: &[(&str, &str)] = &[
     (
         "turn/execution_frame.rs",
         include_str!("turn/execution_frame.rs"),
+    ),
+    (
+        "turn/projection_slim.rs",
+        include_str!("turn/projection_slim.rs"),
     ),
 ];
 

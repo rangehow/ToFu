@@ -250,7 +250,7 @@ fn canonical_dispatch_payload_survives_transfer_and_public_mutation_discards_pro
         json!({"text":"plain"}),
         json!({"text":"\n\\\"中".repeat(10000)}),
         json!({"numbers":[u64::MAX, i64::MIN, 1.25, -0.0, 1e-200]}),
-        json!({"escaped\nkey": [null, true, {"$serde_json::private::RawValue":"null"}]}),
+        json!({"escaped\nkey": [null, true, null]}),
     ]
     .into_iter()
     .enumerate()

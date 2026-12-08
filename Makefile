@@ -58,7 +58,12 @@ test: ## Run the fast core workspace tests (CLI, manager, runtime, contracts, fa
 	$(RUST_TEST) -p tofu-cli -p tofu-manager -p tofu-runtime -p tofu-agent-runtime -p tofu-resource-fabric -p tofu-process-identity -p tofu-contracts
 
 test-full: check-rust-locks ## Run ALL crates in the unified Cargo workspace
-	RUST_TEST_THREADS=8 $(RUST_TEST) --workspace
+	@set -eu; \
+	fixture="$${TOFUDB_CERTIFICATION_BIN:-}"; \
+	if [ -z "$$fixture" ]; then \
+		fixture=$$($(CARGO) run --quiet --locked --offline -p tofu-xtask -- server-test-authority); \
+	fi; \
+	TOFUDB_CERTIFICATION_BIN="$$fixture" RUST_TEST_THREADS=8 $(RUST_TEST) --workspace
 
 test-native: test-api test-engine test-storage test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index ## Run the composed native runtime suites
 

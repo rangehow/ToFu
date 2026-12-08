@@ -33,6 +33,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub const ENGINE_SOURCE_ROOT_ENV: &str = "TOFU_ENGINE_SOURCE_ROOT";
 pub const STORAGE_CONTRACT_DIGEST_DOMAIN: &[u8] = b"tofu-storage-contract-v1\0";
 pub const APPLICATION_STORAGE_CONTRACTS: [&str; 3] = [
     "contracts/storage_v2.json",
@@ -700,7 +701,10 @@ fn fsync_dir(directory: &Path) {
 }
 
 fn atomic_write_bytes(path: &Path, content: &[u8], mode: Option<u32>) -> Result<(), String> {
-    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -734,7 +738,10 @@ fn atomic_write_bytes(path: &Path, content: &[u8], mode: Option<u32>) -> Result<
 }
 
 fn atomic_install_file(source: &Path, dest: &Path, mode: u32) -> Result<(), String> {
-    let parent = dest.parent().unwrap_or(Path::new("."));
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -940,7 +947,10 @@ fn build_identity_json(binary: &Path) -> Result<Object, String> {
     let env = process_environment();
     let output = child::run(Spec {
         argv: vec![binary.to_string_lossy().into_owned(), "--build-info".into()],
-        cwd: binary.parent().unwrap_or(Path::new("/")),
+        cwd: binary
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("/")),
         environment: &env,
         timeout: SMOKE_TIMEOUT_SECS,
         progress: None,
@@ -1125,7 +1135,10 @@ pub fn deploy_engine(
     let today: String = now_iso[..10].replace('-', "");
     let env_file = project.join(".env");
 
-    let dest_parent = dest.parent().unwrap_or(Path::new("."));
+    let dest_parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     fs::create_dir_all(dest_parent).map_err(|e| e.to_string())?;
 
     if !same_file {
@@ -1291,7 +1304,7 @@ pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
 
 fn try_gate_lock_nonblocking(root: &Path) -> Result<Option<FlockLease>, String> {
     let lock_path = root.join(CERTIFICATION_GATE_LOCK);
-    if let Some(parent) = lock_path.parent() {
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let file = OpenOptions::new()
@@ -1366,13 +1379,15 @@ fn installed_engine_identity(binary: &Path, environment: &Env) -> Result<(String
 /// serving worker. Only an existing verified record can certify a deployment.
 pub fn prepare_managed_engine(
     project: &Path,
+    source_root: &Path,
     environment: &Env,
     explicit_override: Option<&Value>,
     build: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<Value, String> {
     let project = &fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let source_root = &fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
     let binary = managed_engine_destination(project, environment);
-    let Some(source) = source_fingerprint(project)? else {
+    let Some(source) = source_fingerprint(source_root)? else {
         // Without a checkout-owned engine source there is no source identity to
         // compare; a configured external engine stays under its owner's path,
         // but its configured pin still has to match its bytes.
@@ -1384,14 +1399,14 @@ pub fn prepare_managed_engine(
         }
         return Ok(json!({"decision": "current"}));
     };
-    let contract = storage_contract_sha256(project)?;
+    let contract = storage_contract_sha256(source_root)?;
     let _gate = try_gate_lock_nonblocking(project)?
         .ok_or("another storage engine preparation is in progress")?;
     let installed = installed_engine_identity(&binary, environment);
     let previous_config = envpolicy::read_dotenv(&project.join(".env"))?;
     let require_unchanged_inputs = || -> Result<(), String> {
-        if source_fingerprint(project)?.as_deref() != Some(&source)
-            || storage_contract_sha256(project)? != contract
+        if source_fingerprint(source_root)?.as_deref() != Some(&source)
+            || storage_contract_sha256(source_root)? != contract
         {
             return Err("Storage source or contracts changed during engine preparation.".into());
         }
@@ -1587,7 +1602,7 @@ esac
         fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
         let digest = sha256_file(&candidate).unwrap();
         let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
-        let decision = prepare_managed_engine(&root, &env, None, || Ok(candidate)).unwrap();
+        let decision = prepare_managed_engine(&root, &root, &env, None, || Ok(candidate)).unwrap();
         assert_eq!(decision["decision"], "deployed-uncertified");
         assert_eq!(sha256_file(&installed).unwrap(), digest);
         assert_eq!(
@@ -1603,12 +1618,63 @@ esac
     }
 
     #[test]
+    fn a_committed_snapshot_is_the_engine_identity_when_the_checkout_is_dirty() {
+        let root = temp("engine-source-root");
+        let installed = make_mini_project(&root);
+        let clean = temp("engine-source-root-clean");
+        make_mini_project(&clean);
+        let clean_source = source_fingerprint(&clean).unwrap().unwrap();
+        fs::write(
+            &installed,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+    --build-info) echo '{{"format":"tofu-db-build.v1","source_sha256":"{clean_source}"}}' ;;
+    *) echo tofu-db ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        // The fixture rewrote the executable, so its old build receipt no
+        // longer pins these bytes.
+        let _ = fs::remove_file(installed.parent().unwrap().join("build.json"));
+        fs::write(
+            root.join("packages/tofu-db/src/lib.rs"),
+            "pub fn dirty_checkout() {}\n",
+        )
+        .unwrap();
+        let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
+        assert_eq!(
+            certification::build_source_identity(&installed).unwrap(),
+            clean_source
+        );
+
+        // The committed snapshot still matches the installed engine; the dirty
+        // working tree does not get to trigger a rebuild during restart.
+        let decision = prepare_managed_engine(&root, &clean, &env, None, || {
+            Err("the working tree must not be built".into())
+        })
+        .unwrap();
+        assert_eq!(decision["decision"], "current");
+
+        let error = prepare_managed_engine(&root, &root, &env, None, || {
+            Err("dirty checkout build".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("dirty checkout build"), "{error}");
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(clean);
+    }
+
+    #[test]
     fn a_source_change_during_the_build_preserves_the_installed_engine() {
         let root = temp("engine-build-drift");
         let installed = make_mini_project(&root);
         let previous_digest = sha256_file(&installed).unwrap();
         let env = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into())]);
-        let error = prepare_managed_engine(&root, &env, None, || {
+        let error = prepare_managed_engine(&root, &root, &env, None, || {
             fs::write(
                 root.join("packages/tofu-db/src/lib.rs"),
                 "pub fn newer() {}\n",
@@ -1638,7 +1704,7 @@ esac
             ("TOFUDB_ENGINE_CERTIFICATION".into(), "off".into()),
             ("TOFUDB_BIN".into(), target.to_string_lossy().into_owned()),
         ]);
-        let result = prepare_managed_engine(&root, &env, None, || {
+        let result = prepare_managed_engine(&root, &root, &env, None, || {
             panic!("certification artifacts are not managed build destinations");
         })
         .unwrap();

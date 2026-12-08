@@ -101,6 +101,7 @@ pub struct CompiledContextView {
 }
 
 impl CompiledContextView {
+    #[cfg(test)]
     pub fn cache_breakpoint_count(&self) -> usize {
         self.messages
             .iter()

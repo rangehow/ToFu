@@ -50,7 +50,7 @@ pub(crate) use working_facts_handlers::{project_review_facts};
 use working_facts_handlers::{handle_read_working_fact_consumers, handle_read_working_facts, handle_update_working_facts};
 #[cfg(test)]
 use working_facts_handlers::{working_facts_key};
-pub(crate) use merge_and_projection::{FrontmatterOutcome, coerce_str_list, find_lesson_by_id, load_all_lesson_records, load_eligible_flat_memories, parse_frontmatter, py_title_case, secret_findings, secret_refusal_message, utc_iso_micros_now, utc_iso_secs_now, value_as_py_str, which_binary, write_text_file_atomic};
+pub(crate) use merge_and_projection::{coerce_str_list, find_lesson_by_id, load_all_lesson_records, load_eligible_flat_memories, parse_frontmatter, py_title_case, secret_findings, secret_refusal_message, utc_iso_micros_now, value_as_py_str, which_binary, write_text_file_atomic};
 pub(super) use merge_and_projection::{memory_fs_mutex};
 use merge_and_projection::{FlatFileOutcome, FlatMemoryLookup, FlatMemoryMergeSource, LocatedMemory, build_write_provenance, edited_provenance, flat_memory_revision_is_current, format_commas, invalidate_memory_listing_snapshot, json_is_truthy, locate_flat_memory, locate_flat_memory_on_disk, memory_revision_conflict, package_guard_message, prepare_new_memory_record, project_flat_memory_file, py_repr_str, read_flat_memory_file, replace_flat_memory_if_current, scan_flat_memories, serialize_memory_markdown, stage_memory_write, target_memory_dir, truncate_utf8};
 #[cfg(test)]

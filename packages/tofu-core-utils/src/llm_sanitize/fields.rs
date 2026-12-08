@@ -2,8 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::{json, Map, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 
+#[cfg(test)]
 use crate::error::{CoreUtilsError, CoreUtilsResult};
 
 use super::py_compat::{py_truthy, without_key};
@@ -44,6 +47,7 @@ pub fn is_api_message_field(key: &str) -> bool {
     API_MESSAGE_FIELDS.contains(&key)
 }
 
+#[cfg(test)]
 #[inline]
 pub fn is_same_role_seam_source_field(key: &str) -> bool {
     SAME_ROLE_SEAM_SOURCE_FIELDS.contains(&key)
@@ -103,6 +107,7 @@ pub fn strip_non_api_fields_messages(
 /// Allows Python callers to keep arbitrary Python container copy semantics
 /// (cycles, aliases, tuples, custom `__deepcopy__`, non-JSON scalars) while
 /// Rust owns allow-list filtering, seam-hint decisions, and stripped-key audits.
+#[cfg(test)]
 pub fn plan_strip_non_api_fields(
     descriptors: &[Value],
     carry_same_role_seam_hints: bool,
@@ -151,6 +156,7 @@ pub fn plan_strip_non_api_fields(
     )
 }
 
+#[cfg(test)]
 pub fn op_strip_non_api_fields(payload: &Value) -> CoreUtilsResult<Value> {
     let carry = payload
         .get("carry_same_role_seam_hints")
@@ -175,12 +181,4 @@ pub fn op_strip_non_api_fields(payload: &Value) -> CoreUtilsResult<Value> {
         "stripped_keys": stripped_keys,
         "dropped_messages": dropped_messages,
     }))
-}
-
-pub fn op_strip_tool_calls(payload: &Value) -> CoreUtilsResult<Value> {
-    let msg = payload
-        .get("message")
-        .and_then(Value::as_object)
-        .ok_or_else(|| CoreUtilsError::type_error("message must be a dict"))?;
-    Ok(Value::Object(strip_tool_calls(msg)))
 }

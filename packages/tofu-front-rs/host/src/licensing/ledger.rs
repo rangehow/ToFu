@@ -314,7 +314,7 @@ impl LicenseStore {
         };
 
         let path = self.ledger_file(owner)?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         {

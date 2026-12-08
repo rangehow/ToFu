@@ -85,6 +85,7 @@ async fn synthesize_daily_report(
     let convs = match routes.query("conversation.list", payload).await {
         Ok(Value::Object(obj)) => obj
             .get("conversations")
+            .or_else(|| obj.get("items"))
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default(),

@@ -516,7 +516,6 @@ pub fn enforce_context_before_round(
                 Ok(text) => text.clone(),
                 Err(_) => String::new(),
             };
-            let pre_serialized = serialize_messages(messages);
             let mut receipt_obj = serde_json::Map::new();
             receipt_obj.insert("format".into(), json!("tofu.compaction-receipt/v1"));
             receipt_obj.insert("status".into(), json!("completed"));
@@ -539,7 +538,12 @@ pub fn enforce_context_before_round(
                     if let Some(obj) = archive_doc.as_object_mut() {
                         obj.insert("archiveId".into(), json!(archive_id));
                         obj.insert("trigger".into(), json!(trigger));
-                        obj.insert("messages".into(), pre_serialized);
+                        // Durable Turns and the Unified Context Ledger already retain
+                        // conversation history; omit duplicating the full pre-compaction
+                        // transcript snapshot while preserving counts, summary, receipt,
+                        // and the adopted post-compaction working view.
+                        obj.insert("messages".into(), json!([]));
+                        obj.insert("msgsBefore".into(), json!(msgs_before));
                         obj.insert("postMessages".into(), serialize_messages(&pending.view));
                         obj.insert("summary".into(), json!(summary_text));
                         obj.insert("tokensBefore".into(), json!(tokens_before as i64));

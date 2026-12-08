@@ -24,7 +24,7 @@ import {
 } from './api/transport';
 import { showAuthExpiredBanner } from './connectivity-banner-host';
 import { inspectSurfaceTree } from './surfaces/provenance';
-import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspacePath } from './application-shell/page-host';
+import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspaceFromPath, workspacePath } from './application-shell/page-host';
 import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/feature-load-recovery';
 import { createFeatureModuleCache } from './core/feature-module-cache';
 import type { TurnRuntime } from './core/turn-runtime';
@@ -364,8 +364,9 @@ setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation
 /* File upload, image shrink, PDF/VLM, archive & video lazy runtime: loaded on
  * demand when a user attaches/drops/pastes media or restores a pending VLM job. */
 setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.generated.js'));
-/* The Devices page is a workspace: opening it is navigation, so the address is deep-linkable. */
-registerAction('openDevices', () => goToWorkspace('devices'));
+/* The Resource Hub (aliased as Devices for compatibility) is a deep-linkable workspace. */
+registerAction('openResources', () => goToWorkspace('resources'));
+registerAction('openDevices', () => goToWorkspace('resources'));
 
 /* Unified Command Palette (⌘K) & Keyboard Shortcuts Help (⌘/): lazy lit-html surfaces (zero startup bytes). */
 const dispatchAppAction = (name: string, ...args: unknown[]): void => {
@@ -512,6 +513,7 @@ const preloadIdleFeatures = (): void => {
 const WORKSPACE_PRELOAD_ENTRIES: Readonly<Record<string, string>> = {
   world: 'openWorld',
   devices: '_mountDevicesPage',
+  resources: '_mountDevicesPage',
   paper: 'togglePaperMode',
 };
 const installIntentFeaturePreload = (): void => {
@@ -602,7 +604,7 @@ export function startApplication(): Promise<void> {
       }
       const name = page === 'world' ? 'openWorld' : page === 'devices' ? '_mountDevicesPage' : 'togglePaperMode';
       await loadDomain(name);
-      if (workspacePath().split('/')[0] !== page) return;
+      if (workspaceFromPath(workspacePath()) !== page) return;
       const open = getFeatureBinding(name);
       if (typeof open === 'function') await (open as () => unknown)();
       showWorkspace(page);

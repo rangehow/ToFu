@@ -104,6 +104,7 @@ pub mod research;
 pub mod research_ext;
 pub mod resource_endpoint_probe;
 pub mod resource_oci_runtime;
+pub mod resources_hub;
 mod response_surfaces;
 mod review_fact_bindings;
 pub mod router;
@@ -231,6 +232,7 @@ pub struct NativeRoutes {
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     wechat_login_network: Option<Arc<dyn channels::wechat::WeChatNetwork>>,
+    wechat_bridge_wake: Arc<tokio::sync::Notify>,
     paper_build_instance: String,
     active_paper_builds: paper_builds_ext::ActivePaperBuilds,
     /// Wake hint for paper-build task settlement. The durable task record in
@@ -292,6 +294,7 @@ impl NativeRoutes {
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             wechat_login_network: None,
+            wechat_bridge_wake: Arc::new(tokio::sync::Notify::new()),
             paper_build_instance: paper_build_instance(),
             active_paper_builds: paper_builds_ext::ActivePaperBuilds::default(),
             paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
@@ -558,6 +561,13 @@ impl NativeRoutes {
             .unwrap_or_else(channels::wechat::default_network)
     }
 
+    /// Wake the resident 微信 message bridge after an account change or a
+    /// completed QR login. A notification is a hint: the bridge re-reads the
+    /// durable account before it acts.
+    pub(crate) fn wechat_bridge_wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.wechat_bridge_wake)
+    }
+
     /// Wake hint fired when a durable paper-build task settles. The
     /// `paper.build.task.v1` record stays authoritative, so a waiter must
     /// re-read the status route after each wake; this only removes fixed-count
@@ -652,7 +662,10 @@ impl NativeRoutes {
     pub(crate) fn logs_dir(&self) -> PathBuf {
         self.logs_dir_override.clone().unwrap_or_else(|| {
             let data = self.data_dir();
-            data.parent().unwrap_or_else(|| Path::new(".")).join("logs")
+            data.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("logs")
         })
     }
 
@@ -660,6 +673,7 @@ impl NativeRoutes {
         self.uploads_dir_override.clone().unwrap_or_else(|| {
             let data = self.data_dir();
             data.parent()
+                .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."))
                 .join("uploads")
         })

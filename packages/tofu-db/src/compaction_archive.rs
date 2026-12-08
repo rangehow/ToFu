@@ -1120,6 +1120,7 @@ pub(crate) fn update_summary(
         summary_version,
         request.committed_at_ms,
     )?;
+    let mut receipt_retired = false;
     if let Some(receipt_json) = &request.receipt_json {
         if receipt_json.len() > MAX_RECEIPT_BYTES {
             return Err(invalid_input("archive receipt exceeds 32 KiB"));
@@ -1128,6 +1129,7 @@ pub(crate) fn update_summary(
             .map_err(|_| invalid_input("archive receipt is invalid"))?;
         let receipt = receipt_object(receipt)
             .map_err(|_| invalid_input("archive receipt must be an object"))?;
+        receipt_retired = receipt.get("status").and_then(Value::as_str) == Some("retired");
         let (_, version) = load_value(
             database,
             transaction,
@@ -1144,6 +1146,40 @@ pub(crate) fn update_summary(
             version,
             request.committed_at_ms,
         )?;
+    }
+    if receipt_retired {
+        // A retired checkpoint/archive is never resumed; reclaim any retained
+        // pre/post transcript payload blobs immediately so online tombstone GC
+        // recovers the underlying blocks while keeping metadata + receipt.
+        if let Some((existing_msgs, msgs_version)) = load_value(
+            database,
+            transaction,
+            COMPACTION_ARCHIVE_MESSAGES_NAMESPACE,
+            &request.archive_id,
+        )? {
+            if existing_msgs != Value::Array(Vec::new()) {
+                put_value(
+                    database,
+                    transaction,
+                    COMPACTION_ARCHIVE_MESSAGES_NAMESPACE,
+                    &request.archive_id,
+                    &Value::Array(Vec::new()),
+                    msgs_version,
+                    request.committed_at_ms,
+                )?;
+                core.insert("payload_size".to_owned(), Value::from(2u64));
+            }
+        }
+        if request.post_messages_json.is_none() {
+            database.entity_delete(
+                transaction,
+                document_key(
+                    transaction,
+                    COMPACTION_ARCHIVE_POST_MESSAGES_NAMESPACE,
+                    &request.archive_id,
+                )?,
+            )?;
+        }
     }
     if let Some(post_messages_json) = &request.post_messages_json {
         if post_messages_json.len() > MAX_COMPACTION_ARCHIVE_DOCUMENT_BYTES {
@@ -1228,6 +1264,133 @@ pub(crate) fn delete_conversation(
     )?;
     serde_json::to_vec(&json!({"deleted": deleted}))
         .map_err(|_| invalid_data("archive deletion response cannot be encoded"))
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ArchiveSlimReport {
+    pub archives_scanned: u64,
+    pub archives_slimmed: u64,
+    pub bytes_reclaimed: u64,
+}
+
+/// Reclaim redundant raw transcript snapshot blobs (`messages` across all
+/// historical archives and `post_messages` on retired or superseded archives)
+/// for one conversation while preserving 100% of archive metadata, summaries,
+/// receipts, counts, and the latest active completed archive's `post_messages`
+/// (in case a non-ledger conversation resumes from it).
+pub(crate) fn slim_conversation_archives(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    committed_at_ms: u64,
+    dry_run: bool,
+) -> io::Result<ArchiveSlimReport> {
+    let rows = scan_index(database, transaction, conversation_id, "")?;
+    let mut report = ArchiveSlimReport::default();
+    if rows.is_empty() {
+        return Ok(report);
+    }
+    let mut latest_active_archive_id: Option<String> = None;
+    let mut archive_ids = Vec::with_capacity(rows.len());
+    for (_, index_val) in &rows {
+        let archive_id = archive_id_from_index(index_val)?;
+        let receipt_status = load_value(
+            database,
+            transaction,
+            COMPACTION_ARCHIVE_RECEIPT_NAMESPACE,
+            &archive_id,
+        )?
+        .and_then(|(val, _)| {
+            val.get("status")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+        if matches!(receipt_status.as_str(), "completed" | "pending") {
+            latest_active_archive_id = Some(archive_id.clone());
+        }
+        archive_ids.push((archive_id, receipt_status));
+    }
+
+    for (archive_id, receipt_status) in archive_ids {
+        report.archives_scanned += 1;
+        let mut archive_reclaimed = 0u64;
+
+        if let Some((existing_msgs, msgs_version)) = load_value(
+            database,
+            transaction,
+            COMPACTION_ARCHIVE_MESSAGES_NAMESPACE,
+            &archive_id,
+        )? {
+            if existing_msgs != Value::Array(Vec::new()) {
+                let before_len = serde_json::to_vec(&existing_msgs)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0);
+                archive_reclaimed = archive_reclaimed.saturating_add(before_len.saturating_sub(2));
+                if !dry_run {
+                    put_value(
+                        database,
+                        transaction,
+                        COMPACTION_ARCHIVE_MESSAGES_NAMESPACE,
+                        &archive_id,
+                        &Value::Array(Vec::new()),
+                        msgs_version,
+                        committed_at_ms,
+                    )?;
+                    if let Some((core_val, core_version)) = load_value(
+                        database,
+                        transaction,
+                        COMPACTION_ARCHIVE_DOCUMENT_NAMESPACE,
+                        &archive_id,
+                    )? {
+                        let mut core = core_object(core_val)?;
+                        core.insert("payload_size".to_owned(), Value::from(2u64));
+                        put_value(
+                            database,
+                            transaction,
+                            COMPACTION_ARCHIVE_DOCUMENT_NAMESPACE,
+                            &archive_id,
+                            &Value::Object(core),
+                            core_version,
+                            committed_at_ms,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        let keep_post = latest_active_archive_id.as_deref() == Some(archive_id.as_str())
+            || receipt_status == "pending";
+        if !keep_post {
+            if let Some((existing_post, _)) = load_value(
+                database,
+                transaction,
+                COMPACTION_ARCHIVE_POST_MESSAGES_NAMESPACE,
+                &archive_id,
+            )? {
+                let post_len = serde_json::to_vec(&existing_post)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0);
+                archive_reclaimed = archive_reclaimed.saturating_add(post_len);
+                if !dry_run {
+                    database.entity_delete(
+                        transaction,
+                        document_key(
+                            transaction,
+                            COMPACTION_ARCHIVE_POST_MESSAGES_NAMESPACE,
+                            &archive_id,
+                        )?,
+                    )?;
+                }
+            }
+        }
+
+        if archive_reclaimed > 0 {
+            report.archives_slimmed += 1;
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(archive_reclaimed);
+        }
+    }
+    Ok(report)
 }
 
 /// Conversation lifecycle purge removes the complete history of one

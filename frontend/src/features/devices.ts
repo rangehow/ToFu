@@ -141,6 +141,13 @@ export function _mountDevicesPage(): void {
     },
     openDevice: key => openChild(`devices/${encodeURIComponent(key)}`, `open:${key}`),
     openWizard: (nodeId, focusKey) => openChild(nodeId ? `devices/add/${encodeURIComponent(nodeId)}` : 'devices/add', focusKey),
+    openSettingsTab: (tab: string) => {
+      const modules = window.TofuModules;
+      const jump = modules?.resolveAction('jumpToSetting');
+      if (typeof jump === 'function' && modules?.invokeFeature) {
+        void modules.invokeFeature('jumpToSetting', [tab], jump);
+      }
+    },
     ensureRelay: () => ensureRelay(),
   });
   mountWorkspacePage(() => {
@@ -151,8 +158,12 @@ export function _mountDevicesPage(): void {
     page.dispose();
   }, route);
   const path = workspacePath();
-  if (path.startsWith('devices/') && path !== 'devices/') route(path);
-  else page.focus('back');
+  if ((path.startsWith('devices/') && path !== 'devices/')
+      || (path.startsWith('resources/') && path !== 'resources/')) {
+    route(path);
+  } else {
+    page.focus('back');
+  }
 }
 (featureRegistry as unknown as Record<string, unknown>)._mountDevicesPage = _mountDevicesPage;
 export async function invoke(name: string, args: readonly unknown[], stub: FeatureCallable): Promise<unknown> {

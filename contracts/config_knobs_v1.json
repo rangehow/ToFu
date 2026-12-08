@@ -4392,6 +4392,26 @@
       "owner": "packages/tofu-manager/src/resident.rs",
       "status": "documented"
     },
+    "TOFU_ENGINE_SOURCE_ROOT": {
+      "description": "Manager-owned committed source snapshot used as the TofuDB engine identity root during a source restart. Operators do not set this; it keeps a dirty checkout from pairing an uncommitted engine with a server built from HEAD.",
+      "owner": "packages/tofu-manager/src/runtime_binaries.rs",
+      "status": "internal"
+    },
+    "TOFU_RUNTIME_GENERATION": {
+      "description": "Manager-owned digest of the server, engine and SQL authority executables selected for one launch. It is diagnostics and plan bookkeeping, never an operator tuning knob.",
+      "owner": "packages/tofu-manager/src/runtime_binaries.rs",
+      "status": "internal"
+    },
+    "TOFU_RUNTIME_SOURCE_REVISION": {
+      "description": "Manager-owned Git revision of the committed runtime generation. The resident plans use executable digests, not this value, for replacement decisions.",
+      "owner": "packages/tofu-manager/src/runtime_binaries.rs",
+      "status": "internal"
+    },
+    "TOFU_SQL_AUTHORITY_BIN": {
+      "description": "Path to the prepared native tofu-sql-authority binary for a SQLite storage backend. Relative paths resolve from the project. An unset value uses the managed runtime generation or native binary discovery.",
+      "owner": "packages/tofu-manager/src/resident.rs",
+      "status": "documented"
+    },
     "TOFU_E2E_PYTHON": {
       "description": "Test-only Python interpreter path used by tests/server/rust_manager_parity/isolated_instance.py when launching the isolated test instance; defaults to <checkout>/.venv/bin/python3.",
       "owner": "tests/server/rust_manager_parity/isolated_instance.py",

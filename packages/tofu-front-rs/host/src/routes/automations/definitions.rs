@@ -560,7 +560,15 @@ pub(in crate::routes) async fn publish_responsibility_definition(
         Ok(pair) => pair,
         Err(err) => return Some(err.into_response(method, path, request_id)),
     };
-    let id = definition["id"].as_str()?;
+    let Some(id) = definition["id"].as_str() else {
+        return Some(
+            AutoErr::bad_request(
+                "invalid_definition",
+                "Automation definition id must be a string",
+            )
+            .into_response(method, path, request_id),
+        );
+    };
     publish_definition(
         routes, id, method, path, ctx, scope, 0, id, definition, Some(publication), request_id,
     ).await
@@ -583,7 +591,15 @@ async fn publish_definition(
     if let Err(err) = check_auto_json_bounds(def_val) {
         return Some(err.into_response(method, path, request_id));
     }
-    let def_obj = def_val.as_object()?;
+    let Some(def_obj) = def_val.as_object() else {
+        return Some(
+            AutoErr::bad_request(
+                "invalid_definition",
+                "Automation definition must be an object",
+            )
+            .into_response(method, path, request_id),
+        );
+    };
     let def_json = canonical_json_str(def_val);
     if def_json.len() > MAX_DEFINITION_BYTES {
         return Some(

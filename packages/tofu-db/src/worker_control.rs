@@ -114,6 +114,7 @@ impl<H: Clone + Ord + Serialize> CommitWatch<H> {
         self.watch_cancelled(request, timeout, None)
     }
 
+    #[cfg(test)]
     fn notify_cancel(&self) {
         let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.changed.notify_all();
@@ -284,6 +285,7 @@ impl WorkerControl {
         self.swarms.close();
     }
 
+    #[cfg(test)]
     pub(crate) fn notify_cancel(&self) {
         self.workers.notify_cancel();
         self.conversations.notify_cancel();

@@ -112,6 +112,7 @@ impl PublishedSearchView {
         Some(CachedQueryResult::from_response(response))
     }
 
+    #[cfg(test)]
     pub(crate) fn try_with_cache_only<T>(
         &self,
         tenant_id: u64,

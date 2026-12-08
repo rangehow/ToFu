@@ -4,13 +4,17 @@ use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
 
+#[cfg(test)]
 use crate::error::{CoreUtilsError, CoreUtilsResult};
 
 use super::fields::{has_assistant_replay_field, SAME_ROLE_SEAM_HINT_FIELD};
 use super::lineage::{merge_spans_into_map, SPAN_FIELD};
-use super::py_compat::{py_blank, py_prefix, py_str, py_truthy, without_key};
+#[cfg(test)]
+use super::py_compat::py_prefix;
+use super::py_compat::{py_blank, py_str, py_truthy, without_key};
 use super::text_blocks::{is_blank_text_block, normalize_text_blocks};
 
+#[cfg(test)]
 const SYNTHETIC_PAIR_PREFIXES: &[&str] = &[
     "<system-reminder>",
     "<swarm-update>",
@@ -19,6 +23,7 @@ const SYNTHETIC_PAIR_PREFIXES: &[&str] = &[
     "<!-- tofu-context:",
 ];
 
+#[cfg(test)]
 const SYNTHETIC_PAIR_MARKERS: &[&str] = &[
     "[SYSTEM: TODO CONTINUATION REQUIRED]",
     "[Project Brain — autonomous dispatch]",
@@ -28,6 +33,7 @@ const SYNTHETIC_PAIR_MARKERS: &[&str] = &[
     "[Peer message from",
 ];
 
+#[cfg(test)]
 const SYNTHETIC_FLAG_FIELDS: &[&str] = &[
     "_contextComposer",
     "_isMeta",
@@ -299,6 +305,7 @@ pub fn drop_empty_assistant_messages(messages: &[Value]) -> (Vec<Value>, usize) 
 }
 
 /// True when a message is a designed synthetic-context seam.
+#[cfg(test)]
 pub fn is_synthetic_context_msg(msg: &Value) -> bool {
     let Some(obj) = msg.as_object() else {
         return false;
@@ -349,6 +356,7 @@ pub fn is_synthetic_context_msg(msg: &Value) -> bool {
 }
 
 /// Return bounded structural shape evidence without exposing prompt text.
+#[cfg(test)]
 pub fn pair_content_shape(msg: &Map<String, Value>) -> String {
     match msg.get("content") {
         Some(Value::String(s)) => format!("text_chars={}", s.chars().count()),
@@ -408,9 +416,13 @@ fn to_block_list(content: Value) -> Vec<Value> {
 #[derive(Debug, Default)]
 pub struct MergeResult {
     pub merged: Vec<Value>,
+    #[cfg(test)]
     pub merge_count: usize,
+    #[cfg(test)]
     pub expected: usize,
+    #[cfg(test)]
     pub unexpected: Vec<String>,
+    #[cfg(test)]
     pub merge_edges: Vec<Value>,
 }
 
@@ -422,20 +434,34 @@ pub fn merge_consecutive_same_role(messages: &[Value]) -> MergeResult {
     if messages.len() < 2 {
         return MergeResult {
             merged: vec![without_transient_hint(&messages[0])],
-            ..MergeResult::default()
+            #[cfg(test)]
+            merge_count: 0,
+            #[cfg(test)]
+            expected: 0,
+            #[cfg(test)]
+            unexpected: Vec::new(),
+            #[cfg(test)]
+            merge_edges: Vec::new(),
         };
     }
 
     let mut merged: Vec<Value> = Vec::with_capacity(messages.len());
     merged.push(without_transient_hint(&messages[0]));
+    #[cfg(test)]
     let mut previous_original_synthetic = is_synthetic_context_msg(&messages[0]);
+    #[cfg(test)]
     let mut merge_count = 0usize;
+    #[cfg(test)]
     let mut expected = 0usize;
+    #[cfg(test)]
     let mut unexpected: Vec<String> = Vec::new();
+    #[cfg(test)]
     let mut merge_edges: Vec<Value> = Vec::new();
 
-    for (offset, msg_val) in messages[1..].iter().enumerate() {
-        let idx = offset + 1;
+    for (_offset, msg_val) in messages[1..].iter().enumerate() {
+        #[cfg(test)]
+        let idx = _offset + 1;
+        #[cfg(test)]
         let curr_synthetic = is_synthetic_context_msg(msg_val);
         let can_merge = match (
             merged.last().and_then(Value::as_object),
@@ -458,7 +484,6 @@ pub fn merge_consecutive_same_role(messages: &[Value]) -> MergeResult {
         };
 
         if let Some(curr_obj) = msg_val.as_object().filter(|_| can_merge) {
-            let role = curr_obj.get("role").and_then(Value::as_str).unwrap_or("");
             if let Some(Value::Object(prev_obj)) = merged.last_mut() {
                 let lineage_left = content_or_empty(prev_obj);
                 let lineage_right = content_or_empty(curr_obj);
@@ -479,82 +504,47 @@ pub fn merge_consecutive_same_role(messages: &[Value]) -> MergeResult {
                 prev_obj.insert("content".to_owned(), combined);
                 merge_spans_into_map(prev_obj, curr_obj, &lineage_left, &lineage_right);
             }
-            merge_count += 1;
-            let shape = pair_content_shape(curr_obj);
-            merge_edges.push(json!({
-                "prev_idx": idx - 1,
-                "curr_idx": idx,
-                "role": role,
-                "shape": shape,
-            }));
-            if previous_original_synthetic || curr_synthetic {
-                expected += 1;
-            } else if unexpected.len() < 6 {
-                unexpected.push(format!("#{idx}/{role} {shape}"));
+            #[cfg(test)]
+            {
+                let role = curr_obj.get("role").and_then(Value::as_str).unwrap_or("");
+                merge_count += 1;
+                let shape = pair_content_shape(curr_obj);
+                merge_edges.push(json!({
+                    "prev_idx": idx - 1,
+                    "curr_idx": idx,
+                    "role": role,
+                    "shape": shape,
+                }));
+                if previous_original_synthetic || curr_synthetic {
+                    expected += 1;
+                } else if unexpected.len() < 6 {
+                    unexpected.push(format!("#{idx}/{role} {shape}"));
+                }
+                previous_original_synthetic = curr_synthetic;
             }
-            previous_original_synthetic = curr_synthetic;
         } else {
             merged.push(without_transient_hint(msg_val));
-            previous_original_synthetic = curr_synthetic;
+            #[cfg(test)]
+            {
+                previous_original_synthetic = curr_synthetic;
+            }
         }
     }
 
     MergeResult {
         merged,
+        #[cfg(test)]
         merge_count,
+        #[cfg(test)]
         expected,
+        #[cfg(test)]
         unexpected,
+        #[cfg(test)]
         merge_edges,
     }
 }
 
-pub fn op_fix_empty_user_messages(payload: &Value) -> CoreUtilsResult<Value> {
-    let messages = payload
-        .get("messages")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CoreUtilsError::type_error("messages must be a list"))?;
-    let (fixes, fixed_user, fixed_tool) = find_empty_user_message_fixes(messages);
-    Ok(json!({
-        "fixes": fixes,
-        "fixed_user": fixed_user,
-        "fixed_tool": fixed_tool,
-    }))
-}
-
-pub fn op_strip_empty_text_blocks(payload: &Value) -> CoreUtilsResult<Value> {
-    let messages = payload
-        .get("messages")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CoreUtilsError::type_error("messages must be a list"))?;
-    let (updates, stripped, locations) = plan_strip_empty_text_blocks(messages);
-    Ok(json!({
-        "updates": updates,
-        "stripped": stripped,
-        "locations": locations,
-    }))
-}
-
-pub fn op_is_ghost_content(payload: &Value) -> CoreUtilsResult<Value> {
-    Ok(Value::Bool(is_ghost_content(payload.get("content"))))
-}
-
-pub fn op_drop_empty_assistant_messages(payload: &Value) -> CoreUtilsResult<Value> {
-    let messages = payload
-        .get("messages")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CoreUtilsError::type_error("messages must be a list"))?;
-    let (kept, dropped) = drop_empty_assistant_messages(messages);
-    Ok(json!({
-        "messages": kept,
-        "dropped": dropped,
-    }))
-}
-
-pub fn op_is_synthetic_context_msg(payload: &Value) -> CoreUtilsResult<Value> {
-    let msg = payload.get("message").unwrap_or(&Value::Null);
-    Ok(Value::Bool(is_synthetic_context_msg(msg)))
-}
-
+#[cfg(test)]
 pub fn op_merge_consecutive_same_role(payload: &Value) -> CoreUtilsResult<Value> {
     let messages = payload
         .get("messages")

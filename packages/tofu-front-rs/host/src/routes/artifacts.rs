@@ -26,8 +26,8 @@ use crate::routes::turn_review::{
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, query_param, random_hex,
     require_owner_id, sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_json_response, v4_not_found, v4_payload_too_large, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_payload_too_large,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -513,7 +513,14 @@ async fn handle_get(
         Ok(false) => return Some(v4_not_found(method, "not_found", path, request_id)),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     }
-    let projected = project_public_meta(&row)?;
+    let Some(projected) = project_public_meta(&row) else {
+        return Some(v4_internal_error(
+            method,
+            "Malformed artifact metadata",
+            path,
+            request_id,
+        ));
+    };
     Some(v4_conditional_read_response(
         method, headers, &projected, request_id,
     ))
@@ -554,7 +561,14 @@ async fn handle_versions(
             Ok(false) => continue,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         }
-        let projected = project_public_meta(obj)?;
+        let Some(projected) = project_public_meta(obj) else {
+            return Some(v4_internal_error(
+                method,
+                "Malformed artifact version metadata",
+                path,
+                request_id,
+            ));
+        };
         versions.push(projected);
     }
     if versions.is_empty() {

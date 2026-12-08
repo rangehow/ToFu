@@ -577,7 +577,9 @@ fn portable_page(session: &Session<'_>, request: &Request<'_>) -> OpResult<Value
 /// `accelerator_budget(session)` around `_fast_page`: `Ok(None)` is
 /// `AcceleratorBudgetExceeded`.
 fn accelerated_page(session: &Session<'_>, request: &Request<'_>, deadline: Instant) -> OpResult<Option<Value>> {
-    let connection = session.connection();
+    let Some(connection) = session.sqlite_connection() else {
+        return Ok(None);
+    };
     let steps = Arc::new(AtomicU64::new(0));
     let exhausted = Arc::new(AtomicBool::new(false));
     {

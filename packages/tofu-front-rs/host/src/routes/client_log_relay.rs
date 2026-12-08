@@ -132,9 +132,46 @@ pub(super) fn append(
     file.write_all(output.as_bytes())?;
     file.sync_all()?;
     directory.sync_all()?;
-    let parent = log_dir
-        .parent()
-        .ok_or_else(|| io::Error::other("Missing log directory parent"))?;
+    let parent = log_dir_parent(log_dir)?;
     File::open(parent)?.sync_all()?;
     Ok((relayed, dropped))
+}
+
+fn log_dir_parent(log_dir: &Path) -> io::Result<&Path> {
+    match log_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(parent),
+        Some(_) => Ok(Path::new(".")),
+        None => Err(io::Error::other("Missing log directory parent")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn log_dir_parent_resolves_single_segment_relative_dirs_to_dot() {
+        assert_eq!(log_dir_parent(Path::new("logs")).unwrap(), Path::new("."));
+        assert_eq!(log_dir_parent(Path::new("./logs")).unwrap(), Path::new("."));
+        assert_eq!(
+            log_dir_parent(Path::new("/tmp/x/logs")).unwrap(),
+            Path::new("/tmp/x")
+        );
+        assert!(log_dir_parent(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn append_writes_entries_and_syncs_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("logs");
+        let entries = vec![json!({"lv": "error", "msg": "browser crash", "n": 2})];
+        let (relayed, dropped) = append(&log_dir, "req-1", "sess-1", &entries).unwrap();
+        assert_eq!(relayed, 1);
+        assert_eq!(dropped, 0);
+        let written = std::fs::read_to_string(log_dir.join("frontend.log")).unwrap();
+        assert!(written.contains("[ERROR]"));
+        assert!(written.contains("browser crash"));
+        assert!(written.contains("×2"));
+    }
 }

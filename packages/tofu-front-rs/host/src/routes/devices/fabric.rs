@@ -577,6 +577,30 @@ fn snapshot(config: &Map<String, Value>, rev: i64, inventory: &Inventory) -> Res
     }))
 }
 
+/// Internal helper for the Unified Resource Hub aggregator: returns `(rev, ResourceCenter)`
+/// using the exact same owner-scoped projection as `GET /api/v4/resources`.
+pub(in crate::routes) async fn hub_resource_center(
+    routes: &NativeRoutes,
+    owner: i64,
+) -> Result<Result<(i64, tofu_resource_fabric::ResourceCenter), String>, RouteStorageError> {
+    let (config, rev) = load_config(routes, owner).await?;
+    let inventory = match build_inventory(routes, owner, &config).await? {
+        Ok(inv) => inv,
+        Err(message) => return Ok(Err(message)),
+    };
+    let now = now_millis() as f64 / 1000.0;
+    let graph = match ResourceGraph::project(&inventory, now) {
+        Ok(graph) => graph,
+        Err(error) => return Ok(Err(error.message)),
+    };
+    let delegated = match tofu_resource_fabric::changes::delegated_public_web(&config) {
+        Ok(delegated) => delegated,
+        Err(message) => return Ok(Err(message)),
+    };
+    let center = resource_center_with_graph(&inventory, delegated, Some(&graph), now);
+    Ok(Ok((rev, center)))
+}
+
 pub(super) async fn get(
     routes: &NativeRoutes,
     method: &Method,

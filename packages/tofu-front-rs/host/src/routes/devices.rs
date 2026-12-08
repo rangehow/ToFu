@@ -51,7 +51,7 @@ use tofu_resource_fabric::network::public_page::PEER_PAGE_PATH;
 
 mod distribution;
 mod dispatch;
-mod fabric;
+pub(in crate::routes) mod fabric;
 mod poll;
 mod wake;
 pub(crate) mod pairing_redeem;
@@ -2656,7 +2656,7 @@ async fn handle_desktop_download(
 }
 
 fn append_client_diag_line(diag_path: &Path, line: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = diag_path.parent() {
+    if let Some(parent) = diag_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     if let Ok(meta) = fs::symlink_metadata(diag_path) {

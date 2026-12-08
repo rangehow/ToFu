@@ -65,6 +65,7 @@ impl<'stores> StorageV2Stores<'stores> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn borrowed(
         authority: &'stores Mutex<AuthorityDatabase>,
         search_projection: Option<&'stores Mutex<TurnSearchProjection>>,

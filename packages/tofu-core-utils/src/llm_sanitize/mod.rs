@@ -30,7 +30,7 @@ pub fn reconstruct_snapshot_messages(messages: &[Value]) -> Vec<Value> {
         }
     }
     let (clean, _) = toolcalls::fix_tool_call_wire_shape(&clean);
-    let (clean, _) = toolcalls::repair_adjacent_tool_runs(&clean);
+    let clean = toolcalls::repair_adjacent_tool_runs(&clean);
     let (clean, _) = messages::drop_empty_assistant_messages(&clean);
     let mut clean = messages::merge_consecutive_same_role(&clean).merged;
     let (fixes, _, _) = messages::find_empty_user_message_fixes(&clean);

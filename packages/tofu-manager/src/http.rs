@@ -65,13 +65,22 @@ pub fn parse_owner_pid(raw: Option<&str>) -> Result<Option<i64>, String> {
     }
 }
 
+fn parse_supervisor_port(raw: Option<&str>) -> u16 {
+    raw.and_then(|raw| raw.trim().parse::<u16>().ok())
+        .filter(|port| *port > 0)
+        .unwrap_or(DEFAULT_PORT)
+}
+
+/// The loopback lifecycle-manager port this process serves. The same value is
+/// forwarded to the managed worker so its browser restart door can attach.
+pub fn configured_port() -> u16 {
+    parse_supervisor_port(std::env::var("TOFU_SUPERVISOR_PORT").ok().as_deref())
+}
+
 impl Config {
     pub fn from_environment(source_root: Option<PathBuf>) -> Result<Config, String> {
         let host = std::env::var("TOFU_SUPERVISOR_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-        let port = std::env::var("TOFU_SUPERVISOR_PORT")
-            .ok()
-            .and_then(|raw| raw.trim().parse().ok())
-            .unwrap_or(DEFAULT_PORT);
+        let port = configured_port();
         let configured = std::env::var("TOFU_SUPERVISOR_PROJECTS").unwrap_or_default();
         let mut allowlist = parse_allowlist(&configured);
         let source_root = source_root
@@ -877,6 +886,15 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervisor_port_parses_the_effective_environment_value() {
+        assert_eq!(parse_supervisor_port(None), DEFAULT_PORT);
+        assert_eq!(parse_supervisor_port(Some("")), DEFAULT_PORT);
+        assert_eq!(parse_supervisor_port(Some("0")), DEFAULT_PORT);
+        assert_eq!(parse_supervisor_port(Some("not-a-port")), DEFAULT_PORT);
+        assert_eq!(parse_supervisor_port(Some(" 18001 ")), 18001);
+    }
 
     #[test]
     fn reload_notices_a_new_binary_even_when_source_fingerprint_is_unchanged() {

@@ -128,9 +128,9 @@ endpoint and the behavior a production request actually reaches:
 - `contract_registration` resolves every published HTTP operation through the
   production `authz::operation_for` matcher, including dynamic path converters
   and the `HEAD`→`GET` fallback. It also reverse-scans every complete
-  `/api/...` literal in route source and fails when the path is absent from
-  `contracts/api_v1.yaml` paths or `x-tofu-unpublished-routes`. Static/docs
-  routes are documented as pre-auth.
+  `/api/...` literal in route source and fails when the path is absent from the
+  generated endpoint index/`route_registry.rs`. Static/docs routes are
+  documented as pre-auth.
 - In debug/test builds, `NativeRoutes::registration_guard()` fences every
   `/api/` dispatch against the generated `OPERATIONS` table: an unpublished
   path returns `None`, and `claims_mutation` refuses it before body collection.

@@ -1,0 +1,1767 @@
+//! Unified Hybrid Memory & Context Governance Engine (`tofu-harness-index` + `owner_memory_v1`).
+//!
+//! # Architecture
+//!
+//! 1. **Single Authority (`owner_memory_v1`) + Legacy `.md` Auto-Import**:
+//!    Merges storage-backed `owner_memory_v1` records with legacy flat markdown
+//!    memories (`<data_root>/memories/global/*.md` and `<workspace>/.tofu/memories/*.md`),
+//!    auto-importing unmigrated disk files once per `(data_root, workspace, owner)` via
+//!    idempotent `record.put` so CLI tools, Web UI, and engine turns share one truth.
+//! 2. **Hybrid Retrieval (Okapi BM25 + HNSW Vector ANN + RRF + TemporalBoost)**:
+//!    Indexes active memories in `tofu_harness_index::HybridIndex::cosine` with
+//!    CJK-bigram + technical identifier (`camelCase` / `snake_case`) tokenization.
+//!    When an OpenAI-compatible embedding endpoint is configured in `server_config.json`,
+//!    dense vectors are persisted alongside memories and fused via RRF; when unconfigured
+//!    or unreachable, search degrades cleanly to pure BM25 + 30-day `TemporalBoost`.
+//! 3. **Mem0 Dedup + 3x Recurrence Graduation + Zep Bi-Temporal Lifecycle**:
+//!    Write consolidation merges near-duplicate active memories (Jaccard >= 0.72 or
+//!    normalized title match), increments `recurrence_count`, and emits a
+//!    `graduation_proposal` once a lesson recurs >= 3 times (promoting recurring lessons
+//!    into durable `SKILL.md` / `AGENTS.md` / My Context rules). Explicit `supersedes_id`
+//!    marks the prior record `status = "superseded"` with `invalidated_at_ms` &
+//!    `superseded_by` while stamping `valid_from_ms` on the new fact.
+//! 4. **Zero KV-Prefix-Breaking 2-Layer Context Injection**:
+//!    - **Layer 1 (Static Session Prefix)**: `My Context` + project `AGENTS.md`/`CLAUDE.md`
+//!      + enabled `skills_index` (name + description only). Static across turns.
+//!    - **Layer 4 Tail (`Role::User`, `is_meta = true`)**: On-demand hybrid top-K active
+//!      memories for the current turn + full `SKILL.md` body expansion whenever the user
+//!      explicitly references `$skill-id`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rustls::pki_types::ServerName;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_harness_index::{
+    tokenize, HybridDoc, HybridIndex, HybridQuery, IndexScope, MemKv, TemporalBoost,
+};
+use tofu_storage_client::StorageV2Client;
+
+use crate::engine::provider_wire::HttpStreamingTransport;
+use crate::engine::tools::MEMORY_NAMESPACE;
+
+/// Recency decay half-life (30 days) for hybrid memory retrieval.
+pub const MEMORY_TEMPORAL_HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// Maximum recency multiplier boost (+25% for brand-new memories).
+pub const MEMORY_TEMPORAL_BOOST_WEIGHT: f64 = 0.25;
+/// Token-set Jaccard threshold for Mem0 write-time deduplication.
+pub const MEM0_DEDUP_JACCARD_THRESHOLD: f64 = 0.72;
+/// Recurrence count at which a lesson proposes graduation to a Skill or Rule.
+pub const MEMORY_GRADUATION_RECURRENCE_THRESHOLD: u64 = 3;
+
+const MY_CONTEXT_MAX_CHARS: usize = 2_000;
+const PROJECT_RULES_MAX_CHARS: usize = 3_500;
+const SKILLS_INDEX_MAX_CHARS: usize = 2_000;
+const SKILL_BODY_MAX_CHARS: usize = 6_000;
+const TAIL_MEMORIES_MAX_CHARS: usize = 2_400;
+const TAIL_MEMORY_TOP_K: usize = 6;
+const MAX_EXPLICIT_SKILLS_PER_TURN: usize = 3;
+
+/// Result of a hybrid memory search hit.
+#[derive(Debug, Clone)]
+pub struct HybridMemoryHit {
+    pub memory: Value,
+    pub score: f64,
+    pub bm25_score: Option<f64>,
+    pub vector_score: Option<f32>,
+    pub matched_terms: Vec<String>,
+}
+
+/// Optional OpenAI-compatible embedding provider configuration from `server_config.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingEndpointConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+}
+
+/// Write consolidation decision returned by [`consolidate_memory_write`].
+#[derive(Debug, Clone)]
+pub struct ConsolidatedMemoryWrite {
+    pub action: &'static str,
+    pub memory_id: String,
+    pub record: Value,
+    pub expected_version: u64,
+    pub merged_from_existing: bool,
+    pub recurrence_count: u64,
+    pub graduation_proposal: Option<String>,
+    pub superseded_update: Option<(String, u64, Value)>,
+}
+
+/// Inputs for [`consolidate_memory_write`].
+#[derive(Debug, Clone)]
+pub struct MemoryWriteInput<'a> {
+    pub owner_user_id: u64,
+    pub requested_id: Option<&'a str>,
+    pub generated_id: &'a str,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub body: &'a str,
+    pub tags: Vec<String>,
+    pub scope: &'a str,
+    pub supersedes_id: Option<&'a str>,
+    pub embedding: Option<Vec<f32>>,
+    pub now_ms: u64,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1_700_000_000_000)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Matches `packages/tofu-front-rs/host/src/routes/user_context.rs::sanitize_scope`.
+fn sanitize_profile_scope(scope: &str) -> String {
+    let s = scope.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let digest = &sha256_hex(s.as_bytes())[..16];
+    let safe: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    if safe.is_empty() {
+        digest.to_owned()
+    } else {
+        format!("{safe}_{digest}")
+    }
+}
+
+fn extract_string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_embedding(value: Option<&Value>) -> Option<Vec<f32>> {
+    let arr = value?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let f = item.as_f64()? as f32;
+        if !f.is_finite() {
+            return None;
+        }
+        out.push(f);
+    }
+    Some(out)
+}
+
+/// Returns `true` when a memory record is active and eligible for retrieval.
+pub fn is_memory_active(record: &Value, now_ms: u64) -> bool {
+    if record.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    if let Some(status) = record.get("status").and_then(Value::as_str) {
+        if matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "superseded" | "disproved" | "archived" | "deleted" | "inactive"
+        ) {
+            return false;
+        }
+    }
+    if let Some(invalidated) = record.get("invalidated_at_ms").and_then(Value::as_u64) {
+        if invalidated > 0 && invalidated <= now_ms {
+            return false;
+        }
+    }
+    true
+}
+
+// ── Markdown Frontmatter Parser (Legacy Memories & SKILL.md) ─────────────────
+
+#[derive(Debug, Clone, Default)]
+struct ParsedFrontmatter {
+    fields: HashMap<String, String>,
+    tags: Vec<String>,
+    body: String,
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s[1..s.len() - 1].to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn parse_markdown_frontmatter(raw: &str) -> ParsedFrontmatter {
+    let normalized = raw.replace("\r\n", "\n");
+    let Some(rest) = normalized.strip_prefix("---\n") else {
+        return ParsedFrontmatter {
+            fields: HashMap::new(),
+            tags: Vec::new(),
+            body: normalized.trim().to_owned(),
+        };
+    };
+    let Some(end_idx) = rest.find("\n---\n").or_else(|| {
+        if rest.ends_with("\n---") {
+            Some(rest.len().saturating_sub(4))
+        } else {
+            None
+        }
+    }) else {
+        return ParsedFrontmatter {
+            fields: HashMap::new(),
+            tags: Vec::new(),
+            body: normalized.trim().to_owned(),
+        };
+    };
+    let header = &rest[..end_idx];
+    let body_start = (end_idx + 5).min(rest.len());
+    let body = rest[body_start..].trim().to_owned();
+
+    let mut fields = HashMap::new();
+    let mut tags = Vec::new();
+    let mut in_tags_list = false;
+
+    for line in header.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if in_tags_list {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                let tag = unquote_yaml_scalar(item);
+                if !tag.is_empty() {
+                    tags.push(tag);
+                }
+                continue;
+            }
+            in_tags_list = false;
+        }
+        if let Some((key_raw, val_raw)) = line.split_once(':') {
+            let key = key_raw.trim().to_ascii_lowercase();
+            let val = val_raw.trim();
+            if key == "tags" {
+                if val.is_empty() {
+                    in_tags_list = true;
+                } else if val.starts_with('[') && val.ends_with(']') {
+                    let inner = &val[1..val.len() - 1];
+                    for part in inner.split(',') {
+                        let tag = unquote_yaml_scalar(part);
+                        if !tag.is_empty() {
+                            tags.push(tag);
+                        }
+                    }
+                } else {
+                    for part in val.split(',') {
+                        let tag = unquote_yaml_scalar(part);
+                        if !tag.is_empty() {
+                            tags.push(tag);
+                        }
+                    }
+                }
+            } else {
+                fields.insert(key, unquote_yaml_scalar(val));
+            }
+        }
+    }
+
+    ParsedFrontmatter { fields, tags, body }
+}
+
+/// Parses a legacy flat markdown memory file (`<id>.md`) into an `owner_memory_v1` JSON record.
+pub fn parse_flat_memory_markdown(
+    id: &str,
+    scope: &str,
+    owner_user_id: u64,
+    raw: &str,
+    fallback_ts_ms: u64,
+) -> Option<Value> {
+    let parsed = parse_markdown_frontmatter(raw);
+    let name = parsed
+        .fields
+        .get("name")
+        .or_else(|| parsed.fields.get("title"))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| id.to_owned());
+    let description = parsed
+        .fields
+        .get("description")
+        .cloned()
+        .unwrap_or_default();
+    if name.is_empty() && parsed.body.is_empty() {
+        return None;
+    }
+    let enabled = parsed
+        .fields
+        .get("enabled")
+        .map(|s| !matches!(s.to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+        .unwrap_or(true);
+    let status = parsed
+        .fields
+        .get("status")
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "active".to_owned());
+    let recurrence_count = parsed
+        .fields
+        .get("recurrence_count")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1);
+    let valid_from_ms = parsed
+        .fields
+        .get("valid_from_ms")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(fallback_ts_ms);
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(id));
+    obj.insert("owner_user_id".into(), json!(owner_user_id));
+    obj.insert("name".into(), json!(name));
+    obj.insert("description".into(), json!(description));
+    obj.insert("body".into(), json!(parsed.body));
+    obj.insert("tags".into(), json!(parsed.tags));
+    obj.insert("scope".into(), json!(scope));
+    obj.insert("enabled".into(), json!(enabled));
+    obj.insert("status".into(), json!(status));
+    obj.insert("recurrence_count".into(), json!(recurrence_count));
+    obj.insert("valid_from_ms".into(), json!(valid_from_ms));
+    obj.insert("created_at_ms".into(), json!(fallback_ts_ms));
+    obj.insert("updated_at_ms".into(), json!(fallback_ts_ms));
+    obj.insert("imported_from_flat_md".into(), json!(true));
+    if let Some(inv) = parsed
+        .fields
+        .get("invalidated_at_ms")
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        obj.insert("invalidated_at_ms".into(), json!(inv));
+    }
+    if let Some(sup) = parsed.fields.get("superseded_by").filter(|s| !s.is_empty()) {
+        obj.insert("superseded_by".into(), json!(sup));
+    }
+    Some(Value::Object(obj))
+}
+
+fn scan_disk_memories(
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+    owner_user_id: u64,
+) -> Vec<Value> {
+    let mut dirs: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Some(root) = data_root {
+        dirs.push((root.join("memories").join("global"), "global"));
+    }
+    if let Some(ws) = workspace {
+        dirs.push((ws.join(".tofu").join("memories"), "project"));
+    }
+    let mut out = Vec::new();
+    for (dir, scope) in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.starts_with('.') {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mtime_ms = std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_else(now_unix_ms);
+            if let Some(rec) =
+                parse_flat_memory_markdown(stem, scope, owner_user_id, &raw, mtime_ms)
+            {
+                out.push(rec);
+            }
+        }
+    }
+    out
+}
+
+fn imported_roots_cache() -> &'static Mutex<HashSet<(String, String, u64)>> {
+    static CACHE: OnceLock<Mutex<HashSet<(String, String, u64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Loads all owner memories from `owner_memory_v1` and auto-imports any legacy flat
+/// `.md` memories missing from storage (once per `(data_root, workspace, owner_id)`).
+///
+/// Returns `(version, record_value)` pairs owned by `owner_user_id`.
+pub fn load_and_sync_owner_memories(
+    client: &StorageV2Client,
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+    owner_user_id: u64,
+) -> Result<Vec<(u64, Value)>, String> {
+    let list_payload = json!({
+        "namespace": MEMORY_NAMESPACE,
+        "include_value": true,
+        "limit": 1000,
+    });
+    let listed = client
+        .query("record.list", list_payload.as_object(), None, None)
+        .map_err(|err| format!("[{}] {}", err.code, err.message))?;
+    let rows = listed
+        .as_array()
+        .or_else(|| listed.get("items").and_then(Value::as_array))
+        .or_else(|| listed.get("records").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out: Vec<(u64, Value)> = Vec::new();
+    let mut existing_ids: HashSet<String> = HashSet::new();
+    for row in rows {
+        let Some(val) = row.get("value").cloned() else {
+            continue;
+        };
+        if val.get("owner_user_id").and_then(Value::as_u64) != Some(owner_user_id) {
+            continue;
+        }
+        let version = row.get("version").and_then(Value::as_u64).unwrap_or(1);
+        if let Some(id) = val
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| row.get("key").and_then(Value::as_str))
+        {
+            existing_ids.insert(id.to_owned());
+        }
+        out.push((version, val));
+    }
+
+    if data_root.is_some() || workspace.is_some() {
+        let cache_key = (
+            data_root
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            workspace
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            owner_user_id,
+        );
+        let should_import = {
+            let mut guard = imported_roots_cache()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.insert(cache_key)
+        };
+        if should_import {
+            let disk_records = scan_disk_memories(data_root, workspace, owner_user_id);
+            for rec in disk_records {
+                let Some(id) = rec.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                    continue;
+                };
+                if !existing_ids.insert(id.clone()) {
+                    continue;
+                }
+                let put_payload = json!({
+                    "namespace": MEMORY_NAMESPACE,
+                    "key": id,
+                    "value": rec,
+                    "expected_version": 0,
+                });
+                let cmd_id = format!("mem-import-flat:{owner_user_id}:{id}");
+                let ver = client
+                    .command("record.put", put_payload.as_object(), Some(&cmd_id), None)
+                    .ok()
+                    .and_then(|res| res.get("version").and_then(Value::as_u64))
+                    .unwrap_or(1);
+                out.push((ver, rec));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+// ── Optional OpenAI-Compatible Embeddings Client ─────────────────────────────
+
+/// Reads optional embedding provider settings from `<data_root>/config/server_config.json`.
+pub fn load_embedding_config(data_root: Option<&Path>) -> Option<EmbeddingEndpointConfig> {
+    let root = data_root?;
+    let candidates = [
+        root.join("config").join("server_config.json"),
+        root.join("server_config.json"),
+    ];
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let nested = val.get("embeddings").or_else(|| val.get("embedding"));
+        let model = val
+            .get("embedding_model")
+            .or_else(|| val.get("embeddingModel"))
+            .or_else(|| nested.and_then(|n| n.get("model")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let base_url = val
+            .get("embedding_base_url")
+            .or_else(|| val.get("embeddingBaseUrl"))
+            .or_else(|| nested.and_then(|n| n.get("base_url").or_else(|| n.get("baseUrl"))))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let api_key = val
+            .get("embedding_api_key")
+            .or_else(|| val.get("embeddingApiKey"))
+            .or_else(|| nested.and_then(|n| n.get("api_key").or_else(|| n.get("apiKey"))))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let (Some(model), Some(base_url)) = (model, base_url) {
+            return Some(EmbeddingEndpointConfig {
+                base_url: base_url.trim_end_matches('/').to_owned(),
+                model: model.to_owned(),
+                api_key,
+            });
+        }
+    }
+    None
+}
+
+/// Fetches a dense embedding vector from an OpenAI-compatible `/embeddings` endpoint.
+/// Fails open to `None` when unconfigured or unreachable so BM25+TemporalBoost never stalls.
+pub fn fetch_embedding_if_configured(data_root: Option<&Path>, text: &str) -> Option<Vec<f32>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cfg = load_embedding_config(data_root)?;
+    fetch_embedding_from_endpoint(&cfg, trimmed, Duration::from_secs(4))
+}
+
+/// Calls `<cfg.base_url>/embeddings` using pure-Rust TCP + `rustls` (trusting enterprise CAs).
+pub fn fetch_embedding_from_endpoint(
+    cfg: &EmbeddingEndpointConfig,
+    text: &str,
+    timeout: Duration,
+) -> Option<Vec<f32>> {
+    let full_url = if cfg.base_url.ends_with("/embeddings") {
+        cfg.base_url.clone()
+    } else {
+        format!("{}/embeddings", cfg.base_url.trim_end_matches('/'))
+    };
+    let parsed = url::Url::parse(&full_url).ok()?;
+    let is_https = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        _ => return None,
+    };
+    let host = parsed.host_str()?.to_owned();
+    let port = parsed.port_or_known_default()?;
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_owned(),
+    };
+
+    let body = json!({
+        "model": cfg.model,
+        "input": truncate_chars(text, 8_000),
+    })
+    .to_string();
+
+    let mut req = format!(
+        "POST {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(ref key) = cfg.api_key {
+        req.push_str(&format!("Authorization: Bearer {key}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&body);
+
+    let addr = format!("{host}:{port}").to_socket_addrs().ok()?.next()?;
+    let stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let mut raw_resp = Vec::new();
+    if is_https {
+        let tls_cfg = HttpStreamingTransport::default_tls_config().ok()?;
+        let server_name = ServerName::try_from(host).ok()?;
+        let conn = rustls::ClientConnection::new(tls_cfg, server_name).ok()?;
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+        tls.write_all(req.as_bytes()).ok()?;
+        let _ = tls.flush();
+        let _ = tls.take(4 * 1024 * 1024).read_to_end(&mut raw_resp);
+    } else {
+        let mut tcp = stream;
+        tcp.write_all(req.as_bytes()).ok()?;
+        let _ = tcp.flush();
+        let _ = tcp.take(4 * 1024 * 1024).read_to_end(&mut raw_resp);
+    }
+
+    let resp_str = String::from_utf8_lossy(&raw_resp);
+    let (head, body_part) = resp_str.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next()?;
+    let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    if !(200..300).contains(&status_code) {
+        return None;
+    }
+    let decoded_body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked_http_body(body_part)
+    } else {
+        body_part.to_owned()
+    };
+    let parsed_json: Value = serde_json::from_str(decoded_body.trim()).ok()?;
+    let vec_val = parsed_json
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("embedding"))
+        .or_else(|| parsed_json.get("embedding"))?;
+    extract_embedding(Some(vec_val))
+}
+
+fn decode_chunked_http_body(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some((size_line, after)) = rest.split_once("\r\n") {
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        if size == 0 || after.len() < size {
+            break;
+        }
+        out.push_str(&after[..size]);
+        rest = after[size..].strip_prefix("\r\n").unwrap_or("");
+    }
+    out
+}
+
+// ── Hybrid Retrieval (`tofu-harness-index`) ──────────────────────────────────
+
+fn composite_memory_text(record: &Value) -> String {
+    let name = record.get("name").and_then(Value::as_str).unwrap_or("");
+    let desc = record
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let body = record
+        .get("body")
+        .or_else(|| record.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let tags = extract_string_list(record.get("tags")).join(" ");
+    // Repeat `name` and `tags` once to give title/tag terms natural TF prominence in Okapi BM25.
+    format!("{name}\n{name}\n{tags}\n{desc}\n{body}")
+}
+
+/// Runs `tofu-harness-index` hybrid search (CJK+code Okapi BM25 + HNSW vector ANN + RRF
+/// + 30-day `TemporalBoost`) over owner memory records.
+pub fn search_memories_hybrid(
+    owner_user_id: u64,
+    memories: &[(u64, Value)],
+    query: &str,
+    query_embedding: Option<Vec<f32>>,
+    scope_filter: Option<&str>,
+    tag_filter: Option<&str>,
+    top_k: usize,
+    now_ms: u64,
+) -> Vec<HybridMemoryHit> {
+    let limit = top_k.clamp(1, 100);
+    let mut active: Vec<(String, Value)> = Vec::new();
+    let mut by_id: HashMap<String, Value> = HashMap::new();
+
+    for (idx, (version, val)) in memories.iter().enumerate() {
+        if !is_memory_active(val, now_ms) {
+            continue;
+        }
+        if let Some(want_scope) = scope_filter {
+            if val.get("scope").and_then(Value::as_str) != Some(want_scope) {
+                continue;
+            }
+        }
+        if let Some(want_tag) = tag_filter {
+            let tags = extract_string_list(val.get("tags"));
+            if !tags.iter().any(|t| t.eq_ignore_ascii_case(want_tag)) {
+                continue;
+            }
+        }
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("mem-{idx}"));
+        let mut enriched = val.clone();
+        if let Some(obj) = enriched.as_object_mut() {
+            obj.insert("version".into(), json!(version));
+        }
+        by_id.insert(id.clone(), enriched.clone());
+        active.push((id, enriched));
+    }
+
+    if active.is_empty() {
+        return Vec::new();
+    }
+
+    let trimmed_query = query.trim();
+    if trimmed_query.is_empty() && query_embedding.is_none() {
+        active.sort_by(|a, b| {
+            let ta =
+                a.1.get("updated_at_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            let tb =
+                b.1.get("updated_at_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            let ra =
+                a.1.get("recurrence_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+            let rb =
+                b.1.get("recurrence_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+            tb.cmp(&ta)
+                .then_with(|| rb.cmp(&ra))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        return active
+            .into_iter()
+            .take(limit)
+            .map(|(_, memory)| HybridMemoryHit {
+                memory,
+                score: 1.0,
+                bm25_score: None,
+                vector_score: None,
+                matched_terms: Vec::new(),
+            })
+            .collect();
+    }
+
+    let expected_dim = query_embedding.as_ref().map(Vec::len).or_else(|| {
+        active
+            .iter()
+            .find_map(|(_, v)| extract_embedding(v.get("embedding")).map(|e| e.len()))
+    });
+
+    let scope = IndexScope::for_owner("default", &owner_user_id.to_string(), "memories")
+        .unwrap_or_else(|_| IndexScope::from_prefix(b"memories").expect("static prefix"));
+    let index = HybridIndex::cosine(scope);
+    let mut kv = MemKv::new();
+    let mut indexed_vectors = 0usize;
+
+    for (id, rec) in &active {
+        let emb = extract_embedding(rec.get("embedding"))
+            .filter(|v| expected_dim.is_some_and(|dim| v.len() == dim));
+        if emb.is_some() {
+            indexed_vectors += 1;
+        }
+        let doc_scope = rec
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("global")
+            .to_owned();
+        let ts = rec
+            .get("updated_at_ms")
+            .or_else(|| rec.get("created_at_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(now_ms);
+        let _ = index.upsert(
+            &mut kv,
+            HybridDoc {
+                id: id.clone(),
+                text: composite_memory_text(rec),
+                embedding: emb,
+                namespace: doc_scope,
+                metadata: Value::Null,
+                created_at_ms: ts,
+            },
+        );
+    }
+
+    let effective_emb = if indexed_vectors > 0 {
+        query_embedding
+    } else {
+        None
+    };
+
+    let mut hybrid_query = match (trimmed_query.is_empty(), effective_emb) {
+        (false, Some(emb)) => HybridQuery::hybrid(trimmed_query, emb, limit),
+        (false, None) => HybridQuery::text(trimmed_query, limit),
+        (true, Some(emb)) => HybridQuery::vector(emb, limit),
+        (true, None) => return Vec::new(),
+    };
+    hybrid_query.temporal_boost = Some(TemporalBoost {
+        reference_time_ms: now_ms,
+        half_life_ms: MEMORY_TEMPORAL_HALF_LIFE_MS,
+        weight: MEMORY_TEMPORAL_BOOST_WEIGHT,
+    });
+
+    let hits = index.search(&kv, &hybrid_query).unwrap_or_default();
+    hits.into_iter()
+        .filter_map(|hit| {
+            let memory = by_id.remove(&hit.doc_id)?;
+            Some(HybridMemoryHit {
+                memory,
+                score: hit.score,
+                bm25_score: hit.bm25_score,
+                vector_score: hit.vector_score,
+                matched_terms: hit.matched_terms,
+            })
+        })
+        .collect()
+}
+
+// ── Mem0 Dedup + 3x Graduation + Zep Bi-Temporal Write Consolidation ────────
+
+fn token_jaccard(a: &str, b: &str) -> f64 {
+    let set_a: HashSet<String> = tokenize(a).into_iter().collect();
+    let set_b: HashSet<String> = tokenize(b).into_iter().collect();
+    if set_a.is_empty() || set_b.is_empty() {
+        return 0.0;
+    }
+    let inter = set_a.intersection(&set_b).count() as f64;
+    let union = set_a.union(&set_b).count() as f64;
+    if union == 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+/// Consolidates a proposed memory write against existing owner memories:
+/// - Handles explicit `supersedes_id` bi-temporal invalidation (`status = "superseded"`,
+///   `invalidated_at_ms`, `superseded_by`).
+/// - Deduplicates near-identical active memories in the same scope (Mem0 Jaccard >= 0.72
+///   or exact normalized title), merging tags/body and incrementing `recurrence_count`.
+/// - Emits a `graduation_proposal` once `recurrence_count >= 3`.
+pub fn consolidate_memory_write(
+    existing: &[(u64, Value)],
+    input: MemoryWriteInput<'_>,
+) -> ConsolidatedMemoryWrite {
+    // 1. Handle explicit bi-temporal superseding (`supersedes_id`).
+    let mut superseded_update = None;
+    let supersedes_target = input.supersedes_id.map(str::trim).filter(|s| !s.is_empty());
+
+    // 2. Check for Mem0 near-duplicate merge unless explicitly superseding an old fact.
+    let candidate_text = format!("{} {} {}", input.name, input.description, input.body);
+    let mut matched_dup: Option<(u64, Value, f64)> = None;
+    if supersedes_target.is_none() {
+        for (version, rec) in existing {
+            if !is_memory_active(rec, input.now_ms) {
+                continue;
+            }
+            if rec.get("scope").and_then(Value::as_str).unwrap_or("global") != input.scope {
+                continue;
+            }
+            let existing_id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+            if let Some(req_id) = input.requested_id {
+                if existing_id == req_id {
+                    matched_dup = Some((*version, rec.clone(), 1.0));
+                    break;
+                }
+            }
+            let existing_name = rec.get("name").and_then(Value::as_str).unwrap_or("");
+            let exact_title = !input.name.is_empty()
+                && existing_name.trim().eq_ignore_ascii_case(input.name.trim());
+            let existing_text = format!(
+                "{} {} {}",
+                existing_name,
+                rec.get("description").and_then(Value::as_str).unwrap_or(""),
+                rec.get("body").and_then(Value::as_str).unwrap_or(""),
+            );
+            let sim = if exact_title {
+                1.0
+            } else {
+                token_jaccard(&candidate_text, &existing_text)
+            };
+            if sim >= MEM0_DEDUP_JACCARD_THRESHOLD {
+                let replace = matched_dup.as_ref().is_none_or(|(_, _, best)| sim > *best);
+                if replace {
+                    matched_dup = Some((*version, rec.clone(), sim));
+                }
+            }
+        }
+    }
+
+    if let Some((version, mut rec, _sim)) = matched_dup {
+        let memory_id = rec
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| input.generated_id.to_owned());
+        let prev_count = rec
+            .get("recurrence_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let next_count = prev_count.saturating_add(1);
+        let graduation_proposal = (next_count >= MEMORY_GRADUATION_RECURRENCE_THRESHOLD).then(|| {
+            format!(
+                "Lesson '{memory_id}' has recurred {next_count} times; promote to a durable SKILL.md, AGENTS.md rule, or My Context work_rule."
+            )
+        });
+
+        let mut merged_tags = extract_string_list(rec.get("tags"));
+        for tag in input.tags {
+            if !merged_tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                merged_tags.push(tag);
+            }
+        }
+
+        if let Some(obj) = rec.as_object_mut() {
+            if !input.name.is_empty() {
+                obj.insert("name".into(), json!(input.name));
+            }
+            if !input.description.is_empty() {
+                obj.insert("description".into(), json!(input.description));
+            }
+            let prev_body = obj
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !input.body.is_empty() && input.body != prev_body {
+                if input.body.len() >= prev_body.len() || prev_body.is_empty() {
+                    obj.insert("body".into(), json!(input.body));
+                } else if !prev_body.contains(input.body) {
+                    obj.insert(
+                        "body".into(),
+                        json!(format!("{prev_body}\n\n{}", input.body)),
+                    );
+                }
+            }
+            obj.insert("tags".into(), json!(merged_tags));
+            obj.insert("recurrence_count".into(), json!(next_count));
+            obj.insert("updated_at_ms".into(), json!(input.now_ms));
+            obj.entry("valid_from_ms".to_owned())
+                .or_insert_with(|| json!(input.now_ms));
+            obj.insert("status".into(), json!("active"));
+            if let Some(emb) = input.embedding {
+                obj.insert("embedding".into(), json!(emb));
+            }
+            if let Some(ref proposal) = graduation_proposal {
+                obj.insert("graduation_proposal".into(), json!(proposal));
+            }
+        }
+
+        return ConsolidatedMemoryWrite {
+            action: "merged",
+            memory_id,
+            record: rec,
+            expected_version: version,
+            merged_from_existing: true,
+            recurrence_count: next_count,
+            graduation_proposal,
+            superseded_update: None,
+        };
+    }
+
+    let memory_id = input
+        .requested_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| input.generated_id.to_owned());
+
+    if let Some(old_id) = supersedes_target {
+        if let Some((old_ver, old_rec)) = existing
+            .iter()
+            .find(|(_, r)| r.get("id").and_then(Value::as_str) == Some(old_id))
+        {
+            let mut updated_old = old_rec.clone();
+            if let Some(obj) = updated_old.as_object_mut() {
+                obj.insert("status".into(), json!("superseded"));
+                obj.insert("invalidated_at_ms".into(), json!(input.now_ms));
+                obj.insert("superseded_by".into(), json!(memory_id));
+                obj.insert("updated_at_ms".into(), json!(input.now_ms));
+            }
+            superseded_update = Some((old_id.to_owned(), *old_ver, updated_old));
+        }
+    }
+
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(memory_id));
+    obj.insert("owner_user_id".into(), json!(input.owner_user_id));
+    obj.insert("name".into(), json!(input.name));
+    obj.insert("description".into(), json!(input.description));
+    obj.insert("body".into(), json!(input.body));
+    obj.insert("tags".into(), json!(input.tags));
+    obj.insert("scope".into(), json!(input.scope));
+    obj.insert("enabled".into(), json!(true));
+    obj.insert("status".into(), json!("active"));
+    obj.insert("recurrence_count".into(), json!(1));
+    obj.insert("valid_from_ms".into(), json!(input.now_ms));
+    obj.insert("created_at_ms".into(), json!(input.now_ms));
+    obj.insert("updated_at_ms".into(), json!(input.now_ms));
+    if let Some(old_id) = supersedes_target {
+        obj.insert("supersedes_id".into(), json!(old_id));
+    }
+    if let Some(emb) = input.embedding {
+        obj.insert("embedding".into(), json!(emb));
+    }
+
+    ConsolidatedMemoryWrite {
+        action: if superseded_update.is_some() {
+            "superseded_and_created"
+        } else {
+            "created"
+        },
+        memory_id,
+        record: Value::Object(obj),
+        expected_version: 0,
+        merged_from_existing: false,
+        recurrence_count: 1,
+        graduation_proposal: None,
+        superseded_update,
+    }
+}
+
+// ── Layer 1 Stable Session Context (`My Context` + `AGENTS.md` + `skills_index`) ─
+
+fn load_my_context_markdown(data_root: &Path, owner_user_id: u64) -> Option<String> {
+    let scope = sanitize_profile_scope(&owner_user_id.to_string());
+    let scoped_dir = data_root.join("memories").join("profiles").join(scope);
+    let mut json_candidates = vec![scoped_dir.join(".tofu_user_context.json")];
+    if owner_user_id <= 1 {
+        json_candidates.push(data_root.join("memories").join(".tofu_user_context.json"));
+    }
+
+    for path in json_candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(items) = doc.get("items").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut work_rules = Vec::new();
+        let mut prefs = Vec::new();
+        let mut identities = Vec::new();
+        let mut grants = Vec::new();
+        for item in items {
+            let status_ok = match item.get("status").and_then(Value::as_str) {
+                None | Some("active") => true,
+                _ => false,
+            };
+            if !status_ok {
+                continue;
+            }
+            match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                "work_rule" => {
+                    let cond = item
+                        .get("condition")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let act = item
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if !cond.is_empty() && !act.is_empty() {
+                        work_rules.push(format!("- WHEN: {cond} -> DO: {act}"));
+                    }
+                }
+                "response_preference" => {
+                    if let Some(t) = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        prefs.push(format!("- {t}"));
+                    }
+                }
+                "identity" => {
+                    if let Some(t) = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        identities.push(format!("- {t}"));
+                    }
+                }
+                "delegation_grant" => {
+                    if let Some(t) = item
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        grants.push(format!("- {t}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut parts = Vec::new();
+        if !work_rules.is_empty() {
+            parts.push(format!("### Work Rules\n{}", work_rules.join("\n")));
+        }
+        if !prefs.is_empty() {
+            parts.push(format!("### Preferences\n{}", prefs.join("\n")));
+        }
+        if !identities.is_empty() {
+            parts.push(format!("### Identity\n{}", identities.join("\n")));
+        }
+        if !grants.is_empty() {
+            parts.push(format!("### Delegation Grants\n{}", grants.join("\n")));
+        }
+        if !parts.is_empty() {
+            return Some(truncate_chars(&parts.join("\n\n"), MY_CONTEXT_MAX_CHARS));
+        }
+    }
+
+    // Legacy markdown profile fallback.
+    let mut md_candidates = vec![scoped_dir.join(".tofu_user_profile.md")];
+    if owner_user_id <= 1 {
+        md_candidates.push(data_root.join("memories").join(".tofu_user_profile.md"));
+    }
+    for path in md_candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if !raw.trim().is_empty() {
+                return Some(truncate_chars(&raw, MY_CONTEXT_MAX_CHARS));
+            }
+        }
+    }
+    None
+}
+
+fn load_project_instruction_files(workspace: &Path) -> Option<String> {
+    let candidates = [
+        ("AGENTS.md", workspace.join("AGENTS.md")),
+        (".tofu/AGENTS.md", workspace.join(".tofu").join("AGENTS.md")),
+        ("CLAUDE.md", workspace.join("CLAUDE.md")),
+    ];
+    let mut parts = Vec::new();
+    let mut seen_content = HashSet::new();
+    let mut remaining = PROJECT_RULES_MAX_CHARS;
+    for (label, path) in candidates {
+        if remaining < 128 {
+            break;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen_content.insert(sha256_hex(trimmed.as_bytes())) {
+            continue;
+        }
+        let chunk = truncate_chars(trimmed, remaining);
+        remaining = remaining.saturating_sub(chunk.chars().count() + 32);
+        parts.push(format!("### {label}\n{chunk}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SkillEntry {
+    id: String,
+    name: String,
+    description: String,
+    body: String,
+}
+
+fn discover_enabled_skills(
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+) -> BTreeMap<String, SkillEntry> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(root) = data_root {
+        roots.push(root.join("skills").join("global"));
+    }
+    // Workspace skills override global skills with the same id.
+    if let Some(ws) = workspace {
+        roots.push(ws.join(".tofu").join("skills"));
+    }
+    let mut skills = BTreeMap::new();
+    for dir in roots {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            let skill_file = sub.join("SKILL.md");
+            if !skill_file.is_file() {
+                continue;
+            }
+            let Some(id) = sub.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if id.starts_with('.') {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&skill_file) else {
+                continue;
+            };
+            let parsed = parse_markdown_frontmatter(&raw);
+            let enabled = parsed
+                .fields
+                .get("enabled")
+                .map(|s| !matches!(s.to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+                .unwrap_or(true);
+            if !enabled {
+                skills.remove(id);
+                continue;
+            }
+            let name = parsed
+                .fields
+                .get("name")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.to_owned());
+            let description = parsed
+                .fields
+                .get("description")
+                .cloned()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| truncate_chars(&parsed.body, 140));
+            skills.insert(
+                id.to_owned(),
+                SkillEntry {
+                    id: id.to_owned(),
+                    name,
+                    description,
+                    body: parsed.body,
+                },
+            );
+        }
+    }
+    skills
+}
+
+/// Builds the KV-prefix-stable Layer 1 session context block combining:
+/// 1. `My Context` (durable user preferences, identity, work rules)
+/// 2. Project instruction files (`AGENTS.md` / `.tofu/AGENTS.md` / `CLAUDE.md`)
+/// 3. Enabled `skills_index` (compact `$skill-id` catalog; full body loads on demand)
+pub fn build_stable_turn1_context(
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+    owner_user_id: u64,
+) -> Option<String> {
+    let mut sections = Vec::new();
+
+    if let Some(root) = data_root {
+        if let Some(my_ctx) = load_my_context_markdown(root, owner_user_id) {
+            sections.push(format!("<my_context>\n{my_ctx}\n</my_context>"));
+        }
+    }
+
+    if let Some(ws) = workspace {
+        if let Some(rules) = load_project_instruction_files(ws) {
+            sections.push(format!(
+                "<project_instructions>\n{rules}\n</project_instructions>"
+            ));
+        }
+    }
+
+    let skills = discover_enabled_skills(data_root, workspace);
+    if !skills.is_empty() {
+        let mut lines = vec![
+            "Enabled skills (mention `$<skill-id>` to activate full instructions):".to_owned(),
+        ];
+        let mut used = lines[0].len();
+        for skill in skills.values() {
+            let line = if skill.name.eq_ignore_ascii_case(&skill.id) {
+                format!("- ${}: {}", skill.id, skill.description)
+            } else {
+                format!("- ${} ({}): {}", skill.id, skill.name, skill.description)
+            };
+            if used + line.len() + 1 > SKILLS_INDEX_MAX_CHARS {
+                break;
+            }
+            used += line.len() + 1;
+            lines.push(line);
+        }
+        if lines.len() > 1 {
+            sections.push(format!(
+                "<skills_index>\n{}\n</skills_index>",
+                lines.join("\n")
+            ));
+        }
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+// ── Layer 4 Tail Context Injection (Zero KV Prefix Break!) ───────────────────
+
+/// Extracts unique explicit `$skill-id` references from user prompt text.
+pub fn extract_explicit_skill_mentions(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphanumeric() {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'-'
+                        || bytes[end] == b'_')
+                    && end - start < 64
+                {
+                    end += 1;
+                }
+                let id = &text[start..end];
+                if seen.insert(id.to_owned()) {
+                    out.push(id.to_owned());
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Builds the dynamic per-turn Layer 4 tail meta-injection (placed right before the final
+/// `Role::User` message so Layers 1–3 remain 100% KV-cache-hit invariant):
+/// - Expands full `SKILL.md` instructions for any explicit `$skill-id` in `user_text`.
+/// - Runs `tofu-harness-index` hybrid retrieval over `owner_memory_v1` (+ legacy `.md` sync)
+///   and injects the top-6 relevant active memories.
+pub fn build_turn_tail_injection(
+    client: Option<&StorageV2Client>,
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+    owner_user_id: u64,
+    user_text: &str,
+    memory_enabled: bool,
+) -> Option<String> {
+    let mut blocks = Vec::new();
+
+    // 1. Explicit `$skill-id` expansion.
+    let mentioned = extract_explicit_skill_mentions(user_text);
+    if !mentioned.is_empty() {
+        let skills = discover_enabled_skills(data_root, workspace);
+        let mut expanded = 0usize;
+        for id in mentioned {
+            if expanded >= MAX_EXPLICIT_SKILLS_PER_TURN {
+                break;
+            }
+            if let Some(skill) = skills.get(&id) {
+                let body = truncate_chars(&skill.body, SKILL_BODY_MAX_CHARS);
+                if !body.is_empty() {
+                    blocks.push(format!(
+                        "<skill_instructions id=\"{}\" name=\"{}\">\n{}\n</skill_instructions>",
+                        skill.id, skill.name, body
+                    ));
+                    expanded += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Hybrid-retrieved active memories for the current turn.
+    if memory_enabled && !user_text.trim().is_empty() {
+        let memories: Vec<(u64, Value)> = match client {
+            Some(c) => load_and_sync_owner_memories(c, data_root, workspace, owner_user_id)
+                .unwrap_or_default(),
+            None => scan_disk_memories(data_root, workspace, owner_user_id)
+                .into_iter()
+                .map(|v| (1, v))
+                .collect(),
+        };
+        if !memories.is_empty() {
+            let query_emb = fetch_embedding_if_configured(data_root, user_text);
+            let hits = search_memories_hybrid(
+                owner_user_id,
+                &memories,
+                user_text,
+                query_emb,
+                None,
+                None,
+                TAIL_MEMORY_TOP_K,
+                now_unix_ms(),
+            );
+            if !hits.is_empty() {
+                let mut lines = Vec::new();
+                let mut used = 0usize;
+                for hit in hits {
+                    let id = hit
+                        .memory
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("memory");
+                    let name = hit
+                        .memory
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let body = hit
+                        .memory
+                        .get("body")
+                        .or_else(|| hit.memory.get("content"))
+                        .or_else(|| hit.memory.get("description"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let recurrence = hit
+                        .memory
+                        .get("recurrence_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    let grad_tag = if recurrence >= MEMORY_GRADUATION_RECURRENCE_THRESHOLD {
+                        format!(" [recurred {recurrence}x: candidate to graduate to SKILL/Rule]")
+                    } else {
+                        String::new()
+                    };
+                    let excerpt = truncate_chars(body, 360);
+                    let line = if !name.is_empty() && !excerpt.is_empty() && excerpt != name {
+                        format!("- [{id}] {name}{grad_tag}: {excerpt}")
+                    } else if !excerpt.is_empty() {
+                        format!("- [{id}]{grad_tag} {excerpt}")
+                    } else {
+                        format!("- [{id}] {name}{grad_tag}")
+                    };
+                    if used + line.len() + 1 > TAIL_MEMORIES_MAX_CHARS {
+                        break;
+                    }
+                    used += line.len() + 1;
+                    lines.push(line);
+                }
+                if !lines.is_empty() {
+                    blocks.push(format!(
+                        "<relevant_memories>\n{}\n</relevant_memories>",
+                        lines.join("\n")
+                    ));
+                }
+            }
+        }
+    }
+
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks.join("\n\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-mem-index-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn hybrid_search_ranks_cjk_code_and_vector_with_temporal_boost() {
+        let now = 1_750_000_000_000u64;
+        let memories = vec![
+            (
+                1,
+                json!({
+                    "id": "mem-old",
+                    "owner_user_id": 7,
+                    "name": "Legacy Proxy Note",
+                    "body": "parseHttpResponse 节点延迟高时自动切换",
+                    "scope": "global",
+                    "enabled": true,
+                    "status": "active",
+                    "embedding": [0.95, 0.05, 0.0, 0.0],
+                    "created_at_ms": now - 90 * 86_400_000,
+                    "updated_at_ms": now - 90 * 86_400_000,
+                }),
+            ),
+            (
+                1,
+                json!({
+                    "id": "mem-fresh",
+                    "owner_user_id": 7,
+                    "name": "Fresh Proxy Note",
+                    "body": "parseHttpResponse 节点延迟高时自动切换",
+                    "scope": "global",
+                    "enabled": true,
+                    "status": "active",
+                    "embedding": [0.96, 0.04, 0.0, 0.0],
+                    "created_at_ms": now,
+                    "updated_at_ms": now,
+                }),
+            ),
+            (
+                1,
+                json!({
+                    "id": "mem-superseded",
+                    "owner_user_id": 7,
+                    "name": "Superseded Proxy Note",
+                    "body": "parseHttpResponse 节点延迟高时自动切换",
+                    "scope": "global",
+                    "enabled": true,
+                    "status": "superseded",
+                    "invalidated_at_ms": now - 1000,
+                    "embedding": [1.0, 0.0, 0.0, 0.0],
+                    "created_at_ms": now,
+                    "updated_at_ms": now,
+                }),
+            ),
+        ];
+
+        let hits = search_memories_hybrid(
+            7,
+            &memories,
+            "parseHttpResponse 节点",
+            Some(vec![0.95, 0.05, 0.0, 0.0]),
+            None,
+            None,
+            5,
+            now,
+        );
+        assert_eq!(hits.len(), 2, "superseded memory must be filtered out");
+        assert_eq!(
+            hits[0].memory["id"], "mem-fresh",
+            "fresher memory must outrank stale duplicate via TemporalBoost"
+        );
+        assert!(hits[0].bm25_score.is_some());
+        assert!(hits[0].vector_score.is_some());
+    }
+
+    #[test]
+    fn mem0_dedup_increments_recurrence_and_proposes_graduation_at_3x() {
+        let now = 1_750_000_000_000u64;
+        let existing = vec![(
+            2,
+            json!({
+                "id": "cargo-locked-offline",
+                "owner_user_id": 1,
+                "name": "Always pass locked offline to cargo test",
+                "description": "CI rule",
+                "body": "Always run cargo test --locked --offline in this repo",
+                "tags": ["rust"],
+                "scope": "project",
+                "enabled": true,
+                "status": "active",
+                "recurrence_count": 2,
+                "valid_from_ms": now - 10_000,
+                "created_at_ms": now - 10_000,
+                "updated_at_ms": now - 10_000,
+            }),
+        )];
+
+        let out = consolidate_memory_write(
+            &existing,
+            MemoryWriteInput {
+                owner_user_id: 1,
+                requested_id: None,
+                generated_id: "new-id",
+                name: "Always pass locked offline to cargo test",
+                description: "CI rule",
+                body: "Always run cargo test --locked --offline in this repo",
+                tags: vec!["ci".into()],
+                scope: "project",
+                supersedes_id: None,
+                embedding: None,
+                now_ms: now,
+            },
+        );
+        assert_eq!(out.action, "merged");
+        assert!(out.merged_from_existing);
+        assert_eq!(out.memory_id, "cargo-locked-offline");
+        assert_eq!(out.expected_version, 2);
+        assert_eq!(out.recurrence_count, 3);
+        assert!(out.graduation_proposal.is_some());
+        let tags = extract_string_list(out.record.get("tags"));
+        assert!(tags.contains(&"rust".to_owned()) && tags.contains(&"ci".to_owned()));
+    }
+
+    #[test]
+    fn zep_bitemporal_superseding_invalidates_prior_fact() {
+        let now = 1_750_000_000_000u64;
+        let existing = vec![(
+            1,
+            json!({
+                "id": "mem-v1",
+                "owner_user_id": 1,
+                "name": "Release port",
+                "body": "Server listens on 8080",
+                "scope": "project",
+                "enabled": true,
+                "status": "active",
+                "valid_from_ms": now - 5_000,
+            }),
+        )];
+
+        let out = consolidate_memory_write(
+            &existing,
+            MemoryWriteInput {
+                owner_user_id: 1,
+                requested_id: Some("mem-v2"),
+                generated_id: "mem-v2",
+                name: "Release port",
+                description: "",
+                body: "Server now listens on 9090",
+                tags: vec![],
+                scope: "project",
+                supersedes_id: Some("mem-v1"),
+                embedding: None,
+                now_ms: now,
+            },
+        );
+        assert_eq!(out.action, "superseded_and_created");
+        assert_eq!(out.memory_id, "mem-v2");
+        assert_eq!(out.record["valid_from_ms"], now);
+        let (old_id, old_ver, old_val) = out.superseded_update.expect("old record invalidated");
+        assert_eq!(old_id, "mem-v1");
+        assert_eq!(old_ver, 1);
+        assert_eq!(old_val["status"], "superseded");
+        assert_eq!(old_val["invalidated_at_ms"], now);
+        assert_eq!(old_val["superseded_by"], "mem-v2");
+    }
+
+    #[test]
+    fn stable_turn1_context_and_tail_skill_expansion_work_together() {
+        let root = temp_dir("ctx");
+        let data_root = root.join("data");
+        let workspace = root.join("ws");
+        let profile_dir = data_root
+            .join("memories")
+            .join("profiles")
+            .join(sanitize_profile_scope("42"));
+        fs::create_dir_all(&profile_dir).unwrap();
+        fs::write(
+            profile_dir.join(".tofu_user_context.json"),
+            json!({
+                "version": 1,
+                "items": [
+                    {"id": "c1", "type": "work_rule", "condition": "editing Rust", "action": "run cargo fmt", "status": "active"},
+                    {"id": "c2", "type": "response_preference", "text": "Be concise", "status": "active"},
+                    {"id": "c3", "type": "response_preference", "text": "Old rule", "status": "superseded"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        fs::create_dir_all(workspace.join(".tofu").join("skills").join("rust-review")).unwrap();
+        fs::write(workspace.join("AGENTS.md"), "Never use unsafe code.").unwrap();
+        fs::write(
+            workspace
+                .join(".tofu")
+                .join("skills")
+                .join("rust-review")
+                .join("SKILL.md"),
+            "---\nname: Rust Review\ndescription: Strict clippy and audit checklist\n---\nStep 1: check cargo clippy.",
+        )
+        .unwrap();
+        fs::create_dir_all(workspace.join(".tofu").join("memories")).unwrap();
+        fs::write(
+            workspace
+                .join(".tofu")
+                .join("memories")
+                .join("clippy-tip.md"),
+            "---\nname: Clippy Tip\ntags: [rust, clippy]\n---\nRun cargo clippy with --all-targets.",
+        )
+        .unwrap();
+
+        let stable = build_stable_turn1_context(Some(&data_root), Some(&workspace), 42).unwrap();
+        assert!(stable.contains("<my_context>"));
+        assert!(stable.contains("WHEN: editing Rust -> DO: run cargo fmt"));
+        assert!(!stable.contains("Old rule"));
+        assert!(stable.contains("<project_instructions>"));
+        assert!(stable.contains("Never use unsafe code."));
+        assert!(stable.contains("<skills_index>"));
+        assert!(stable.contains("$rust-review (Rust Review): Strict clippy"));
+        assert!(
+            !stable.contains("Step 1: check cargo clippy."),
+            "Layer 1 index must not dump full skill body"
+        );
+
+        let tail = build_turn_tail_injection(
+            None,
+            Some(&data_root),
+            Some(&workspace),
+            42,
+            "Please apply $rust-review and check clippy settings",
+            true,
+        )
+        .unwrap();
+        assert!(tail.contains("<skill_instructions id=\"rust-review\""));
+        assert!(tail.contains("Step 1: check cargo clippy."));
+        assert!(tail.contains("<relevant_memories>"));
+        assert!(tail.contains("clippy-tip"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

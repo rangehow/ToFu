@@ -791,6 +791,7 @@
   "conn.backendRestored": "Connection restored",
   "conn.backendRestoredDesc": "Reconnecting and resyncing in-flight conversations…",
   "conn.backendRetryNow": "Retry now",
+  "conn.reloadPage": "Reload page",
   "conn.backendSnooze": "Hide for 1 min",
   "conn.bootReconnect": "Offline — showing cached conversations, reconnecting…",
   "conn.dismiss": "Dismiss",

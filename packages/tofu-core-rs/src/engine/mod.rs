@@ -37,6 +37,7 @@ pub mod fallback;
 pub mod intent_stall;
 pub mod ledger_runtime;
 pub mod limits;
+pub mod memory_index;
 pub mod memory_store;
 pub mod oauth;
 pub mod ports;

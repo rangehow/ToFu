@@ -7654,5 +7654,6 @@
   "update.restartToLoad": "A newer checkout is on disk but not loaded. Restart to load it.",
   "update.prewarmPending": "The new runtime is being prepared in the background; the first restart may still need to build.",
   "update.prewarmReady": "The new runtime is already prepared; restarting should take about a minute.",
-  "update.prewarmFailed": "Background preparation failed: {error}. The next restart will rebuild."
+  "update.prewarmFailed": "Background preparation failed: {error}. The next restart will rebuild.",
+  "conn.reloadPage": "Reload page"
 }

@@ -520,19 +520,20 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "search_memories",
-        "Search durable cross-conversation owner memories.",
+        "Hybrid search (BM25+HNSW+RRF+TemporalBoost) over durable owner memories.",
         json!({
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
-                "category": {"type": "string"},
+                "scope": {"type": "string", "enum": ["all", "global", "project"]},
+                "tag": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50}
             }
         }),
     );
     add(
         "create_memory",
-        "Save a durable owner memory (provide name and/or body/content).",
+        "Save a durable owner memory with Mem0 deduplication, 3x graduation tracking, and optional bi-temporal supersedes_id.",
         json!({
             "type": "object",
             "properties": {
@@ -542,7 +543,46 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
                 "description": {"type": "string"},
                 "scope": {"type": "string", "enum": ["global", "project"]},
                 "tags": {"type": "array", "items": {"type": "string"}},
-                "memory_id": {"type": "string"}
+                "memory_id": {"type": "string"},
+                "supersedes_id": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "knowledge_search",
+        "Search the owner's uploaded Knowledge Library documents using CJK+code BM25 ranking.",
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30}
+            },
+            "required": ["query"]
+        }),
+    );
+    add(
+        "knowledge_get",
+        "Fetch paginated chunks of a Knowledge Library document by document_id.",
+        json!({
+            "type": "object",
+            "properties": {
+                "document_id": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+            },
+            "required": ["document_id"]
+        }),
+    );
+    add(
+        "knowledge_list",
+        "List documents in the owner's Knowledge Library.",
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "category": {"type": "string"},
+                "page": {"type": "integer", "minimum": 1},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 100}
             }
         }),
     );
@@ -1866,6 +1906,15 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "merge_memories",
                     ],
                 );
+                if opts.has_project_workspace
+                    || bool_toggle(opts.config, "knowledgeEnabled", "knowledge_enabled", false)
+                {
+                    push_unique(
+                        specs,
+                        &catalog,
+                        &["knowledge_search", "knowledge_get", "knowledge_list"],
+                    );
+                }
             }
             if opts.conversation_input_allowed && human_on {
                 push_unique(specs, &catalog, &["ask_human"]);

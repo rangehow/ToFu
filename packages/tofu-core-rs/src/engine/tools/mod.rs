@@ -1585,7 +1585,22 @@ impl ProductionToolPort {
                     self.run_storage_tool(call, |ctx| resource_tools::draft(ctx, &args))
                 }
                 "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_search_memories(ctx, &args, cancel)
+                    storage_tools::tool_search_memories_with_roots(
+                        ctx,
+                        self.data_root.as_deref(),
+                        Some(self.workspace.as_path()),
+                        &args,
+                        cancel,
+                    )
+                }),
+                "knowledge_search" | "search_knowledge" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_search_knowledge(ctx, &args, cancel)
+                }),
+                "knowledge_get" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_knowledge_get(ctx, &args, cancel)
+                }),
+                "knowledge_list" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_knowledge_list(ctx, &args, cancel)
                 }),
                 #[cfg(unix)]
                 "read_working_facts" | "record_working_fact" => {
@@ -1599,7 +1614,13 @@ impl ProductionToolPort {
                     })
                 }
                 "create_memory" | "save_memory" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_create_memory(ctx, &args, cancel)
+                    storage_tools::tool_create_memory_with_roots(
+                        ctx,
+                        self.data_root.as_deref(),
+                        Some(self.workspace.as_path()),
+                        &args,
+                        cancel,
+                    )
                 }),
                 "update_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_update_memory(ctx, &args, cancel)

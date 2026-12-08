@@ -2,6 +2,228 @@
 
 use super::*;
 
+const OWNER_MEMORY_NAMESPACE: &str = "owner_memory_v1";
+
+fn normalize_storage_memory_for_api(
+    owner_id: i64,
+    row: &Value,
+    scope_filter: &str,
+    summary: bool,
+) -> Option<Value> {
+    let val = row.get("value").unwrap_or(row);
+    let rec_owner = val.get("owner_user_id").and_then(Value::as_u64)?;
+    if i64::try_from(rec_owner).ok() != Some(owner_id) {
+        return None;
+    }
+    let rec_scope = val.get("scope").and_then(Value::as_str).unwrap_or("global");
+    if scope_filter != "all" && rec_scope != scope_filter {
+        return None;
+    }
+    let id = val
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| row.get("key").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut obj = Map::new();
+    obj.insert("id".to_owned(), Value::String(id.to_owned()));
+    obj.insert(
+        "name".to_owned(),
+        Value::String(
+            val.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_owned(),
+        ),
+    );
+    obj.insert(
+        "description".to_owned(),
+        Value::String(
+            val.get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        ),
+    );
+    obj.insert(
+        "tags".to_owned(),
+        val.get("tags").cloned().unwrap_or_else(|| json!([])),
+    );
+    obj.insert("scope".to_owned(), Value::String(rec_scope.to_owned()));
+    obj.insert(
+        "enabled".to_owned(),
+        Value::Bool(val.get("enabled").and_then(Value::as_bool).unwrap_or(true)),
+    );
+    obj.insert(
+        "status".to_owned(),
+        Value::String(
+            val.get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("active")
+                .to_owned(),
+        ),
+    );
+    if !summary {
+        obj.insert(
+            "body".to_owned(),
+            Value::String(
+                val.get("body")
+                    .or_else(|| val.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            ),
+        );
+    }
+    for extra in [
+        "recurrence_count",
+        "graduation_proposal",
+        "valid_from_ms",
+        "invalidated_at_ms",
+        "superseded_by",
+        "created_at_ms",
+        "updated_at_ms",
+    ] {
+        if let Some(v) = val.get(extra) {
+            obj.insert(extra.to_owned(), v.clone());
+        }
+    }
+    if let Some(ver) = row.get("version").and_then(Value::as_u64) {
+        obj.insert("version".to_owned(), json!(ver));
+    }
+    obj.insert("storage_backed".to_owned(), Value::Bool(true));
+    Some(Value::Object(obj))
+}
+
+async fn fetch_storage_owner_memories(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    scope_filter: &str,
+    summary: bool,
+) -> Vec<Value> {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
+    );
+    payload.insert("include_value".to_owned(), Value::Bool(true));
+    payload.insert("limit".to_owned(), json!(1000));
+    let Ok(raw) = routes.query("record.list", payload).await else {
+        return Vec::new();
+    };
+    let rows = raw
+        .as_array()
+        .or_else(|| raw.get("items").and_then(Value::as_array))
+        .or_else(|| raw.get("records").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    rows.iter()
+        .filter_map(|row| normalize_storage_memory_for_api(owner_id, row, scope_filter, summary))
+        .collect()
+}
+
+async fn fetch_storage_owner_memory_by_id(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    memory_id: &str,
+) -> Option<(u64, Value)> {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
+    );
+    payload.insert("key".to_owned(), Value::String(memory_id.to_owned()));
+    let row = routes.query("record.get", payload).await.ok()?;
+    if row.is_null() {
+        return None;
+    }
+    let version = row.get("version").and_then(Value::as_u64).unwrap_or(1);
+    let normalized = normalize_storage_memory_for_api(owner_id, &row, "all", false)?;
+    Some((version, normalized))
+}
+
+async fn mirror_memory_to_storage(routes: &NativeRoutes, owner_id: i64, record: &Value) {
+    let Ok(owner_u64) = u64::try_from(owner_id) else {
+        return;
+    };
+    let Some(id) = record
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let mut existing_version = 0u64;
+    let mut existing_val = Map::new();
+    let mut get_p = Map::new();
+    get_p.insert(
+        "namespace".to_owned(),
+        Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
+    );
+    get_p.insert("key".to_owned(), Value::String(id.to_owned()));
+    if let Ok(row) = routes.query("record.get", get_p).await {
+        if !row.is_null() {
+            existing_version = row.get("version").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(obj) = row.get("value").and_then(Value::as_object) {
+                existing_val = obj.clone();
+            }
+        }
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1_700_000_000_000);
+    if let Some(obj) = record.as_object() {
+        for (k, v) in obj {
+            existing_val.insert(k.clone(), v.clone());
+        }
+    }
+    existing_val.insert("id".to_owned(), Value::String(id.to_owned()));
+    existing_val.insert("owner_user_id".to_owned(), json!(owner_u64));
+    existing_val
+        .entry("status".to_owned())
+        .or_insert_with(|| Value::String("active".to_owned()));
+    existing_val
+        .entry("recurrence_count".to_owned())
+        .or_insert_with(|| json!(1));
+    existing_val
+        .entry("valid_from_ms".to_owned())
+        .or_insert_with(|| json!(now_ms));
+    existing_val
+        .entry("created_at_ms".to_owned())
+        .or_insert_with(|| json!(now_ms));
+    existing_val.insert("updated_at_ms".to_owned(), json!(now_ms));
+
+    let mut put_p = Map::new();
+    put_p.insert(
+        "namespace".to_owned(),
+        Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
+    );
+    put_p.insert("key".to_owned(), Value::String(id.to_owned()));
+    put_p.insert("value".to_owned(), Value::Object(existing_val));
+    if existing_version > 0 {
+        put_p.insert("expected_version".to_owned(), json!(existing_version));
+    }
+    let cmd_id = format!("front-mem-sync:{owner_u64}:{id}:{now_ms}");
+    let _ = routes.command("record.put", put_p, Some(cmd_id)).await;
+}
+
+async fn mirror_memory_delete_from_storage(routes: &NativeRoutes, owner_id: i64, memory_id: &str) {
+    let mut del_p = Map::new();
+    del_p.insert(
+        "namespace".to_owned(),
+        Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
+    );
+    del_p.insert("key".to_owned(), Value::String(memory_id.to_owned()));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1_700_000_000_000);
+    let cmd_id = format!("front-mem-del:{owner_id}:{memory_id}:{now_ms}");
+    let _ = routes.command("record.delete", del_p, Some(cmd_id)).await;
+}
+
 pub(super) async fn handle_list_memories(
     routes: &NativeRoutes,
     method: &Method,
@@ -10,17 +232,18 @@ pub(super) async fn handle_list_memories(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, "/api/v4/memory", request_id));
-    }
+    };
     let scope = query_param(query, "scope").unwrap_or_else(|| "all".to_owned());
     let summary = query_param(query, "summary")
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
     let data_dir = routes.data_dir();
     let project_path = resolve_project_path(routes, query);
-    let Some(memories) = tokio::task::spawn_blocking(move || {
-        scan_flat_memories(&data_dir, &project_path, &scope, summary, false)
+    let scope_for_disk = scope.clone();
+    let Some(mut memories) = tokio::task::spawn_blocking(move || {
+        scan_flat_memories(&data_dir, &project_path, &scope_for_disk, summary, false)
     })
     .await
     .ok()
@@ -32,6 +255,42 @@ pub(super) async fn handle_list_memories(
             request_id,
         ));
     };
+
+    // Unify with `owner_memory_v1` in TofuDB so agent-created memories are
+    // immediately visible and deduplicated alongside flat `.md` memories.
+    let storage_memories = fetch_storage_owner_memories(routes, owner_id, &scope, summary).await;
+    if !storage_memories.is_empty() {
+        let mut by_id_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (idx, mem) in memories.iter().enumerate() {
+            if let Some(id) = mem.get("id").and_then(Value::as_str) {
+                by_id_idx.insert(id.to_owned(), idx);
+            }
+        }
+        for sm in storage_memories {
+            let Some(id) = sm.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            if let Some(&idx) = by_id_idx.get(&id) {
+                if let (Some(dst), Some(src)) = (memories[idx].as_object_mut(), sm.as_object()) {
+                    for extra in [
+                        "recurrence_count",
+                        "graduation_proposal",
+                        "valid_from_ms",
+                        "invalidated_at_ms",
+                        "superseded_by",
+                    ] {
+                        if let Some(v) = src.get(extra) {
+                            dst.entry(extra.to_owned()).or_insert_with(|| v.clone());
+                        }
+                    }
+                }
+            } else {
+                by_id_idx.insert(id, memories.len());
+                memories.push(sm);
+            }
+        }
+    }
 
     Some(v4_conditional_read_response(
         method,
@@ -52,9 +311,9 @@ pub(super) async fn handle_get_memory(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     if !validate_memory_id(memory_id) {
         return Some(v4_not_found(method, "Memory not found", path, request_id));
     }
@@ -120,9 +379,20 @@ pub(super) async fn handle_get_memory(
         ProbeOutcome::Found(mem) => Some(v4_conditional_read_response(
             method, headers, &mem, request_id,
         )),
-        ProbeOutcome::NotFound | ProbeOutcome::Fallback => {
+        ProbeOutcome::NotFound => {
+            if let Some((_, storage_mem)) =
+                fetch_storage_owner_memory_by_id(routes, owner_id, memory_id).await
+            {
+                return Some(v4_conditional_read_response(
+                    method,
+                    headers,
+                    &storage_mem,
+                    request_id,
+                ));
+            }
             Some(v4_not_found(method, "Memory not found", path, request_id))
         }
+        ProbeOutcome::Fallback => Some(v4_not_found(method, "Memory not found", path, request_id)),
     }
 }
 
@@ -632,12 +902,15 @@ pub(super) async fn handle_create_memory(
     };
 
     match outcome {
-        WriteOutcome::Created(val) => Some(v4_json_response(
-            method,
-            StatusCode::CREATED,
-            &val,
-            request_id,
-        )),
+        WriteOutcome::Created(val) => {
+            mirror_memory_to_storage(routes, owner_id, &val).await;
+            Some(v4_json_response(
+                method,
+                StatusCode::CREATED,
+                &val,
+                request_id,
+            ))
+        }
         WriteOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }
@@ -705,6 +978,8 @@ pub(super) async fn handle_update_memory(
         IoError(String),
     }
 
+    let updates_for_storage = updates.clone();
+    let id_for_storage = id_clean.clone();
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let (filepath, scope, mut target, retained_frontmatter, revision) =
@@ -758,9 +1033,30 @@ pub(super) async fn handle_update_memory(
 
     match outcome {
         UpdateOutcome::Updated(val) => {
+            mirror_memory_to_storage(routes, owner_id, &val).await;
             Some(v4_json_response(method, StatusCode::OK, &val, request_id))
         }
-        UpdateOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
+        UpdateOutcome::NotFound => {
+            if let Some((_, mut storage_mem)) =
+                fetch_storage_owner_memory_by_id(routes, owner_id, &id_for_storage).await
+            {
+                if let Some(obj) = storage_mem.as_object_mut() {
+                    for key in UPDATABLE_KEYS {
+                        if let Some(val) = updates_for_storage.get(key) {
+                            obj.insert(key.to_owned(), val.clone());
+                        }
+                    }
+                }
+                mirror_memory_to_storage(routes, owner_id, &storage_mem).await;
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &storage_mem,
+                    request_id,
+                ));
+            }
+            Some(v4_not_found(method, "Memory not found", path, request_id))
+        }
         UpdateOutcome::BadRequest(detail) => {
             Some(v4_bad_request(method, &detail, path, request_id))
         }
@@ -786,14 +1082,15 @@ pub(super) async fn handle_delete_memory(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let id_clean =
         match validate_memory_id_strict(&Value::String(memory_id.to_owned()), "memory_id") {
             Ok(id) => id,
             Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
         };
+    let id_for_storage = id_clean.clone();
     let data_dir = routes.data_dir();
     let project_path = resolve_project_path(routes, query);
 
@@ -844,13 +1141,30 @@ pub(super) async fn handle_delete_memory(
     };
 
     match outcome {
-        DeleteOutcome::Deleted => Some(v4_json_response(
-            method,
-            StatusCode::OK,
-            &json!({"deleted": true}),
-            request_id,
-        )),
-        DeleteOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
+        DeleteOutcome::Deleted => {
+            mirror_memory_delete_from_storage(routes, owner_id, &id_for_storage).await;
+            Some(v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"deleted": true}),
+                request_id,
+            ))
+        }
+        DeleteOutcome::NotFound => {
+            if fetch_storage_owner_memory_by_id(routes, owner_id, &id_for_storage)
+                .await
+                .is_some()
+            {
+                mirror_memory_delete_from_storage(routes, owner_id, &id_for_storage).await;
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"deleted": true}),
+                    request_id,
+                ));
+            }
+            Some(v4_not_found(method, "Memory not found", path, request_id))
+        }
         DeleteOutcome::RevisionConflict => Some(memory_revision_conflict(method, path, request_id)),
         DeleteOutcome::BadRequest(detail) => {
             Some(v4_bad_request(method, &detail, path, request_id))
@@ -914,6 +1228,7 @@ pub(super) async fn handle_toggle_memory(
         IoError(String),
     }
 
+    let id_for_storage = id_clean.clone();
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let owner_package =
@@ -988,8 +1303,32 @@ pub(super) async fn handle_toggle_memory(
     };
 
     match outcome {
-        ToggleOutcome::Ok(val) => Some(v4_json_response(method, StatusCode::OK, &val, request_id)),
-        ToggleOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
+        ToggleOutcome::Ok(val) => {
+            mirror_memory_to_storage(routes, owner_user_id, &val).await;
+            Some(v4_json_response(method, StatusCode::OK, &val, request_id))
+        }
+        ToggleOutcome::NotFound => {
+            if let Some((_, mut storage_mem)) =
+                fetch_storage_owner_memory_by_id(routes, owner_user_id, &id_for_storage).await
+            {
+                let cur_enabled = storage_mem
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let next_enabled = explicit_enabled.unwrap_or(!cur_enabled);
+                if let Some(obj) = storage_mem.as_object_mut() {
+                    obj.insert("enabled".to_owned(), Value::Bool(next_enabled));
+                }
+                mirror_memory_to_storage(routes, owner_user_id, &storage_mem).await;
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &storage_mem,
+                    request_id,
+                ));
+            }
+            Some(v4_not_found(method, "Memory not found", path, request_id))
+        }
         ToggleOutcome::PackageUnavailable => Some(crate::routes::v4_problem_with_code(
             method,
             StatusCode::CONFLICT,

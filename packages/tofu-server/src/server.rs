@@ -45,6 +45,10 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let local = listener.local_addr().map_err(ServerError::Bind)?;
     let mut composition = composition;
     composition.listen = local;
+    tofu_front_host::routes::channels::wechat_bridge::start(
+        Arc::clone(&composition.native_routes),
+        composition.storage_owner_id.unwrap_or(1),
+    );
     match composition.host.bootstrap_personal_admin_key().await {
         Ok(Some(token)) => {
             let url = local_login_url(local, &token);

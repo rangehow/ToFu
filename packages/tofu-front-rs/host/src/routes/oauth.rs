@@ -447,8 +447,7 @@ pub(crate) async fn handle(
                                 .get("capabilities")
                                 .and_then(|c| c.get("egress"))
                                 .is_some_and(|e| {
-                                    e == &Value::Bool(true)
-                                        || e.as_u64().is_some_and(|n| n > 0)
+                                    e == &Value::Bool(true) || e.as_u64().is_some_and(|n| n > 0)
                                 })
                     }),
                 Err(_) => false,

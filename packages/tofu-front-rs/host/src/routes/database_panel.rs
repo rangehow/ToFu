@@ -204,7 +204,12 @@ async fn handle_database_status(
     let data_dir = routes.data_dir();
     let ready = match routes.query("system.health", Map::new()).await {
         Ok(val) => val.get("ready").and_then(Value::as_bool).unwrap_or(true),
-        Err(err) if matches!(err.code.as_str(), "unknown_operation" | "unsupported_operation") => {
+        Err(err)
+            if matches!(
+                err.code.as_str(),
+                "unknown_operation" | "unsupported_operation"
+            ) =>
+        {
             routes
                 .query("system.schema_version", Map::new())
                 .await
@@ -821,7 +826,9 @@ async fn handle_update_lifecycle(
             ) {
                 return Some(v4_internal_error(
                     method,
-                    &format!("The manager refused {action} and the approval could not be restored."),
+                    &format!(
+                        "The manager refused {action} and the approval could not be restored."
+                    ),
                     path,
                     request_id,
                 ));

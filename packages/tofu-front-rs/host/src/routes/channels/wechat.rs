@@ -27,7 +27,7 @@ use base64::Engine as _;
 use http::header::CONTENT_TYPE;
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 use crate::routes::http_client::request_bytes;
 use crate::routes::{
@@ -110,7 +110,7 @@ fn config() -> &'static Value {
     &tofu_channels_router::channels::contracts::channels_contract()["x-wechat"]
 }
 
-fn configured_base() -> String {
+pub(super) fn configured_base() -> String {
     config()["apiBase"]
         .as_str()
         .unwrap_or("https://ilinkai.weixin.qq.com")
@@ -122,7 +122,7 @@ fn bot_type() -> i64 {
     config()["botType"].as_i64().unwrap_or(3)
 }
 
-fn long_poll_secs() -> u64 {
+pub(super) fn long_poll_secs() -> u64 {
     config()["longPollMs"]
         .as_u64()
         .unwrap_or(35_000)
@@ -131,6 +131,15 @@ fn long_poll_secs() -> u64 {
 
 fn client_version() -> String {
     tofu_channels_router::channels::platforms::wechat_client_version()
+}
+
+/// The dotted protocol version for `base_info.channel_version`; distinct from
+/// the integer `iLink-App-ClientVersion` header encoding.
+pub(super) fn channel_version() -> String {
+    config()["channelVersion"]
+        .as_str()
+        .unwrap_or("0.0.0")
+        .to_owned()
 }
 
 fn random_uin() -> String {
@@ -159,7 +168,7 @@ fn bot_headers(token: &str) -> Vec<(String, String)> {
     headers
 }
 
-fn post_headers(token: &str) -> Vec<(String, String)> {
+pub(super) fn post_headers(token: &str) -> Vec<(String, String)> {
     let mut headers = bot_headers(token);
     headers.push((
         CONTENT_TYPE.as_str().to_owned(),
@@ -365,6 +374,7 @@ pub(super) async fn start_login(
     if let Some(previous) = previous {
         let _ = previous.cancel.send(());
     }
+    let wake = routes.wechat_bridge_wake();
     tokio::spawn(poll_until_settled(
         network,
         routes.store.clone(),
@@ -373,12 +383,16 @@ pub(super) async fn start_login(
         account_key,
         pending.qrcode,
         cancel_receiver,
+        wake,
     ));
+
+    routes.wechat_bridge_wake().notify_one();
 
     let view = render_bot_account_view(routes, owner_id, "wechat", &saved).await;
     v4_json_response(method, StatusCode::OK, &view, request_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn poll_until_settled(
     network: Arc<dyn WeChatNetwork>,
     store: RouteStore,
@@ -387,6 +401,7 @@ async fn poll_until_settled(
     account_key: String,
     qrcode: String,
     mut cancel: oneshot::Receiver<()>,
+    wake: std::sync::Arc<Notify>,
 ) {
     let configured = configured_base();
     let mut host = configured.clone();
@@ -477,6 +492,7 @@ async fn poll_until_settled(
                 &qrcode,
                 &body,
                 &configured,
+                &wake,
             )
             .await;
             break;
@@ -664,6 +680,7 @@ async fn set_session_error(store: &RouteStore, account_key: &str, qrcode: &str, 
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn confirm_login(
     store: &RouteStore,
     config_dir: &Path,
@@ -672,6 +689,7 @@ async fn confirm_login(
     qrcode: &str,
     body: &Value,
     configured: &str,
+    wake: &Notify,
 ) {
     let token = body
         .get("bot_token")
@@ -821,6 +839,7 @@ async fn confirm_login(
         })
         .await;
     }
+    wake.notify_one();
 }
 
 #[cfg(test)]

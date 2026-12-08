@@ -1013,7 +1013,10 @@ continuation Turns keep the stored value, so gating on the Turn value made
 conversation's cached tools prefix; `convDesktopEnabled` (the persisted
 selection) keeps every Turn of one conversation on the same surface. A
 conversation whose selection is off therefore cannot register a wait at all;
-it can still run device tools when an attended Turn sees a device online. Headless requests, child invocations
+it can still run device tools when an attended Turn sees a device online. A
+Turn's resolved `desktopEnabled` is not a defaults write: the composer echo
+never enters `conversation_defaults`, so submitting a Turn cannot re-enable
+waits the owner disabled in Settings. Headless requests, child invocations
 and conversation-less tasks are refused like other deferred lanes
 ([task engine](task_engine.md#background-command-delivery-owner)); project
 Workers are denied (`workerDeniedTools`) because the ordinary turn command

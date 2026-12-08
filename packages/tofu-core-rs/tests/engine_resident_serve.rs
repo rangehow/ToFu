@@ -53,7 +53,7 @@ use tofu_db::daemon::{serve_supervised, DaemonConfig};
 use tofu_db::engine::Engine;
 use tofu_storage_client::{
     ClientConfig, KnownCredentialRedactor, ModelRoutingKnownSecrets, OwnerCredentialSource,
-    StorageV2Client,
+    StorageError, StorageV2Client,
 };
 
 #[cfg(target_os = "linux")]
@@ -341,7 +341,23 @@ fn enqueue_turn(
     config: Value,
     cmd_suffix: &str,
 ) -> (String, String, String) {
-    let pair = create_turn_pair(client, conversation_id, prompt, config, cmd_suffix);
+    // A proactive background wake admitted at the same moment occupies the
+    // main lane briefly; a real client waits for it to settle and retries.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pair = loop {
+        match create_turn_pair_result(client, conversation_id, prompt, config.clone(), cmd_suffix) {
+            Ok(pair) => break pair,
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "turn_in_progress" | "turn_lane_advanced"
+                ) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => panic!("turn admission failed: {error:?}"),
+        }
+    };
     let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
     let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
     let task_id = format!("conversation-attempt:{attempt_id}");
@@ -363,30 +379,86 @@ fn create_turn_pair(
     config: Value,
     cmd_suffix: &str,
 ) -> Value {
+    create_turn_pair_result(client, conversation_id, prompt, config, cmd_suffix).unwrap()
+}
+
+fn create_turn_pair_result(
+    client: &StorageV2Client,
+    conversation_id: &str,
+    prompt: &str,
+    config: Value,
+    cmd_suffix: &str,
+) -> Result<Value, StorageError> {
     let now = now_unix_ms();
     let pair_cmd = format!("pair-{cmd_suffix}");
-    client
-        .command(
-            "turn.create_pair",
-            json!({
-                "conversation_id": conversation_id,
-                "user_id": OWNER_ID,
-                "command_id": pair_cmd,
-                "input_projection": {"content": prompt},
-                "config": config,
-                "now": now,
-                "conversation_defaults": {
-                    "allowCreate": true,
-                    "title": format!("resident test {cmd_suffix}"),
-                    "createdAt": now,
-                    "settings": {},
-                },
-            })
-            .as_object(),
-            Some(&pair_cmd),
-            None,
-        )
-        .unwrap()
+    client.command(
+        "turn.create_pair",
+        json!({
+            "conversation_id": conversation_id,
+            "user_id": OWNER_ID,
+            "command_id": pair_cmd,
+            "input_projection": {"content": prompt},
+            "config": config,
+            "now": now,
+            "conversation_defaults": {
+                "allowCreate": true,
+                "title": format!("resident test {cmd_suffix}"),
+                "createdAt": now,
+                "settings": {},
+            },
+        })
+        .as_object(),
+        Some(&pair_cmd),
+        None,
+    )
+}
+
+/// The resident's TofuDB context ledger carries prior Turns (prompts and tool
+/// results) into the next Attempt. A mock provider must therefore read "this
+/// Turn" from the trailing segment after the last user message instead of the
+/// whole request, which may contain earlier Turns' spans.
+fn current_user_prompt(messages: &[Value]) -> Option<&str> {
+    let content = messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")?["content"]
+        .as_str()?;
+    // Canonical context merges consecutive user messages with "\n\n".
+    Some(content.rsplit("\n\n").next().unwrap_or(content))
+}
+
+/// The engine asks a model that answered a failed tool call with prose to
+/// finish explicitly; a real model answers with the taught end marker.
+fn trailing_unresolved_tool_failure(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .and_then(|message| message["content"].as_str())
+        .is_some_and(|text| text.contains("[SYSTEM: UNRESOLVED TOOL FAILURE]"))
+}
+
+/// The tool name of the current Attempt's latest tool round. Wire repair may
+/// mint call ids, so the fixture matches on the tool name instead.
+fn current_tool_name(messages: &[Value]) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "assistant" && message["tool_calls"].is_array())?
+        ["tool_calls"]
+        .as_array()?
+        .last()?["function"]["name"]
+        .as_str()
+}
+
+/// The current Attempt's tool result is the one in the trailing segment after
+/// the last user message; earlier Turns' tool results are history.
+fn current_tool_result(messages: &[Value]) -> Option<&Value> {
+    messages
+        .iter()
+        .rev()
+        .take_while(|message| message["role"] != "user")
+        .find(|message| message["role"] == "tool")
 }
 
 fn wait_until<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -2822,10 +2894,8 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         let messages = request["messages"].as_array().unwrap();
-        let stop = messages
-            .last()
-            .and_then(|message| message["content"].as_str())
-            .and_then(|text| text.strip_prefix("Kill handoff "));
+        let stop =
+            current_user_prompt(messages).and_then(|text| text.strip_prefix("Kill handoff "));
         let wake = messages.iter().any(|message| {
             message["content"].as_str().is_some_and(|text| {
                 text.contains("The background commands for the previous task have finished")
@@ -2833,7 +2903,12 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
         });
         let payload = if wake {
             sse_text("Interrupted handoff reviewed.") + &sse_finish("stop")
-        } else if messages.iter().any(|message| message["role"] == "tool") {
+        } else if trailing_unresolved_tool_failure(messages) {
+            sse_text("Handoff state acknowledged.\n\n[END_TURN: done]") + &sse_finish("stop")
+        } else if messages
+            .last()
+            .is_some_and(|message| message["role"] == "tool")
+        {
             sse_text("Tool result reviewed.") + &sse_finish("stop")
         } else if let Some(id) = stop {
             sse_tool_call("handoff-kill", "kill", &json!({"id":id}).to_string())
@@ -3049,52 +3124,32 @@ fn exercise_resident_local_background(
     let (wait_tx, wait_rx) = mpsc::channel();
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
-        let prompt = request["messages"]
-            .as_array()
-            .unwrap()
-            .last()
-            .and_then(|message| message["content"].as_str());
-        let stop_id = prompt.and_then(|content| content.strip_prefix("Stop the detached command "));
-        let command_after = |prefix| {
+        let messages = request["messages"].as_array().unwrap();
+        let prompt = current_user_prompt(messages);
+        let command_after = |prefix: &str| {
             prompt
-                .and_then(|content| content.strip_prefix(prefix))
+                .and_then(|content| content.rsplit_once(prefix))
+                .map(|(_, tail)| tail)
                 .and_then(|tail| tail.split_whitespace().next())
         };
+        let stop_id = command_after("Stop the detached command ");
         let poll_id = command_after("Poll the detached command ");
         let wait_id = command_after("Wait the detached command ");
         let dashboard = command_after("List the detached command ").is_some();
         let legacy_id = command_after("Check the detached command ");
-        let wake = request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| {
-                message["content"].as_str().is_some_and(|content| {
-                    content.contains("The background commands for the previous task have finished")
-                })
-            });
-        let result = request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|message| message["role"] == "tool");
-        let human_first = request["messages"]
-            .as_array()
-            .unwrap()
-            .last()
-            .is_some_and(|message| message["content"] == "Complete the newer request first.");
-        let stopped = result.filter(|result| result["tool_call_id"] == "stop-background");
-        let polled = result.filter(|result| result["tool_call_id"] == "poll-background");
+        let wake = messages.iter().any(|message| {
+            message["content"].as_str().is_some_and(|content| {
+                content.contains("The background commands for the previous task have finished")
+            })
+        });
+        let result = current_tool_result(messages);
+        let human_first = prompt == Some("Complete the newer request first.");
+        let tool_name = current_tool_name(messages);
+        let stopped = result.filter(|_| tool_name == Some("kill"));
+        let polled =
+            result.filter(|_| matches!(tool_name, Some("poll" | "check_background_command")));
         let payload = if let Some(polled) = polled {
-            let query = request["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .rev()
-                .filter(|message| message["role"] == "user")
-                .filter_map(|message| message["content"].as_str())
-                .find(|text| text.contains("the detached command "))
-                .expect("original user prompt for poll reply");
+            let query = prompt.expect("original user prompt for poll reply");
             let reply = polled["content"]
                 .as_str()
                 .expect("model received text from poll");
@@ -3129,6 +3184,8 @@ fn exercise_resident_local_background(
         } else if wake {
             let _ = wake_tx.send(request);
             sse_text("Background result reviewed.") + &sse_finish("stop")
+        } else if trailing_unresolved_tool_failure(messages) {
+            sse_text("Failure inspected.\n\n[END_TURN: done]") + &sse_finish("stop")
         } else if human_first {
             sse_text("Newer request completed.") + &sse_finish("stop")
         } else if let Some(result) = result {

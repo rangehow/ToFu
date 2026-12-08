@@ -6,9 +6,9 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::error::{CoreUtilsError, CoreUtilsResult};
+use crate::error::CoreUtilsResult;
 
-use super::{html_escape, opt_bool, opt_i64, opt_str};
+use super::{html_escape, opt_str};
 
 const PRINT_CSS: &str = r#"
   body {
@@ -102,22 +102,6 @@ pub fn strip_scripts(html: &str) -> String {
     script_re().replace_all(html, "").into_owned()
 }
 
-pub fn op_markdown_fallback_html(payload: &Value) -> CoreUtilsResult<Value> {
-    let content = opt_str(payload, "content").unwrap_or("");
-    Ok(Value::String(markdown_fallback_html(content)))
-}
-
-pub fn op_wrap_html(payload: &Value) -> CoreUtilsResult<Value> {
-    let body = opt_str(payload, "body").unwrap_or("");
-    let title = opt_str(payload, "title").unwrap_or("");
-    Ok(Value::String(wrap_html(body, title)))
-}
-
-pub fn op_strip_scripts(payload: &Value) -> CoreUtilsResult<Value> {
-    let html = opt_str(payload, "html").unwrap_or("");
-    Ok(Value::String(strip_scripts(html)))
-}
-
 pub fn op_build_print_html(payload: &Value) -> CoreUtilsResult<Value> {
     let fmt = opt_str(payload, "format").unwrap_or("");
     let content = opt_str(payload, "content").unwrap_or("");
@@ -141,19 +125,6 @@ pub fn op_build_print_html(payload: &Value) -> CoreUtilsResult<Value> {
         _ => wrap_html(&markdown_fallback_html(content), title),
     };
     Ok(Value::String(out))
-}
-
-pub fn op_validate_result(payload: &Value) -> CoreUtilsResult<Value> {
-    let is_bytes = opt_bool(payload, "is_bytes").unwrap_or(false);
-    let byte_len = opt_i64(payload, "byte_len").unwrap_or(0);
-    if !is_bytes || byte_len <= 0 {
-        let msg = match opt_str(payload, "error").filter(|s| !s.is_empty()) {
-            Some(err) => format!("PDF render failed: {err}"),
-            None => "PDF render returned empty result".to_owned(),
-        };
-        return Err(CoreUtilsError::new("PdfRenderError", msg));
-    }
-    Ok(Value::Bool(true))
 }
 
 #[cfg(test)]

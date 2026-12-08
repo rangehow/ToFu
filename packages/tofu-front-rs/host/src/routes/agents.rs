@@ -10,8 +10,8 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_split_execution, optional_str, parse_json_body, percent_decode_segment, require_owner_id,
-    v4_bad_request, v4_json_response, v4_native_runtime_unavailable, v4_not_found, v4_unauthorized,
-    NativeRoutes,
+    v4_bad_request, v4_internal_error, v4_json_response, v4_native_runtime_unavailable,
+    v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -404,7 +404,14 @@ pub async fn handle(
     crate::routes::memory::run_storage_migrations(&data_dir, &project_root);
 
     // Load eligible flat memories (global + project) using `routes::memory` loader.
-    let memories = crate::routes::memory::load_eligible_flat_memories(routes, None)?;
+    let Some(memories) = crate::routes::memory::load_eligible_flat_memories(routes, None) else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to load eligible memories",
+            path,
+            request_id,
+        ));
+    };
     if memories.is_empty() {
         let results = "No memories found. You have no accumulated memories yet.";
         return Some(v4_json_response(

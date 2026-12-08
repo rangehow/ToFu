@@ -975,7 +975,7 @@ async fn handle_project_write(
     };
     let dest_str = dest.to_string_lossy().into_owned();
     let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        if let Some(parent) = dest.parent() {
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         fs::write(&dest, content.as_bytes()).map_err(|e| e.to_string())
@@ -1540,7 +1540,7 @@ async fn handle_project_upload_archive(
             if bytes_written.saturating_add(content.len()) > MAX_ARCHIVE_BYTES {
                 return Err("Archive exceeds maximum unpacked size".to_owned());
             }
-            if let Some(p) = out_path.parent() {
+            if let Some(p) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(p).map_err(|e| e.to_string())?;
             }
             fs::write(&out_path, &content).map_err(|e| e.to_string())?;

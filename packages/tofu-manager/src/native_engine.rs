@@ -700,7 +700,10 @@ fn fsync_dir(directory: &Path) {
 }
 
 fn atomic_write_bytes(path: &Path, content: &[u8], mode: Option<u32>) -> Result<(), String> {
-    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -734,7 +737,10 @@ fn atomic_write_bytes(path: &Path, content: &[u8], mode: Option<u32>) -> Result<
 }
 
 fn atomic_install_file(source: &Path, dest: &Path, mode: u32) -> Result<(), String> {
-    let parent = dest.parent().unwrap_or(Path::new("."));
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -940,7 +946,10 @@ fn build_identity_json(binary: &Path) -> Result<Object, String> {
     let env = process_environment();
     let output = child::run(Spec {
         argv: vec![binary.to_string_lossy().into_owned(), "--build-info".into()],
-        cwd: binary.parent().unwrap_or(Path::new("/")),
+        cwd: binary
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("/")),
         environment: &env,
         timeout: SMOKE_TIMEOUT_SECS,
         progress: None,
@@ -1125,7 +1134,10 @@ pub fn deploy_engine(
     let today: String = now_iso[..10].replace('-', "");
     let env_file = project.join(".env");
 
-    let dest_parent = dest.parent().unwrap_or(Path::new("."));
+    let dest_parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     fs::create_dir_all(dest_parent).map_err(|e| e.to_string())?;
 
     if !same_file {
@@ -1291,7 +1303,7 @@ pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
 
 fn try_gate_lock_nonblocking(root: &Path) -> Result<Option<FlockLease>, String> {
     let lock_path = root.join(CERTIFICATION_GATE_LOCK);
-    if let Some(parent) = lock_path.parent() {
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let file = OpenOptions::new()

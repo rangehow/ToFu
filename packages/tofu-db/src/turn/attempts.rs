@@ -39,7 +39,7 @@ use super::keys_and_indexes::{AttemptEventAppend, AttemptLocator, DOCUMENT_IDENT
 use super::projection::{LoadedAttemptForUpdate, LoadedTurnForAttempt, ProjectionHeadDescriptor, ProjectionUpdateMode, StagedProjectionUpdate, encode_response, materialize_projection_head, materialize_turn, projection_head_from_document, projection_head_id, projection_head_value, public_turn, retire_projection_head, store_projection_checkpoint, store_projection_head_patch};
 use super::mutations::{apply_attended_input_edit, apply_deletion_rows, attended_discard_review, collect_deletion_closure, complete_guidance_round, has_conversation_references, require_acknowledged_later_turn_discard, stage_projection_update, valid_conversation_references, valid_reply_quotes};
 use super::events_and_recovery::pending_stop_matches;
-use super::reads::{get, revision};
+use super::reads::get;
 
 /// Scoped Attempt rows are detached by range retirement. Legacy random-key
 /// rows predate epochs and must stay inaccessible after delete/restore.

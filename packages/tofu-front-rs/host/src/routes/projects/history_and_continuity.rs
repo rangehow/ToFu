@@ -195,6 +195,12 @@ pub(super) fn project_conv_decode_cursor(
     Ok((Some(ts), id.to_owned()))
 }
 
+fn conversation_row_meta(row: &Value) -> Option<&Map<String, Value>> {
+    row.get("metadata")
+        .and_then(Value::as_object)
+        .or_else(|| row.as_object())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_conversations(
     routes: &NativeRoutes,
@@ -257,9 +263,17 @@ pub(super) async fn handle_coordination_conversations(
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let page_obj = page_raw.as_object()?;
+    let Some(page_obj) = page_raw.as_object() else {
+        return Some(v4_internal_error(
+            method,
+            "Malformed conversation list response",
+            path,
+            request_id,
+        ));
+    };
     let items = page_obj
         .get("items")
+        .or_else(|| page_obj.get("conversations"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -287,7 +301,10 @@ pub(super) async fn handle_coordination_conversations(
 
     let mut rows = Vec::new();
     for row in &items {
-        let settings = row.get("settings").and_then(Value::as_object);
+        let Some(meta) = conversation_row_meta(row) else {
+            continue;
+        };
+        let settings = meta.get("settings").and_then(Value::as_object);
         let archived = py_val_truthy(settings.and_then(|s| s.get("archived")));
         let read_only = py_val_truthy(settings.and_then(|s| s.get("readOnly")));
         let row_proj = settings
@@ -297,7 +314,7 @@ pub(super) async fn handle_coordination_conversations(
         if archived || read_only || normalize_project_path(row_proj) != project {
             continue;
         }
-        let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+        let id = meta.get("id").and_then(Value::as_str).unwrap_or("");
         // A matching project row without a recorded coordinator is not a
         // member of any coordinator group. Never fall through to a missing
         // proxy for it: the Rust-only server answered the router/watchdog
@@ -326,23 +343,23 @@ pub(super) async fn handle_coordination_conversations(
             })
             .map(|s| Value::String(s.to_owned()))
             .unwrap_or(Value::Null);
-        let title_raw = row
+        let title_raw = meta
             .get("title")
             .filter(|v| py_val_truthy(Some(v)))
             .and_then(Value::as_str)
             .unwrap_or(id);
         let title: String = title_raw.chars().take(200).collect();
-        let turn_count = row
+        let turn_count = meta
             .get("msg_count")
             .and_then(is_strict_int)
             .unwrap_or(0)
             .max(0);
-        let created_at = row
+        let created_at = meta
             .get("created_at")
             .and_then(is_strict_int)
             .unwrap_or(0)
             .max(0);
-        let updated_at = row
+        let updated_at = meta
             .get("updated_at")
             .and_then(is_strict_int)
             .unwrap_or(0)
@@ -362,9 +379,34 @@ pub(super) async fn handle_coordination_conversations(
     }
 
     let next_cursor = if has_more {
-        let last = items.last()?;
-        let last_ts = last.get("updated_at").and_then(is_strict_int)?;
-        let last_id = last.get("id").and_then(Value::as_str).unwrap_or("");
+        let Some(last) = items.last().and_then(conversation_row_meta) else {
+            return Some(v4_internal_error(
+                method,
+                "Malformed conversation list pagination boundary",
+                path,
+                request_id,
+            ));
+        };
+        let Some(last_ts) = last.get("updated_at").and_then(is_strict_int) else {
+            return Some(v4_internal_error(
+                method,
+                "Malformed conversation list pagination timestamp",
+                path,
+                request_id,
+            ));
+        };
+        let Some(last_id) = last
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some(v4_internal_error(
+                method,
+                "Malformed conversation list pagination id",
+                path,
+                request_id,
+            ));
+        };
         if let Some(prev_ts) = timestamp {
             if (last_ts, last_id) >= (prev_ts, identity.as_str()) {
                 return Some(v4_native_runtime_unavailable(

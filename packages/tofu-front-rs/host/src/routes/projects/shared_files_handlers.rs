@@ -206,20 +206,42 @@ pub(super) async fn handle_coordination_responsibilities_control(
         }
         return Some(v4_problem_with_code(method, StatusCode::CONFLICT, "responsibility_revision_changed", "Responsibility revision changed", path, request_id));
     }
-    let state = view["state"].as_str()?;
+    let Some(state) = view["state"].as_str() else {
+        return Some(v4_internal_error(
+            method,
+            "Malformed responsibility record state",
+            path,
+            request_id,
+        ));
+    };
     if target == "reconcile" && state == "publishing" {
         return Some(super::super::project_workspace::resume_responsibility_publication(routes, method, path, auth, &row, request_id).await);
     }
     if target == "reconcile" && state == "active" {
         return Some(v4_json_response(method, StatusCode::OK, view, request_id));
     }
+    let Some(expected_version) = raw["version"].as_u64() else {
+        return Some(v4_internal_error(
+            method,
+            "Malformed responsibility record version",
+            path,
+            request_id,
+        ));
+    };
     let control = Control {
         project_path: project.clone(),
-        expected_version: raw["version"].as_u64()?,
+        expected_version,
         expected_revision: expected as u64,
         target: if target == "reconcile" { "disabled" } else { target }.to_owned(),
     };
-    let automation = view["automationId"].as_str()?;
+    let Some(automation) = view["automationId"].as_str() else {
+        return Some(v4_internal_error(
+            method,
+            "Malformed responsibility automation id",
+            path,
+            request_id,
+        ));
+    };
     let response = super::super::automations::disable_responsibility_definition(
         routes, automation, method, path, auth, &command, &control, request_id,
     ).await;
@@ -227,7 +249,15 @@ pub(super) async fn handle_coordination_responsibilities_control(
         return Some(response);
     }
     match load().await {
-        Ok(record) => owned_row(record).map(|row| v4_json_response(method, StatusCode::OK, &row["view"], request_id)),
+        Ok(record) => Some(match owned_row(record) {
+            Some(row) => v4_json_response(method, StatusCode::OK, &row["view"], request_id),
+            None => v4_internal_error(
+                method,
+                "Updated responsibility record missing from storage",
+                path,
+                request_id,
+            ),
+        }),
         Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
 }
@@ -576,7 +606,14 @@ pub(super) async fn handle_coordination_shared_files_read(
             request_id,
         ));
     };
-    let entry = stored.get("entry").and_then(Value::as_object)?;
+    let Some(entry) = stored.get("entry").and_then(Value::as_object) else {
+        return Some(v4_internal_error(
+            method,
+            "Malformed shared-file entry in storage",
+            path,
+            request_id,
+        ));
+    };
     if entry.get("revision").and_then(is_strict_int) != Some(ref_rev)
         || entry.get("digest").and_then(Value::as_str) != Some(ref_digest.as_str())
     {
@@ -587,7 +624,14 @@ pub(super) async fn handle_coordination_shared_files_read(
             request_id,
         ));
     }
-    let source = entry.get("source").and_then(Value::as_object)?;
+    let Some(source) = entry.get("source").and_then(Value::as_object) else {
+        return Some(v4_internal_error(
+            method,
+            "Malformed shared-file source in storage",
+            path,
+            request_id,
+        ));
+    };
     let stored_root = stored.get("root").and_then(Value::as_str).unwrap_or("");
     if stored_root != project {
         return Some(v4_forbidden(method, "forbidden", path, request_id));
@@ -602,11 +646,18 @@ pub(super) async fn handle_coordination_shared_files_read(
         return Some(project_error_response(method, path, request_id, err));
     }
     let rel_path = entry.get("path").and_then(Value::as_str).unwrap_or("");
-    let root_id_arr = stored.get("rootIdentity").and_then(Value::as_array)?;
-    let expected_id = [
-        root_id_arr.first()?.as_u64()?,
-        root_id_arr.get(1)?.as_u64()?,
-    ];
+    let Some(expected_id) = stored
+        .get("rootIdentity")
+        .and_then(Value::as_array)
+        .and_then(|arr| Some([arr.first()?.as_u64()?, arr.get(1)?.as_u64()?]))
+    else {
+        return Some(v4_internal_error(
+            method,
+            "Malformed shared-file rootIdentity in storage",
+            path,
+            request_id,
+        ));
+    };
     let (_rid, status, content_opt) =
         match capture_shared_file(stored_root, rel_path, Some(expected_id), max_bytes) {
             Ok(t) => t,
@@ -659,7 +710,14 @@ pub(super) async fn handle_coordination_shared_files_read(
             request_id,
         ));
     }
-    let text = String::from_utf8(bytes).ok()?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Some(v4_bad_request(
+            method,
+            "Shared file is not valid UTF-8",
+            path,
+            request_id,
+        ));
+    };
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -838,7 +896,14 @@ pub(super) async fn handle_coordination_shared_files_refresh(
             ));
         };
         let stored_clone = entries[idx].clone();
-        let entry_obj = stored_clone.get("entry").and_then(Value::as_object)?;
+        let Some(entry_obj) = stored_clone.get("entry").and_then(Value::as_object) else {
+            return Some(v4_internal_error(
+                method,
+                "Malformed shared-file entry in storage",
+                path,
+                request_id,
+            ));
+        };
         if entry_obj.get("revision").and_then(is_strict_int) != Some(ref_rev)
             || entry_obj.get("digest").and_then(Value::as_str) != Some(ref_digest.as_str())
         {
@@ -849,7 +914,14 @@ pub(super) async fn handle_coordination_shared_files_refresh(
                 request_id,
             ));
         }
-        let source = entry_obj.get("source").and_then(Value::as_object)?;
+        let Some(source) = entry_obj.get("source").and_then(Value::as_object) else {
+            return Some(v4_internal_error(
+                method,
+                "Malformed shared-file source in storage",
+                path,
+                request_id,
+            ));
+        };
         let stored_root = stored_clone
             .get("root")
             .and_then(Value::as_str)
@@ -868,11 +940,18 @@ pub(super) async fn handle_coordination_shared_files_refresh(
             return Some(project_error_response(method, path, request_id, err));
         }
         let rel_path = entry_obj.get("path").and_then(Value::as_str).unwrap_or("");
-        let root_id_arr = stored_clone.get("rootIdentity").and_then(Value::as_array)?;
-        let expected_id = [
-            root_id_arr.first()?.as_u64()?,
-            root_id_arr.get(1)?.as_u64()?,
-        ];
+        let Some(expected_id) = stored_clone
+            .get("rootIdentity")
+            .and_then(Value::as_array)
+            .and_then(|arr| Some([arr.first()?.as_u64()?, arr.get(1)?.as_u64()?]))
+        else {
+            return Some(v4_internal_error(
+                method,
+                "Malformed shared-file rootIdentity in storage",
+                path,
+                request_id,
+            ));
+        };
         let (_rid, status, content_opt) = match capture_shared_file(
             stored_root,
             rel_path,
@@ -1061,7 +1140,9 @@ pub(super) async fn handle_coordination_shared_files_register(
             request_id,
         ));
     };
-    let ctx = principal?;
+    let Some(ctx) = principal else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
     let tenant_val = ctx
         .tenant_id
         .clone()

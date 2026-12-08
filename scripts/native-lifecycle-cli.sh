@@ -12,8 +12,6 @@ exec_native_lifecycle() {
     "$sibling" \
     "$project/target/release/tofu" \
     "$project/target/debug/tofu" \
-    "$project/packages/tofu-cli/target/release/tofu" \
-    "$project/packages/tofu-cli/target/debug/tofu" \
     "$(type -P tofu || true)"
   do
     if [[ -f "$candidate" && -x "$candidate" ]]; then

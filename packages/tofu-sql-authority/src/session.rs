@@ -648,13 +648,6 @@ impl<'c> Session<'c> {
         }
     }
 
-    pub fn connection(&self) -> &Connection {
-        match &self.connection {
-            SessionConn::Sqlite(conn) => conn,
-            SessionConn::Postgres(_) => panic!("raw SQLite Connection requested on PostgreSQL session"),
-        }
-    }
-
     /// SQLite single physical writer already serializes every key; PostgreSQL
     /// acquires a transaction-scoped two-key advisory lock.
     pub fn lock_key(&self, namespace: &str, key: &str) {

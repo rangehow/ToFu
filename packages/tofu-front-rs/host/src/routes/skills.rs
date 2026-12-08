@@ -30,8 +30,8 @@ use crate::routes::multipart::{multipart_boundary, parse_multipart, parse_zip_di
 use crate::routes::{
     parse_json_body, percent_decode_segment, query_param, require_owner_id, sha256_hex,
     sort_json_value, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
-    v4_json_response, v4_not_found, v4_payload_too_large, v4_problem_with_code, v4_unauthorized,
-    NativeRoutes,
+    v4_internal_error, v4_json_response, v4_not_found, v4_payload_too_large, v4_problem_with_code,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -1096,7 +1096,10 @@ fn py_truthy(val: &Value) -> bool {
 }
 
 fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let suffix = crate::routes::random_hex(8).unwrap_or_else(|_| "0".to_owned());
     let tmp = parent.join(format!(
         ".{}.tmp.{suffix}",
@@ -1305,7 +1308,7 @@ async fn handle_list(
     let data_dir = routes.data_dir();
     let project_path_clone = project_path.clone();
 
-    let payload = tokio::task::spawn_blocking(move || {
+    let Some(payload) = tokio::task::spawn_blocking(move || {
         let rows = scan_skills(
             &data_dir,
             project_path_clone.as_deref(),
@@ -1364,7 +1367,15 @@ async fn handle_list(
         }))
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten() else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to list skill packages",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_conditional_read_response(
         method, headers, &payload, request_id,
@@ -1386,7 +1397,7 @@ async fn handle_catalog(
     let project_path = decode_proxy_path_arg(query, "project_path");
     let data_dir = routes.data_dir();
 
-    let payload = tokio::task::spawn_blocking(move || {
+    let Some(payload) = tokio::task::spawn_blocking(move || {
         let packages = scan_skills(&data_dir, project_path.as_deref(), owner_user_id, false)?;
         let mut installed_ids: BTreeSet<String> = BTreeSet::new();
         let mut by_catalog_id: HashMap<String, String> = HashMap::new();
@@ -1428,7 +1439,15 @@ async fn handle_catalog(
         }))
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten() else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to load skill catalog",
+            path,
+            request_id,
+        ));
+    };
 
     Some(v4_conditional_read_response(
         method, headers, &payload, request_id,
@@ -1460,7 +1479,7 @@ async fn handle_files(
         Fallback,
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let Some(found) = find_skill(
             &data_dir,
             &sid,
@@ -1490,8 +1509,14 @@ async fn handle_files(
             "count": count,
         }))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to list skill files",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         Outcome::Ok(data) => Some(v4_conditional_read_response(
@@ -1534,7 +1559,7 @@ async fn handle_env_list(
         Fallback,
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let Some(found) = find_skill(
             &data_dir,
             &sid,
@@ -1593,8 +1618,14 @@ async fn handle_env_list(
             "env": rows,
         }))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to read skill environment",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         Outcome::Ok(data) => Some(v4_conditional_read_response(
@@ -1636,7 +1667,7 @@ async fn handle_env_put(
     let skill_ref = query_param(query, "skill_ref").filter(|s| !s.is_empty());
     let data_dir = routes.data_dir();
     let sid_check = skill_id.to_owned();
-    let skill_found = tokio::task::spawn_blocking(move || {
+    let Some(skill_found) = tokio::task::spawn_blocking(move || {
         find_skill(
             &data_dir,
             &sid_check,
@@ -1646,7 +1677,15 @@ async fn handle_env_put(
         )
     })
     .await
-    .ok()??;
+    .ok()
+    .flatten() else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to locate skill package",
+            path,
+            request_id,
+        ));
+    };
     if skill_found.is_none() {
         return Some(v4_not_found(
             method,
@@ -1709,7 +1748,7 @@ async fn handle_env_put(
         Internal(String),
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let norm_sid = norm_skill_id_for_vault(&sid);
         let entry_name = format!(
             "skill.u{owner_user_id}.{norm_sid}.{}",
@@ -1735,8 +1774,14 @@ async fn handle_env_put(
             Err(crate::routes::fernet::VaultError::Internal(msg)) => Outcome::Internal(msg),
         }
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to update skill environment",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         Outcome::Ok(binding) => Some(v4_json_response(
@@ -1779,7 +1824,7 @@ async fn handle_env_delete(
         Fallback,
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let Some(found) = find_skill(
             &data_dir,
             &sid,
@@ -1803,8 +1848,14 @@ async fn handle_env_delete(
             Err(()) => Outcome::Fallback,
         }
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to delete skill environment binding",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         Outcome::Deleted => Some(v4_json_response(
@@ -1870,7 +1921,7 @@ async fn handle_toggle(
         Fallback,
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let Some(found) = find_skill(
             &data_dir,
@@ -1895,8 +1946,14 @@ async fn handle_toggle(
             Err(_) => Outcome::Fallback,
         }
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to toggle skill package",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         Outcome::Ok(mem) => Some(v4_json_response(method, StatusCode::OK, &mem, request_id)),
@@ -1941,7 +1998,7 @@ async fn handle_delete(
         Fallback,
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let Some(found) = find_skill(
             &data_dir,
             &sid,
@@ -1977,8 +2034,14 @@ async fn handle_delete(
         clear_skill_vault_env(&data_dir, &sid, owner_user_id);
         Outcome::Deleted
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to delete skill package",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         Outcome::Deleted => Some(v4_json_response(
@@ -2073,7 +2136,7 @@ async fn handle_scope(
         Fallback,
     }
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let Some(found) = find_skill(
             &data_dir,
             &sid,
@@ -2144,8 +2207,14 @@ async fn handle_scope(
         updated.remove("package_dir");
         Outcome::Ok(json!({"skill": sort_json_value(&Value::Object(updated))}))
     })
-    .await
-    .ok()?;
+    .await else {
+        return Some(v4_internal_error(
+            method,
+            "Failed to update skill package scope",
+            path,
+            request_id,
+        ));
+    };
 
     match outcome {
         Outcome::Ok(data) => Some(v4_json_response(method, StatusCode::OK, &data, request_id)),

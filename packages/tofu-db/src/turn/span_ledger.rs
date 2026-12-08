@@ -445,26 +445,6 @@ pub fn build_episode_span_slice(
     }
 }
 
-/// One span header as the write-time reconciler consumes it. Keeping this a
-/// separate projection of [`SpanRecord`] lets reconciliation run on a
-/// metadata-only read without materializing tool bodies.
-pub fn span_header(span: &SpanRecord) -> super::reconcile_watermarks::SpanHeader {
-    use super::reconcile_watermarks::{SpanHeader, SpanRoleKind};
-    let role = match &span.role {
-        SpanRole::User => SpanRoleKind::User,
-        SpanRole::Assistant => SpanRoleKind::Assistant,
-        SpanRole::ToolResult { .. } => SpanRoleKind::ToolResult,
-        SpanRole::SubFrameReceipt { .. } => SpanRoleKind::SubFrameReceipt,
-    };
-    SpanHeader {
-        seq_no: span.seq_no,
-        role,
-        lineage_key: span.lineage_key.clone(),
-        raw_token_cost: span.raw_token_cost,
-        l1_token_cost: span.l1_token_cost,
-    }
-}
-
 #[cfg(test)]
 mod compaction_slice_tests {
     use super::*;

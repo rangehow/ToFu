@@ -1,7 +1,10 @@
 //! Provider-neutral text-block normalization (`lib/llm_sanitize/text_blocks.py`).
 
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 
+#[cfg(test)]
 use crate::error::{CoreUtilsError, CoreUtilsResult};
 
 use super::py_compat::{py_blank, py_truthy};
@@ -111,11 +114,7 @@ pub fn normalize_text_blocks(
     (out, positions)
 }
 
-pub fn op_is_blank_text_block(payload: &Value) -> CoreUtilsResult<Value> {
-    let block = payload.get("block").unwrap_or(&Value::Null);
-    Ok(Value::Bool(is_blank_text_block(block)))
-}
-
+#[cfg(test)]
 pub fn op_normalize_text_blocks(payload: &Value) -> CoreUtilsResult<Value> {
     let blocks = payload
         .get("blocks")

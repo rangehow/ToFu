@@ -772,7 +772,18 @@ impl BackendCore {
                 return Err(StorageError::new("database_internal", "Storage operation failed"));
             }
         };
-        let project_root = self.config.data_dir.parent().unwrap_or(&self.config.data_dir);
+        let project_root = self
+            .config
+            .data_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                if self.config.data_dir.is_absolute() {
+                    &self.config.data_dir
+                } else {
+                    Path::new(".")
+                }
+            });
         if let Some(fastpath) = &self.fastpath {
             let connection = lock_unpoisoned(&self.writer);
             return fastpath

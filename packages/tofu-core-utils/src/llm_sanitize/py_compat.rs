@@ -7,7 +7,6 @@
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 /// Exact Python 3.12 (Unicode 15.0.0) `str.isspace()` predicate (29 code points).
 #[inline]
@@ -49,6 +48,7 @@ pub fn py_prefix(text: &str, n: usize) -> &str {
 }
 
 /// Exact Python `text[start:end]` when `0 <= start <= end <= len(text)` (in chars).
+#[cfg(test)]
 pub fn py_char_slice(text: &str, start: usize, end: usize) -> Option<&str> {
     if start > end {
         return None;
@@ -75,29 +75,6 @@ pub fn py_char_slice(text: &str, start: usize, end: usize) -> Option<&str> {
     match (start_byte, end_byte) {
         (Some(s), Some(e)) if s <= e => Some(&text[s..e]),
         _ => None,
-    }
-}
-
-/// Exact Python `text[start:end]` with clamping semantics (never panics).
-pub fn py_char_slice_clamped(text: &str, start: usize, end: usize) -> &str {
-    if start >= end {
-        return "";
-    }
-    let mut start_byte = text.len();
-    let mut end_byte = text.len();
-    for (count, (byte_idx, _)) in text.char_indices().enumerate() {
-        if count == start {
-            start_byte = byte_idx;
-        }
-        if count == end {
-            end_byte = byte_idx;
-            break;
-        }
-    }
-    if start_byte >= end_byte {
-        ""
-    } else {
-        &text[start_byte..end_byte]
     }
 }
 
@@ -216,13 +193,6 @@ pub fn dumps_spaced_sorted(value: &Value) -> String {
     let mut out = String::new();
     write_json_value(&mut out, value, true);
     out
-}
-
-/// Lowercase hex SHA-256 digest of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
 }
 
 /// Pure-Rust FIPS 180-4 SHA-1 lowercase hex digest of `data`.

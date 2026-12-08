@@ -79,37 +79,6 @@ pub fn project_entry_row(
     Value::Object(row)
 }
 
-pub fn project_today_stats_op(payload: &Value) -> CoreUtilsResult<Value> {
-    let pk = payload.get("pk").and_then(Value::as_str).unwrap_or("");
-    let day = payload.get("day").and_then(Value::as_str).unwrap_or("");
-    let empty_map = Map::new();
-    let stats = payload
-        .get("stats")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
-    let overrides = payload
-        .get("overrides")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
-    let siblings: Vec<String> = payload
-        .get("siblings")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(project_entry_row(
-        pk,
-        stats,
-        overrides,
-        &siblings,
-        Some(day),
-    ))
-}
-
 pub fn project_all_stats_op(payload: &Value) -> CoreUtilsResult<Value> {
     let day = payload.get("day").and_then(Value::as_str).unwrap_or("");
     let empty_map = Map::new();

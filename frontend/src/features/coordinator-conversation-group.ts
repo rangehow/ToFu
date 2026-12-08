@@ -57,8 +57,18 @@ function relativeTime(timestamp: number | undefined): string {
     .format(Math.trunc(difference / divisor), unit);
 }
 
+const MAX_RETRIES = 6;
+const BASE_RETRY_BACKOFF_MS = 2_000;
+const MAX_RETRY_BACKOFF_MS = 60_000;
+
+function isPermanentReadError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null | undefined)?.status;
+  return typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
 export function createCoordinatorConversationGroup(ports: CoordinatorConversationGroupPorts) {
   let coordinatorId = '', expanded = false, loaded = false, failed = false, loading = false, disposed = false;
+  let permanentFailure = false, failureCount = 0, nextRetryAt = 0;
   let membership = '';
   let flight: AbortController | null = null;
   /* A project can start thousands of Workers. Render a bounded page and reconcile
@@ -235,8 +245,14 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       if (child !== sentinel && !keep.has(child as HTMLElement)) child.remove();
     }
   }
+  function resetFailureState() {
+    failed = false;
+    permanentFailure = false;
+    failureCount = 0;
+    nextRetryAt = 0;
+  }
   async function load() {
-    if (loading || loaded || disposed || !coordinatorId) return;
+    if (loading || loaded || permanentFailure || disposed || !coordinatorId) return;
     loading = true;
     failed = false;
     const controller = new AbortController(); flight = controller;
@@ -250,6 +266,7 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
         cursor = page.nextCursor ?? undefined;
       } while (cursor);
       loaded = true;
+      resetFailureState();
       // Members this read adopted must not invalidate the read that found them.
       membership = membershipOf(coordinatorId);
       paint();
@@ -257,6 +274,16 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
     } catch (error) {
       if (controller.signal.aborted || disposed) return;
       failed = true;
+      failureCount += 1;
+      if (isPermanentReadError(error)) {
+        permanentFailure = true;
+        nextRetryAt = Infinity;
+      } else {
+        const delay = failureCount === 1
+          ? 0
+          : Math.min(BASE_RETRY_BACKOFF_MS * (2 ** (failureCount - 2)), MAX_RETRY_BACKOFF_MS);
+        nextRetryAt = Date.now() + delay;
+      }
       console.warn('[CoordinatorConversations] inventory read failed', error);
       paint();
     } finally { loading = false; if (flight === controller) flight = null; }
@@ -264,6 +291,10 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
   button.addEventListener('click', () => {
     expanded = !expanded;
     ports.writeExpanded(coordinatorId, expanded);
+    if (failed && !permanentFailure) {
+      failureCount = 0;
+      nextRetryAt = 0;
+    }
     paint(); void load();
   });
   return {
@@ -271,21 +302,31 @@ export function createCoordinatorConversationGroup(ports: CoordinatorConversatio
       setStableData(root, 'coordinatorId', id);
       const nextMembership = membershipOf(id);
       if (nextMembership !== membership) {
-        membership = nextMembership; loaded = false;
+        membership = nextMembership; loaded = false; resetFailureState();
       }
       if (id !== coordinatorId) {
         coordinatorId = id; expanded = ports.readExpanded(id) === true;
-        loaded = false; failed = false; flight?.abort(); resetRows();
+        loaded = false; resetFailureState(); flight?.abort(); resetRows();
       }
-      paint(); void load();
+      paint();
+      if (!failed) void load();
     },
     isCoordinatorConversation(id: string) {
       return Boolean(coordinatorId && ports.rows().some(row => row.id === id && row._coordinatorSource === coordinatorId));
     },
     refresh: paint,
-    /** Retries a failed inventory read; `update` already painted this refresh. */
-    revalidate() {
-      if (failed) void load();
+    /** Retries a failed inventory read with backoff; `update` already painted this refresh. */
+    revalidate(options?: { force?: boolean }) {
+      if (!failed) return;
+      if (options?.force) {
+        permanentFailure = false;
+        failureCount = 0;
+        nextRetryAt = 0;
+        void load();
+        return;
+      }
+      if (permanentFailure || failureCount > MAX_RETRIES || Date.now() < nextRetryAt) return;
+      void load();
     },
     destroy() { disposed = true; flight?.abort(); stopWindow(); root.remove(); },
   };

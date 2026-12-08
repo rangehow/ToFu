@@ -58,7 +58,14 @@ pub(super) async fn handle_read_working_facts(
         Ok(sources) => sources,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let projected_facts = project_fact_graph(facts_map, &quoted)?;
+    let Some(projected_facts) = project_fact_graph(facts_map, &quoted) else {
+        return Some(v4_internal_error(
+            method,
+            "Working facts graph is invalid",
+            path,
+            request_id,
+        ));
+    };
     let data = json!({
         "conversationId": conv_id,
         "facts": projected_facts,
@@ -324,13 +331,34 @@ pub(super) async fn handle_update_working_facts(
         }
     } else {
         // Owner decision: confirm | correct | retract
-        let identifier = parsed.get("id")?.as_str()?.to_owned();
-        let note = parsed.get("note")?.as_str()?.to_owned();
+        let Some(identifier) = parsed.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactOwnerDecision: id is required",
+                path,
+                request_id,
+            ));
+        };
+        let Some(note) = parsed.get("note").and_then(Value::as_str).map(str::to_owned) else {
+            return Some(v4_bad_request(
+                method,
+                "Invalid WorkingFactOwnerDecision: note is required",
+                path,
+                request_id,
+            ));
+        };
         if !facts_map.contains_key(&identifier) {
             return Some(v4_not_found(method, "not_found", path, request_id));
         }
         if action == "confirm" {
-            let projected_before = project_fact_graph(&facts_map, &quoted)?;
+            let Some(projected_before) = project_fact_graph(&facts_map, &quoted) else {
+                return Some(v4_internal_error(
+                    method,
+                    "Working facts graph is invalid",
+                    path,
+                    request_id,
+                ));
+            };
             let status_before = projected_before
                 .iter()
                 .find(|v| v.get("id").and_then(Value::as_str) == Some(identifier.as_str()))
@@ -346,7 +374,17 @@ pub(super) async fn handle_update_working_facts(
                 ));
             }
         }
-        let fact = facts_map.get_mut(&identifier)?.as_object_mut()?;
+        let Some(fact) = facts_map
+            .get_mut(&identifier)
+            .and_then(Value::as_object_mut)
+        else {
+            return Some(v4_internal_error(
+                method,
+                "Working fact entry is invalid",
+                path,
+                request_id,
+            ));
+        };
         if action == "correct" {
             let replacement = parsed.get("text").and_then(Value::as_str).unwrap_or("");
             if replacement.trim().is_empty() {
@@ -416,7 +454,14 @@ pub(super) async fn handle_update_working_facts(
         }
     }
 
-    let projected_after = project_fact_graph(&facts_map, &quoted)?;
+    let Some(projected_after) = project_fact_graph(&facts_map, &quoted) else {
+        return Some(v4_internal_error(
+            method,
+            "Working facts graph is invalid",
+            path,
+            request_id,
+        ));
+    };
     let selected: Vec<Value> = projected_after
         .into_iter()
         .filter(|v| v.get("id").and_then(Value::as_str) == Some(target_id.as_str()))
@@ -585,8 +630,22 @@ pub(super) async fn handle_read_working_fact_consumers(
     let (facts_revision, current_map) = if facts_row.is_null() {
         (0i64, HashMap::new())
     } else {
-        let row_obj = facts_row.as_object()?;
-        let value_obj = row_obj.get("value").and_then(Value::as_object)?;
+        let Some(row_obj) = facts_row.as_object() else {
+            return Some(v4_internal_error(
+                method,
+                "Working facts record is invalid",
+                path,
+                request_id,
+            ));
+        };
+        let Some(value_obj) = row_obj.get("value").and_then(Value::as_object) else {
+            return Some(v4_internal_error(
+                method,
+                "Working facts record is invalid",
+                path,
+                request_id,
+            ));
+        };
         let stored_owner = value_obj.get("owner").and_then(Value::as_i64);
         let stored_tenant = match value_obj.get("tenant") {
             Some(Value::String(s)) => Some(s.as_str()),
@@ -608,7 +667,14 @@ pub(super) async fn handle_read_working_fact_consumers(
             Ok(sources) => sources,
             Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
         };
-        let projected = project_fact_graph(fmap, &quoted)?;
+        let Some(projected) = project_fact_graph(fmap, &quoted) else {
+            return Some(v4_internal_error(
+                method,
+                "Working facts graph is invalid",
+                path,
+                request_id,
+            ));
+        };
         let by_id: HashMap<String, Value> = projected
             .into_iter()
             .filter_map(|v| Some((v.get("id")?.as_str()?.to_owned(), v)))

@@ -758,6 +758,7 @@ pub(crate) fn op_validate_transition(payload: &Value) -> CoreUtilsResult<Value> 
     Ok(Value::Object(current))
 }
 
+#[cfg(test)]
 fn base_envelope(cfg: &Map<String, Value>) -> Map<String, Value> {
     let exp_id = cfg
         .get("experiment_id")
@@ -786,6 +787,7 @@ fn base_envelope(cfg: &Map<String, Value>) -> Map<String, Value> {
     base
 }
 
+#[cfg(test)]
 pub(crate) fn op_assignment_envelope(payload: &Value) -> CoreUtilsResult<Value> {
     let cfg = payload
         .get("config")

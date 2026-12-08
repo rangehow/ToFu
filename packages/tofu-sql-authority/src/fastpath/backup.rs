@@ -74,6 +74,9 @@ impl Fastpath {
             )?;
             let pruned = policy::prune_with_retire(&backups, &target, &retire)?;
             let relative = |p: &Path| {
+                if project_root == Path::new(".") && !p.is_absolute() {
+                    return Ok(p.strip_prefix(project_root).unwrap_or(p).to_string_lossy().into_owned());
+                }
                 p.strip_prefix(project_root)
                     .map(|v| v.to_string_lossy().into_owned())
                     .map_err(|e| Failure::Internal(e.to_string()))
@@ -124,9 +127,17 @@ fn pin(source: &Path, destination: &Path, require_hardlink: bool, at: Instant) -
     if error.raw_os_error() != Some(libc::EXDEV) {
         let sibling = storage::appended(source, &format!(".backup-link-{}", uuid::Uuid::new_v4().simple()));
         if fs::hard_link(source, &sibling).is_ok() {
-            storage::sync_dir(source.parent().expect("snapshot parent"))?;
+            let source_parent = source
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            storage::sync_dir(source_parent)?;
             if fs::rename(&sibling, destination).is_ok() {
-                storage::sync_dir(destination.parent().expect("backup parent"))?;
+                let destination_parent = destination
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                storage::sync_dir(destination_parent)?;
                 return Ok("hardlink-rename");
             }
             let _ = fs::remove_file(sibling);

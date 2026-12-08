@@ -479,7 +479,7 @@ fn load_or_create_key_file(key_path: &Path) -> Result<FernetKey, String> {
             .map_err(|err| format!("vault key unreadable: {err}"))?;
         return FernetKey::from_b64(raw.trim());
     }
-    if let Some(parent) = key_path.parent() {
+    if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create key parent dir: {err}"))?;
     }

@@ -102,6 +102,7 @@ impl Template {
     /// Builds a zero-pin, non-blocking cache-only view strictly bounded by a
     /// `PublishedEntityReads::state` read guard. Any page miss or block read
     /// returns `WouldBlock` without touching disk or taking blocking locks.
+    #[cfg(test)]
     fn build_cache_only(&self) -> EntityDatabase {
         self.build_with_pin(None, true)
     }
@@ -218,6 +219,7 @@ impl PublishedEntityReads {
     /// Runs `use_db` against a zero-pin, non-blocking cache-only view of the
     /// healthy current snapshot while holding the publication read guard.
     /// Returns `None` if disabled, unhealthy, or any non-blocking lock contends.
+    #[cfg(test)]
     pub(crate) fn with_healthy_cache_only<T>(
         &self,
         use_db: impl FnOnce(EntitySnapshot, EntityDatabase) -> T,

@@ -1,6 +1,7 @@
 //! Resource lookup and unapproved registration drafts for ordinary chat.
 
 pub(super) mod colab;
+pub(super) mod storage;
 
 use super::storage_tools::{storage_err_run, StorageToolContext};
 use super::ProductionToolPort;
@@ -18,13 +19,23 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, or address. Use review_id alone to read the saved approval receipt before continuing work that required it. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Omitted runtimes and services use the workspace’s saved requirements. Use placement for read-only Home advice when comparing destinations or diagnosing access. Set placement.workspace_move to check the destination's command access, required runtimes and shared services. Omit its destination_node to find a different node for those requirements. If the only remaining prerequisite is service approval, use the returned network service reviews and recheck placement after approval. Set workspace_exec in the move selector only if the owner asks to approve target execution with the move. When the owner asks to move, open the review with the returned workspace_move.review_request. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, category, or address—including paired nodes, GPUs, Google Colab status/allocations, mounted cloud drives (Google Drive, OneDrive, Rclone, WebDAV, S3, NAS) from the Resource Hub, workspaces, and network endpoints. Use resource_storage with a cloud drive's resource_id to list, read, or write files inside mounted storage. Use resource_execute directly to run Python/GPU cells on connected Google Colab (allocation_id is optional). Use review_id alone to read a saved approval receipt. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services. To run in a registered workspace, pass its name directly to run_command. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch.";
 
 fn execution_schema() -> Value {
     json!({
         "type":"object",
         "properties":{
-            "allocation_id":{"type":"string","description":"The approved Colab change ID."},
+            "allocation_id":{"type":"string","description":"Optional ready Colab allocation ID (rch-...). Omit to automatically reuse or provision a connected Google Colab runtime."},
+            "requirements":{
+                "type":"object",
+                "description":"Optional hardware preference when auto-allocating a Colab runtime.",
+                "properties":{
+                    "variant":{"type":"string","enum":["VARIANT_CPU","VARIANT_GPU","VARIANT_TPU"]},
+                    "accelerator":{"type":"string","description":"Optional accelerator such as T4, L4, A100."},
+                    "shape":{"type":"string","enum":["SHAPE_STANDARD","SHAPE_HIGHMEM"]}
+                },
+                "additionalProperties":false
+            },
             "code":{"type":"string","description":"Python source for one cell. Print results you want to see."},
             "run_id":{"type":"string","description":"An existing run to check or fetch an output from."},
             "inputs":{
@@ -402,7 +413,7 @@ impl ProductionToolPort {
     pub fn resource_execute_spec() -> Value {
         json!({"type":"function", "function":{
             "name":"resource_execute",
-            "description":"Run one Python cell on an approved Colab allocation. Use resource_change to request one. Print desired outputs. Use inputs for Home project files and run_id plus download to bring results back to the project. File bytes travel outside chat. Check an unconfirmed run with run_id alone.",
+            "description":"Run one Python cell on Google Colab GPU/TPU/CPU compute. Omit allocation_id to automatically reuse or provision a runtime on the owner's connected Google Colab account (no manual approval required). Print desired outputs. Use inputs for Home project files and run_id plus download to bring results back to the project. Check an unconfirmed run with run_id alone.",
             "parameters": execution_schema()
         }})
     }
@@ -425,14 +436,17 @@ impl ProductionToolPort {
             .insert("resource_query".into(), query_schema());
         self.tool_schemas
             .insert("resource_change".into(), change_schema());
+        self.tool_schemas
+            .insert(storage::NAME.into(), storage::schema());
         self
     }
 
-    pub fn resource_specs() -> [Value; 3] {
+    pub fn resource_specs() -> [Value; 4] {
         [
             json!({"type": "function", "function": {
                 "name": "resource_query", "description": DESCRIPTION, "parameters": query_schema()
             }}),
+            storage::specification(),
             json!({"type": "function", "function": {
                 "name": "list_files",
                 "description": "List files and folders. To browse a registered workspace, use its directory address from resource_query or list_files. Pass returned file addresses to read_files.",
@@ -806,6 +820,150 @@ pub(super) fn query(
             }));
         }
     }
+
+    // Include Unified Resource Hub custom items (cloud drives, mounted storage, custom compute/network, subscriptions).
+    // Secrets are never exposed.
+    {
+        use tofu_resource_fabric::hub::{CustomResourceRecord, HUB_ITEMS_NAMESPACE};
+        let hub_req = json!({
+            "namespace": HUB_ITEMS_NAMESPACE,
+            "prefix": format!("{}:", ctx.owner_user_id),
+            "after_key": "",
+            "limit": 500,
+        });
+        if let Ok(Value::Array(hub_rows)) =
+            ctx.client.query("record.list", hub_req.as_object(), None, None)
+        {
+            for row in hub_rows {
+                let Ok(item) = serde_json::from_value::<CustomResourceRecord>(row["value"].clone()) else {
+                    continue;
+                };
+                if !item.enabled {
+                    continue;
+                }
+                let matches_needle = needle.is_empty()
+                    || [
+                        item.id.as_str(),
+                        item.name.as_str(),
+                        item.category.as_str(),
+                        item.subtype.as_str(),
+                        item.mount_path.as_deref().unwrap_or(""),
+                        item.endpoint.as_deref().unwrap_or(""),
+                        item.linked_subscription.as_deref().unwrap_or(""),
+                        item.notes.as_deref().unwrap_or(""),
+                    ]
+                    .iter()
+                    .any(|field| field.to_lowercase().contains(&needle))
+                    || item
+                        .tags
+                        .iter()
+                        .any(|tag| tag.to_lowercase().contains(&needle));
+                if matches_needle {
+                    let usage_hint = if item.mount_path.is_some() {
+                        format!(
+                            "Use resource_storage with resource_id='{}' to list, read, or write files.",
+                            item.id
+                        )
+                    } else if let Some(ep) = item.endpoint.as_deref() {
+                        format!("Endpoint available at {ep}")
+                    } else {
+                        "Registered in Resource Hub.".into()
+                    };
+                    rows.push(json!({
+                        "id": item.id,
+                        "name": item.name,
+                        "kind": "hub_resource",
+                        "category": item.category,
+                        "subtype": item.subtype,
+                        "provider": item.provider,
+                        "mount_path": item.mount_path,
+                        "endpoint": item.endpoint,
+                        "access_mode": item.access_mode,
+                        "linked_subscription": item.linked_subscription,
+                        "tags": item.tags,
+                        "notes": item.notes,
+                        "last_probe": item.last_probe,
+                        "usage_hint": usage_hint,
+                    }));
+                }
+            }
+        }
+    }
+
+    // Include connected Google Colab status & ready allocations so the LLM can use resource_execute seamlessly.
+    {
+        use tofu_resource_fabric::{
+            changes::ColabAllocation,
+            colab::{Authorization, AUTHORIZATION_NAMESPACE},
+        };
+        let auth_req = json!({
+            "namespace": AUTHORIZATION_NAMESPACE,
+            "key": ctx.owner_user_id.to_string(),
+            "user_id": ctx.owner_user_id,
+        });
+        let grant_id = ctx
+            .client
+            .query("record.get", auth_req.as_object(), None, None)
+            .ok()
+            .filter(|row| !row.is_null())
+            .and_then(|row| serde_json::from_value::<Authorization>(row["value"].clone()).ok())
+            .and_then(|auth| auth.grant.map(|g| g.id));
+        if let Some(grant_id) = grant_id {
+            let matches_colab = needle.is_empty()
+                || ["colab", "google colab", "gemini", "gpu", "tpu", "compute"]
+                    .iter()
+                    .any(|kw| kw.contains(&needle) || needle.contains(kw));
+            if matches_colab {
+                let mut ready_allocations = Vec::new();
+                let changes_req = json!({
+                    "namespace": NAMESPACE,
+                    "prefix": format!("{}:", ctx.owner_user_id),
+                    "after_key": "",
+                    "limit": 200,
+                });
+                if let Ok(Value::Array(change_rows)) =
+                    ctx.client.query("record.list", changes_req.as_object(), None, None)
+                {
+                    for row in change_rows {
+                        let Ok(record) =
+                            serde_json::from_value::<ChangeRecord>(row["value"].clone())
+                        else {
+                            continue;
+                        };
+                        if record.owner != ctx.owner_user_id {
+                            continue;
+                        }
+                        if let Settlement::Colab {
+                            allocation:
+                                ColabAllocation::Ready {
+                                    grant_id: ref gid,
+                                    ref runtime,
+                                    ..
+                                },
+                        } = record.settlement
+                        {
+                            if gid == &grant_id {
+                                ready_allocations.push(json!({
+                                    "allocation_id": record.id,
+                                    "runtime": runtime,
+                                }));
+                            }
+                        }
+                    }
+                }
+                rows.push(json!({
+                    "id": "colab:managed",
+                    "name": "Google Colab",
+                    "kind": "colab",
+                    "category": "compute",
+                    "connected": true,
+                    "ready_allocations": ready_allocations,
+                    "usage_hint": "Call resource_execute directly with Python code (allocation_id is optional and auto-provisions/reuses a GPU runtime).",
+                }));
+            }
+        }
+    }
+
     ToolRun::Finished {
         output: json!({"evidence": "registered_resources", "resources": rows}).to_string(),
         is_error: false,

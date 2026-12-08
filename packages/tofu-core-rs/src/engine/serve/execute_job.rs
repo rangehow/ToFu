@@ -1138,6 +1138,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
             attempt: attempt_id.to_owned(), turn: turn_id.to_owned(), worker_claim: claim.to_json(),
         });
     }
+    let colab_execution_available = colab_host.is_some();
     if resource_tools_allowed {
         tools = tools.with_resource_tools();
         if ctx.research_harvest_available {
@@ -1478,6 +1479,26 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                         if let Some(material) = automation_skill_material {
                             let end = messages.iter().take_while(|message| message.role == Role::System).count();
                             messages.insert(end, material);
+                        }
+                        if resource_tools_allowed
+                            && !planner
+                            && !restricted_project
+                            && consultation.is_none()
+                            && file_worker.is_none()
+                            && !staged_automation_agent
+                        {
+                            if let Some(res_ctx) = super::resource_context::build_system_context(
+                                &ctx.client,
+                                &ctx.data_root,
+                                ctx.owner_user_id,
+                                colab_execution_available,
+                            ) {
+                                let end = messages
+                                    .iter()
+                                    .take_while(|message| message.role == Role::System)
+                                    .count();
+                                messages.insert(end, Message::text(Role::System, res_ctx));
+                            }
                         }
                         let planner_turn = planner && turn["actor"] == "planner" && turn["kind"] == "plan";
                         let projection = Arc::new(

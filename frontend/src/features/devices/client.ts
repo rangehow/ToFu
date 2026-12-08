@@ -8,12 +8,12 @@
  */
 import { ApiError, request as transportRequest, type RequestOptions } from '../../api/transport';
 import type {
-  DefaultKind, DefaultsView, DefaultsWriteResponse, DevicePermissions, FabricOwnerConfig, FabricSnapshot,
+  ColabSpec, DefaultKind, DefaultsView, DefaultsWriteResponse, DevicePermissions, FabricOwnerConfig, FabricSnapshot,
   HomeFacts, PermissionsView, ResourceChange, ResourceChangeDraftRequest, ResourceNetworkRouteAdvice, ResourceNetworkRouteScope, ResourceObservations, ResourceObservationScope, Source, Tiers, WireBrowserClient, WireNode, WireWait,
   ResourceWorkspaceMoveAdvice, ResourceWorkspaceMoveScope, WorkspaceMoveRecheck,
 } from './model';
 
-import type { ColabInventory } from './colab';
+import type { ColabAllocationResult, ColabConfigPayload, ColabConfigResult, ColabInventory } from './colab';
 import {
   isValidHubSnapshot, type CustomResourceCreatePayload, type CustomResourcePatchPayload,
   type HubProbeSnapshot, type HubResourceItem, type HubSnapshot,
@@ -60,6 +60,8 @@ export interface DevicesClient {
   prepareResourceChange?(id: string): Promise<ResourceChange>;
   confirmResourceChange?(id: string, approval?: boolean | { workspace_exec: true }): Promise<ResourceChange>;
   colabInventory?(signal: AbortSignal): Promise<ColabInventory>;
+  configureColab?(payload: ColabConfigPayload): Promise<ColabConfigResult>;
+  allocateColab?(requirements?: Partial<ColabSpec>): Promise<ColabAllocationResult>;
   authorizeColab?(): Promise<{ authorization_url: string }>;
   disconnectColab?(): Promise<{ connected: boolean }>;
   discoverSshHost?(nodeId: string): Promise<{ rev: number; manifest: unknown }>;
@@ -149,6 +151,11 @@ export function createDevicesClient(request: Request = transportRequest): Device
       method: 'POST', json: scope, signal, onError: 'throw',
     }),
     colabInventory: signal => get('/api/v4/resources/colab', signal),
+    configureColab: payload => send('/api/v4/resources/colab/config', 'PUT', payload),
+    allocateColab: requirements => send(
+      '/api/v4/resources/colab/allocate', 'POST',
+      requirements ? { requirements } : {},
+    ),
     authorizeColab: () => send('/api/v4/resources/colab/oauth/authorize', 'POST'),
     disconnectColab: () => send('/api/v4/resources/colab', 'DELETE'),
     createResourceChange: intent => send('/api/v4/resources/changes', 'POST', intent),

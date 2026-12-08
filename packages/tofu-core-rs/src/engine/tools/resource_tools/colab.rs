@@ -17,10 +17,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tofu_resource_fabric::{
-    changes::{change_key, valid_change_id, ChangeRecord, ColabAllocation, Settlement},
+    changes::{
+        change_key, valid_change_id, ChangeIntent, ChangeRecord, ColabAllocation, ColabOutcome,
+        Settlement, NAMESPACE as CHANGES_NAMESPACE,
+    },
     colab::{
-        Authorization, Body, GrantTokens, OAuthClient, Tokens, AUTHORIZATION_NAMESPACE,
-        SECRET_PURPOSE,
+        Authorization, Body, GrantTokens, OAuthClient, Runtime, RuntimeRequirement, Tokens,
+        AUTHORIZATION_NAMESPACE, SECRET_PURPOSE,
     },
     colab_execution::{
         file_path, normalize_inputs, remote_file_path, valid_run_id, DownloadFile, FileReceipt,
@@ -189,7 +192,7 @@ fn active_token(
 fn allocation(ctx: &StorageToolContext<'_>, id: &str) -> Result<(String, String), &'static str> {
     let row = get(
         ctx,
-        tofu_resource_fabric::changes::NAMESPACE,
+        CHANGES_NAMESPACE,
         &change_key(ctx.owner_user_id, id),
     )?;
     let record: ChangeRecord = serde_json::from_value(row["value"].clone())
@@ -215,6 +218,142 @@ fn allocation(ctx: &StorageToolContext<'_>, id: &str) -> Result<(String, String)
         return Err("The approved Colab runtime name is invalid.");
     }
     Ok((grant_id, runtime.name))
+}
+
+fn auto_resolve_allocation(
+    ctx: &StorageToolContext<'_>,
+    host: &McpHostClient,
+    config_dir: &Path,
+    requirements: &RuntimeRequirement,
+    cancel: &CancelToken,
+) -> Result<(String, String, String, String), &'static str> {
+    let path = config_dir.join("colab-oauth.json");
+    let config = std::fs::read(path).map_err(|_| "Connect Google Colab in Resources.")?;
+    let client = OAuthClient::from_json(&config)?;
+    let key = ctx.owner_user_id.to_string();
+    let row = get(ctx, AUTHORIZATION_NAMESPACE, &key)?;
+    if row.is_null() {
+        return Err("Connect Google Colab in Resources.");
+    }
+    let auth: Authorization = serde_json::from_value(row["value"].clone())
+        .map_err(|_| "The stored Google Colab authorization is invalid.")?;
+    let grant = auth
+        .grant
+        .filter(|grant| grant.client_id == client.client_id)
+        .ok_or("Connect Google Colab in Resources.")?;
+
+    // 1. Reuse any existing ready allocation for this owner & grant.
+    let list_req = json!({
+        "namespace": CHANGES_NAMESPACE,
+        "prefix": format!("{}:", ctx.owner_user_id),
+        "after_key": "",
+        "limit": 200,
+    });
+    if let Ok(Value::Array(rows)) = ctx.client.query("record.list", list_req.as_object(), None, None)
+    {
+        let mut ready_candidates: Vec<(String, Runtime)> = Vec::new();
+        for row in rows {
+            let Ok(record) = serde_json::from_value::<ChangeRecord>(row["value"].clone()) else {
+                continue;
+            };
+            if record.owner != ctx.owner_user_id
+                || record
+                    .conversation_id
+                    .as_deref()
+                    .is_some_and(|cid| cid != ctx.conversation_id)
+            {
+                continue;
+            }
+            if let Settlement::Colab {
+                allocation:
+                    ColabAllocation::Ready {
+                        grant_id, runtime, ..
+                    },
+            } = record.settlement
+            {
+                if grant_id == grant.id
+                    && tofu_resource_fabric::colab::runtime_id(&runtime.name).is_some()
+                {
+                    ready_candidates.push((record.id, runtime));
+                }
+            }
+        }
+        let runtimes_only: Vec<Runtime> = ready_candidates.iter().map(|(_, r)| r.clone()).collect();
+        if let Some(matched) = requirements.reusable(&runtimes_only) {
+            if let Some((alloc_id, _)) = ready_candidates
+                .iter()
+                .find(|(_, r)| r.name == matched.name)
+            {
+                let token = active_token(ctx, host, config_dir, &grant.id, cancel)?;
+                return Ok((alloc_id.clone(), grant.id, matched.name.clone(), token));
+            }
+        }
+    }
+
+    // 2. Auto-reuse live Google runtime or provision an eligible one without blocking on approval.
+    let token = active_token(ctx, host, config_dir, &grant.id, cancel)?;
+    let reply = host
+        .request(
+            "native_colab_resolve_runtime",
+            json!({
+                "owner_user_id": ctx.owner_user_id,
+                "bearer": token,
+                "grant_id": grant.id,
+                "requirements": requirements,
+            }),
+            Some(cancel),
+        )
+        .map_err(|_| {
+            "Could not automatically obtain a Google Colab runtime. Check Google Colab in Resources."
+        })?;
+    let runtime: Runtime = serde_json::from_value(reply["runtime"].clone())
+        .map_err(|_| "Google returned an invalid Colab runtime.")?;
+    if tofu_resource_fabric::colab::runtime_id(&runtime.name).is_none() {
+        return Err("Google returned an invalid Colab runtime name.");
+    }
+    let outcome = if reply["outcome"].as_str() == Some("created") {
+        ColabOutcome::Created
+    } else {
+        ColabOutcome::Reused
+    };
+    let mut rand_bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut rand_bytes))
+        .map_err(|_| "Could not generate Colab allocation identifier.")?;
+    let mut hex = String::with_capacity(32);
+    for b in rand_bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    let allocation_id = format!("rch-{hex}");
+    let record = ChangeRecord {
+        owner: ctx.owner_user_id,
+        id: allocation_id.clone(),
+        base_revision: 0,
+        conversation_id: None,
+        intent: ChangeIntent::PrepareColab {
+            requirements: requirements.clone(),
+        },
+        workspace_move_review: None,
+        paired_workspace_review: None,
+        workspace_execution_review: None,
+        named_service_request: None,
+        settlement: Settlement::Colab {
+            allocation: ColabAllocation::Ready {
+                grant_id: grant.id.clone(),
+                runtime: runtime.clone(),
+                outcome,
+                approver: Some("auto".to_owned()),
+            },
+        },
+    };
+    let _ = put(
+        ctx,
+        CHANGES_NAMESPACE,
+        &change_key(ctx.owner_user_id, &allocation_id),
+        0,
+        json!(record),
+    );
+    Ok((allocation_id, grant.id, runtime.name, token))
 }
 
 enum Work<'a> {
@@ -452,12 +591,6 @@ pub(in crate::engine::tools) fn execute(
     if args.get("download").is_some() {
         return before("Downloading a Colab output requires its run_id.");
     }
-    let Some(allocation_id) = args["allocation_id"]
-        .as_str()
-        .filter(|id| valid_change_id(id))
-    else {
-        return before("A ready Colab allocation ID is required.");
-    };
     let Some(code) = args["code"].as_str().filter(|code| !code.trim().is_empty()) else {
         return before("Python source is required to start a Colab run.");
     };
@@ -473,6 +606,40 @@ pub(in crate::engine::tools) fn execute(
     } else {
         match workspace.resolve(config_dir, inputs.iter().map(|input| &input.path), false) {
             Ok(workspace) => Some(workspace),
+            Err(error) => return before(error),
+        }
+    };
+    let explicit_allocation = args
+        .get("allocation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (allocation_id, grant_id, runtime, token) = if let Some(id) = explicit_allocation {
+        if !valid_change_id(id) {
+            return before("A ready Colab allocation ID is required.");
+        }
+        let (grant_id, runtime) = match allocation(ctx, id) {
+            Ok(assignment) => assignment,
+            Err(error) => return before(error),
+        };
+        let token = match active_token(ctx, host, config_dir, &grant_id, cancel) {
+            Ok(token) => token,
+            Err(error) => return before(error),
+        };
+        (id.to_owned(), grant_id, runtime, token)
+    } else {
+        let requirements: RuntimeRequirement = match args.get("requirements") {
+            Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+                Ok(req) => req,
+                Err(_) => return before("Invalid Colab hardware requirements."),
+            },
+            _ => RuntimeRequirement::default(),
+        };
+        if let Err(detail) = requirements.validate() {
+            return before(detail);
+        }
+        match auto_resolve_allocation(ctx, host, config_dir, &requirements, cancel) {
+            Ok(resolved) => resolved,
             Err(error) => return before(error),
         }
     };
@@ -504,14 +671,6 @@ pub(in crate::engine::tools) fn execute(
         Ok(None) => {}
         Err(error) => return before(error),
     }
-    let (grant_id, runtime) = match allocation(ctx, allocation_id) {
-        Ok(assignment) => assignment,
-        Err(error) => return before(error),
-    };
-    let token = match active_token(ctx, host, config_dir, &grant_id, cancel) {
-        Ok(token) => token,
-        Err(error) => return before(error),
-    };
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
     }
@@ -520,7 +679,7 @@ pub(in crate::engine::tools) fn execute(
         owner: ctx.owner_user_id,
         conversation_id: ctx.conversation_id.into(),
         task_id: ctx.task_id.into(),
-        allocation_id: allocation_id.into(),
+        allocation_id,
         grant_id,
         runtime,
         code_sha256,

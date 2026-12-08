@@ -584,7 +584,7 @@ export function ageParts(thenMs: number, nowMs: number): { unit: 's' | 'm' | 'h'
 export const PRESETS = {
   read: { read: true, write: false, exec: false, gui: false, egress: false, codex_login: false },
   developer: { read: true, write: true, exec: true, gui: false, egress: false, codex_login: false },
-  full: { read: true, write: true, exec: true, gui: true, egress: true, codex_login: false },
+  full: { read: true, write: true, exec: true, gui: true, egress: true, codex_login: true },
 } as const satisfies Record<string, Tiers>;
 export type PresetName = keyof typeof PRESETS;
 

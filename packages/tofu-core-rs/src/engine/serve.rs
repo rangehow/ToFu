@@ -84,6 +84,7 @@ mod signals_and_leases;
 mod adapters;
 mod bootstrap_turn;
 mod execute_job;
+mod resource_context;
 
 #[cfg(unix)]
 use signals_and_leases::{LeaseFdGuard, ManagerFdWatcher, signals};

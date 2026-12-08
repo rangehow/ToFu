@@ -319,6 +319,19 @@ it('writes the Home ceiling from the drawer and returns to the Home value when t
   close();
 });
 
+it('enables all permissions in one click from the device drawer', async () => {
+  const { client, close, commit } = await ceilingFixture();
+  client.setCeiling.mockImplementationOnce(async (_id, next) => commit(next));
+  const enableAll = [...document.querySelectorAll<HTMLButtonElement>('dialog.devices-drawer-shell button')]
+    .find(b => b.textContent === t('devicesPage.drawer.enableAllPerms'))!;
+  expect(enableAll).toBeTruthy();
+  enableAll.click();
+  await vi.waitFor(() => expect(client.setCeiling).toHaveBeenCalledWith('mac', {
+    write: true, exec: true, gui: true, egress: true, codex_login: true,
+  }, 1));
+  close();
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;
@@ -495,7 +508,7 @@ it('keeps a rejected removal visible inside the open drawer and closes only afte
 const wizardButton = (key: 'confirm' | 'done') => [...document.querySelectorAll<HTMLButtonElement>('.devices-wizard-shell button')]
   .find(item => item.textContent === t(`devicesPage.wizard.${key}`))!;
 
-it.each(['ACK first', 'GET first', 'newer owner revision'])('handles queued Read Only with %s', async ordering => {
+it.each(['ACK first', 'GET first', 'newer owner revision'])('handles queued Full preset with %s', async ordering => {
   const { store, client, close, commit } = await ceilingFixture();
   const first = deferred<DevicePermissions>();
   client.setCeiling.mockImplementationOnce(() => first.promise).mockImplementationOnce(async (_id, next) => commit(next));
@@ -522,9 +535,9 @@ it.each(['ACK first', 'GET first', 'newer owner revision'])('handles queued Read
   }
   await vi.waitFor(() => expect(onClosed).toHaveBeenCalledTimes(1));
   expect(client.setCeiling).toHaveBeenNthCalledWith(2, 'mac', {
-    write: false, exec: false, gui: false, egress: false, codex_login: false,
+    write: true, exec: true, gui: true, egress: true, codex_login: true,
   }, 2);
-  expect(homeSwitch(2).checked).toBe(false);
+  expect(homeSwitch(2).checked).toBe(true);
   close();
 });
 
@@ -559,7 +572,7 @@ it('does not finish the wizard or run follow-up writes if newer permissions supe
   close();
 });
 
-it.each(['conflict', 'lost response'])('keeps queued Read Only after %s and replaces it only on explicit Done', async failure => {
+it.each(['conflict', 'lost response'])('keeps queued Full preset after %s and replaces it only on explicit Done', async failure => {
   const { store, client, close, commit } = await ceilingFixture();
   const first = deferred<DevicePermissions>();
   client.setCeiling.mockImplementationOnce(() => first.promise)
@@ -571,20 +584,20 @@ it.each(['conflict', 'lost response'])('keeps queued Read Only after %s and repl
   const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid', openBrowserExtension: () => {} }, 'mac');
   wizardButton('confirm').click();
   await vi.waitFor(() => expect(wizardButton('done').disabled).toBe(false));
-  wizardButton('done').click(); // Default Read Only queues behind the first save.
+  wizardButton('done').click(); // Default Full preset queues behind the first save.
   // Either another writer granted exec or the first write committed with no response.
   const reconciled = commit(client.setCeiling.mock.calls[0][1]);
   first.reject(failure === 'conflict'
     ? new ApiError('Stale policy', { status: 409, code: 'stale_device_policy' })
     : new TypeError('Response lost'));
   await vi.waitFor(() => expect(store.snapshot().ceilingReviews.get('mac')?.unsent)
-    .toEqual({ write: false, exec: false, gui: false, egress: false, codex_login: false }));
+    .toEqual({ write: true, exec: true, gui: true, egress: true, codex_login: true }));
   expect(client.setCeiling).toHaveBeenCalledTimes(1);
   await vi.waitFor(() => expect(document.querySelector('.devices-wizard-shell .ui-alert--error')).not.toBeNull());
   const review = store.snapshot().ceilingReviews.get('mac')!;
-  const latest = commit({ ...reconciled.home, egress: true });
+  const latest = commit({ ...reconciled.home, egress: false });
   await store.refresh();
-  expect(store.snapshot().ceilingReviews.get('mac')?.unsent.egress).toBe(false);
+  expect(store.snapshot().ceilingReviews.get('mac')?.unsent.egress).toBe(true);
   await expect(store.setCeiling('mac', { gui: false }, reconciled.rev, review)).rejects.toThrow();
   document.querySelector<HTMLInputElement>('.devices-wizard-shell input[value="developer"]')!.click();
   expect(store.snapshot().ceilingReviews.get('mac')).toBe(review);

@@ -32,6 +32,7 @@ pub mod domain;
 pub mod error;
 pub mod fixtures;
 pub mod graph;
+pub mod hub;
 pub mod ids;
 pub mod inventory;
 pub mod joint_placement;

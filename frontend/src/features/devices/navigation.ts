@@ -2,9 +2,10 @@
 import { goToWorkspace, workspacePath } from '../../application-shell/page-host';
 
 const LIST = 'devices';
+const isListPath = (value: string): boolean => value === 'devices' || value === 'resources';
 
 export function openDevicesOverlay(path: string): void {
-  const fromList = workspacePath() === LIST;
+  const fromList = isListPath(workspacePath());
   goToWorkspace(path);
   if (fromList) {
     // The hash assignment makes the child current synchronously. Its native hashchange mounts the overlay.
@@ -17,9 +18,10 @@ export function closeDevicesOverlay(path: string, showList: (path: string) => vo
   if (window.history.state?.tofuDevicesListParent === true) {
     window.history.back();
   } else {
-    // A direct link has no known Devices entry behind it. Stay in the same workspace and update its route.
-    window.history.replaceState(null, '', `#/${LIST}`);
-    showList(LIST);
+    // A direct link has no known parent entry behind it. Stay in the same workspace and update its route.
+    const fallback = path.startsWith('resources/') ? 'resources' : LIST;
+    window.history.replaceState(null, '', `#/${fallback}`);
+    showList(fallback);
   }
 }
 

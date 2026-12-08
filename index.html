@@ -309,15 +309,28 @@
       <!-- Populated by _renderPaperLibrary() -->
     </div>
   </div>
-  <!-- Devices status pill: a plain link to the Devices workspace; features/devices-pill.ts fills in the
-       live status once idle (docs/MULTI_DEVICE_NETWORK_DESIGN.md §9). -->
-  <a class="sidebar-devices-pill" id="sidebarDevicesPill" href="#/devices" data-workspace-link="devices" data-tone="idle">
-    <span class="sidebar-devices-pill__dot" aria-hidden="true"></span>
-    <span class="sidebar-devices-pill__text">
-      <span class="sidebar-devices-pill__label" data-i18n="devicesPage.pill.label">Devices</span>
-      <span class="sidebar-devices-pill__status" data-devices-pill-status></span>
-    </span>
-  </a>
+  <!-- Unified Resource Hub dock: fast overview + quick-peek popover + link to #/resources. -->
+  <div class="sidebar-resource-dock" id="sidebarResourceDock" data-surface="resource-dock" data-surface-owner="frontend/src/features/devices-pill.ts">
+    <div class="resource-dock__peek" id="resourceDockPeek" hidden role="region" aria-label="Resource Hub Quick View"></div>
+    <div class="resource-dock__bar">
+      <a class="sidebar-devices-pill" id="sidebarDevicesPill" href="#/resources" data-workspace-link="devices" data-tone="idle">
+        <span class="resource-dock__head">
+          <span class="resource-dock__icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><circle cx="17.5" cy="17.5" r="3.5"/></svg>
+          </span>
+          <span class="sidebar-devices-pill__text">
+            <span class="sidebar-devices-pill__label" data-i18n="devicesPage.pill.label">Resources</span>
+            <span class="sidebar-devices-pill__status" data-devices-pill-status></span>
+          </span>
+          <span class="sidebar-devices-pill__dot" aria-hidden="true"></span>
+        </span>
+        <span class="resource-dock__pillars" data-resource-dock-pillars aria-hidden="true"></span>
+      </a>
+      <button type="button" class="resource-dock__peek-btn" id="resourceDockPeekBtn" aria-expanded="false" aria-controls="resourceDockPeek" data-i18n-title="devicesPage.dock.peekTitle" data-i18n-aria-label="devicesPage.dock.peekTitle" title="Quick Resource Overview">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+      </button>
+    </div>
+  </div>
 </aside>
 <main class="main">
   <div class="topbar" data-surface="topbar" data-surface-owner="frontend/src/application-shell/interactions/index.ts">

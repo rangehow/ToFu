@@ -139,9 +139,10 @@ export function collectDefaultCommands(
     {
       id: 'act-devices',
       group: 'actions',
-      title: isZh ? '打开设备管理 (Devices)' : 'Open Devices',
-      keywords: 'devices browser extension bridge 设备 浏览器 扩展',
-      run: () => invokeRuntimeAction('openDevices'),
+      title: isZh ? '打开资源中心 (节点 / 算力 / Colab / 云盘)' : 'Open Resource Hub (Nodes, Compute, Colab, Drives)',
+      subtitle: isZh ? '统一查看节点、GPU、Gemini Colab、网络代理与云盘存储' : 'Unified view of nodes, GPUs, Colab, network & cloud drives',
+      keywords: 'resources devices nodes compute gpu colab gemini drive webdav s3 proxy browser 资源 中心 节点 算力 云盘 网盘 网络 设备',
+      run: () => invokeRuntimeAction('openResources'),
     },
     {
       id: 'act-shortcuts',

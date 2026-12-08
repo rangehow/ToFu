@@ -34,7 +34,7 @@ fn specs_doc() -> &'static Value {
     DOC.get_or_init(|| serde_json::from_str(OAUTH_SPECS_JSON).unwrap_or_else(|_| json!({})))
 }
 
-fn all_specs() -> &'static [Value] {
+pub(super) fn all_specs() -> &'static [Value] {
     specs_doc()
         .get("specs")
         .and_then(Value::as_array)

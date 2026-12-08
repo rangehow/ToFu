@@ -67,6 +67,43 @@ fn round_trip<T: DeserializeOwned + Serialize>(fixture: &str) {
 }
 
 #[test]
+fn endpoint_index_owners_are_native_rust_files() {
+    let text = fs::read_to_string(repository().join("contracts/api_endpoint_index_v1.json"))
+        .expect("endpoint index");
+    let index: serde_json::Value = serde_json::from_str(&text).expect("index json");
+    for endpoint in index["endpoints"].as_array().expect("endpoints") {
+        let owner = endpoint["owner"].as_str().expect("owner");
+        assert!(
+            owner.starts_with("packages/tofu-front-rs/host/src/") && owner.ends_with(".rs"),
+            "endpoint {} has non-native owner {owner}",
+            endpoint["path"].as_str().unwrap_or("?")
+        );
+        assert!(
+            repository().join(owner).is_file(),
+            "endpoint {} owner does not exist: {owner}",
+            endpoint["path"].as_str().unwrap_or("?")
+        );
+        let native = endpoint["nativeOwner"]
+            .as_array()
+            .expect("nativeOwner array");
+        assert!(!native.is_empty(), "empty nativeOwner for {owner}");
+        for file in native {
+            let file = file.as_str().expect("nativeOwner string");
+            assert!(
+                file.starts_with("packages/tofu-front-rs/host/src/") && file.ends_with(".rs"),
+                "endpoint {} has non-native module {file}",
+                endpoint["path"].as_str().unwrap_or("?")
+            );
+            assert!(
+                repository().join(file).is_file(),
+                "endpoint {} native module does not exist: {file}",
+                endpoint["path"].as_str().unwrap_or("?")
+            );
+        }
+    }
+}
+
+#[test]
 fn conversation_sync_fixtures_round_trip() {
     round_trip::<api::ConversationSyncV3ConversationSyncSnapshot>("ConversationSyncSnapshot.json");
     round_trip::<api::ConversationSyncV3ConversationTurnPage>("ConversationTurnPage.json");

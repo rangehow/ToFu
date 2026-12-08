@@ -31,6 +31,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use serde_json::{json, Value};
 
@@ -39,6 +40,7 @@ use crate::names::{doc_text, rust_field_name, rust_string, rust_type_name};
 
 pub const CONTRACT: &str = "contracts/api_v1.yaml";
 pub const CONTRACT_ID: &str = "tofu.api-contract/v1";
+pub const ROUTE_OWNERS_CONTRACT: &str = "contracts/route_owners_v1.json";
 pub const RUST_OUTPUT: &str = "packages/tofu-contracts/src/generated_api_v1.rs";
 pub const INDEX_OUTPUT: &str = "contracts/api_endpoint_index_v1.json";
 /// The index's `$comment`.
@@ -628,7 +630,7 @@ fn optional_string(value: Option<&Value>, what: &str) -> Result<String, String> 
     }
 }
 
-pub fn render_rust(contract: &Value) -> Result<String, String> {
+pub fn render_rust(contract: &Value, route_owners: &Value) -> Result<String, String> {
     let mut renderer = Renderer::new(contract);
     if let Some(schemas) = component_schemas(contract) {
         for (name, schema) in schemas {
@@ -875,7 +877,16 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
             ),
             format!(
                 "        owner: {},",
-                rust_string(string(field(record, "owner", ROUTE_KEY)?, "owner")?)
+                rust_string(
+                    &route_owner_paths(
+                        route_owners,
+                        record
+                            .get("owner")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                    )?
+                    .0
+                )
             ),
             format!(
                 "        handler: {},",
@@ -904,9 +915,119 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
     Ok(lines.join("\n"))
 }
 
+/// Load the legacy-owner to native-module map. The map is the single place
+/// that turns an YAML `owner` into the Rust file a maintainer can open.
+pub fn load_route_owners(text: &str) -> Result<Value, String> {
+    let document: Value =
+        serde_json::from_str(text).map_err(|error| format!("{ROUTE_OWNERS_CONTRACT}: {error}"))?;
+    if document.get("contract").and_then(Value::as_str) != Some("tofu.route-owners/v1") {
+        return Err(format!(
+            "{ROUTE_OWNERS_CONTRACT}: contract must be tofu.route-owners/v1"
+        ));
+    }
+    let owners = document
+        .get("owners")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: owners must be an object"))?;
+    for (owner, files) in owners {
+        let Some(files) = files.as_array() else {
+            return Err(format!(
+                "{ROUTE_OWNERS_CONTRACT}: {owner} must map to an array of files"
+            ));
+        };
+        if files.is_empty() {
+            return Err(format!("{ROUTE_OWNERS_CONTRACT}: {owner} has no files"));
+        }
+        for file in files {
+            let Some(file) = file.as_str().filter(|file| !file.is_empty()) else {
+                return Err(format!(
+                    "{ROUTE_OWNERS_CONTRACT}: {owner} has an empty file"
+                ));
+            };
+            if file.starts_with('/') || file.contains('\\') || file.contains("..") {
+                return Err(format!(
+                    "{ROUTE_OWNERS_CONTRACT}: {owner} file {file:?} must be a relative forward-slash path"
+                ));
+            }
+        }
+    }
+    Ok(document)
+}
+
+/// Verify every mapped module exists under the declared implementation root.
+/// This is the gate that stops the owner map from drifting into dead paths.
+pub fn validate_route_owners(root: &Path, document: &Value) -> Result<(), String> {
+    let implementation_root = document
+        .get("implementationRoot")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: implementationRoot must be a string"))?;
+    let owners = document
+        .get("owners")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: owners must be an object"))?;
+    let base = root.join(implementation_root);
+    for (owner, files) in owners {
+        for file in files.as_array().into_iter().flatten() {
+            let relative = file.as_str().unwrap_or_default();
+            if !base.join(relative).is_file() {
+                return Err(format!(
+                    "{ROUTE_OWNERS_CONTRACT}: {owner} -> {relative} is not a tracked file"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve one legacy YAML owner to repo-relative native module paths. The
+/// first path is the primary owner; every path is checked by
+/// `validate_route_owners` during generation.
+fn route_owner_paths(
+    route_owners: &Value,
+    legacy_owner: &str,
+) -> Result<(String, Vec<String>), String> {
+    if legacy_owner.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    let implementation_root = route_owners
+        .get("implementationRoot")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: implementationRoot must be a string"))?;
+    let owner_map = route_owners
+        .get("owners")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: owners must be an object"))?;
+    let files = owner_map
+        .get(legacy_owner)
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            format!(
+                "{INDEX_OUTPUT}: no native route owner for {legacy_owner:?} \
+                 (add it to {ROUTE_OWNERS_CONTRACT})"
+            )
+        })?;
+    let paths: Vec<String> = files
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|file| format!("{implementation_root}/{file}"))
+        .collect();
+    let primary = paths
+        .first()
+        .cloned()
+        .ok_or_else(|| format!("{INDEX_OUTPUT}: empty native owner for {legacy_owner:?}"))?;
+    Ok((primary, paths))
+}
+
 /// The endpoint index: every route record as `{method, path: rule, ...}`,
-/// sorted by (path, method, transport).
-pub fn render_index(contract: &Value) -> Result<String, String> {
+/// sorted by (path, method, transport). `owner` is rewritten to the first
+/// native module; `legacyOwner` keeps the historical YAML path and
+/// `nativeOwner` lists every relevant module.
+pub fn render_index(contract: &Value, route_owners: &Value) -> Result<String, String> {
+    let owner_map = route_owners
+        .get("owners")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{ROUTE_OWNERS_CONTRACT}: owners must be an object"))?;
+    let mut used_owners = HashSet::new();
     let mut endpoints = Vec::new();
     for row in operation_rows(contract)? {
         let mut entry = Object::new();
@@ -917,7 +1038,32 @@ pub fn render_index(contract: &Value) -> Result<String, String> {
                 entry.insert(key.clone(), value.clone());
             }
         }
+        let legacy_owner = entry
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        used_owners.insert(legacy_owner.clone());
+        let (primary, native_paths) = route_owner_paths(route_owners, &legacy_owner)?;
+        entry.insert("owner".into(), Value::String(primary.clone()));
+        entry.insert(
+            "nativeOwner".into(),
+            Value::Array(native_paths.into_iter().map(Value::String).collect()),
+        );
+        if legacy_owner != primary {
+            entry.insert("legacyOwner".into(), Value::String(legacy_owner));
+        }
         endpoints.push(entry);
+    }
+    let mut unused: Vec<&String> = owner_map
+        .keys()
+        .filter(|owner| !used_owners.contains(*owner))
+        .collect();
+    unused.sort();
+    if !unused.is_empty() {
+        return Err(format!(
+            "{ROUTE_OWNERS_CONTRACT}: unused route owner mappings: {unused:?}"
+        ));
     }
     let key = |entry: &Object| -> (String, String, String) {
         let text = |name: &str| {
@@ -966,6 +1112,22 @@ mod tests {
         })
     }
 
+    fn route_owners_for_tests() -> Value {
+        json!({
+            "contract": "tofu.route-owners/v1",
+            "implementationRoot": "packages/tofu-front-rs/host/src",
+            "owners": {
+                "example": ["routes/example.rs"],
+                "trading": ["routes/trading.rs"],
+                "routes/example.py": ["routes/example.rs"],
+            },
+        })
+    }
+
+    fn render_rust(contract: &Value) -> Result<String, String> {
+        super::render_rust(contract, &route_owners_for_tests())
+    }
+
     fn field_line(rendered: &str, name: &str) -> String {
         rendered
             .lines()
@@ -977,20 +1139,27 @@ mod tests {
 
     #[test]
     fn native_route_rules_reject_openapi_parameter_spelling() {
+        let owners = json!({
+            "contract": "tofu.route-owners/v1",
+            "implementationRoot": "packages/tofu-front-rs/host/src",
+            "owners": {"routes/example.py": ["routes/example.rs"]},
+        });
         let mut document = contract(json!({}));
         document["paths"] = json!({
             "/api/v4/example/{id}": {"get": {"x-tofu-route": {
                 "rule":"/api/v4/example/{id}","transport":"http",
+                "owner":"routes/example.py",
             }}}
         });
-        let problem = render_index(&document).unwrap_err();
+        let problem = render_index(&document, &owners).unwrap_err();
         assert!(problem.contains("GET /api/v4/example/{id}"), "{problem}");
         assert!(problem.contains("<parameter>"), "{problem}");
         document["paths"]["/api/v4/example/{id}"]["get"][ROUTE_KEY]["rule"] =
             json!("/api/v4/example/<id>");
-        assert!(render_index(&document)
-            .unwrap()
-            .contains("/api/v4/example/<id>"));
+        let index = render_index(&document, &owners).unwrap();
+        assert!(index.contains("/api/v4/example/<id>"));
+        assert!(index.contains("packages/tofu-front-rs/host/src/routes/example.rs"));
+        assert!(index.contains("routes/example.py"));
     }
 
     #[test]

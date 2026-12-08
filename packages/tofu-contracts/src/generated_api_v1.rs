@@ -54,7 +54,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "index_page",
     },
     Operation {
@@ -70,7 +70,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "admin_page",
     },
     Operation {
@@ -86,7 +86,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "admin_page",
     },
     Operation {
@@ -102,7 +102,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "api_download_artifact",
     },
     Operation {
@@ -118,7 +118,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "api_export_artifact",
     },
     Operation {
@@ -134,7 +134,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "api_get_artifact_raw",
     },
     Operation {
@@ -150,7 +150,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "api_get_artifact_view",
     },
     Operation {
@@ -182,7 +182,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: true,
         documented: false,
-        owner: "routes/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_file_transfer_abort",
     },
     Operation {
@@ -198,7 +198,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: true,
         documented: false,
-        owner: "routes/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_file_transfer_chunk",
     },
     Operation {
@@ -214,7 +214,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: true,
         documented: false,
-        owner: "routes/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_file_transfer_complete",
     },
     Operation {
@@ -230,7 +230,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: true,
         documented: false,
-        owner: "routes/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_file_transfer_start",
     },
     Operation {
@@ -246,8 +246,24 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: true,
         documented: false,
-        owner: "routes/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_poll",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/browser/ws"),
+        rule: "/api/browser/ws",
+        operation_id: Some("browser_ws_get"),
+        transport: Transport::Websocket,
+        response_contract: None,
+        raw_success: false,
+        scope: Some("agents:bridge"),
+        public: Some(false),
+        required_scopes: Some(&["agents:bridge"]),
+        bridge: true,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/browser/ws.rs",
+        handler: "handle_upgrade",
     },
     Operation {
         method: "POST",
@@ -262,7 +278,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "client_error",
     },
     Operation {
@@ -278,7 +294,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_pair",
     },
     Operation {
@@ -294,7 +310,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: true,
         documented: false,
-        owner: "routes/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_poll",
     },
     Operation {
@@ -374,7 +390,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/upload.py",
+        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "parse_document",
     },
     Operation {
@@ -390,7 +406,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_docs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "swagger_ui",
     },
     Operation {
@@ -406,7 +422,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "health_check",
     },
     Operation {
@@ -422,7 +438,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/upload.py",
+        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "serve_image",
     },
     Operation {
@@ -438,7 +454,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/upload.py",
+        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "upload_image",
     },
     Operation {
@@ -454,7 +470,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_callback",
     },
     Operation {
@@ -470,7 +486,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_callback",
     },
     Operation {
@@ -486,7 +502,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_login",
     },
     Operation {
@@ -502,7 +518,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_login",
     },
     Operation {
@@ -518,7 +534,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_logout",
     },
     Operation {
@@ -534,7 +550,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_logout",
     },
     Operation {
@@ -550,7 +566,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_store_token",
     },
     Operation {
@@ -566,7 +582,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_docs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "openapi_json",
     },
     Operation {
@@ -582,7 +598,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_docs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "openapi_refresh",
     },
     Operation {
@@ -598,7 +614,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_docs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "openapi_yaml",
     },
     Operation {
@@ -614,7 +630,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/paper_pkg/_arxiv.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/documents.rs",
         handler: "fetch_arxiv_stream",
     },
     Operation {
@@ -630,7 +646,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/paper_pkg/_assets_review.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "serve_paper_image",
     },
     Operation {
@@ -646,7 +662,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/paper_pkg/_pdf.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/documents_open.rs",
         handler: "serve_paper_pdf",
     },
     Operation {
@@ -662,7 +678,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_library.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "upload_paper",
     },
     Operation {
@@ -678,7 +694,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/upload.py",
+        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "parse_pdf",
     },
     Operation {
@@ -694,7 +710,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/upload.py",
+        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "pdf_vlm_parse",
     },
     Operation {
@@ -710,7 +726,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/push.py",
+        owner: "packages/tofu-front-rs/host/src/push/hub.rs",
         handler: "push_ws",
     },
     Operation {
@@ -726,7 +742,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/push.py",
+        owner: "packages/tofu-front-rs/host/src/push/hub.rs",
         handler: "debug_presence",
     },
     Operation {
@@ -742,7 +758,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/push.py",
+        owner: "packages/tofu-front-rs/host/src/push/hub.rs",
         handler: "push_front_door_bridge",
     },
     Operation {
@@ -758,7 +774,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "readiness_check",
     },
     Operation {
@@ -774,7 +790,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_docs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "redoc_ui",
     },
     Operation {
@@ -790,7 +806,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/response_assets.py",
+        owner: "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
         handler: "response_asset",
     },
     Operation {
@@ -806,7 +822,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/response_assets.py",
+        owner: "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
         handler: "response_artifact",
     },
     Operation {
@@ -822,7 +838,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/response_assets.py",
+        owner: "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
         handler: "response_providers",
     },
     Operation {
@@ -838,7 +854,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/response_assets.py",
+        owner: "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
         handler: "response_resources",
     },
     Operation {
@@ -854,7 +870,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:translate"]),
         bridge: false,
         documented: false,
-        owner: "routes/translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_pptx_upload",
     },
     Operation {
@@ -870,7 +886,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_pptx_download",
     },
     Operation {
@@ -886,7 +902,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/activity.py",
+        owner: "packages/tofu-front-rs/host/src/routes/activity.rs",
         handler: "background_activity",
     },
     Operation {
@@ -902,7 +918,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/adapter.py",
+        owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_account_delete_route",
     },
     Operation {
@@ -918,7 +934,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/adapter.py",
+        owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_ensure_route",
     },
     Operation {
@@ -934,7 +950,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/adapter.py",
+        owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_oauth_callback_route",
     },
     Operation {
@@ -950,7 +966,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/adapter.py",
+        owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_oauth_start_route",
     },
     Operation {
@@ -966,7 +982,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/adapter.py",
+        owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_oauth_status_route",
     },
     Operation {
@@ -982,7 +998,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/adapter.py",
+        owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_status_route",
     },
     Operation {
@@ -998,7 +1014,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/adapter.py",
+        owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_stop_route",
     },
     Operation {
@@ -1014,7 +1030,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:run"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agent_run.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "agent_run",
     },
     Operation {
@@ -1030,7 +1046,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:browser"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "browser_fetch",
     },
     Operation {
@@ -1046,7 +1062,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:image"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "image_gen",
     },
     Operation {
@@ -1062,7 +1078,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:memory"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "memory_search",
     },
     Operation {
@@ -1078,7 +1094,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:paper"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "paper_report_start",
     },
     Operation {
@@ -1094,7 +1110,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:paper"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "paper_report_poll_v1",
     },
     Operation {
@@ -1110,7 +1126,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:paper"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "paper_translate_start",
     },
     Operation {
@@ -1126,7 +1142,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:paper"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "paper_translate_poll_v1",
     },
     Operation {
@@ -1142,7 +1158,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:search"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "search_run",
     },
     Operation {
@@ -1158,7 +1174,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:search"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "search_run_async",
     },
     Operation {
@@ -1174,7 +1190,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:swarm"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "swarm_abort",
     },
     Operation {
@@ -1190,7 +1206,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:swarm"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "swarm_status",
     },
     Operation {
@@ -1206,7 +1222,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:translate"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "translate_start",
     },
     Operation {
@@ -1222,7 +1238,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:translate"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "translate_poll_v1",
     },
     Operation {
@@ -1238,7 +1254,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:translate"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/agents.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "translate_poll_batch_v1",
     },
     Operation {
@@ -1254,7 +1270,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "list_artifacts_v1",
     },
     Operation {
@@ -1270,7 +1286,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "delete_artifact_v1",
     },
     Operation {
@@ -1286,7 +1302,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "get_artifact_v1",
     },
     Operation {
@@ -1302,7 +1318,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "presentation_pages_v1",
     },
     Operation {
@@ -1318,7 +1334,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "presentation_page_v1",
     },
     Operation {
@@ -1334,7 +1350,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "toggle_pin_v1",
     },
     Operation {
@@ -1350,7 +1366,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "read_artifact_review_v1",
     },
     Operation {
@@ -1366,7 +1382,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "update_artifact_review_v1",
     },
     Operation {
@@ -1382,7 +1398,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "list_versions_v1",
     },
     Operation {
@@ -1398,7 +1414,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/artifacts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "scan_conv_v1",
     },
     Operation {
@@ -1414,7 +1430,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_attempt_abort_v3",
     },
     Operation {
@@ -1430,7 +1446,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/audio.py",
+        owner: "packages/tofu-front-rs/host/src/routes/audio.rs",
         handler: "audio_capabilities_v1",
     },
     Operation {
@@ -1446,7 +1462,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/audio.py",
+        owner: "packages/tofu-front-rs/host/src/routes/audio.rs",
         handler: "transcribe_audio_v1",
     },
     Operation {
@@ -1462,7 +1478,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/auth_sources.py",
+        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "list_auth_sources",
     },
     Operation {
@@ -1478,7 +1494,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/auth_sources.py",
+        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "upsert_auth_source",
     },
     Operation {
@@ -1494,7 +1510,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/auth_sources.py",
+        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "delete_auth_source",
     },
     Operation {
@@ -1510,7 +1526,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/auth_sources.py",
+        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "auth_source_live_session",
     },
     Operation {
@@ -1526,7 +1542,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/auth_sources.py",
+        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "interactive_login",
     },
     Operation {
@@ -1542,7 +1558,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/auth_sources.py",
+        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "toggle_auth_source",
     },
     Operation {
@@ -1558,7 +1574,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/auth_mode.py",
+        owner: "packages/tofu-front-rs/host/src/auth_mode.rs",
         handler: "get_auth_mode",
     },
     Operation {
@@ -1574,7 +1590,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/auth_mode.py",
+        owner: "packages/tofu-front-rs/host/src/auth_mode.rs",
         handler: "put_auth_mode",
     },
     Operation {
@@ -1590,7 +1606,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "actions",
     },
     Operation {
@@ -1606,7 +1622,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "presentations",
     },
     Operation {
@@ -1622,7 +1638,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "definitions",
     },
     Operation {
@@ -1638,7 +1654,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read", "automations:manage"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "retire",
     },
     Operation {
@@ -1654,7 +1670,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "definition",
     },
     Operation {
@@ -1670,7 +1686,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read", "automations:manage"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "publish",
     },
     Operation {
@@ -1686,7 +1702,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read", "automations:manage"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "pause",
     },
     Operation {
@@ -1702,7 +1718,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "history",
     },
     Operation {
@@ -1718,7 +1734,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read", "automations:execute"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "start",
     },
     Operation {
@@ -1734,7 +1750,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "projects",
     },
     Operation {
@@ -1750,7 +1766,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:manage"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "update_project",
     },
     Operation {
@@ -1766,7 +1782,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "project",
     },
     Operation {
@@ -1782,7 +1798,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "run",
     },
     Operation {
@@ -1798,7 +1814,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read", "automations:manage", "automations:execute"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "approve",
     },
     Operation {
@@ -1814,7 +1830,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read", "automations:manage"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "cancel",
     },
     Operation {
@@ -1830,7 +1846,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:read"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "skill_source",
     },
     Operation {
@@ -1846,7 +1862,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["automations:manage"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/automations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "update_skill_source",
     },
     Operation {
@@ -1862,7 +1878,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "create_checkout_route",
     },
     Operation {
@@ -1878,7 +1894,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "debit_route",
     },
     Operation {
@@ -1894,7 +1910,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "deposit_route",
     },
     Operation {
@@ -1910,7 +1926,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "get_ledger_route",
     },
     Operation {
@@ -1926,7 +1942,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "list_payments_route",
     },
     Operation {
@@ -1942,7 +1958,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "get_pricing",
     },
     Operation {
@@ -1958,7 +1974,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "put_pricing_route",
     },
     Operation {
@@ -1974,7 +1990,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "redeem_route",
     },
     Operation {
@@ -1990,7 +2006,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "list_codes_route",
     },
     Operation {
@@ -2006,7 +2022,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "mint_codes_route",
     },
     Operation {
@@ -2022,7 +2038,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "get_wallet_route",
     },
     Operation {
@@ -2038,7 +2054,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "alipay_notify_route",
     },
     Operation {
@@ -2054,7 +2070,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/billing.py",
+        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "stripe_webhook_route",
     },
     Operation {
@@ -2070,7 +2086,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v4/bootstrap.py",
+        owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "boot_status",
     },
     Operation {
@@ -2086,7 +2102,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v4/bootstrap.py",
+        owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "boot_retry",
     },
     Operation {
@@ -2102,7 +2118,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_access_get",
     },
     Operation {
@@ -2118,7 +2134,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_access_put",
     },
     Operation {
@@ -2134,7 +2150,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_adapters",
     },
     Operation {
@@ -2150,7 +2166,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_clients",
     },
     Operation {
@@ -2166,7 +2182,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_credit_hub_quota",
     },
     Operation {
@@ -2182,7 +2198,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_open_extensions",
     },
     Operation {
@@ -2198,7 +2214,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_status",
     },
     Operation {
@@ -2214,7 +2230,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_test",
     },
     Operation {
@@ -2230,7 +2246,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/capabilities.py",
+        owner: "packages/tofu-front-rs/host/src/routes/capabilities.rs",
         handler: "capabilities",
     },
     Operation {
@@ -2246,7 +2262,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/capabilities.py",
+        owner: "packages/tofu-front-rs/host/src/routes/capabilities.rs",
         handler: "refresh_environment_capabilities",
     },
     Operation {
@@ -2262,7 +2278,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "list_channel_audit_v1",
     },
     Operation {
@@ -2278,7 +2294,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "get_dx_account_v1",
     },
     Operation {
@@ -2294,7 +2310,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_dx_account_v1",
     },
     Operation {
@@ -2310,7 +2326,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "create_dx_command_chat_v1",
     },
     Operation {
@@ -2326,7 +2342,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "list_dx_threads_v1",
     },
     Operation {
@@ -2342,7 +2358,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_dx_thread_v1",
     },
     Operation {
@@ -2358,7 +2374,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "get_github_account_v1",
     },
     Operation {
@@ -2374,7 +2390,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_github_account_v1",
     },
     Operation {
@@ -2390,7 +2406,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "list_github_threads_v1",
     },
     Operation {
@@ -2406,7 +2422,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_github_thread_v1",
     },
     Operation {
@@ -2422,7 +2438,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "list_channel_outbox_v1",
     },
     Operation {
@@ -2438,7 +2454,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "approve_channel_outbox_v1",
     },
     Operation {
@@ -2454,7 +2470,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "channel_outbox_attachment_v1",
     },
     Operation {
@@ -2470,7 +2486,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "discard_channel_outbox_v1",
     },
     Operation {
@@ -2486,7 +2502,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "account_qq_v1",
     },
     Operation {
@@ -2502,7 +2518,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_account_qq_v1",
     },
     Operation {
@@ -2518,7 +2534,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "threads_qq_v1",
     },
     Operation {
@@ -2534,7 +2550,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_thread_qq_v1",
     },
     Operation {
@@ -2550,7 +2566,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "account_wechat_v1",
     },
     Operation {
@@ -2566,7 +2582,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_account_wechat_v1",
     },
     Operation {
@@ -2582,7 +2598,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "threads_wechat_v1",
     },
     Operation {
@@ -2598,7 +2614,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_thread_wechat_v1",
     },
     Operation {
@@ -2614,7 +2630,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "account_wecom_v1",
     },
     Operation {
@@ -2630,7 +2646,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_account_wecom_v1",
     },
     Operation {
@@ -2646,7 +2662,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "threads_wecom_v1",
     },
     Operation {
@@ -2662,7 +2678,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/channels.py",
+        owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_thread_wecom_v1",
     },
     Operation {
@@ -2678,7 +2694,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_poll_abort.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
         handler: "chat_abort_conv",
     },
     Operation {
@@ -2694,7 +2710,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_poll_abort.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
         handler: "chat_abort",
     },
     Operation {
@@ -2710,7 +2726,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_queue.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_autopilot_arm",
     },
     Operation {
@@ -2726,7 +2742,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_queue.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_autopilot_disarm",
     },
     Operation {
@@ -2742,7 +2758,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_queue.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_autopilot_kick",
     },
     Operation {
@@ -2758,7 +2774,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_queue.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_autopilot_report",
     },
     Operation {
@@ -2774,7 +2790,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/chat_poll_abort.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
         handler: "chat_background_command",
     },
     Operation {
@@ -2790,7 +2806,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/chat.py",
+        owner: "packages/tofu-front-rs/host/src/routes/llm_live.rs",
         handler: "chat_completions",
     },
     Operation {
@@ -2806,7 +2822,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_poll_abort.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
         handler: "chat_flow_trace",
     },
     Operation {
@@ -2822,7 +2838,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_human_io.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/live_guidance.rs",
         handler: "chat_human_response",
     },
     Operation {
@@ -2838,7 +2854,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_poll_abort.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
         handler: "chat_interrupt_command",
     },
     Operation {
@@ -2854,7 +2870,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_queue.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_queue_clear",
     },
     Operation {
@@ -2870,7 +2886,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_queue.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_queue_get",
     },
     Operation {
@@ -2886,7 +2902,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_queue.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_queue_remove",
     },
     Operation {
@@ -2902,7 +2918,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_human_io.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/live_guidance.rs",
         handler: "chat_stdin_response",
     },
     Operation {
@@ -2918,7 +2934,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/chat_direct.py",
+        owner: "packages/tofu-front-rs/host/src/routes/llm_live.rs",
         handler: "chat_stream_direct",
     },
     Operation {
@@ -2934,7 +2950,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/chat_tool_state.py",
+        owner: "packages/tofu-front-rs/host/src/routes/llm_live.rs",
         handler: "chat_tool_state",
     },
     Operation {
@@ -2950,7 +2966,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/client_support.py",
+        owner: "packages/tofu-front-rs/host/src/routes/client_support.rs",
         handler: "client_browser_reports_post_v1",
     },
     Operation {
@@ -2966,7 +2982,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/client_support.py",
+        owner: "packages/tofu-front-rs/host/src/routes/client_support.rs",
         handler: "client_crash_report_post_v1",
     },
     Operation {
@@ -2982,7 +2998,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "get_user_context_v1",
     },
     Operation {
@@ -2998,7 +3014,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "create_user_context_v1",
     },
     Operation {
@@ -3014,7 +3030,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "put_user_context_v1",
     },
     Operation {
@@ -3030,7 +3046,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "delete_user_context_v1",
     },
     Operation {
@@ -3046,7 +3062,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "update_user_context_v1",
     },
     Operation {
@@ -3062,7 +3078,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "undo_user_context_change_v1",
     },
     Operation {
@@ -3078,7 +3094,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_sync_multiplexed_events",
     },
     Operation {
@@ -3094,7 +3110,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "list_convs",
     },
     Operation {
@@ -3110,7 +3126,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "delete_conv",
     },
     Operation {
@@ -3126,7 +3142,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "get_conv",
     },
     Operation {
@@ -3142,7 +3158,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "clone_conv",
     },
     Operation {
@@ -3158,7 +3174,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations_compaction.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
         handler: "compact_conversation",
     },
     Operation {
@@ -3174,7 +3190,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations_compaction.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
         handler: "cancel_scheduled_compaction",
     },
     Operation {
@@ -3190,7 +3206,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversations_compaction.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
         handler: "list_compactions",
     },
     Operation {
@@ -3206,7 +3222,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversations_compaction.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
         handler: "get_compaction",
     },
     Operation {
@@ -3222,7 +3238,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "debug_messages",
     },
     Operation {
@@ -3238,7 +3254,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "get_conv_diagnostic",
     },
     Operation {
@@ -3254,7 +3270,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "export_conv",
     },
     Operation {
@@ -3270,7 +3286,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "generate_conv_title",
     },
     Operation {
@@ -3286,7 +3302,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "get_message_activity",
     },
     Operation {
@@ -3302,7 +3318,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "conv_preview",
     },
     Operation {
@@ -3318,7 +3334,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "restore_conv",
     },
     Operation {
@@ -3334,7 +3350,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "patch_conv_settings",
     },
     Operation {
@@ -3350,7 +3366,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "patch_resolved_conv_settings",
     },
     Operation {
@@ -3366,7 +3382,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "rename_conv",
     },
     Operation {
@@ -3382,7 +3398,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/working_facts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
         handler: "read_working_facts_v1",
     },
     Operation {
@@ -3398,7 +3414,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/working_facts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
         handler: "update_working_facts_v1",
     },
     Operation {
@@ -3414,7 +3430,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/working_facts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
         handler: "read_working_fact_consumers_v1",
     },
     Operation {
@@ -3430,7 +3446,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_sync_events",
     },
     Operation {
@@ -3446,7 +3462,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_queue_cancel_v3",
     },
     Operation {
@@ -3462,7 +3478,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_sync_snapshot",
     },
     Operation {
@@ -3478,7 +3494,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_create_v3",
     },
     Operation {
@@ -3494,7 +3510,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_read",
     },
     Operation {
@@ -3510,7 +3526,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_update_v3",
     },
     Operation {
@@ -3526,7 +3542,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_attempt_create_v3",
     },
     Operation {
@@ -3542,7 +3558,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_file_changes_redo_v3",
     },
     Operation {
@@ -3558,7 +3574,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_file_changes_undo_v3",
     },
     Operation {
@@ -3574,7 +3590,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_image",
     },
     Operation {
@@ -3590,7 +3606,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_lane_create_v3",
     },
     Operation {
@@ -3606,7 +3622,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_lane_delete_v3",
     },
     Operation {
@@ -3622,7 +3638,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_perception_record_v3",
     },
     Operation {
@@ -3638,7 +3654,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_plan_execute_v3",
     },
     Operation {
@@ -3654,7 +3670,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/turn_review.py",
+        owner: "packages/tofu-front-rs/host/src/routes/turn_review.rs",
         handler: "read_turn_review_v1",
     },
     Operation {
@@ -3670,7 +3686,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/turn_review.py",
+        owner: "packages/tofu-front-rs/host/src/routes/turn_review.rs",
         handler: "update_turn_review_v1",
     },
     Operation {
@@ -3686,7 +3702,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_tool_effect_inspection",
     },
     Operation {
@@ -3702,7 +3718,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_tool_result",
     },
     Operation {
@@ -3718,7 +3734,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_usage_recovery_v3",
     },
     Operation {
@@ -3734,7 +3750,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_recover_usage_v3",
     },
     Operation {
@@ -3750,7 +3766,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turns_delete_v3",
     },
     Operation {
@@ -3766,7 +3782,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_history_page",
     },
     Operation {
@@ -3782,7 +3798,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_round_directory",
     },
     Operation {
@@ -3798,7 +3814,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: false,
-        owner: "routes/conversation_sync_v3.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_settled_turn_append_v3",
     },
     Operation {
@@ -3814,7 +3830,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "classify_branch",
     },
     Operation {
@@ -3830,7 +3846,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "resolve_config_route",
     },
     Operation {
@@ -3846,7 +3862,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "list_pending_resume",
     },
     Operation {
@@ -3862,7 +3878,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "dismiss_pending_resume_route",
     },
     Operation {
@@ -3878,7 +3894,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/conversations_search.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations/read_list.rs",
         handler: "search_convs",
     },
     Operation {
@@ -3894,7 +3910,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/conversations.py",
+        owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "resolve_settings_route",
     },
     Operation {
@@ -3910,7 +3926,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/config.py",
+        owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "cost_experiment_report",
     },
     Operation {
@@ -3926,7 +3942,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/credentials.py",
+        owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "list_credentials",
     },
     Operation {
@@ -3942,7 +3958,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/credentials.py",
+        owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "upsert_credential",
     },
     Operation {
@@ -3958,7 +3974,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/credentials.py",
+        owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "delete_credential",
     },
     Operation {
@@ -3974,7 +3990,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/credentials.py",
+        owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "reveal_credential",
     },
     Operation {
@@ -3990,7 +4006,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "generate_daily_report",
     },
     Operation {
@@ -4006,7 +4022,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "get_cached_report",
     },
     Operation {
@@ -4022,7 +4038,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "backfill_report",
     },
     Operation {
@@ -4038,7 +4054,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "get_calendar_month",
     },
     Operation {
@@ -4054,7 +4070,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "get_conv_count",
     },
     Operation {
@@ -4070,7 +4086,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "start_generation",
     },
     Operation {
@@ -4086,7 +4102,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "delete_inherited_todo",
     },
     Operation {
@@ -4102,7 +4118,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "delete_inherited_todo",
     },
     Operation {
@@ -4118,7 +4134,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "toggle_inherited_todo",
     },
     Operation {
@@ -4134,7 +4150,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "get_generation_status",
     },
     Operation {
@@ -4150,7 +4166,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "delete_manual_task",
     },
     Operation {
@@ -4166,7 +4182,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "add_manual_task",
     },
     Operation {
@@ -4182,7 +4198,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "update_task_status",
     },
     Operation {
@@ -4198,7 +4214,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/daily_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "toggle_tomorrow_todo",
     },
     Operation {
@@ -4214,7 +4230,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/database_panel.py",
+        owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_backend_switch",
     },
     Operation {
@@ -4230,7 +4246,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/database_panel.py",
+        owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_backup_now",
     },
     Operation {
@@ -4246,7 +4262,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/database_panel.py",
+        owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_migration",
     },
     Operation {
@@ -4262,7 +4278,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/database_panel.py",
+        owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_migration_cancel",
     },
     Operation {
@@ -4278,7 +4294,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/database_panel.py",
+        owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_paths",
     },
     Operation {
@@ -4294,7 +4310,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/database_panel.py",
+        owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_paths_apply",
     },
     Operation {
@@ -4310,7 +4326,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/database_panel.py",
+        owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_preferences",
     },
     Operation {
@@ -4326,7 +4342,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/database_panel.py",
+        owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_status",
     },
     Operation {
@@ -4342,7 +4358,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_build",
     },
     Operation {
@@ -4358,7 +4374,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_build",
     },
     Operation {
@@ -4374,7 +4390,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_client_diag_list",
     },
     Operation {
@@ -4390,7 +4406,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_client_diag_submit",
     },
     Operation {
@@ -4406,7 +4422,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_device_waits",
     },
     Operation {
@@ -4422,7 +4438,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_device_wait_cancel",
     },
     Operation {
@@ -4438,7 +4454,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_devices",
     },
     Operation {
@@ -4454,7 +4470,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_download",
     },
     Operation {
@@ -4470,7 +4486,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_nodes",
     },
     Operation {
@@ -4486,7 +4502,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_node_remove",
     },
     Operation {
@@ -4502,7 +4518,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_node_rename",
     },
     Operation {
@@ -4518,7 +4534,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_node_confirm",
     },
     Operation {
@@ -4534,7 +4550,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_node_reject",
     },
     Operation {
@@ -4550,7 +4566,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_pair_code_mint",
     },
     Operation {
@@ -4566,7 +4582,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_status",
     },
     Operation {
@@ -4582,7 +4598,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_stream",
     },
     Operation {
@@ -4598,7 +4614,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_token_mint",
     },
     Operation {
@@ -4614,7 +4630,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/desktop.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_token_revoke",
     },
     Operation {
@@ -4630,7 +4646,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/devices.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "device_ceiling",
     },
     Operation {
@@ -4646,7 +4662,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/devices.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "device_defaults",
     },
     Operation {
@@ -4662,7 +4678,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/devices.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "update_device_defaults",
     },
     Operation {
@@ -4726,7 +4742,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/devices.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "device_permissions",
     },
     Operation {
@@ -4742,7 +4758,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dispatch_endpoint_metrics",
     },
     Operation {
@@ -4758,7 +4774,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dispatch_key_override",
     },
     Operation {
@@ -4774,7 +4790,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dispatch_key_stats",
     },
     Operation {
@@ -4790,7 +4806,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dispatch_model_health",
     },
     Operation {
@@ -4806,7 +4822,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dispatch_quota",
     },
     Operation {
@@ -4822,7 +4838,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/config.py",
+        owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "experiment_capabilities",
     },
     Operation {
@@ -4838,7 +4854,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "features",
     },
     Operation {
@@ -4854,7 +4870,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "save_features",
     },
     Operation {
@@ -4870,7 +4886,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/config.py",
+        owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "feishu_status",
     },
     Operation {
@@ -4886,7 +4902,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/folders.py",
+        owner: "packages/tofu-front-rs/host/src/routes/folders.rs",
         handler: "list_folders",
     },
     Operation {
@@ -4902,7 +4918,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/folders.py",
+        owner: "packages/tofu-front-rs/host/src/routes/folders.rs",
         handler: "create_folder",
     },
     Operation {
@@ -4918,7 +4934,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/folders.py",
+        owner: "packages/tofu-front-rs/host/src/routes/folders.rs",
         handler: "delete_folder",
     },
     Operation {
@@ -4934,7 +4950,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/folders.py",
+        owner: "packages/tofu-front-rs/host/src/routes/folders.rs",
         handler: "update_folder",
     },
     Operation {
@@ -4950,7 +4966,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/folders.py",
+        owner: "packages/tofu-front-rs/host/src/routes/folders.rs",
         handler: "reorder_folders",
     },
     Operation {
@@ -4966,7 +4982,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/upload.py",
+        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "generate_image_route",
     },
     Operation {
@@ -4982,7 +4998,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/upload.py",
+        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "list_image_models",
     },
     Operation {
@@ -4998,7 +5014,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/keys.py",
+        owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "list_keys_route",
     },
     Operation {
@@ -5014,7 +5030,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/keys.py",
+        owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "create_key_route",
     },
     Operation {
@@ -5030,7 +5046,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/keys.py",
+        owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "delete_key_route",
     },
     Operation {
@@ -5046,7 +5062,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/keys.py",
+        owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "get_key_route",
     },
     Operation {
@@ -5062,7 +5078,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/keys.py",
+        owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "update_key_route",
     },
     Operation {
@@ -5078,7 +5094,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/keys.py",
+        owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "whoami",
     },
     Operation {
@@ -5094,7 +5110,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/knowledge.py",
+        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_status_v1",
     },
     Operation {
@@ -5110,7 +5126,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/knowledge.py",
+        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_activity_v1",
     },
     Operation {
@@ -5126,7 +5142,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/knowledge.py",
+        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_asset_v1",
     },
     Operation {
@@ -5142,7 +5158,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/knowledge.py",
+        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_upload_v1",
     },
     Operation {
@@ -5158,7 +5174,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/knowledge.py",
+        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_delete_v1",
     },
     Operation {
@@ -5174,7 +5190,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/knowledge.py",
+        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_content_v1",
     },
     Operation {
@@ -5190,7 +5206,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/knowledge.py",
+        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_reindex_v1",
     },
     Operation {
@@ -5206,7 +5222,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/knowledge.py",
+        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_search_v1",
     },
     Operation {
@@ -5222,7 +5238,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/knowledge.py",
+        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_settings_v1",
     },
     Operation {
@@ -5478,7 +5494,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/local_serve.py",
+        owner: "packages/tofu-front-rs/host/src/routes/local_serve.rs",
         handler: "get_local_serve_deployments",
     },
     Operation {
@@ -5494,7 +5510,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/local_serve.py",
+        owner: "packages/tofu-front-rs/host/src/routes/local_serve.rs",
         handler: "get_local_serve_hardware",
     },
     Operation {
@@ -5510,7 +5526,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/local_serve.py",
+        owner: "packages/tofu-front-rs/host/src/routes/local_serve.rs",
         handler: "get_local_serve_recommendations",
     },
     Operation {
@@ -5526,7 +5542,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/logs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "log_aggregates_view",
     },
     Operation {
@@ -5542,7 +5558,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/logs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "logs_clean",
     },
     Operation {
@@ -5558,7 +5574,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/logs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "client_logs_relay",
     },
     Operation {
@@ -5574,7 +5590,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "log_compress",
     },
     Operation {
@@ -5590,7 +5606,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/logs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "log_diagnostics_view",
     },
     Operation {
@@ -5606,7 +5622,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/logs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "log_digest_view",
     },
     Operation {
@@ -5622,7 +5638,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "get_catalog_v1",
     },
     Operation {
@@ -5638,7 +5654,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "install_from_catalog_v1",
     },
     Operation {
@@ -5654,7 +5670,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "install_status_v1",
     },
     Operation {
@@ -5670,7 +5686,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "uninstall_from_catalog_v1",
     },
     Operation {
@@ -5686,7 +5702,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "connect_servers_v1",
     },
     Operation {
@@ -5702,7 +5718,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "disconnect_servers_v1",
     },
     Operation {
@@ -5718,7 +5734,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "list_servers_v1",
     },
     Operation {
@@ -5734,7 +5750,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "upsert_server_v1",
     },
     Operation {
@@ -5750,7 +5766,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "delete_server_v1",
     },
     Operation {
@@ -5766,7 +5782,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "set_server_tools_v1",
     },
     Operation {
@@ -5782,7 +5798,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "list_tools_v1",
     },
     Operation {
@@ -5798,7 +5814,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "check_updates_v1",
     },
     Operation {
@@ -5814,7 +5830,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mcp.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "apply_update_v1",
     },
     Operation {
@@ -5830,7 +5846,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/media.py",
+        owner: "packages/tofu-front-rs/host/src/routes/media.rs",
         handler: "upload_media_attachment_v1",
     },
     Operation {
@@ -5846,7 +5862,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/media.py",
+        owner: "packages/tofu-front-rs/host/src/routes/media.rs",
         handler: "delete_media_attachment_v1",
     },
     Operation {
@@ -5862,7 +5878,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/media.py",
+        owner: "packages/tofu-front-rs/host/src/routes/media.rs",
         handler: "media_attachment_v1",
     },
     Operation {
@@ -5878,7 +5894,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/media.py",
+        owner: "packages/tofu-front-rs/host/src/routes/media.rs",
         handler: "media_attachment_source_v1",
     },
     Operation {
@@ -5894,7 +5910,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/media.py",
+        owner: "packages/tofu-front-rs/host/src/routes/media.rs",
         handler: "store_archive_attachment_v1",
     },
     Operation {
@@ -5910,7 +5926,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "list_memories_v1",
     },
     Operation {
@@ -5926,7 +5942,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "create_memory_v1",
     },
     Operation {
@@ -5942,7 +5958,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "delete_memory_v1",
     },
     Operation {
@@ -5958,7 +5974,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "get_memory_v1",
     },
     Operation {
@@ -5974,7 +5990,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "update_memory_v1",
     },
     Operation {
@@ -5990,7 +6006,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "toggle_memory_v1",
     },
     Operation {
@@ -6006,7 +6022,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "preview_clear_memories_v1",
     },
     Operation {
@@ -6022,7 +6038,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "clear_memories_v1",
     },
     Operation {
@@ -6038,7 +6054,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "merge_memories_v1",
     },
     Operation {
@@ -6054,7 +6070,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/logs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "message_cost",
     },
     Operation {
@@ -6070,7 +6086,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/logs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "message_cost_batch",
     },
     Operation {
@@ -6086,7 +6102,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/logs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "extract_file_changes_route",
     },
     Operation {
@@ -6102,7 +6118,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/logs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "extract_file_changes_batch_route",
     },
     Operation {
@@ -6118,7 +6134,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v4/bootstrap.py",
+        owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "api_meta",
     },
     Operation {
@@ -6134,7 +6150,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mobile.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
         handler: "mobile_android_page_v1",
     },
     Operation {
@@ -6150,7 +6166,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mobile.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
         handler: "mobile_android_apk_v1",
     },
     Operation {
@@ -6166,7 +6182,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mobile.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
         handler: "mobile_android_link_v1",
     },
     Operation {
@@ -6182,7 +6198,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/client_support.py",
+        owner: "packages/tofu-front-rs/host/src/routes/client_support.rs",
         handler: "mobile_client_report_list_v1",
     },
     Operation {
@@ -6198,7 +6214,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/client_support.py",
+        owner: "packages/tofu-front-rs/host/src/routes/client_support.rs",
         handler: "mobile_client_report_post_v1",
     },
     Operation {
@@ -6214,7 +6230,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mobile.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
         handler: "mobile_connect_page_v1",
     },
     Operation {
@@ -6230,7 +6246,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/mobile.py",
+        owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
         handler: "mobile_connect_link_v1",
     },
     Operation {
@@ -6246,7 +6262,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/model_intelligence.py",
+        owner: "packages/tofu-front-rs/host/src/routes/model_intelligence.rs",
         handler: "get_aa_scores",
     },
     Operation {
@@ -6262,7 +6278,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/model_intelligence.py",
+        owner: "packages/tofu-front-rs/host/src/routes/model_intelligence.rs",
         handler: "put_aa_key",
     },
     Operation {
@@ -6278,7 +6294,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/model_intelligence.py",
+        owner: "packages/tofu-front-rs/host/src/routes/model_intelligence.rs",
         handler: "refresh_aa_scores",
     },
     Operation {
@@ -6294,7 +6310,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/model_intelligence.py",
+        owner: "packages/tofu-front-rs/host/src/routes/model_intelligence.rs",
         handler: "get_openrouter_pricing",
     },
     Operation {
@@ -6310,7 +6326,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/model_intelligence.py",
+        owner: "packages/tofu-front-rs/host/src/routes/model_intelligence.rs",
         handler: "refresh_openrouter_pricing",
     },
     Operation {
@@ -6326,7 +6342,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "get_model_routing",
     },
     Operation {
@@ -6342,7 +6358,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "put_model_routing",
     },
     Operation {
@@ -6358,7 +6374,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "replace_credential_secret",
     },
     Operation {
@@ -6374,7 +6390,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "reveal_credential_secret",
     },
     Operation {
@@ -6390,7 +6406,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "migration_commit_route",
     },
     Operation {
@@ -6406,7 +6422,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "migration_plan_route",
     },
     Operation {
@@ -6422,7 +6438,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "motion_audio_contract",
     },
     Operation {
@@ -6502,7 +6518,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "motion_shot_recipes",
     },
     Operation {
@@ -6518,7 +6534,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "motion_status",
     },
     Operation {
@@ -6534,7 +6550,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "start_motion_task",
     },
     Operation {
@@ -6550,7 +6566,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "serve_motion_file",
     },
     Operation {
@@ -6566,7 +6582,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "list_motion_scenes",
     },
     Operation {
@@ -6582,7 +6598,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "edit_scene",
     },
     Operation {
@@ -6598,7 +6614,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "serve_scene_file",
     },
     Operation {
@@ -6614,7 +6630,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "regen_scene",
     },
     Operation {
@@ -6630,7 +6646,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "revert_scene",
     },
     Operation {
@@ -6646,7 +6662,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/motion.py",
+        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "set_subtitle_style_route",
     },
     Operation {
@@ -6662,7 +6678,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
     },
     Operation {
@@ -6678,7 +6694,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._poll",
     },
     Operation {
@@ -6694,7 +6710,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goals_read",
     },
     Operation {
@@ -6710,7 +6726,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_create",
     },
     Operation {
@@ -6726,7 +6742,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_update",
     },
     Operation {
@@ -6742,7 +6758,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_decompose",
     },
     Operation {
@@ -6758,7 +6774,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_item_add",
     },
     Operation {
@@ -6774,7 +6790,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_item_remove",
     },
     Operation {
@@ -6790,7 +6806,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_item_update",
     },
     Operation {
@@ -6806,7 +6822,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_unlink",
     },
     Operation {
@@ -6822,7 +6838,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_link",
     },
     Operation {
@@ -6838,7 +6854,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_suggestions",
     },
     Operation {
@@ -6854,7 +6870,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/myday.py",
+        owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_requests_read",
     },
     Operation {
@@ -6870,7 +6886,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/config.py",
+        owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "test_network_proxy",
     },
     Operation {
@@ -6886,7 +6902,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth_accounts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_accounts_inventory",
     },
     Operation {
@@ -6902,7 +6918,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth_accounts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_accounts_command",
     },
     Operation {
@@ -6918,7 +6934,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth_accounts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_accounts_flow",
     },
     Operation {
@@ -6934,7 +6950,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_status",
     },
     Operation {
@@ -6950,7 +6966,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_prompt",
     },
     Operation {
@@ -6966,7 +6982,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_install",
     },
     Operation {
@@ -6982,7 +6998,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_login",
     },
     Operation {
@@ -6998,7 +7014,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_logout",
     },
     Operation {
@@ -7014,7 +7030,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_verify",
     },
     Operation {
@@ -7030,7 +7046,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_device_login",
     },
     Operation {
@@ -7046,7 +7062,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_device_login",
     },
     Operation {
@@ -7062,7 +7078,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_egress_agent_get",
     },
     Operation {
@@ -7078,7 +7094,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_egress_agent_set",
     },
     Operation {
@@ -7094,7 +7110,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_reset_offer_consume",
     },
     Operation {
@@ -7110,7 +7126,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_status",
     },
     Operation {
@@ -7126,7 +7142,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth_accounts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_subscription_directory",
     },
     Operation {
@@ -7142,7 +7158,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_test",
     },
     Operation {
@@ -7158,7 +7174,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth_accounts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_subscription_usage",
     },
     Operation {
@@ -7174,7 +7190,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/oauth_accounts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_subscription_plan_quotas",
     },
     Operation {
@@ -7190,7 +7206,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v4/bootstrap.py",
+        owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "api_v4_openapi",
     },
     Operation {
@@ -7206,7 +7222,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_definition_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations.rs",
         handler: "register_orchestration_definition_routes.<locals>.list_orchestrations",
     },
     Operation {
@@ -7222,7 +7238,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_definition_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations.rs",
         handler: "register_orchestration_definition_routes.<locals>.create_orchestration",
     },
     Operation {
@@ -7238,7 +7254,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_definition_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations.rs",
         handler: "register_orchestration_definition_routes.<locals>.delete_orchestration",
     },
     Operation {
@@ -7254,7 +7270,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_definition_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations.rs",
         handler: "register_orchestration_definition_routes.<locals>.get_orchestration",
     },
     Operation {
@@ -7270,7 +7286,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_definition_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations.rs",
         handler: "register_orchestration_definition_routes.<locals>.update_orchestration",
     },
     Operation {
@@ -7286,7 +7302,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_authoring_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_authoring_routes.<locals>.authoring_contract_orchestration",
     },
     Operation {
@@ -7302,7 +7318,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_authoring_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_authoring_routes.<locals>.builtin_orchestration",
     },
     Operation {
@@ -7318,7 +7334,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_authoring_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_authoring_routes.<locals>.compose_orchestration",
     },
     Operation {
@@ -7334,7 +7350,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_authoring_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_authoring_routes.<locals>.layout_orchestration",
     },
     Operation {
@@ -7350,7 +7366,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_runtime_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext/live_replay.rs",
         handler: "register_orchestration_runtime_routes.<locals>.plan_orchestration",
     },
     Operation {
@@ -7366,7 +7382,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_runtime_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext/live_replay.rs",
         handler: "register_orchestration_runtime_routes.<locals>.run_orchestration",
     },
     Operation {
@@ -7382,7 +7398,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
     },
     Operation {
@@ -7398,7 +7414,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_mutation_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_mutation_routes.<locals>.orchestration_human_approve",
     },
     Operation {
@@ -7414,7 +7430,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_mutation_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_mutation_routes.<locals>.orchestration_human_input",
     },
     Operation {
@@ -7430,7 +7446,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._poll",
     },
     Operation {
@@ -7446,7 +7462,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_task_routes.<locals>.list_run_tasks",
     },
     Operation {
@@ -7462,7 +7478,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_task_routes.<locals>.create_run_task",
     },
     Operation {
@@ -7478,7 +7494,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_mutation_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_mutation_routes.<locals>.delete_run_task",
     },
     Operation {
@@ -7494,7 +7510,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_task_routes.<locals>.get_run_task",
     },
     Operation {
@@ -7510,7 +7526,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_mutation_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_mutation_routes.<locals>.abort_run_task",
     },
     Operation {
@@ -7526,7 +7542,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_task_routes.<locals>.get_run_task_events",
     },
     Operation {
@@ -7542,7 +7558,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_task_routes.<locals>.resume_run_task",
     },
     Operation {
@@ -7558,7 +7574,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/orchestration_authoring_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_authoring_routes.<locals>.validate_orchestration",
     },
     Operation {
@@ -7574,7 +7590,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "search_owner_memory_v1",
     },
     Operation {
@@ -7590,7 +7606,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "explain_owner_memory_v1",
     },
     Operation {
@@ -7606,7 +7622,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_folders.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "list_paper_folders",
     },
     Operation {
@@ -7622,7 +7638,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_folders.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "create_paper_folder",
     },
     Operation {
@@ -7638,7 +7654,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_folders.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "delete_paper_folder",
     },
     Operation {
@@ -7654,7 +7670,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_folders.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "update_paper_folder",
     },
     Operation {
@@ -7670,7 +7686,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_folders.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "reorder_paper_folders",
     },
     Operation {
@@ -7686,7 +7702,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "start_paper_build",
     },
     Operation {
@@ -7702,7 +7718,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "read_paper_build_artifact",
     },
     Operation {
@@ -7718,7 +7734,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "paper_build_layout",
     },
     Operation {
@@ -7734,7 +7750,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "locate_paper_build",
     },
     Operation {
@@ -7750,7 +7766,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "locate_paper_build_inverse",
     },
     Operation {
@@ -7766,7 +7782,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "update_paper_build_viewer",
     },
     Operation {
@@ -7782,7 +7798,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "paper_task_status",
     },
     Operation {
@@ -7798,7 +7814,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "detach_paper_build",
     },
     Operation {
@@ -7814,7 +7830,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "renew_paper_build",
     },
     Operation {
@@ -7830,7 +7846,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
     },
     Operation {
@@ -7846,7 +7862,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._poll",
     },
     Operation {
@@ -7862,7 +7878,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_deepen_notes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "start_deepen_task",
     },
     Operation {
@@ -7878,7 +7894,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "save_paper_reading",
     },
     Operation {
@@ -7894,7 +7910,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "import_arxiv_paper_source",
     },
     Operation {
@@ -7910,7 +7926,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "discover_paper_documents",
     },
     Operation {
@@ -7926,7 +7942,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "open_paper_document",
     },
     Operation {
@@ -7942,7 +7958,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "remove_overleaf_source",
     },
     Operation {
@@ -7958,7 +7974,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "select_overleaf_source",
     },
     Operation {
@@ -7974,7 +7990,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "open_research_paper_reading",
     },
     Operation {
@@ -7990,7 +8006,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "select_paper_document",
     },
     Operation {
@@ -8006,7 +8022,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "read_paper_document_source",
     },
     Operation {
@@ -8022,7 +8038,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "edit_paper_document_source",
     },
     Operation {
@@ -8038,7 +8054,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_assets_review.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "extract_images",
     },
     Operation {
@@ -8054,7 +8070,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_arxiv.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/documents.rs",
         handler: "fetch_arxiv",
     },
     Operation {
@@ -8070,7 +8086,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_library.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "list_library",
     },
     Operation {
@@ -8086,7 +8102,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_library.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "delete_library_entry",
     },
     Operation {
@@ -8102,7 +8118,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_library.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "get_library_entry",
     },
     Operation {
@@ -8118,7 +8134,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_library.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "upsert_library_entry",
     },
     Operation {
@@ -8134,7 +8150,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_library.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "prune_broken_library_rows",
     },
     Operation {
@@ -8150,7 +8166,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_library.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "list_library_summaries",
     },
     Operation {
@@ -8166,7 +8182,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_deepen_notes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "list_paper_notes",
     },
     Operation {
@@ -8182,7 +8198,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_deepen_notes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "create_paper_note",
     },
     Operation {
@@ -8198,7 +8214,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_deepen_notes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "delete_paper_note",
     },
     Operation {
@@ -8214,7 +8230,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_deepen_notes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "update_paper_note",
     },
     Operation {
@@ -8230,7 +8246,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_assets_review.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "openreview_autofill",
     },
     Operation {
@@ -8246,7 +8262,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
     },
     Operation {
@@ -8262,7 +8278,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_podcast.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "serve_podcast_audio",
     },
     Operation {
@@ -8278,7 +8294,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_podcast.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "lookup_podcast",
     },
     Operation {
@@ -8294,7 +8310,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_podcast.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "poll_podcast_task",
     },
     Operation {
@@ -8310,7 +8326,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_podcast.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "get_podcast_script",
     },
     Operation {
@@ -8326,7 +8342,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_podcast.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "start_podcast_task",
     },
     Operation {
@@ -8342,7 +8358,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_podcast.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "podcast_status",
     },
     Operation {
@@ -8358,7 +8374,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "accept_paper_edit_proposal",
     },
     Operation {
@@ -8374,7 +8390,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "get_paper_edit_proposal",
     },
     Operation {
@@ -8390,7 +8406,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/paper_builds.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "reject_paper_edit_proposal",
     },
     Operation {
@@ -8406,7 +8422,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
     },
     Operation {
@@ -8422,7 +8438,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_qa_translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "poll_qa_task",
     },
     Operation {
@@ -8438,7 +8454,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_qa_translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "start_qa_task",
     },
     Operation {
@@ -8454,7 +8470,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_recommend.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "recommend_papers_route",
     },
     Operation {
@@ -8470,7 +8486,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_recommend.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "abort_recommend_task",
     },
     Operation {
@@ -8486,7 +8502,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_recommend.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "poll_recommend_task",
     },
     Operation {
@@ -8502,7 +8518,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_recommend.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "start_recommend_task",
     },
     Operation {
@@ -8518,7 +8534,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_pdf.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper/documents_open.rs",
         handler: "reparse_paper",
     },
     Operation {
@@ -8534,7 +8550,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
     },
     Operation {
@@ -8550,7 +8566,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "get_report_cache",
     },
     Operation {
@@ -8566,7 +8582,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/paper_pkg/_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "export_report",
     },
     Operation {
@@ -8582,7 +8598,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "lookup_report_task",
     },
     Operation {
@@ -8598,7 +8614,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "poll_report_task",
     },
     Operation {
@@ -8614,7 +8630,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "start_report_task",
     },
     Operation {
@@ -8630,7 +8646,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_report.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "list_review_venues",
     },
     Operation {
@@ -8646,7 +8662,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_recommend.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "search_arxiv_route",
     },
     Operation {
@@ -8662,7 +8678,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
     },
     Operation {
@@ -8678,7 +8694,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_qa_translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "get_translate_cache",
     },
     Operation {
@@ -8694,7 +8710,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_qa_translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "lookup_translate_task",
     },
     Operation {
@@ -8710,7 +8726,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/paper_pkg/_pdf_translation.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_paper_pdf",
     },
     Operation {
@@ -8726,7 +8742,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_pdf_translation.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "paper_pdf_translation_status",
     },
     Operation {
@@ -8742,7 +8758,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_qa_translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "poll_translate_task",
     },
     Operation {
@@ -8758,7 +8774,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_qa_translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "start_translate_task",
     },
     Operation {
@@ -8774,7 +8790,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_podcast.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "lookup_video_abstract",
     },
     Operation {
@@ -8790,7 +8806,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/paper_pkg/_podcast.py",
+        owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "start_video_abstract_task",
     },
     Operation {
@@ -8806,7 +8822,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/upload.py",
+        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "pdf_vlm_cancel",
     },
     Operation {
@@ -8822,7 +8838,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/upload.py",
+        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "pdf_vlm_status",
     },
     Operation {
@@ -8838,7 +8854,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/upload.py",
+        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "pdf_vlm_find_tasks",
     },
     Operation {
@@ -8854,7 +8870,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "pricing_data",
     },
     Operation {
@@ -8870,7 +8886,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "pricing_data",
     },
     Operation {
@@ -8886,7 +8902,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "pricing_refresh",
     },
     Operation {
@@ -8902,7 +8918,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/private_hosts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "list_private_hosts",
     },
     Operation {
@@ -8918,7 +8934,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/private_hosts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "upsert_private_host",
     },
     Operation {
@@ -8934,7 +8950,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/private_hosts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "delete_private_host",
     },
     Operation {
@@ -8950,7 +8966,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/private_hosts.py",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "toggle_private_host",
     },
     Operation {
@@ -8966,7 +8982,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "get_user_profile_v1",
     },
     Operation {
@@ -8982,7 +8998,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "put_user_profile_v1",
     },
     Operation {
@@ -8998,7 +9014,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/memory.py",
+        owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "resolve_profile_pending_v1",
     },
     Operation {
@@ -9014,7 +9030,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_clear",
     },
     Operation {
@@ -9030,7 +9046,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_board",
     },
     Operation {
@@ -9046,7 +9062,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_checkers",
     },
     Operation {
@@ -9062,7 +9078,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_checker_register",
     },
     Operation {
@@ -9078,7 +9094,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_checker_run",
     },
     Operation {
@@ -9094,7 +9110,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_status",
     },
     Operation {
@@ -9110,7 +9126,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_summary",
     },
     Operation {
@@ -9126,7 +9142,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_watch",
     },
     Operation {
@@ -9142,7 +9158,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_watch_add",
     },
     Operation {
@@ -9158,7 +9174,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_watch_delete",
     },
     Operation {
@@ -9174,7 +9190,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_watch_update",
     },
     Operation {
@@ -9190,7 +9206,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_browse",
     },
     Operation {
@@ -9206,7 +9222,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_charter",
     },
     Operation {
@@ -9222,7 +9238,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_decision_promote",
     },
     Operation {
@@ -9238,7 +9254,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordination_read",
     },
     Operation {
@@ -9254,7 +9270,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_list",
     },
     Operation {
@@ -9270,7 +9286,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_create",
     },
     Operation {
@@ -9286,7 +9302,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_dispatch",
     },
     Operation {
@@ -9302,7 +9318,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_publish",
     },
     Operation {
@@ -9318,7 +9334,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_review",
     },
     Operation {
@@ -9334,7 +9350,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_revoke",
     },
     Operation {
@@ -9350,7 +9366,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_dispatch_batches.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/dispatch_dag.rs",
         handler: "project_batch_receipt",
     },
     Operation {
@@ -9366,7 +9382,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_dispatch_batches.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/dispatch_dag.rs",
         handler: "project_batch_create",
     },
     Operation {
@@ -9382,7 +9398,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_dispatch_batches.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/dispatch_dag.rs",
         handler: "project_batch_dispatch",
     },
     Operation {
@@ -9398,7 +9414,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordination_bind",
     },
     Operation {
@@ -9414,7 +9430,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_budget_read",
     },
     Operation {
@@ -9430,7 +9446,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordination_conversations",
     },
     Operation {
@@ -9446,7 +9462,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordination_create",
     },
     Operation {
@@ -9462,7 +9478,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_lead_deliverables_read",
     },
     Operation {
@@ -9510,7 +9526,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_message_receipts",
     },
     Operation {
@@ -9526,7 +9542,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_progress_read",
     },
     Operation {
@@ -9542,7 +9558,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_progress_history_read",
     },
     Operation {
@@ -9558,7 +9574,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_report_links_write",
     },
     Operation {
@@ -9574,7 +9590,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_report_read",
     },
     Operation {
@@ -9590,7 +9606,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_report_ack",
     },
     Operation {
@@ -9606,7 +9622,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_list",
     },
     Operation {
@@ -9622,7 +9638,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_create",
     },
     Operation {
@@ -9638,7 +9654,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_cancel",
     },
     Operation {
@@ -9654,7 +9670,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_pause",
     },
     Operation {
@@ -9670,7 +9686,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_read",
     },
     Operation {
@@ -9686,7 +9702,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_reconcile",
     },
     Operation {
@@ -9702,7 +9718,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_scope_change_list",
     },
     Operation {
@@ -9718,7 +9734,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_scope_change_create",
     },
     Operation {
@@ -9734,7 +9750,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_scope_change_retry",
     },
     Operation {
@@ -9750,7 +9766,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_shared_files_list",
     },
     Operation {
@@ -9766,7 +9782,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_shared_file_read",
     },
     Operation {
@@ -9782,7 +9798,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_shared_file_refresh",
     },
     Operation {
@@ -9798,7 +9814,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_shared_file_register",
     },
     Operation {
@@ -9814,7 +9830,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project_brain.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_feed",
     },
     Operation {
@@ -9830,7 +9846,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_git_root_hint",
     },
     Operation {
@@ -9846,7 +9862,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_gitignore_accept",
     },
     Operation {
@@ -9862,7 +9878,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_gitignore_dismiss",
     },
     Operation {
@@ -9878,7 +9894,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_gitignore_suggestions",
     },
     Operation {
@@ -9894,7 +9910,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/integration.py",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_checkpoint_route",
     },
     Operation {
@@ -9910,7 +9926,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/integration.py",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_create_route",
     },
     Operation {
@@ -9926,7 +9942,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/integration.py",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_discard_route",
     },
     Operation {
@@ -9942,7 +9958,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/integration.py",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_promote_route",
     },
     Operation {
@@ -9958,7 +9974,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/integration.py",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_prune_route",
     },
     Operation {
@@ -9974,7 +9990,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/integration.py",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_reconcile_head_route",
     },
     Operation {
@@ -9990,7 +10006,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/integration.py",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_register_route",
     },
     Operation {
@@ -10006,7 +10022,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/integration.py",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_retry_route",
     },
     Operation {
@@ -10022,7 +10038,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/integration.py",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_status_route",
     },
     Operation {
@@ -10038,7 +10054,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/integration.py",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_submit_route",
     },
     Operation {
@@ -10054,7 +10070,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_mkdir",
     },
     Operation {
@@ -10070,7 +10086,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_paths",
     },
     Operation {
@@ -10086,7 +10102,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_recent",
     },
     Operation {
@@ -10102,7 +10118,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_recent",
     },
     Operation {
@@ -10118,7 +10134,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_recent",
     },
     Operation {
@@ -10134,7 +10150,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_recent_relink",
     },
     Operation {
@@ -10166,7 +10182,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_rescan",
     },
     Operation {
@@ -10182,7 +10198,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_rmdir",
     },
     Operation {
@@ -10198,7 +10214,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_set",
     },
     Operation {
@@ -10214,7 +10230,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_status",
     },
     Operation {
@@ -10246,7 +10262,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_undo_all",
     },
     Operation {
@@ -10262,7 +10278,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_upload",
     },
     Operation {
@@ -10278,7 +10294,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_upload_archive",
     },
     Operation {
@@ -10294,7 +10310,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_write",
     },
     Operation {
@@ -10310,7 +10326,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
+        owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_write_approval",
     },
     Operation {
@@ -10422,7 +10438,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/proof.py",
+        owner: "packages/tofu-front-rs/host/src/routes/proof.rs",
         handler: "proof_verify",
     },
     Operation {
@@ -10438,7 +10454,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "list_providers_route",
     },
     Operation {
@@ -10454,7 +10470,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "create_provider_route",
     },
     Operation {
@@ -10470,7 +10486,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "delete_provider_route",
     },
     Operation {
@@ -10486,7 +10502,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "get_provider_route",
     },
     Operation {
@@ -10502,7 +10518,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "update_provider_route",
     },
     Operation {
@@ -10518,7 +10534,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "import_listed_provider_models_route",
     },
     Operation {
@@ -10534,7 +10550,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "probe_provider_cells_start",
     },
     Operation {
@@ -10550,7 +10566,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "probe_provider_cells_status",
     },
     Operation {
@@ -10566,7 +10582,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "catpaw_local_import_status",
     },
     Operation {
@@ -10582,7 +10598,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "catpaw_local_import_apply",
     },
     Operation {
@@ -10598,7 +10614,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "catpaw_local_import_login",
     },
     Operation {
@@ -10614,7 +10630,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "probe_provider_route",
     },
     Operation {
@@ -10630,7 +10646,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "list_provider_templates_route",
     },
     Operation {
@@ -10646,7 +10662,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["providers"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/providers.py",
+        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "compile_provider_template_route",
     },
     Operation {
@@ -10662,7 +10678,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_action_effects",
     },
     Operation {
@@ -10678,7 +10694,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_model_calls",
     },
     Operation {
@@ -10694,7 +10710,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_action_observations",
     },
     Operation {
@@ -10710,7 +10726,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_action_observation_original",
     },
     Operation {
@@ -10726,7 +10742,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_action_resume",
     },
     Operation {
@@ -10742,7 +10758,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_action_terminal",
     },
     Operation {
@@ -10758,7 +10774,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_unfinished_actions",
     },
     Operation {
@@ -10774,7 +10790,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_capabilities_get",
     },
     Operation {
@@ -10790,7 +10806,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_list",
     },
     Operation {
@@ -10806,7 +10822,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_lookup",
     },
     Operation {
@@ -10822,7 +10838,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_manuscript_scaffold",
     },
     Operation {
@@ -10838,7 +10854,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_manuscript_export",
     },
     Operation {
@@ -10854,7 +10870,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_records_list",
     },
     Operation {
@@ -10870,7 +10886,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_record_get",
     },
     Operation {
@@ -10886,7 +10902,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_record_resume",
     },
     Operation {
@@ -10902,7 +10918,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_workspace_get",
     },
     Operation {
@@ -10918,7 +10934,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_workspace_put",
     },
     Operation {
@@ -10934,7 +10950,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/research.py",
+        owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_workspace_draft_protocol",
     },
     Operation {
@@ -11302,7 +11318,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_read",
     },
     Operation {
@@ -11318,7 +11334,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_ensure",
     },
     Operation {
@@ -11334,7 +11350,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_instructions",
     },
     Operation {
@@ -11350,7 +11366,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_instruction_cancel",
     },
     Operation {
@@ -11366,7 +11382,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_instruction_pause",
     },
     Operation {
@@ -11382,7 +11398,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_instruction_resume",
     },
     Operation {
@@ -11398,7 +11414,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_office_read",
     },
     Operation {
@@ -11414,7 +11430,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_owner_delegation_read",
     },
     Operation {
@@ -11430,7 +11446,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_owner_delegation",
     },
     Operation {
@@ -11446,7 +11462,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_owner_delegation_history",
     },
     Operation {
@@ -11462,7 +11478,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_portfolio_read",
     },
     Operation {
@@ -11478,7 +11494,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:scheduler"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_portfolio_review",
     },
     Operation {
@@ -11494,7 +11510,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_projects_read",
     },
     Operation {
@@ -11510,7 +11526,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_question_confirm_default",
     },
     Operation {
@@ -11526,7 +11542,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_session_model",
     },
     Operation {
@@ -11542,7 +11558,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_watchdog_read",
     },
     Operation {
@@ -11558,7 +11574,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_watchdog_ensure",
     },
     Operation {
@@ -11574,7 +11590,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:scheduler"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_watchdog_review",
     },
     Operation {
@@ -11590,7 +11606,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_worker_model_read",
     },
     Operation {
@@ -11606,7 +11622,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/router.py",
+        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_worker_model",
     },
     Operation {
@@ -11622,7 +11638,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "proactive_status",
     },
     Operation {
@@ -11638,7 +11654,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "list_tasks",
     },
     Operation {
@@ -11654,7 +11670,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "delete_task",
     },
     Operation {
@@ -11670,7 +11686,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "get_task",
     },
     Operation {
@@ -11686,7 +11702,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "task_history",
     },
     Operation {
@@ -11702,7 +11718,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "pause_task",
     },
     Operation {
@@ -11718,7 +11734,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "proactive_poll_log",
     },
     Operation {
@@ -11734,7 +11750,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "resume_task",
     },
     Operation {
@@ -11750,7 +11766,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "trigger_proactive_task",
     },
     Operation {
@@ -11766,7 +11782,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/config.py",
+        owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "get_server_config",
     },
     Operation {
@@ -11782,7 +11798,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/config.py",
+        owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "save_server_config",
     },
     Operation {
@@ -11798,7 +11814,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/site_packs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/site_packs.rs",
         handler: "list_site_packs",
     },
     Operation {
@@ -11814,7 +11830,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/site_packs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/site_packs.rs",
         handler: "install_site_pack",
     },
     Operation {
@@ -11830,7 +11846,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/site_packs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/site_packs.rs",
         handler: "delete_site_pack",
     },
     Operation {
@@ -11846,7 +11862,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "list_skills_v1",
     },
     Operation {
@@ -11862,7 +11878,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "uninstall_skill_v1",
     },
     Operation {
@@ -11878,7 +11894,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_env_status_v1",
     },
     Operation {
@@ -11894,7 +11910,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_env_set_v1",
     },
     Operation {
@@ -11910,7 +11926,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_env_delete_v1",
     },
     Operation {
@@ -11926,7 +11942,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_files_v1",
     },
     Operation {
@@ -11942,7 +11958,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_scope_v1",
     },
     Operation {
@@ -11958,7 +11974,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "toggle_skill_v1",
     },
     Operation {
@@ -11974,7 +11990,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_catalog_v1",
     },
     Operation {
@@ -11990,7 +12006,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_catalog_install_v1",
     },
     Operation {
@@ -12006,7 +12022,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_catalog_search_v1",
     },
     Operation {
@@ -12022,7 +12038,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/skills.py",
+        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "install_skill_package_v1",
     },
     Operation {
@@ -12038,7 +12054,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/slides.py",
+        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "serve_deck_file",
     },
     Operation {
@@ -12054,7 +12070,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/slides.py",
+        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "serve_page_html",
     },
     Operation {
@@ -12070,7 +12086,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/slides.py",
+        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "serve_page_preview",
     },
     Operation {
@@ -12086,7 +12102,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/slides.py",
+        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "list_page_elements",
     },
     Operation {
@@ -12102,7 +12118,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/slides.py",
+        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "patch_page_route",
     },
     Operation {
@@ -12118,7 +12134,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/slides.py",
+        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "import_template_route",
     },
     Operation {
@@ -12134,7 +12150,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:swarm"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/swarm.py",
+        owner: "packages/tofu-front-rs/host/src/routes/swarm.rs",
         handler: "swarm_abort",
     },
     Operation {
@@ -12150,7 +12166,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/swarm.py",
+        owner: "packages/tofu-front-rs/host/src/routes/swarm.rs",
         handler: "swarm_config",
     },
     Operation {
@@ -12166,7 +12182,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:swarm"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/swarm.py",
+        owner: "packages/tofu-front-rs/host/src/routes/swarm.rs",
         handler: "swarm_agent_stop",
     },
     Operation {
@@ -12182,7 +12198,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/swarm.py",
+        owner: "packages/tofu-front-rs/host/src/routes/swarm.rs",
         handler: "swarm_status",
     },
     Operation {
@@ -12198,7 +12214,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/capabilities.py",
+        owner: "packages/tofu-front-rs/host/src/routes/capabilities.rs",
         handler: "system_prompt_blocks",
     },
     Operation {
@@ -12214,7 +12230,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/capabilities.py",
+        owner: "packages/tofu-front-rs/host/src/routes/capabilities.rs",
         handler: "system_prompt_default",
     },
     Operation {
@@ -12230,7 +12246,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "list_tasks",
     },
     Operation {
@@ -12246,7 +12262,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_delete",
     },
     Operation {
@@ -12262,7 +12278,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "get_task",
     },
     Operation {
@@ -12278,7 +12294,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_abort",
     },
     Operation {
@@ -12294,7 +12310,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_events",
     },
     Operation {
@@ -12310,7 +12326,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/proof.py",
+        owner: "packages/tofu-front-rs/host/src/routes/proof.rs",
         handler: "task_proof_export",
     },
     Operation {
@@ -12326,7 +12342,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_raw_archive_chunk",
     },
     Operation {
@@ -12342,7 +12358,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_requests",
     },
     Operation {
@@ -12358,7 +12374,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_request_payload",
     },
     Operation {
@@ -12374,7 +12390,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_stream",
     },
     Operation {
@@ -12390,7 +12406,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_tool_result",
     },
     Operation {
@@ -12406,7 +12422,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_trace",
     },
     Operation {
@@ -12422,7 +12438,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "tasks_by_conv",
     },
     Operation {
@@ -12438,7 +12454,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "tasks_conv_wire",
     },
     Operation {
@@ -12454,7 +12470,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["tasks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tasks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "start_task",
     },
     Operation {
@@ -12470,7 +12486,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/logs.py",
+        owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "detect_text_language",
     },
     Operation {
@@ -12486,7 +12502,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "timer_cancel",
     },
     Operation {
@@ -12502,7 +12518,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "timer_check",
     },
     Operation {
@@ -12518,7 +12534,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "timer_status",
     },
     Operation {
@@ -12534,7 +12550,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "timer_trigger",
     },
     Operation {
@@ -12550,7 +12566,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/scheduler.py",
+        owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "timer_list",
     },
     Operation {
@@ -12566,7 +12582,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/tools.py",
+        owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "list_tools_v1",
     },
     Operation {
@@ -13014,7 +13030,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_text_v1",
     },
     Operation {
@@ -13030,7 +13046,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/_task_routes.py",
+        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
     },
     Operation {
@@ -13046,7 +13062,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "mt_test_v1",
     },
     Operation {
@@ -13062,7 +13078,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_poll_batch_v1",
     },
     Operation {
@@ -13078,7 +13094,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_poll_v1",
     },
     Operation {
@@ -13094,7 +13110,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_previews_v1",
     },
     Operation {
@@ -13110,7 +13126,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/translate.py",
+        owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_start_v1",
     },
     Operation {
@@ -13126,7 +13142,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/update.py",
+        owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "update_apply",
     },
     Operation {
@@ -13142,7 +13158,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/update.py",
+        owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "update_check",
     },
     Operation {
@@ -13158,7 +13174,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/update.py",
+        owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "lifecycle_approvals_list",
     },
     Operation {
@@ -13174,7 +13190,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/update.py",
+        owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "lifecycle_approval_get",
     },
     Operation {
@@ -13190,7 +13206,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/update.py",
+        owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "lifecycle_approval_decide",
     },
     Operation {
@@ -13206,7 +13222,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/update.py",
+        owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "update_restart",
     },
     Operation {
@@ -13222,7 +13238,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/update.py",
+        owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "update_shutdown",
     },
     Operation {
@@ -13238,7 +13254,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["usage"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/usage.py",
+        owner: "packages/tofu-front-rs/host/src/routes/usage.rs",
         handler: "get_usage",
     },
     Operation {
@@ -13254,7 +13270,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/usage.py",
+        owner: "packages/tofu-front-rs/host/src/routes/usage.rs",
         handler: "get_summary",
     },
     Operation {
@@ -13270,7 +13286,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "list_users_route",
     },
     Operation {
@@ -13286,7 +13302,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "admin_create_user_route",
     },
     Operation {
@@ -13302,7 +13318,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "get_user_route",
     },
     Operation {
@@ -13318,7 +13334,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "patch_user_route",
     },
     Operation {
@@ -13334,7 +13350,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "mint_user_key_route",
     },
     Operation {
@@ -13350,7 +13366,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "login_route",
     },
     Operation {
@@ -13366,7 +13382,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "logout_route",
     },
     Operation {
@@ -13382,7 +13398,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "me_route",
     },
     Operation {
@@ -13398,7 +13414,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "read_ui_language",
     },
     Operation {
@@ -13414,7 +13430,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "initialize_ui_language",
     },
     Operation {
@@ -13430,7 +13446,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "set_ui_language",
     },
     Operation {
@@ -13446,7 +13462,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/users.py",
+        owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "signup_route",
     },
     Operation {
@@ -13462,7 +13478,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/videos.py",
+        owner: "packages/tofu-front-rs/host/src/routes/video_upload.rs",
         handler: "video_status",
     },
     Operation {
@@ -13478,7 +13494,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/api_v1/videos.py",
+        owner: "packages/tofu-front-rs/host/src/routes/video_upload.rs",
         handler: "upload_video",
     },
     Operation {
@@ -13494,7 +13510,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["webhooks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/webhooks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/webhooks.rs",
         handler: "list_subs",
     },
     Operation {
@@ -13510,7 +13526,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["webhooks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/webhooks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/webhooks.rs",
         handler: "create_sub",
     },
     Operation {
@@ -13526,7 +13542,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["webhooks"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/webhooks.py",
+        owner: "packages/tofu-front-rs/host/src/routes/webhooks.rs",
         handler: "delete_sub",
     },
     Operation {
@@ -13542,7 +13558,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/videos.py",
+        owner: "packages/tofu-front-rs/host/src/routes/video_upload.rs",
         handler: "serve_video",
     },
     Operation {
@@ -13558,7 +13574,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dashboard_page",
     },
     Operation {
@@ -13574,7 +13590,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dashboard_page",
     },
     Operation {
@@ -13590,7 +13606,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "favicon",
     },
     Operation {
@@ -13606,7 +13622,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "favicon",
     },
     Operation {
@@ -13622,7 +13638,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "liveness_check",
     },
     Operation {
@@ -13638,7 +13654,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "quiescence_check",
     },
     Operation {
@@ -13654,7 +13670,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "orchestrator_readiness_check",
     },
     Operation {
@@ -13670,7 +13686,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "startup_check",
     },
     Operation {
@@ -13686,7 +13702,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "login_signup_page",
     },
     Operation {
@@ -13702,7 +13718,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "login_signup_page",
     },
     Operation {
@@ -13718,7 +13734,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/metrics.py",
+        owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "metrics",
     },
     Operation {
@@ -13734,7 +13750,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "login_signup_page",
     },
     Operation {
@@ -13750,7 +13766,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "routes/common.py",
+        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "login_signup_page",
     },
     Operation {
@@ -13766,7 +13782,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/compat_openai.py",
+        owner: "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         handler: "chat_completions",
     },
     Operation {
@@ -13782,7 +13798,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/compat_openai.py",
+        owner: "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         handler: "embeddings",
     },
     Operation {
@@ -13798,7 +13814,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/compat_anthropic.py",
+        owner: "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         handler: "messages",
     },
     Operation {
@@ -13814,7 +13830,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/compat_anthropic.py",
+        owner: "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         handler: "count_tokens",
     },
     Operation {
@@ -13830,7 +13846,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/compat_openai.py",
+        owner: "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         handler: "models",
     },
 ];

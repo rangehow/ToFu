@@ -62,10 +62,15 @@ path for the native engine and the SQL/native authorities.
   breakpoint on an empty text block, and caps the global Anthropic
   `cache_control` count at four. The retired `ArtifactOffloadPort` and
   `read_tool_artifact` public tool are gone; only the hidden compatibility
-  shim remains. The resident binds the ledger only for append-only Attempts:
-  a `regenerate` Attempt rewrites an earlier submitted Turn and discards later
-  Turns, which an append-only ledger cannot rewind, so it rebuilds the prompt
-  from canonical Turns and does not bind the ledger for that Attempt.
+  shim remains. The resident binds the ledger only for append-only Attempts;
+  `regenerate` and `checkpoint_resume` rewrite or rewind the canonical Turn
+  projection, so those Attempts rebuild the prompt from canonical Turns. The
+  `turn.attempt.create` transaction commits that rewrite together with
+  `turn::ledger_ops::reset_frame`, which retires the frame's spans, span
+  metadata, term postings, episodes, eras, sub-frame receipts and archive
+  mirrors and restores fresh head/meta/rule-board defaults. A crash therefore
+  cannot leave a rewritten Turn beside pre-rewrite ledger spans, and the next
+  ledger-bound Attempt takes the empty-ledger backfill from canonical Turns.
 - **Host:** `packages/tofu-server/src/execution_host/compaction_worker.rs` owns the
   two-thread single-flight worker: it seals the server's `actual_seq_end`
   right edge, retries a validated `ProviderCompactionSummarizer` summary twice,
@@ -212,6 +217,44 @@ remains verbatim across all horizons).
 behavior diverge), compile from a moving summary at read time (write/read
 separation lost), or let the background summarizer mutate the rule board
 (user-authored standing rules would be rewritten by a model).
+
+#### Ledger rewind on canonical Turn rewrite (2026-12-08)
+
+**Problem:** `regenerate` and `checkpoint_resume` rebuild the prompt from
+canonical Turns and therefore skip the ledger for that Attempt, but the ledger
+stayed append-only: its frame still held the pre-rewrite spans. The next
+ordinary (ledger-bound) Turn found a non-empty frame and appended only the new
+trailing user message, so the provider request replayed the replaced input,
+the discarded reply, stale search postings and frozen rules. There was no
+rewind path, and a crash between the canonical rewrite and any later cleanup
+would have preserved the stale frame silently.
+
+**Decision:** the host `turn.attempt.create` transaction that commits a
+`regenerate`/`checkpoint_resume` projection rewrite calls
+`turn::ledger_ops::reset_frame` before commit. Reset retires the frame-prefix
+ranges of `turn.ledger.span.v1`, `span_meta.v1`, `span_term.v1`, `episode.v1`,
+`era.v1`, `episode_term.v1` (legacy) and `subframe_receipt.v1`, overwrites
+`frame_head.v1`/`frame_meta.v1` with fresh defaults (a child frame keeps its
+`parent_frame` link), deletes the `rule_board.v1` document, and deletes the frame's
+`ledger-ep-*` compatibility archive mirrors. It is idempotent, and because the
+canonical rewrite, ledger retirement and turn/attempt documents commit in one
+authority transaction, either both survive a crash or neither does. The frame
+is then logically empty, so the next ledger-bound Attempt uses the existing
+`ledger_empty` backfill from canonical Turns. Compile, recall and passive
+search stay pure reads with no epoch/tombstone filter: retired rows are
+unreadable and their seq numbers can be reused safely. Child frames are
+independent transcripts and are not cleared; only the parent's receipt span and
+receipt index disappear, so a later fold can record a new receipt.
+
+**Alternatives rejected:** resetting in the resident before the rewrite
+Attempt runs (leaves a crash window where the committed canonical rewrite
+survives without the reset, and the resident's rewrite Attempt is precisely the
+one that does not touch the ledger); appending tombstone spans or a frame epoch
+(all readers would need a new filter and old rows would still consume space);
+retaining the rule board or archive mirrors (derived from the discarded epoch,
+would resurface through the layered view or search); recursively clearing child
+frames (they are independently addressable evidence, not part of the parent's
+compiled view).
 
 
 ### Manual admission ownership

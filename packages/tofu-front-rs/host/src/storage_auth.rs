@@ -1220,11 +1220,7 @@ mod credential_store_tests {
             http::header::HeaderValue::from_static("Bearer tofu_live_abc"),
         );
         let decision = gate
-            .authorize_push(
-                &headers,
-                SocketAddr::from(([127, 0, 0, 1], 50000)),
-                "front",
-            )
+            .authorize_push(&headers, SocketAddr::from(([127, 0, 0, 1], 50000)), "front")
             .await;
         assert!(matches!(decision, GateDecision::Allow(Some(_))));
         assert!(matches!(

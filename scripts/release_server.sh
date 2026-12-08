@@ -24,6 +24,9 @@
 #                          separate clean worktree)
 #   --manager BIN          also publish a tofu-manager release and point
 #                          manager-current at it
+#   --engine BIN           also co-publish tofu-engine into the release dir so
+#                          restarts skip source rebuilds when HEAD matches
+#   --sql-authority BIN    also co-publish tofu-sql-authority into the release dir
 #   --require-clean        refuse when the project has tracked modifications
 #   --no-restart           publish the release without restarting the worker
 set -euo pipefail
@@ -38,9 +41,11 @@ REQUIRE_CLEAN=0
 RESTART=1
 BIN=""
 MANAGER_BIN=""
+ENGINE_BIN=""
+SQL_AUTHORITY_BIN=""
 
 usage() {
-    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -53,6 +58,8 @@ while [ "$#" -gt 0 ]; do
         --source-revision) SOURCE_REVISION="${2:?}"; shift 2 ;;
         --source-clean) SOURCE_CLEAN=1; shift ;;
         --manager) MANAGER_BIN="${2:?}"; shift 2 ;;
+        --engine) ENGINE_BIN="${2:?}"; shift 2 ;;
+        --sql-authority) SQL_AUTHORITY_BIN="${2:?}"; shift 2 ;;
         --require-clean) REQUIRE_CLEAN=1; shift ;;
         --no-restart) RESTART=0; shift ;;
         -h|--help) usage ;;
@@ -67,6 +74,14 @@ if [ -n "$MANAGER_BIN" ]; then
     [ -x "$MANAGER_BIN" ] || { echo "not an executable: $MANAGER_BIN" >&2; exit 2; }
     MANAGER_BIN="$(readlink -f "$MANAGER_BIN")"
 fi
+if [ -n "$ENGINE_BIN" ]; then
+    [ -x "$ENGINE_BIN" ] || { echo "not an executable: $ENGINE_BIN" >&2; exit 2; }
+    ENGINE_BIN="$(readlink -f "$ENGINE_BIN")"
+fi
+if [ -n "$SQL_AUTHORITY_BIN" ]; then
+    [ -x "$SQL_AUTHORITY_BIN" ] || { echo "not an executable: $SQL_AUTHORITY_BIN" >&2; exit 2; }
+    SQL_AUTHORITY_BIN="$(readlink -f "$SQL_AUTHORITY_BIN")"
+fi
 PROJECT="$(cd "$PROJECT" && pwd -P)"
 ROOT="${ROOT:-$PROJECT/data/releases}"
 SUPERVISOR="${SUPERVISOR%/}"
@@ -76,7 +91,7 @@ say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { say "ERROR: $*"; exit 1; }
 
 if [ "$REQUIRE_CLEAN" -eq 1 ]; then
-    dirty="$(git -C "$PROJECT" status --porcelain --untracked-files=no)"
+    dirty="$(git -C "$PROJECT" status --porcelain --untracked-files=no -- . ':(exclude)static/vite' ':(exclude)static/.vite-build-*')"
     [ -z "$dirty" ] || die "refusing a release from a modified checkout:
 $dirty"
 fi
@@ -97,6 +112,16 @@ if [ ! -x "$REL/tofu-server" ]; then
     chmod 0755 "$REL/tofu-server.new"
     mv -f "$REL/tofu-server.new" "$REL/tofu-server"
 fi
+if [ -n "$ENGINE_BIN" ]; then
+    cp -p "$ENGINE_BIN" "$REL/tofu-engine.new"
+    chmod 0755 "$REL/tofu-engine.new"
+    mv -f "$REL/tofu-engine.new" "$REL/tofu-engine"
+fi
+if [ -n "$SQL_AUTHORITY_BIN" ]; then
+    cp -p "$SQL_AUTHORITY_BIN" "$REL/tofu-sql-authority.new"
+    chmod 0755 "$REL/tofu-sql-authority.new"
+    mv -f "$REL/tofu-sql-authority.new" "$REL/tofu-sql-authority"
+fi
 
 node - "$REL/manifest.json" "$SHA" "$SOURCE_REVISION" "$PROJECT" "$BIN" "$SOURCE_CLEAN" "$MANAGER_SHA" <<'NODE'
 const { execFileSync } = require("node:child_process");
@@ -110,7 +135,10 @@ if (sourceClean === "1") {
   try {
     const out = execFileSync(
       "git",
-      ["-C", project, "status", "--porcelain", "--untracked-files=no"],
+      [
+        "-C", project, "status", "--porcelain", "--untracked-files=no",
+        "--", ".", ":(exclude)static/vite", ":(exclude)static/.vite-build-*",
+      ],
       { encoding: "utf8" },
     );
     dirty = out.trim().length > 0;
@@ -171,7 +199,7 @@ encoded_project() {
 restart_manager() {
     local payload
     payload="$(node -e 'process.stdout.write(JSON.stringify({ projectPath: process.argv[1], source: "release-server" }) + "\n")' "$PROJECT")"
-    curl -fsS -m 180 -X POST "$SUPERVISOR/restart" \
+    curl -fsS -m 600 -X POST "$SUPERVISOR/restart" \
         -H 'content-type: application/json' \
         --data-binary "$payload" >/dev/null
 }

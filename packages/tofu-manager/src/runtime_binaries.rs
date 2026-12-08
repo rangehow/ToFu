@@ -488,6 +488,29 @@ pub fn prepare(
                     canonical_release.clone(),
                     Some(revision.to_owned()),
                 )?;
+                let release_dir = canonical_release.parent().unwrap_or(&project);
+                let bundled_engine = release_dir.join(ENGINE_BIN);
+                let bundled_sql = release_dir.join(SQL_AUTHORITY_BIN);
+                if server_binary::is_executable_file(&bundled_engine)
+                    && server_binary::is_executable_file(&bundled_sql)
+                {
+                    let engine = prepared_binary(ENGINE_BIN, bundled_engine)?;
+                    let sql_authority = prepared_binary(SQL_AUTHORITY_BIN, bundled_sql)?;
+                    let pairs = vec![
+                        (SERVER_BIN, server.sha256.as_str()),
+                        (ENGINE_BIN, engine.sha256.as_str()),
+                        (SQL_AUTHORITY_BIN, sql_authority.sha256.as_str()),
+                    ];
+                    let generation = generation_digest(Some(revision), &pairs);
+                    return Ok(PreparedRuntime {
+                        server,
+                        engine,
+                        sql_authority: Some(sql_authority),
+                        source_revision: Some(revision.to_owned()),
+                        source_root: None,
+                        generation,
+                    });
+                }
                 let built = build_generation(&project, environment, revision)?;
                 let generation = {
                     let mut pairs = vec![

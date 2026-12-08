@@ -562,6 +562,30 @@ impl Server {
         }
     }
 
+    fn reload_candidate_executable(&self) -> PathBuf {
+        if let Ok(explicit) = std::env::var("TOFU_MANAGER_BINARY") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if crate::server_binary::is_executable_file(&candidate) {
+                    return candidate;
+                }
+            }
+        }
+        let published = self
+            .config
+            .source_root
+            .join("data/releases/manager-current/tofu-manager");
+        if crate::server_binary::is_executable_file(&published) {
+            return published;
+        }
+        let built = self.config.source_root.join("target/release/tofu-manager");
+        if crate::server_binary::is_executable_file(&built) {
+            return built;
+        }
+        self.executable.clone()
+    }
+
     fn reload(&self, project: &str, body: &Object, source: &str) -> (u16, Value) {
         let expected = body
             .get("expectedFingerprint")
@@ -591,7 +615,8 @@ impl Server {
                        "expectedFingerprint": expected, "diskFingerprint": disk}),
             );
         }
-        let Ok(image) = std::fs::File::open(&self.executable) else {
+        let candidate_path = self.reload_candidate_executable();
+        let Ok(image) = std::fs::File::open(&candidate_path) else {
             return (
                 409,
                 json!({"ok": false, "message": "Could not open the installed lifecycle manager executable."}),
@@ -611,14 +636,14 @@ impl Server {
                        "binarySha256": candidate_sha256}),
             );
         }
-        let candidate_source = std::process::Command::new(&self.executable)
+        let candidate_source = std::process::Command::new(&candidate_path)
             .arg("source-fingerprint")
             .output()
             .ok()
             .filter(|output| output.status.success())
             .and_then(|output| String::from_utf8(output.stdout).ok());
         if candidate_source.as_deref().map(str::trim) != Some(expected.as_str())
-            || crate::certification::sha256_file(&self.executable)
+            || crate::certification::sha256_file(&candidate_path)
                 .ok()
                 .as_deref()
                 != Some(candidate_sha256.as_str())
@@ -950,6 +975,52 @@ mod tests {
         assert_eq!(
             changed["binarySha256"],
             crate::certification::sha256_file(&pinned).unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reload_follows_rotated_manager_current_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(format!(
+            "tofu-manager-reload-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let old_dir = root.join("data/releases/manager/old");
+        let new_dir = root.join("data/releases/manager/new");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let old_bin = old_dir.join("tofu-manager");
+        let new_bin = new_dir.join("tofu-manager");
+        std::fs::write(&old_bin, b"#!/bin/sh\necho old\n").unwrap();
+        std::fs::set_permissions(&old_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let config = Config {
+            source_root: root.clone(),
+            allowlist: BTreeSet::new(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            owner_pid: None,
+        };
+        let mut server = Server::new(config).unwrap();
+        let instance = Arc::get_mut(&mut server).unwrap();
+        // Simulate Linux /proc/self/exe having dereferenced the old symlink target.
+        instance.executable = old_bin.clone();
+        instance.binary_sha256 = crate::certification::sha256_file(&old_bin).unwrap();
+
+        let fp = server.source_fingerprint.clone();
+        std::fs::write(&new_bin, format!("#!/bin/sh\nprintf '%s\\n' '{fp}'\n")).unwrap();
+        std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&new_dir, root.join("data/releases/manager-current")).unwrap();
+
+        let payload = json!({"expectedFingerprint": fp});
+        let (status, resp) = server.reload("test", payload.as_object().unwrap(), "test");
+        assert_eq!(status, 202, "{resp}");
+        assert_eq!(resp["reloading"], true);
+        assert_eq!(
+            resp["binarySha256"],
+            crate::certification::sha256_file(&new_bin).unwrap()
         );
         std::fs::remove_dir_all(root).unwrap();
     }

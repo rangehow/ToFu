@@ -16,6 +16,7 @@ export type BackendAvailabilityPhase = 'online' | 'suspect' | 'offline';
 
 export interface BackendPushReading {
   readonly connected?: boolean;
+  readonly downReason?: string | null;
   /** Timestamp of an actual inbound frame, never the reading's publication. */
   readonly lastInboundAt?: number;
 }
@@ -666,8 +667,14 @@ export function createBackendAvailabilityMonitor(
     cleanups = [];
     ownSubscription(() => ports.subscribePushReading((reading) => {
       if (!reading || !state.started || state.plannedInterruption) return;
-      if (reading.connected === false) markSuspect('push_drop');
-      else if (!acceptPushHeartbeat(reading) && state.phase !== 'online') {
+      if (reading.connected === false) {
+        if (reading.downReason === 'connecting'
+            || reading.downReason === 'suspended'
+            || !ports.isVisible()) {
+          return;
+        }
+        markSuspect('push_drop');
+      } else if (!acceptPushHeartbeat(reading) && state.phase !== 'online') {
         void probe('push_reconnected');
       }
     }));

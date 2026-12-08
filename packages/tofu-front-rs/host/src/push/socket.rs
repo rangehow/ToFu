@@ -62,11 +62,13 @@ pub fn ping_frame() -> Arc<str> {
 }
 
 pub type AbortTask = Box<dyn Fn(&str) + Send + Sync>;
+pub type BuildIdProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub struct Admitted {
     pub id: SocketId,
     pub client: Arc<PushClient>,
     pub abort_task: Option<AbortTask>,
+    pub build_id: Option<BuildIdProvider>,
     pub subprotocol: Option<String>,
 }
 
@@ -93,6 +95,7 @@ pub async fn serve_socket<S>(
         id,
         client,
         abort_task,
+        build_id,
         ..
     } = admitted;
     let handle = SocketHandle::new(id, Arc::clone(&client));
@@ -124,6 +127,7 @@ pub async fn serve_socket<S>(
                         &handle,
                         &hub,
                         abort_task.as_deref(),
+                        build_id.as_ref(),
                         rpc.as_ref(),
                     ) {
                         break End::Release;
@@ -136,6 +140,7 @@ pub async fn serve_socket<S>(
                         &handle,
                         &hub,
                         abort_task.as_deref(),
+                        build_id.as_ref(),
                         rpc.as_ref(),
                     ) {
                         break End::Release;
@@ -177,6 +182,7 @@ fn receive_frame(
     handle: &SocketHandle,
     hub: &PushHub,
     abort_task: Option<&(dyn Fn(&str) + Send + Sync)>,
+    build_id: Option<&BuildIdProvider>,
     rpc: &dyn RpcLane,
 ) -> Received {
     let Ok(raw) = serde_json::from_slice::<Value>(bytes) else {
@@ -186,7 +192,7 @@ fn receive_frame(
         return Received::Done;
     }
     if let Value::Object(frame) = &raw {
-        handle_client_frame(frame, handle, hub, abort_task);
+        handle_client_frame(frame, handle, hub, abort_task, build_id);
     }
     Received::Done
 }
@@ -196,6 +202,7 @@ fn handle_client_frame(
     handle: &SocketHandle,
     hub: &PushHub,
     abort_task: Option<&(dyn Fn(&str) + Send + Sync)>,
+    build_id: Option<&BuildIdProvider>,
 ) {
     if frame.is_empty() {
         return;
@@ -228,6 +235,9 @@ fn handle_client_frame(
             pong.insert("channel".into(), json!("system"));
             pong.insert("type".into(), json!("pong"));
             pong.insert("t".into(), frame.get("t").cloned().unwrap_or(Value::Null));
+            if let Some(current_build) = build_id.and_then(|provider| provider()) {
+                pong.insert("buildId".into(), Value::String(current_build));
+            }
             handle.enqueue_control(Arc::from(Value::Object(pong).to_string()));
         }
         _ => {}

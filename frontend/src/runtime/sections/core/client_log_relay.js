@@ -44,7 +44,10 @@
     }
     var msg = parts.join(' ');
     if (!msg) return;
-    if (msg.indexOf('/api/v4/logs/client') >= 0) return;   // recursion guard
+    // Recursion guard: transport.ts logs onError:'null' failures without the URL,
+    // so filter both the endpoint path and the server's relay failure message.
+    if (msg.indexOf('/api/v4/logs/client') >= 0
+        || msg.indexOf('browser log batch could not be durably stored') >= 0) return;
     if (msg.length > MAX_MSG) msg = msg.slice(0, MAX_MSG) + '…';
     var last = buf[buf.length - 1];
     if (last && last.lv === lv && last.msg === msg) {      // spam fold

@@ -799,6 +799,7 @@ nativeVisibility.subscribe(() => {
     console.warn('[native-bridge] visibilitychange relay failed:', error);
   }
 });
+window.__tofuEffectiveHidden = () => nativeVisibility.isEffectivelyHidden();
 // A verified restart changes the main bundle, which only a navigation can
 // load. This owner refuses while the composer owns a draft/attachment (or the
 // tab is hidden), so the explicit reload offer remains the fallback.
@@ -1923,7 +1924,10 @@ if (typeof window !== "undefined") {
     }
     var msg = parts.join(' ');
     if (!msg) return;
-    if (msg.indexOf('/api/v4/logs/client') >= 0) return;   // recursion guard
+    // Recursion guard: transport.ts logs onError:'null' failures without the URL,
+    // so filter both the endpoint path and the server's relay failure message.
+    if (msg.indexOf('/api/v4/logs/client') >= 0
+        || msg.indexOf('browser log batch could not be durably stored') >= 0) return;
     if (msg.length > MAX_MSG) msg = msg.slice(0, MAX_MSG) + '…';
     var last = buf[buf.length - 1];
     if (last && last.lv === lv && last.msg === msg) {      // spam fold
@@ -3693,9 +3697,10 @@ const _push = (() => {
       _reconnectAttempt = 0;
     }
     if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-    _downReason = _policyRefused ? 'refused'
-      : latencyState === 'timeout' ? 'timeout'
-        : _connected ? 'dropped' : 'handshake';
+    _downReason = _suspendedForHidden ? 'suspended'
+      : _policyRefused ? 'refused'
+        : latencyState === 'timeout' ? 'timeout'
+          : _connected ? 'dropped' : 'handshake';
     _connected = false;
     _connectedAt = 0;
     _ws = null;
@@ -17827,11 +17832,14 @@ function _startBuildWatch() {
   /* Conversation Sync v3 owns resume and periodic revalidation in
    * core/conversation_invalidation.js. */
   // ── Tab visibility: resume pending translations when user switches back ──
+  let _translateResumeTimer = null;
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible'
         && runtimeScope.nativeVisibility?.isHidden() !== true && activeConvId) {
-      // Small delay to let the page settle after tab switch
-      setTimeout(() => {
+      // Small delay to let the page settle after tab switch; coalesce repeated wakes.
+      if (_translateResumeTimer) clearTimeout(_translateResumeTimer);
+      _translateResumeTimer = setTimeout(() => {
+        _translateResumeTimer = null;
         if (activeConvId) {
           console.log(`%c[Translate] 👁 Tab visible — checking pending translations for conv=${activeConvId.slice(0,8)}`, 'color:#8b5cf6');
           _resumePendingTranslations(activeConvId);
@@ -17891,7 +17899,7 @@ function _startBuildWatch() {
       return;
     }
     if (conversations.length > 0) {
-      const input = document.getElementById('messageInput');
+      const input = document.getElementById('userInput');
       const hasInput = input && input.value.trim().length > 0;
       if (!hasInput) loadConversation(conversations[0].id, { restore: true });
     }

@@ -8,6 +8,7 @@
 # The working tree must already contain the built frontend and every release
 # binary. Generated frontend bytes are copied from the working tree; sources
 # come from the exact Git commit, so the archive has no uncommitted changes.
+# Under Git Bash/MSYS/Cygwin the native binaries carry the `.exe` suffix.
 set -euo pipefail
 
 if [[ "$#" -ne 2 ]]; then
@@ -21,6 +22,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 [[ -n "$VERSION" ]] || { echo "version is required" >&2; exit 2; }
+
+# Native Windows toolchains emit `.exe` next to the same crate name. Select the
+# real source and destination names here so the staged tree stays platform
+# native instead of shipping extensionless PE binaries.
+EXE_SUFFIX=""
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=".exe" ;;
+esac
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
@@ -42,15 +51,23 @@ done
 
 strip_debug() {
   local file="$1"
+  # Windows packaging keeps the linker output as produced: the Git Bash
+  # `strip` is not the Rust toolchain's strip and PE rewriting is not part of
+  # the supported native path.
+  [[ -z "$EXE_SUFFIX" ]] || return 0
   command -v strip >/dev/null 2>&1 || return 0
   # GNU strip accepts --strip-debug; BSD strip (macOS) uses -S.
   strip --strip-debug "$file" 2>/dev/null || strip -S "$file" 2>/dev/null || true
 }
 
 copy_bin() {
-  local source="$1"
-  local destination="${2:-$1}"
-  [[ -x "$source" ]] || { echo "missing executable: $source" >&2; exit 1; }
+  local source="${1}${EXE_SUFFIX}"
+  local destination="${2:-$1}${EXE_SUFFIX}"
+  if [[ -n "$EXE_SUFFIX" ]]; then
+    [[ -f "$source" ]] || { echo "missing executable: $source" >&2; exit 1; }
+  else
+    [[ -x "$source" ]] || { echo "missing executable: $source" >&2; exit 1; }
+  fi
   mkdir -p "$(dirname -- "$STAGE/$destination")"
   cp "$source" "$STAGE/$destination"
   strip_debug "$STAGE/$destination"

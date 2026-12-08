@@ -1,7 +1,7 @@
 //! Unified context-ledger runtime: storage adapter (`StorageLedgerPort`) and
 //! resident background compaction worker (`ResidentCompactionWorker`).
 //!
-//! Shared by both `tofu-execution-host` (`NativeEnginePortsFactory`) and
+//! Shared by both `execution_host` (`NativeEnginePortsFactory`) and
 //! `tofu-engine serve` (`ServeContext`) so every execution host owns one
 //! storage adapter and one process-wide background archival pool instead of
 //! spawning per-task OS threads.

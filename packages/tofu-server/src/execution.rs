@@ -3,7 +3,7 @@
 //! The native front claims the storage-backed API surface, and several domains
 //! (single-turn LLM calls, paper pipelines, media inspection) execute directly
 //! in Rust. The resident multi-round tool loop is owned by
-//! `tofu-execution-host`, which drives the `tofu-core-rs` engine in-process
+//! `execution_host`, which drives the `tofu-core-rs` engine in-process
 //! and is composed below by [`crate::composition`]. This module remains the
 //! explicit boundary: [`ExecutionPort`] lets the composition decide before a
 //! route consumes a body, and [`ExecutionGate`] turns a refusal into a typed
@@ -25,7 +25,7 @@ use tofu_front_host::{RequestGate, RequestRefusal};
 /// Who owns live task execution for this process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecutionOwner {
-    /// Native Rust executor (`tofu-core-rs` / `tofu-execution-host`).
+    /// Native Rust executor (`tofu-core-rs` / `execution_host`).
     NativeCore,
 }
 

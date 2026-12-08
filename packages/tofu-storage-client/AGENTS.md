@@ -3,7 +3,7 @@
 `packages/tofu-storage-client/` (unified root Cargo workspace member) owns
 application-side `storage.v2` transport, connection pooling, request policy,
 and write-time credential redaction, embedded directly by `tofu-server`,
-`tofu-front-host`, `tofu-execution-host`, and `tofu-core-rs`. Backend selection
+`tofu-front-host`, `tofu-server/src/execution_host/`, and `tofu-core-rs`. Backend selection
 and connection policy live in `docs/STORAGE.md`.
 
 ## Boundaries & invariants

@@ -1,6 +1,6 @@
 //! Private admission for one deterministic orchestration effect owned by an automation step.
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use crate::automation_agent::QueueClaim;
 

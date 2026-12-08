@@ -114,8 +114,10 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
                     operation.as_str(),
                     "optimizer.proposal.list"
                         | "optimizer.proposal.get"
-                        | "optimizer.action.for_proposal" | "optimizer.action.record"
-                        | "optimizer.action.revert" | "optimizer.action.list"
+                        | "optimizer.action.for_proposal"
+                        | "optimizer.action.record"
+                        | "optimizer.action.revert"
+                        | "optimizer.action.list"
                 )
         }));
     assert_evidence(&server);
@@ -395,19 +397,38 @@ fn assert_action_receipts(server: &RunningServer, storage: &Arc<StorageV2Client>
         assert_eq!(conflict["code"], "optimizer_action_unconfirmed");
     }
     use tofu_contracts::optimizer_fetch_quality as quality;
-    let read_domains = || storage.query(
-        quality::ACTIVE, json!({"user_id":1,(quality::FLAG):true}).as_object(), None, None,
-    ).unwrap();
-    assert_eq!(read_domains(), json!([]), "legacy actions do not issue native rules");
+    let read_domains = || {
+        storage
+            .query(
+                quality::ACTIVE,
+                json!({"user_id":1,(quality::FLAG):true}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        read_domains(),
+        json!([]),
+        "legacy actions do not issue native rules"
+    );
     let refusal = json_response(&post(OWNED, "revert", Some(OWNER_TOKEN)), 409);
     assert_eq!(refusal["code"], "optimizer_action_unconfirmed");
     json_response(&post("optimizer-pending", "revert", Some(OWNER_TOKEN)), 400);
 
-    let approve = || json_response(&post("optimizer-pending", "approve", Some(OWNER_TOKEN)), 200);
+    let approve = || {
+        json_response(
+            &post("optimizer-pending", "approve", Some(OWNER_TOKEN)),
+            200,
+        )
+    };
     let first = approve();
     assert_eq!(first["data"]["status"], "applied");
     assert_eq!(first["data"], approve()["data"]);
-    assert_eq!(get("optimizer-pending")["action_log"]["id"], first["data"]["log_id"]);
+    assert_eq!(
+        get("optimizer-pending")["action_log"]["id"],
+        first["data"]["log_id"]
+    );
     assert_eq!(read_domains(), json!(["127.0.0.1"]));
     use tofu_core_rs::engine::{
         cancel::CancelToken,
@@ -428,11 +449,18 @@ fn assert_action_receipts(server: &RunningServer, storage: &Arc<StorageV2Client>
     let target = json!({"url":format!("http://{}", listener.local_addr().unwrap())});
     let cancel = CancelToken::new();
     let ruled = tool_web_fetch(&web_config, &target, &cancel, false);
-    assert!(matches!(ruled, ToolRun::RefusedBeforeEntry { reason } if reason.contains("fetch_skip")));
-    assert!(matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    assert!(
+        matches!(ruled, ToolRun::RefusedBeforeEntry { reason } if reason.contains("fetch_skip"))
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
     let foreign = json!({"user_id":2,(quality::FLAG):true});
     assert_eq!(
-        storage.query(quality::ACTIVE, foreign.as_object(), None, None).unwrap_err().code,
+        storage
+            .query(quality::ACTIVE, foreign.as_object(), None, None)
+            .unwrap_err()
+            .code,
         "database_forbidden",
     );
     let revert = || json_response(&post("optimizer-pending", "revert", Some(OWNER_TOKEN)), 200);
@@ -450,7 +478,9 @@ fn assert_action_receipts(server: &RunningServer, storage: &Arc<StorageV2Client>
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
     let read = tool_web_fetch(&web_config, &target, &cancel, false);
-    assert!(matches!(read, ToolRun::Finished { is_error:false, output } if output.contains("Verified page after rule revocation")));
+    assert!(
+        matches!(read, ToolRun::Finished { is_error:false, output } if output.contains("Verified page after rule revocation"))
+    );
     remote.join().unwrap();
     assert_eq!(get(OWNED), applied);
     assert_eq!(std::fs::read(config_file).unwrap(), config);

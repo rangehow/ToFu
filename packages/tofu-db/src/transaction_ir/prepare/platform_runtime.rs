@@ -1,10 +1,10 @@
 //! Execution arms for model routing, providers, desktop pairing, plugins, logging, and runtime steps.
 
-use std::io;
-use serde_json::{json, Value};
-use super::super::helpers::{invalid_input};
-use super::super::types::{TransactionIrStep};
+use super::super::helpers::invalid_input;
+use super::super::types::TransactionIrStep;
 use super::PrepareContext;
+use serde_json::{json, Value};
+use std::io;
 
 pub(super) fn execute_step<F: Fn() -> bool>(
     ctx: &mut PrepareContext<'_, F>,
@@ -253,34 +253,76 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 *physical_updated_at_ms,
             )?));
         }
-        TransactionIrStep::DesktopPairingReplacement { request, now_unix_ms, slot } => {
+        TransactionIrStep::DesktopPairingReplacement {
+            request,
+            now_unix_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::desktop_pairing::replace(
-                ctx.database, ctx.transaction, request, *now_unix_ms,
+                ctx.database,
+                ctx.transaction,
+                request,
+                *now_unix_ms,
             )?));
         }
-        TransactionIrStep::DesktopConnectionObservation { observation, now_unix_ms, slot } => {
+        TransactionIrStep::DesktopConnectionObservation {
+            observation,
+            now_unix_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::desktop_wait_registration::observe(
-                ctx.database, ctx.transaction, observation, *now_unix_ms,
+                ctx.database,
+                ctx.transaction,
+                observation,
+                *now_unix_ms,
             )?));
         }
-        TransactionIrStep::DesktopWaitDelivery { request, now_unix_ms, slot } => {
+        TransactionIrStep::DesktopWaitDelivery {
+            request,
+            now_unix_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::desktop_wait_registration::deliver(
-                ctx.database, ctx.transaction, request, *now_unix_ms,
+                ctx.database,
+                ctx.transaction,
+                request,
+                *now_unix_ms,
             )?));
         }
-        TransactionIrStep::DesktopWaitRegistration { request, now_unix_ms, slot } => {
+        TransactionIrStep::DesktopWaitRegistration {
+            request,
+            now_unix_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::desktop_wait_registration::register(
-                ctx.database, ctx.transaction, request, *now_unix_ms,
+                ctx.database,
+                ctx.transaction,
+                request,
+                *now_unix_ms,
             )?));
         }
-        TransactionIrStep::DesktopTokenDetach { request, now_unix_ms, slot } => {
+        TransactionIrStep::DesktopTokenDetach {
+            request,
+            now_unix_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::desktop_pairing::detach(
-                ctx.database, ctx.transaction, request, *now_unix_ms,
+                ctx.database,
+                ctx.transaction,
+                request,
+                *now_unix_ms,
             )?));
         }
-        TransactionIrStep::DesktopPairingRedemption { request, now_unix_ms, slot } => {
+        TransactionIrStep::DesktopPairingRedemption {
+            request,
+            now_unix_ms,
+            slot,
+        } => {
             ctx.slots[*slot] = Some(Some(crate::desktop_pairing::redeem(
-                ctx.database, ctx.transaction, request, *now_unix_ms,
+                ctx.database,
+                ctx.transaction,
+                request,
+                *now_unix_ms,
             )?));
         }
         TransactionIrStep::DeviceNodeWitness {
@@ -312,9 +354,8 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     && node_id.as_ref().is_none_or(|node_id| {
                         row["value"]["credentialId"].as_str() == credential.as_deref()
                             && row["value"]["nodeId"].as_str() == Some(node_id.as_str())
-                            && state.is_none_or(|state| {
-                                row["value"]["state"].as_str() == Some(state)
-                            })
+                            && state
+                                .is_none_or(|state| row["value"]["state"].as_str() == Some(state))
                     })
             } else {
                 *version == 0 && credential.is_none() && state.is_none()
@@ -336,9 +377,8 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             updated_at_ms,
             slot,
         } => {
-            let rows: Vec<crate::log_aggregate::FlushRow> =
-                serde_json::from_slice(rows_json)
-                    .map_err(|_| invalid_input("log-aggregate flush rows are malformed"))?;
+            let rows: Vec<crate::log_aggregate::FlushRow> = serde_json::from_slice(rows_json)
+                .map_err(|_| invalid_input("log-aggregate flush rows are malformed"))?;
             ctx.slots[*slot] = Some(Some(crate::log_aggregate::flush(
                 ctx.database,
                 ctx.transaction,

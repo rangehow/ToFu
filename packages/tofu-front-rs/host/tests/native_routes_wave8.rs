@@ -159,7 +159,10 @@ impl ApiStoragePort for Wave8MockStore {
             "paper.report.reopen" => {
                 let hash = payload["paper_hash"].as_str().unwrap_or("");
                 let lang = payload["preferred_lang"].as_str().unwrap_or("");
-                let key = ("paper-report-fixture".to_owned(), format!("{owner}:{hash}:{lang}"));
+                let key = (
+                    "paper-report-fixture".to_owned(),
+                    format!("{owner}:{hash}:{lang}"),
+                );
                 Ok(self
                     .records
                     .lock()
@@ -180,14 +183,20 @@ impl ApiStoragePort for Wave8MockStore {
                 let records = self.task_results.lock().unwrap();
                 let requested = records.get(tid).is_some_and(|record| {
                     record["user_id"] == owner
-                        && record["abort_requested_at"].as_u64().is_some_and(|at| at > 0)
+                        && record["abort_requested_at"]
+                            .as_u64()
+                            .is_some_and(|at| at > 0)
                 });
                 Ok(json!({"requested": requested}))
             }
             "task_results.replay_get" => {
                 let tid = payload["key"].as_str().unwrap_or("");
                 let guard = self.task_results.lock().unwrap();
-                Ok(guard.get(tid).filter(|row| row["user_id"] == owner).cloned().unwrap_or(Value::Null))
+                Ok(guard
+                    .get(tid)
+                    .filter(|row| row["user_id"] == owner)
+                    .cloned()
+                    .unwrap_or(Value::Null))
             }
             "event.bounds" => {
                 let tid = payload["task_id"].as_str().unwrap_or("");
@@ -197,11 +206,18 @@ impl ApiStoragePort for Wave8MockStore {
             }
             "event.list" => {
                 let tid = payload["task_id"].as_str().unwrap_or("");
-                let after = payload.get("after_sequence").and_then(Value::as_i64).unwrap_or(-1);
+                let after = payload
+                    .get("after_sequence")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(-1);
                 let guard = self.task_events.lock().unwrap();
-                let items: Vec<Value> = guard.get(tid).into_iter().flatten()
+                let items: Vec<Value> = guard
+                    .get(tid)
+                    .into_iter()
+                    .flatten()
                     .filter(|row| row["sequence"].as_i64().unwrap_or(-1) > after)
-                    .cloned().collect();
+                    .cloned()
+                    .collect();
                 Ok(Value::Array(items))
             }
             "knowledge.document.find_digest" => {
@@ -347,14 +363,22 @@ impl ApiStoragePort for Wave8MockStore {
             }
             "task_results.checkpoint" => {
                 let tid = payload["key"].as_str().expect("task key").to_owned();
-                let version = payload["expected_version"].as_u64().expect("checkpoint version");
+                let version = payload["expected_version"]
+                    .as_u64()
+                    .expect("checkpoint version");
                 assert_eq!(payload["value"]["task_id"], tid);
                 assert_eq!(payload["value"]["user_id"], owner);
-                assert_eq!(payload["guard_contract"], "tofu.task-results.checkpoint.guard/v1");
+                assert_eq!(
+                    payload["guard_contract"],
+                    "tofu.task-results.checkpoint.guard/v1"
+                );
                 let event = &payload["headless_event"];
                 assert_eq!(event["taskId"], tid);
                 let mut records = self.task_results.lock().unwrap();
-                let actual = records.get(&tid).and_then(|record| record["version"].as_u64()).unwrap_or(0);
+                let actual = records
+                    .get(&tid)
+                    .and_then(|record| record["version"].as_u64())
+                    .unwrap_or(0);
                 assert_eq!(actual, version);
                 let mut events = self.task_events.lock().unwrap();
                 let list = events.entry(tid.clone()).or_default();
@@ -636,7 +660,10 @@ struct ChatExchange {
     request: Mutex<Option<Value>>,
 }
 
-async fn spawn_mock_external_http_server(chat_reply: &'static str, exchange: Option<Arc<ChatExchange>>) -> SocketAddr {
+async fn spawn_mock_external_http_server(
+    chat_reply: &'static str,
+    exchange: Option<Arc<ChatExchange>>,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -654,10 +681,14 @@ async fn spawn_mock_external_http_server(chat_reply: &'static str, exchange: Opt
                 let body_part = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
 
                 if target == "/responses" {
-                    let length = req_text.lines().find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
-                    }).unwrap();
+                    let length = req_text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap();
                     let mut body = body_part.as_bytes().to_vec();
                     if body.len() < length {
                         let offset = body.len();
@@ -671,7 +702,10 @@ async fn spawn_mock_external_http_server(chat_reply: &'static str, exchange: Opt
                     assert_eq!(body["max_output_tokens"], 2048);
                     assert!(body.get("messages").is_none());
                     assert_eq!(body["input"][0]["role"], "developer");
-                    assert!(body["input"][1]["content"][0]["text"].as_str().unwrap().contains("Publish the release"));
+                    assert!(body["input"][1]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Publish the release"));
                     if let Some(exchange) = exchange.as_ref() {
                         let previous = exchange.calls.fetch_add(1, Ordering::SeqCst);
                         if previous == 0 {
@@ -680,7 +714,14 @@ async fn spawn_mock_external_http_server(chat_reply: &'static str, exchange: Opt
                         }
                     }
                     let incomplete = chat_reply == "No structured suggestions";
-                    let (status, text) = if incomplete { ("incomplete", r#"{"items":[{"text":"Do not publish partial output"}]}"#) } else { ("completed", chat_reply) };
+                    let (status, text) = if incomplete {
+                        (
+                            "incomplete",
+                            r#"{"items":[{"text":"Do not publish partial output"}]}"#,
+                        )
+                    } else {
+                        ("completed", chat_reply)
+                    };
                     let response = json!({"id":"resp-mock-1", "model":"mock-gpt", "status":status, "output":[
                         {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":text}]}
                     ]}).to_string();
@@ -688,17 +729,22 @@ async fn spawn_mock_external_http_server(chat_reply: &'static str, exchange: Opt
                     s.write_all(response.as_bytes()).await.unwrap();
                 } else if target.starts_with("/chat/completions") {
                     if let Some(exchange) = exchange.as_ref() {
-                        let length = req_text.lines().find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
-                        }).unwrap();
+                        let length = req_text
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap();
                         let mut body = body_part.as_bytes().to_vec();
                         if body.len() < length {
                             let offset = body.len();
                             body.resize(length, 0);
                             s.read_exact(&mut body[offset..]).await.unwrap();
                         }
-                        *exchange.request.lock().unwrap() = Some(serde_json::from_slice(&body).unwrap());
+                        *exchange.request.lock().unwrap() =
+                            Some(serde_json::from_slice(&body).unwrap());
                         let previous = exchange.calls.fetch_add(1, Ordering::SeqCst);
                         if previous == 0 {
                             exchange.started.notify_one();
@@ -911,7 +957,8 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
         if path == "/api/desktop/workspace-stream/<transfer_id>" {
             // Workspace streams own the raw body before JSON dispatch.
             let transfer = path.replace("<transfer_id>", "00000000000000000000000000000000");
-            let (without_bridge, _, _) = send_http_raw(front, method_str, &transfer, &[], b"").await;
+            let (without_bridge, _, _) =
+                send_http_raw(front, method_str, &transfer, &[], b"").await;
             assert_eq!(without_bridge, 401);
             let (status, _, body) = send_http_raw(
                 front,
@@ -921,7 +968,10 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
                 b"",
             )
             .await;
-            assert_eq!(status, 404, "the bridge credential has no active transfer offer");
+            assert_eq!(
+                status, 404,
+                "the bridge credential has no active transfer offer"
+            );
             assert!(body.is_empty());
             *response_statuses.entry(status).or_insert(0usize) += 1;
             native_non_v4 += 1;
@@ -1169,8 +1219,10 @@ async fn verify_myday_decomposition(protocol: &str, linked: bool) {
     let tmp = new_temp_dir("myday-decompose");
     let exchange = Arc::new(ChatExchange::default());
     let mock_provider = spawn_mock_external_http_server(
-        r#"{"items":[{"text":"Draft the release checklist"}]}"#, Some(Arc::clone(&exchange)),
-    ).await;
+        r#"{"items":[{"text":"Draft the release checklist"}]}"#,
+        Some(Arc::clone(&exchange)),
+    )
+    .await;
     let store = Wave8MockStore::new();
     let set_myday_provider = |address| {
         *store.model_routing_doc.lock().unwrap() = Some(json!({
@@ -1192,45 +1244,90 @@ async fn verify_myday_decomposition(protocol: &str, linked: bool) {
     let owner = make_principal(1, "myday-owner", &["admin"]);
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
-    let created = routes.handle(
-        &Method::POST, "/api/v4/myday/goals", None, &headers,
-        Bytes::from_static(br#"{"text":"Publish the release"}"#), Some(&owner), "create-goal",
-    ).await.unwrap();
+    let created = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/myday/goals",
+            None,
+            &headers,
+            Bytes::from_static(br#"{"text":"Publish the release"}"#),
+            Some(&owner),
+            "create-goal",
+        )
+        .await
+        .unwrap();
     assert_eq!(created.status(), StatusCode::OK);
-    let created: Value = serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let created: Value =
+        serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let id = created["data"]["goal"]["id"].as_str().unwrap();
     if linked {
         let project = "/test/workspace";
         let mut records = store.records.lock().unwrap();
-        let (goal, _) = records.get_mut(&("myday.goal.v1".into(), format!("1:{id}"))).unwrap();
+        let (goal, _) = records
+            .get_mut(&("myday.goal.v1".into(), format!("1:{id}")))
+            .unwrap();
         goal["link"] = json!({
             "projectPath":project,"sourceAttemptId":"source-old",
             "coordinatorId":"owned-coordinator","requestTurnId":"owned-turn",
         });
-        let worker = |id: &str, source: &str, coordinator: &str, brief: &str| json!({
-            "id":id,
-            "request":{"delegation":{"attemptId":source},"coordinatorId":coordinator,
-                "recipientId":format!("conversation-{id}"),"brief":brief},
-            "grant":{"createdAt":1,"revoked":false},
-            "execution":{"attemptId":"attempt-worker"},
-            "review":{"decision":"accept"},
-        });
+        let worker = |id: &str, source: &str, coordinator: &str, brief: &str| {
+            json!({
+                "id":id,
+                "request":{"delegation":{"attemptId":source},"coordinatorId":coordinator,
+                    "recipientId":format!("conversation-{id}"),"brief":brief},
+                "grant":{"createdAt":1,"revoked":false},
+                "execution":{"attemptId":"attempt-worker"},
+                "review":{"decision":"accept"},
+            })
+        };
         let mut assignments = vec![
-            worker("linked-old", "source-old", "owned-coordinator", "Verified earlier worker"),
-            worker("other-coordinator", "source-old", "different-coordinator", "Unrelated coordinator work"),
+            worker(
+                "linked-old",
+                "source-old",
+                "owned-coordinator",
+                "Verified earlier worker",
+            ),
+            worker(
+                "other-coordinator",
+                "source-old",
+                "different-coordinator",
+                "Unrelated coordinator work",
+            ),
         ];
         for index in 0..tofu_contracts::project_dispatch::HISTORY_PAGE_ROWS {
-            assignments.push(worker(&format!("new-{index}"), "source-new", "owned-coordinator", "Unrelated new work"));
+            assignments.push(worker(
+                &format!("new-{index}"),
+                "source-new",
+                "owned-coordinator",
+                "Unrelated new work",
+            ));
         }
         let key = tofu_project::dispatch_repo_ext::seg_key(project);
-        records.insert(("project.dispatch.v1".into(), format!("1:{key}")), (json!({
-            "assignments":assignments,
-            "coordinatorSettlements":[{"sourceAttemptId":"source-old"}],
-        }), 1));
+        records.insert(
+            ("project.dispatch.v1".into(), format!("1:{key}")),
+            (
+                json!({
+                    "assignments":assignments,
+                    "coordinatorSettlements":[{"sourceAttemptId":"source-old"}],
+                }),
+                1,
+            ),
+        );
     }
     let route = format!("/api/v4/myday/goals/{id}/decompose");
     let foreign = make_principal(2, "other-owner", &["admin"]);
-    let refused = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&foreign), "foreign-decompose").await.unwrap();
+    let refused = routes
+        .handle(
+            &Method::POST,
+            &route,
+            None,
+            &headers,
+            Bytes::new(),
+            Some(&foreign),
+            "foreign-decompose",
+        )
+        .await
+        .unwrap();
     assert_eq!(refused.status(), StatusCode::NOT_FOUND);
     let first = {
         let routes = Arc::clone(&routes);
@@ -1238,22 +1335,67 @@ async fn verify_myday_decomposition(protocol: &str, linked: bool) {
         let headers = headers.clone();
         let owner = owner.clone();
         tokio::spawn(async move {
-            routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&owner), "decompose-first").await
+            routes
+                .handle(
+                    &Method::POST,
+                    &route,
+                    None,
+                    &headers,
+                    Bytes::new(),
+                    Some(&owner),
+                    "decompose-first",
+                )
+                .await
         })
     };
-    tokio::time::timeout(std::time::Duration::from_secs(5), exchange.started.notified()).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        exchange.started.notified(),
+    )
+    .await
+    .unwrap();
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
 
-    let active = routes.handle(&Method::GET, "/api/v4/myday/goals", None, &headers, Bytes::new(), Some(&owner), "active-goals").await.unwrap();
+    let active = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/myday/goals",
+            None,
+            &headers,
+            Bytes::new(),
+            Some(&owner),
+            "active-goals",
+        )
+        .await
+        .unwrap();
     assert_eq!(active.status(), StatusCode::OK);
-    let active: Value = serde_json::from_slice(&active.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let active: Value =
+        serde_json::from_slice(&active.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(active["data"]["goals"][0]["decomposing"], true);
-    let edited = routes.handle(&Method::POST, &format!("/api/v4/myday/goals/{id}/items"), None, &headers,
-        Bytes::from_static(br#"{"text":"Confirm rollout owner"}"#), Some(&owner), "keep-owner-edit").await.unwrap();
+    let edited = routes
+        .handle(
+            &Method::POST,
+            &format!("/api/v4/myday/goals/{id}/items"),
+            None,
+            &headers,
+            Bytes::from_static(br#"{"text":"Confirm rollout owner"}"#),
+            Some(&owner),
+            "keep-owner-edit",
+        )
+        .await
+        .unwrap();
     assert_eq!(edited.status(), StatusCode::OK);
 
-    let follower = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&owner), "decompose-join");
+    let follower = routes.handle(
+        &Method::POST,
+        &route,
+        None,
+        &headers,
+        Bytes::new(),
+        Some(&owner),
+        "decompose-join",
+    );
     tokio::pin!(follower);
     tokio::select! {
         biased;
@@ -1261,30 +1403,47 @@ async fn verify_myday_decomposition(protocol: &str, linked: bool) {
         _ = tokio::task::yield_now() => {},
     }
     exchange.release.notify_one();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), follower).await.unwrap().unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), follower)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
     let status = response.status();
-    let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
     let items = body["data"]["goal"]["items"].as_array().unwrap();
     let item = items.iter().find(|item| item["origin"] == "agent").unwrap();
     assert_eq!(item["text"], "Draft the release checklist");
     assert_eq!(item["proposal"], "pending");
-    assert!(items.iter().any(|item| item["text"] == "Confirm rollout owner"));
+    assert!(items
+        .iter()
+        .any(|item| item["text"] == "Confirm rollout owner"));
     if linked {
         let request = exchange.request.lock().unwrap();
-        let prompt = request.as_ref().unwrap()["messages"][1]["content"].as_str().unwrap();
+        let prompt = request.as_ref().unwrap()["messages"][1]["content"]
+            .as_str()
+            .unwrap();
         assert!(prompt.contains("Verified earlier worker"), "{prompt}");
         assert!(!prompt.contains("Unrelated coordinator work"), "{prompt}");
         assert!(!prompt.contains("Unrelated new work"), "{prompt}");
         let view = &body["data"]["goal"];
-        assert_eq!(view["request"], json!({"available":true,"settled":true,"workers":1,"reason":null}));
-        assert!(items.iter().any(|item| item["origin"] == "evidence" && item["text"] == "Verified earlier worker"));
+        assert_eq!(
+            view["request"],
+            json!({"available":true,"settled":true,"workers":1,"reason":null})
+        );
+        assert!(items
+            .iter()
+            .any(|item| item["origin"] == "evidence" && item["text"] == "Verified earlier worker"));
         assert_eq!(view["progress"]["percent"], 50);
     }
     let key = ("myday.goal.v1".to_owned(), format!("1:{id}"));
     let before = store.records.lock().unwrap()[&key].clone();
-    assert!(before.0["items"].as_array().unwrap().iter().any(|stored| stored["id"] == item["id"]));
+    assert!(before.0["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|stored| stored["id"] == item["id"]));
     assert!(before.0["decomposedAt"].is_number());
 
     let config = tmp.0.join("data/config");
@@ -1293,7 +1452,18 @@ async fn verify_myday_decomposition(protocol: &str, linked: bool) {
         "stats":{"owner:1:mock-openai::myday-key":{"exhausted_models":{"mock-gpt":"credit exhausted"}}},
         "overrides":{"owner:1:mock-openai::myday-key":true}
     }).to_string()).unwrap();
-    let stopped = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&owner), "billing-stop").await.unwrap();
+    let stopped = routes
+        .handle(
+            &Method::POST,
+            &route,
+            None,
+            &headers,
+            Bytes::new(),
+            Some(&owner),
+            "billing-stop",
+        )
+        .await
+        .unwrap();
     assert_eq!(stopped.status(), StatusCode::PAYMENT_REQUIRED);
     assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
     assert_eq!(store.records.lock().unwrap()[&key], before);
@@ -1301,7 +1471,18 @@ async fn verify_myday_decomposition(protocol: &str, linked: bool) {
     let invalid_provider = spawn_mock_external_http_server("No structured suggestions", None).await;
     std::fs::remove_file(config.join("key_stats.json")).unwrap();
     set_myday_provider(invalid_provider);
-    let failed = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&owner), "invalid-suggestions").await.unwrap();
+    let failed = routes
+        .handle(
+            &Method::POST,
+            &route,
+            None,
+            &headers,
+            Bytes::new(),
+            Some(&owner),
+            "invalid-suggestions",
+        )
+        .await
+        .unwrap();
     assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(store.records.lock().unwrap()[&key], before);
 }
@@ -1415,16 +1596,33 @@ async fn direct_chat_uses_the_owned_wire_model_for_names_objects_and_defaults() 
         Bytes::from_static(br#"{"messages":[{"role":"user","content":"stream"}]}"#),
     ];
     for request in &requests {
-        let reply = routes.handle(
-            &Method::POST, "/api/v4/chat/stream-direct", None, &headers, request.clone(),
-            Some(&owner), "direct-free-canonical",
-        ).await.unwrap();
+        let reply = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/chat/stream-direct",
+                None,
+                &headers,
+                request.clone(),
+                Some(&owner),
+                "direct-free-canonical",
+            )
+            .await
+            .unwrap();
         assert_eq!(reply.status(), StatusCode::OK, "{request:?}");
         assert!(!reply.headers().contains_key("x-tofu-task-id"));
-        let wire = tokio::time::timeout(std::time::Duration::from_secs(5), reply.into_body().collect())
-            .await.unwrap().unwrap().to_bytes();
+        let wire = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reply.into_body().collect(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes();
         let stream = String::from_utf8_lossy(&wire);
-        assert_eq!(exchange.request.lock().unwrap().as_ref().unwrap()["model"], "wire-mock-gpt");
+        assert_eq!(
+            exchange.request.lock().unwrap().as_ref().unwrap()["model"],
+            "wire-mock-gpt"
+        );
         assert!(stream.contains("Wave8!"), "{stream}");
         assert_eq!(stream.matches("data: [DONE]").count(), 1, "{stream}");
     }
@@ -1437,10 +1635,18 @@ async fn direct_chat_uses_the_owned_wire_model_for_names_objects_and_defaults() 
             price[billable_field] = json!(1);
         }
         for request in &requests {
-            let refused = routes.handle(
-                &Method::POST, "/api/v4/chat/stream-direct", None, &headers, request.clone(),
-                Some(&owner), "direct-paid-canonical",
-            ).await.unwrap();
+            let refused = routes
+                .handle(
+                    &Method::POST,
+                    "/api/v4/chat/stream-direct",
+                    None,
+                    &headers,
+                    request.clone(),
+                    Some(&owner),
+                    "direct-paid-canonical",
+                )
+                .await
+                .unwrap();
             assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(exchange.calls.load(Ordering::SeqCst), requests.len());
         }
@@ -1450,7 +1656,8 @@ async fn direct_chat_uses_the_owned_wire_model_for_names_objects_and_defaults() 
 #[tokio::test]
 async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
     let tmp = new_temp_dir("llm");
-    let mock_provider_addr = spawn_mock_external_http_server("Hello from mock provider!", None).await;
+    let mock_provider_addr =
+        spawn_mock_external_http_server("Hello from mock provider!", None).await;
     let store = Wave8MockStore::new();
     store.set_mock_provider(&format!("http://{mock_provider_addr}"));
 
@@ -1517,7 +1724,11 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
     let payload = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         http_body_util::BodyExt::collect(stream_resp.into_body()),
-    ).await.expect("terminal replay closes").unwrap().to_bytes();
+    )
+    .await
+    .expect("terminal replay closes")
+    .unwrap()
+    .to_bytes();
     let payload = String::from_utf8_lossy(&payload);
     assert!(payload.contains("Hello from mock provider!"));
     assert!(payload.contains("\"type\":\"done\""));
@@ -1622,19 +1833,38 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
             Some(&admin), "task-stream",
         ).await.expect("native headless stream");
         assert_eq!(response.status(), StatusCode::OK);
-        let stream_task = response.headers()["x-tofu-task-id"].to_str().unwrap().to_owned();
+        let stream_task = response.headers()["x-tofu-task-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
         let body = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             http_body_util::BodyExt::collect(response.into_body()),
-        ).await.expect("provider stream closes").unwrap().to_bytes();
+        )
+        .await
+        .expect("provider stream closes")
+        .unwrap()
+        .to_bytes();
         let stream = String::from_utf8_lossy(&body);
         assert!(stream.contains("[DONE]"), "{endpoint}: {stream}");
-        assert_eq!(store.task_results.lock().unwrap()[&stream_task]["content"], "Hello Wave8!");
+        assert_eq!(
+            store.task_results.lock().unwrap()[&stream_task]["content"],
+            "Hello Wave8!"
+        );
         let events = store.task_events.lock().unwrap();
-        let sequence: Vec<_> = events[&stream_task].iter().map(|row| {
-            (row["sequence"].as_u64().unwrap(), row["event"]["type"].as_str().unwrap())
-        }).collect();
-        assert_eq!(sequence, [(1, "start"), (2, "delta"), (3, "delta"), (4, "done")]);
+        let sequence: Vec<_> = events[&stream_task]
+            .iter()
+            .map(|row| {
+                (
+                    row["sequence"].as_u64().unwrap(),
+                    row["event"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sequence,
+            [(1, "start"), (2, "delta"), (3, "delta"), (4, "done")]
+        );
     }
 
     // 5. POST /api/v4/images/generate (valid + SSRF refusal)
@@ -2026,8 +2256,16 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
     let static_root = project_root.join("static");
     let vite = static_root.join("vite");
     std::fs::create_dir_all(&vite).unwrap();
-    std::fs::copy(repo_root.join("index.html"), project_root.join("index.html")).unwrap();
-    std::fs::copy(repo_root.join("static/admin.html"), static_root.join("admin.html")).unwrap();
+    std::fs::copy(
+        repo_root.join("index.html"),
+        project_root.join("index.html"),
+    )
+    .unwrap();
+    std::fs::copy(
+        repo_root.join("static/admin.html"),
+        static_root.join("admin.html"),
+    )
+    .unwrap();
     std::fs::copy(
         repo_root.join("static/icons/tofu-favicon.svg"),
         static_root.join("favicon.svg"),
@@ -2253,28 +2491,62 @@ async fn live_task_stream_reads_indexed_callback_events_and_terminal_checkpoint(
     );
     let owner = make_principal(1, "live-owner", &["tasks"]);
     let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>);
-    let response = routes.handle(
-        &Method::GET, "/api/v4/tasks/agent-live/stream", None, &HeaderMap::new(),
-        Bytes::new(), Some(&owner), "test-live-stream",
-    ).await.unwrap();
+    let response = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/tasks/agent-live/stream",
+            None,
+            &HeaderMap::new(),
+            Bytes::new(),
+            Some(&owner),
+            "test-live-stream",
+        )
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let mut body = response.into_body();
     let timeout = std::time::Duration::from_secs(5);
-    let first = tokio::time::timeout(timeout, body.frame()).await.unwrap()
-        .unwrap().unwrap().into_data().unwrap();
+    let first = tokio::time::timeout(timeout, body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
     let first = std::str::from_utf8(&first).unwrap();
     assert!(first.starts_with("id: 1\ndata: "));
-    let event: Value = serde_json::from_str(first.lines().nth(1).unwrap().strip_prefix("data: ").unwrap()).unwrap();
-    assert_eq!(event, json!({"type":"custom_tool_call","callId":"callback-id","seq":1}));
+    let event: Value = serde_json::from_str(
+        first
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("data: ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        event,
+        json!({"type":"custom_tool_call","callId":"callback-id","seq":1})
+    );
 
     // Older tasks can have terminal records without a matching event.
     store.task_results.lock().unwrap().insert(
         task.into(),
         json!({"task_id":task, "user_id":1, "status":"done", "content":"finished"}),
     );
-    let remaining = tokio::time::timeout(timeout, body.collect()).await.unwrap().unwrap().to_bytes();
+    let remaining = tokio::time::timeout(timeout, body.collect())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes();
     assert_eq!(
-        serde_json::from_str::<Value>(std::str::from_utf8(&remaining).unwrap().strip_prefix("data: ").unwrap()).unwrap(),
+        serde_json::from_str::<Value>(
+            std::str::from_utf8(&remaining)
+                .unwrap()
+                .strip_prefix("data: ")
+                .unwrap()
+        )
+        .unwrap(),
         json!({"type":"done","status":"done","content":"finished"}),
     );
 }

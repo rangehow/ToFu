@@ -85,11 +85,14 @@ impl ProductionToolPort {
             let (_, bytes) = match web::download_to(&self.web_config, url, &mut staging, cancel) {
                 Ok(result) => result,
                 Err(web::HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
-                Err(web::HttpFetchError::SharedRouteApproval { direct_failure, review })
-                    if self.exposes_resource_reviews() =>
-                {
+                Err(web::HttpFetchError::SharedRouteApproval {
+                    direct_failure,
+                    review,
+                }) if self.exposes_resource_reviews() => {
                     return web::web_read_result(
-                        format!("Download failed: network error: {direct_failure}"), true, [review],
+                        format!("Download failed: network error: {direct_failure}"),
+                        true,
+                        [review],
                     );
                 }
                 Err(error) => return failure(format!("Download failed: {error}")),

@@ -14,8 +14,8 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     parse_json_body, query_param, require_owner_id, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem,
-    v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -319,10 +319,7 @@ async fn stop_adapter(
         .find(|(id, _)| id == node);
     let Some((_, credential)) = binding else {
         let query = json!({"namespace":DESKTOP_NODE_NAMESPACE,"key":format!("{owner}:{node}"),"user_id":owner});
-        return match routes
-            .query("record.get", json_map(query))
-            .await
-        {
+        return match routes.query("record.get", json_map(query)).await {
             Ok(row) if row["value"]["owner"] == owner && row["value"]["nodeId"] == node => failure(
                 "The selected adapter node is offline or its egress permission is unavailable",
             ),
@@ -398,17 +395,17 @@ async fn retire_adapter_catalog(
         )
     };
     let query = json!({"owner_user_id":owner,"tenant_id":tenant});
-    let row = routes
-        .query("model_routing.get", json_map(query))
-        .await?;
+    let row = routes.query("model_routing.get", json_map(query)).await?;
     if row.is_null() {
         return Ok(());
     }
     let (revision, document) =
         super::model_routing::validate_stored_document(&row).ok_or_else(invalid)?;
-    let provider =
-        crate::desktop_domain::adapter_operation("desktop_adapter_provider_id", &json!({"agent_id":node}))
-            .map_err(|_| invalid())?;
+    let provider = crate::desktop_domain::adapter_operation(
+        "desktop_adapter_provider_id",
+        &json!({"agent_id":node}),
+    )
+    .map_err(|_| invalid())?;
     let provider_id = provider.as_str().ok_or_else(invalid)?;
     let owned: BTreeSet<_> = document["provider_accesses"]
         .as_array()
@@ -565,7 +562,12 @@ pub(crate) async fn handle(
             };
             if path == "/api/v4/adapter/stop" {
                 let tenant = super::tenant_id_str(principal);
-                return Some(stop_adapter(routes, method, path, owner_id, &tenant, &agent_id, request_id).await);
+                return Some(
+                    stop_adapter(
+                        routes, method, path, owner_id, &tenant, &agent_id, request_id,
+                    )
+                    .await,
+                );
             }
             if agent_definitely_absent(routes, owner_id, &agent_id).await {
                 return Some(v4_bad_request(method, "unknown agent_id", path, request_id));

@@ -1,7 +1,7 @@
 //! Authenticated answer to the current ask_human gate. The resident owns its write and wake.
-use tofu_conversation_sync::command_policy::validate_create_attempt_request;
 use tofu_contracts::coordinator_report;
 use tofu_contracts::live_guidance::managed_source;
+use tofu_conversation_sync::command_policy::validate_create_attempt_request;
 
 use super::turn_submit::{attended_tenant, AdmissionError};
 use super::*;
@@ -91,8 +91,16 @@ pub(super) async fn answer(
     let Some(command_id) = normalized["commandId"].as_str() else {
         return bad_request("Invalid commandId");
     };
-    if parsed["config"].get(coordinator_report::ATTEMPT_SCOPE).is_some() {
-        return v4_forbidden(method, "Coordinator scope is assigned by the server", path, request_id);
+    if parsed["config"]
+        .get(coordinator_report::ATTEMPT_SCOPE)
+        .is_some()
+    {
+        return v4_forbidden(
+            method,
+            "Coordinator scope is assigned by the server",
+            path,
+            request_id,
+        );
     }
     let tenant = match attended_tenant(routes, principal, owner) {
         Ok(Some(tenant)) => match tenant.parse::<u64>().ok().filter(|id| *id > 0) {
@@ -102,7 +110,8 @@ pub(super) async fn answer(
         Ok(None) => None,
         Err(error) => return error.response(method, path, request_id),
     };
-    let turn_query = match json!({"conversation_id":conversation_id,"turn_id":turn_id,"user_id":owner}) {
+    let turn_query = match json!({"conversation_id":conversation_id,"turn_id":turn_id,"user_id":owner})
+    {
         Value::Object(map) => map,
         _ => Map::new(),
     };
@@ -149,7 +158,8 @@ pub(super) async fn answer(
         }
     }
 
-    let attempt_query = match json!({"attempt_id":attempt_id,"user_id":owner,"include_execution_config":tenant.is_none()}) {
+    let attempt_query = match json!({"attempt_id":attempt_id,"user_id":owner,"include_execution_config":tenant.is_none()})
+    {
         Value::Object(map) => map,
         _ => Map::new(),
     };
@@ -166,22 +176,34 @@ pub(super) async fn answer(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
     if tenant.is_none() {
-        let private_config = attempt.as_object_mut().and_then(|attempt| attempt.remove("config"));
+        let private_config = attempt
+            .as_object_mut()
+            .and_then(|attempt| attempt.remove("config"));
         let Some(config) = private_config.as_ref().and_then(Value::as_object) else {
             return unavailable();
         };
-        let Ok(owner_id) = u64::try_from(owner) else { return missing() };
+        let Ok(owner_id) = u64::try_from(owner) else {
+            return missing();
+        };
         if let Some(saved) = config.get(coordinator_report::ATTEMPT_SCOPE) {
-            let scope = serde_json::from_value::<coordinator_report::ReportScope>(saved.clone()).ok();
-            if !scope.is_some_and(|scope| scope.owner == owner_id && scope.coordinator_id == conversation_id) {
+            let scope =
+                serde_json::from_value::<coordinator_report::ReportScope>(saved.clone()).ok();
+            if !scope.is_some_and(|scope| {
+                scope.owner == owner_id && scope.coordinator_id == conversation_id
+            }) {
                 return missing();
             }
         } else {
             #[cfg(unix)]
             if !managed_source(config, owner_id, conversation_id)
                 || super::turn_submit::verify_managed_owner_workspace(
-                    routes, principal, config, owner_id, conversation_id,
-                ).is_none()
+                    routes,
+                    principal,
+                    config,
+                    owner_id,
+                    conversation_id,
+                )
+                .is_none()
             {
                 return unavailable();
             }

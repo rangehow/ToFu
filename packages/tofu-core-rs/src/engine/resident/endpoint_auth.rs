@@ -159,8 +159,7 @@ impl ControlEndpoint {
         path: &Path,
         // Incarnation liveness verification relies on Linux `/proc/{pid}/stat`
         // start ticks (`processStartTime`), which are only published on Linux.
-        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-        verify_incarnation: bool,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] verify_incarnation: bool,
         required_capability: Option<&str>,
     ) -> Result<Option<(Self, Option<u32>)>, String> {
         let raw = std::fs::read_to_string(path)
@@ -177,9 +176,13 @@ impl ControlEndpoint {
             return Err("execution service state is not ready".into());
         }
         if required_capability.is_some_and(|capability| {
-            !obj.get("nativeCapabilities").and_then(Value::as_array).is_some_and(|values| {
-                values.iter().any(|value| value.as_str() == Some(capability))
-            })
+            !obj.get("nativeCapabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|value| value.as_str() == Some(capability))
+                })
         }) {
             return Ok(None);
         }
@@ -195,19 +198,26 @@ impl ControlEndpoint {
         if endpoint.service_id != service_id {
             return Err("commandControl.serviceId does not match state file serviceId".into());
         }
-        let pid = obj.get("pid").and_then(Value::as_u64)
+        let pid = obj
+            .get("pid")
+            .and_then(Value::as_u64)
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|&pid| pid > 0);
         #[cfg(target_os = "linux")]
         if verify_incarnation {
-            let pid = pid.ok_or_else(|| "state file requires a positive execution PID".to_owned())?;
-            let expected = obj.get("processStartTime").and_then(Value::as_u64)
+            let pid =
+                pid.ok_or_else(|| "state file requires a positive execution PID".to_owned())?;
+            let expected = obj
+                .get("processStartTime")
+                .and_then(Value::as_u64)
                 .filter(|ticks| *ticks > 0)
                 .ok_or_else(|| "state file requires an execution start time".to_owned())?;
             let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
                 Ok(stat) => stat,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(format!("execution process identity unavailable: {error}")),
+                Err(error) => {
+                    return Err(format!("execution process identity unavailable: {error}"))
+                }
             };
             let actual = super::super::serve::proc_start_ticks(&stat)
                 .ok_or_else(|| "execution process identity is malformed".to_owned())?;

@@ -15,8 +15,12 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
-use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision, HumanGateOpening};
+use tofu_contracts::orchestration_control_recovery::{
+    self as recovery, ControlRecovery, ControlSourceHistory,
+};
+use tofu_contracts::orchestration_human_gate::{
+    self as human_gate, HumanGateDecision, HumanGateOpening,
+};
 use tofu_contracts::orchestration_role_chain::completed_control_events;
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
@@ -1236,17 +1240,29 @@ fn run_create(
     let owned_flow = if let Some(raw) = p.get(ADMISSION) {
         let admission: automation_flow::Admission = serde_json::from_value(raw.clone())
             .map_err(|_| invalid_input("Invalid automation flow admission"))?;
-        let identity = crate::automation_run::authorize_control_flow(database, tx, &admission, label, p)?;
-        let source = read_definition(database, tx, &identity.definition_id, tx.owner_user_id(), label)?
-            .ok_or_else(|| conflict("Automation orchestration definition is missing"))?;
-        if automation_flow::definition_digest(&source.definition, |bytes| format!("{:x}", Sha256::digest(bytes)))
-            != admission.definition_digest
+        let identity =
+            crate::automation_run::authorize_control_flow(database, tx, &admission, label, p)?;
+        let source = read_definition(
+            database,
+            tx,
+            &identity.definition_id,
+            tx.owner_user_id(),
+            label,
+        )?
+        .ok_or_else(|| conflict("Automation orchestration definition is missing"))?;
+        if automation_flow::definition_digest(&source.definition, |bytes| {
+            format!("{:x}", Sha256::digest(bytes))
+        }) != admission.definition_digest
         {
-            return Err(conflict("Automation orchestration definition changed during admission"));
+            return Err(conflict(
+                "Automation orchestration definition changed during admission",
+            ));
         }
         Some(identity)
     } else if automation_flow::targets_reserved_identity(p) {
-        return Err(conflict("An automation flow requires its owning run admission"));
+        return Err(conflict(
+            "An automation flow requires its owning run admission",
+        ));
     } else {
         None
     };
@@ -1351,8 +1367,12 @@ fn run_create(
         let final_text = completed["final"]
             .as_str()
             .ok_or_else(|| invalid_input("completed control flow requires a final result"))?;
-        let completion = core.definition.as_object()
-            .and_then(|definition| completed_control_events(definition, &core.input, final_text, &completed["events"]))
+        let completion = core
+            .definition
+            .as_object()
+            .and_then(|definition| {
+                completed_control_events(definition, &core.input, final_text, &completed["events"])
+            })
             .ok_or_else(|| invalid_input("completed control flow requires its ordered events"))?;
         if core.created_by == GOAL_CREATED_BY {
             return Err(invalid_input("invalid completed control flow outcome"));
@@ -1377,14 +1397,18 @@ fn run_create(
     }
     if let Some(flow) = owned_flow {
         let result = flow.result_turn(&state.final_text, state.error.as_str());
-        crate::conversation_header::create(database, tx, &crate::conversation_header::CreateRequest {
-            conversation_id: flow.conversation_id.clone(),
-            title: core.name.chars().take(500).collect(),
-            settings_json: b"{}".to_vec(),
-            created_at_ms: now,
-            updated_at_ms: now,
-            committed_at_ms: now,
-        })?;
+        crate::conversation_header::create(
+            database,
+            tx,
+            &crate::conversation_header::CreateRequest {
+                conversation_id: flow.conversation_id.clone(),
+                title: core.name.chars().take(500).collect(),
+                settings_json: b"{}".to_vec(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                committed_at_ms: now,
+            },
+        )?;
         crate::turn::append_settled_with_receipt_proof(
             database,
             tx,
@@ -1499,7 +1523,9 @@ fn run_update(
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
     if let Some(proof) = p.get(recovery::FIELD) {
         if p.contains_key("status") || !label.is_empty() {
-            return Err(invalid_input("invalid deterministic orchestration recovery scope"));
+            return Err(invalid_input(
+                "invalid deterministic orchestration recovery scope",
+            ));
         }
         return recover_control_run(database, tx, id, proof, request.now_ms);
     }
@@ -1517,8 +1543,10 @@ fn run_update(
         return bounded_response(&json!({"changed":false}));
     };
     if p.get("native_text_role_stop") == Some(&Value::Bool(true)) {
-        if status != "running" || p.contains_key("native_text_role_entry")
-            || p.contains_key("native_text_role_finish") || p.contains_key("final")
+        if status != "running"
+            || p.contains_key("native_text_role_entry")
+            || p.contains_key("native_text_role_finish")
+            || p.contains_key("final")
             || p.contains_key("error")
         {
             return Err(invalid_input("invalid orchestration role chain stop"));
@@ -1938,7 +1966,9 @@ fn run_delete(
         return bounded_response(&json!({"deleted":false}));
     };
     if state.role_chain.is_some() && !is_terminal(&state.status) {
-        return Err(conflict("active orchestration role chain requires settlement before deletion"));
+        return Err(conflict(
+            "active orchestration role chain requires settlement before deletion",
+        ));
     }
     database.entity_delete(tx, run_core_key(tx, id)?)?;
     database.entity_delete(tx, run_state_key(tx, id)?)?;
@@ -2001,7 +2031,9 @@ fn event_write(
     };
     if let Some(progress) = p.get("native_text_role_progress") {
         if request.operation != "orchestration.event.project" {
-            return Err(invalid_input("invalid orchestration role projection operation"));
+            return Err(invalid_input(
+                "invalid orchestration role projection operation",
+            ));
         }
         return text_role::progress(database, tx, &core, state, progress, request.now_ms);
     }

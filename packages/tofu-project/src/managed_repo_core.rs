@@ -469,8 +469,13 @@ pub fn write_exclude(
         Err(e) => return Err(ProjectError::os(format!("read exclude: {e}"))),
     };
     let bytes = managed_exclude_bytes(
-        &current, shared, skipped, artifact_prefix, gitignore_pattern,
-        forbidden_parts, forbidden_roots,
+        &current,
+        shared,
+        skipped,
+        artifact_prefix,
+        gitignore_pattern,
+        forbidden_parts,
+        forbidden_roots,
     );
     atomic_write_bytes(&path, &bytes)
 }

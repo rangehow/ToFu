@@ -21,12 +21,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tofu_front_host::routes::channels::wechat::{
-    WeChatNetwork, WeChatReply, WeChatReplyFuture,
-};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::auth_mode::{AuthMode, AuthModeState};
 use tofu_front_host::conversation_sse::ConversationWakeBroker;
+use tofu_front_host::routes::channels::wechat::{WeChatNetwork, WeChatReply, WeChatReplyFuture};
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 use tofu_front_host::storage_auth::{AuthError, AuthGate, CredentialValidator};
 use tofu_front_host::{serve, Config, FrontHost};
@@ -579,13 +577,27 @@ impl ApiStoragePort for Wave3MockStore {
                 let namespace = "channels.v1".to_owned();
                 let item_key = (namespace.clone(), format!("u{owner}/outbox/{item_id}"));
                 let thread_key = (namespace.clone(), format!("u{owner}/thread/{thread_id}"));
-                let index_key = |position| (namespace.clone(), format!("u{owner}/outbox-active/{thread_id}/{position:020}-{item_id}"));
+                let index_key = |position| {
+                    (
+                        namespace.clone(),
+                        format!("u{owner}/outbox-active/{thread_id}/{position:020}-{item_id}"),
+                    )
+                };
                 let mut records = self.records.lock().unwrap();
                 let item_version = records[&item_key].1;
                 let thread_version = records.get(&thread_key).map_or(0, |(_, version)| *version);
                 let current = index_key(item["queueSeq"].as_u64().unwrap());
-                if approval["item_version"] != item_version || approval["thread_version"] != thread_version || records.contains_key(&current) {
-                    return Err(RouteStorageError::new("database_conflict", "version mismatch", false, None, None));
+                if approval["item_version"] != item_version
+                    || approval["thread_version"] != thread_version
+                    || records.contains_key(&current)
+                {
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        "version mismatch",
+                        false,
+                        None,
+                        None,
+                    ));
                 }
                 let version = item_version + 1;
                 let receipt = json!({"key":item_key.1,"version":version});
@@ -613,9 +625,15 @@ impl ApiStoragePort for Wave3MockStore {
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
                 if ns == "channels.v1" && key == "u1/account/qq" {
                     match *self.bot_account_write_fault.lock().unwrap() {
-                        Some(BotAccountWriteFault::Conflict) => return Err(RouteStorageError::new(
-                            "database_conflict", "version mismatch", false, None, None,
-                        )),
+                        Some(BotAccountWriteFault::Conflict) => {
+                            return Err(RouteStorageError::new(
+                                "database_conflict",
+                                "version mismatch",
+                                false,
+                                None,
+                                None,
+                            ))
+                        }
                         Some(BotAccountWriteFault::MissingReceipt) => return Ok(Value::Null),
                         None => {}
                     }
@@ -625,9 +643,15 @@ impl ApiStoragePort for Wave3MockStore {
                 } else {
                     None
                 };
-                let unavailable = || RouteStorageError::new(
-                    "database_timeout", "working facts fixture lost its write response", true, None, None,
-                );
+                let unavailable = || {
+                    RouteStorageError::new(
+                        "database_timeout",
+                        "working facts fixture lost its write response",
+                        true,
+                        None,
+                        None,
+                    )
+                };
                 if matches!(fault, Some(WorkingFactWriteFault::BeforeCommit)) {
                     return Err(unavailable());
                 }
@@ -1783,14 +1807,17 @@ async fn working_facts_revalidate_sealed_files_and_keep_historical_tool_quotes()
         "toolName":"read_document","toolCallId":"original-call","observedAt":1000,
         "sourceCoverage":"partial","temporality":"historical_execution","quote":"historical result",
     });
-    let fact = |id, source: &Value| json!({
-        "id":id,"revision":1,"text":source["quote"],"kind":"observation",
-        "sources":[source],"active":true,"actor":"agent","subject":"former-task",
-        "producerTaskId":"former-task","note":"","createdAt":1000,"updatedAt":1000,
-    });
+    let fact = |id, source: &Value| {
+        json!({
+            "id":id,"revision":1,"text":source["quote"],"kind":"observation",
+            "sources":[source],"active":true,"actor":"agent","subject":"former-task",
+            "producerTaskId":"former-task","note":"","createdAt":1000,"updatedAt":1000,
+        })
+    };
     let store = Wave3MockStore::new();
     store.conversations.lock().unwrap().insert(
-        (1, "sealed-facts".to_owned()), json!({"metadata":{"id":"sealed-facts"}}),
+        (1, "sealed-facts".to_owned()),
+        json!({"metadata":{"id":"sealed-facts"}}),
     );
     let key = sha256_hex(br#"[1,null,"sealed-facts"]"#);
     store.seed_record("working_facts_v1", &key, json!({
@@ -1804,52 +1831,91 @@ async fn working_facts_revalidate_sealed_files_and_keep_historical_tool_quotes()
     }), 1);
     let (server, _, _) = start_wave3_server(Arc::clone(&store), None).await;
     let endpoint = "/api/v4/conversations/sealed-facts/working-facts";
-    let auth = &[("Authorization", "Bearer tofu_live_owner1"), ("Content-Type", "application/json")];
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_owner1"),
+        ("Content-Type", "application/json"),
+    ];
     let read = || send_req(server.addr, "GET", endpoint, auth, b"");
     let first = read().await.json();
     let find_fact = |view: &Value, id| {
-        view["data"]["facts"].as_array().unwrap().iter().find(|fact| fact["id"] == id).unwrap().clone()
+        view["data"]["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|fact| fact["id"] == id)
+            .unwrap()
+            .clone()
     };
     assert_eq!(find_fact(&first, "file_fact")["status"], "observed");
-    assert_eq!(find_fact(&first, "tool_fact")["reasons"], json!(["historical_tool_observation"]));
+    assert_eq!(
+        find_fact(&first, "tool_fact")["reasons"],
+        json!(["historical_tool_observation"])
+    );
 
-    let record = |source: &Value| serde_json::to_vec(&json!({
+    let record = |source: &Value| {
+        serde_json::to_vec(&json!({
         "action":"record","revision":1,"kind":"observation","text":source["quote"],"sources":[source],
-    })).unwrap();
+    })).unwrap()
+    };
     let mut forged = file_source.clone();
     forged["quote"] = json!("quoted input");
-    assert_eq!(send_req(server.addr, "POST", endpoint, auth, &record(&forged)).await.status, 409);
-    assert_eq!(send_req(server.addr, "POST", endpoint, auth, &record(&tool_source)).await.status, 200);
+    assert_eq!(
+        send_req(server.addr, "POST", endpoint, auth, &record(&forged))
+            .await
+            .status,
+        409
+    );
+    assert_eq!(
+        send_req(server.addr, "POST", endpoint, auth, &record(&tool_source))
+            .await
+            .status,
+        200
+    );
 
     std::fs::write(&file, "updated input").unwrap();
     let changed = read().await.json();
-    assert_eq!(find_fact(&changed, "file_fact")["reasons"], json!(["source_version_changed"]));
+    assert_eq!(
+        find_fact(&changed, "file_fact")["reasons"],
+        json!(["source_version_changed"])
+    );
     assert_eq!(find_fact(&changed, "file_fact")["status"], "stale");
     assert_eq!(find_fact(&changed, "tool_fact")["status"], "observed");
     std::fs::rename(&root, root.with_file_name("old-project")).unwrap();
     std::fs::create_dir(&root).unwrap();
     std::fs::write(&file, original).unwrap();
-    assert_eq!(find_fact(&read().await.json(), "file_fact")["status"], "unavailable");
+    assert_eq!(
+        find_fact(&read().await.json(), "file_fact")["status"],
+        "unavailable"
+    );
 }
 
 #[tokio::test]
 async fn working_facts_read_back_an_ambiguous_write_without_resubmitting() {
     let store = Wave3MockStore::new();
     store.conversations.lock().unwrap().insert(
-        (1, "ack-facts".to_owned()), json!({"metadata":{"id":"ack-facts"}}),
+        (1, "ack-facts".to_owned()),
+        json!({"metadata":{"id":"ack-facts"}}),
     );
     let key = sha256_hex(br#"[1,null,"ack-facts"]"#);
-    store.seed_record("working_facts_v1", &key, json!({
-        "owner":1,"tenant":null,"conversationId":"ack-facts",
-        "facts":{"wf_original":{
-            "id":"wf_original","revision":1,"active":true,"kind":"owner_assertion",
-            "text":"Retained original","sources":[],"actor":"owner","subject":"k_owner1",
-            "createdAt":1000,"updatedAt":1000,"note":"Original note",
-        }},
-    }), 1);
+    store.seed_record(
+        "working_facts_v1",
+        &key,
+        json!({
+            "owner":1,"tenant":null,"conversationId":"ack-facts",
+            "facts":{"wf_original":{
+                "id":"wf_original","revision":1,"active":true,"kind":"owner_assertion",
+                "text":"Retained original","sources":[],"actor":"owner","subject":"k_owner1",
+                "createdAt":1000,"updatedAt":1000,"note":"Original note",
+            }},
+        }),
+        1,
+    );
     let (server, _, _) = start_wave3_server(store.clone(), None).await;
     let endpoint = "/api/v4/conversations/ack-facts/working-facts";
-    let auth = &[("Authorization", "Bearer tofu_live_owner1"), ("Content-Type", "application/json")];
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_owner1"),
+        ("Content-Type", "application/json"),
+    ];
     let request = br#"{"action":"correct","id":"wf_original","revision":1,"text":"Retained correction","note":"Corrected evidence"}"#;
     *store.working_fact_write_fault.lock().unwrap() = Some(WorkingFactWriteFault::BeforeCommit);
     let absent = send_req(server.addr, "POST", endpoint, auth, request).await;
@@ -1862,8 +1928,16 @@ async fn working_facts_read_back_an_ambiguous_write_without_resubmitting() {
     let recovered = send_req(server.addr, "POST", endpoint, auth, request).await;
     assert_eq!(recovered.status, 200);
     assert_eq!(recovered.json()["data"]["revision"], 2);
-    assert_eq!(recovered.json()["data"]["facts"][0]["text"], "Retained correction");
-    assert_eq!(send_req(server.addr, "POST", endpoint, auth, request).await.status, 409);
+    assert_eq!(
+        recovered.json()["data"]["facts"][0]["text"],
+        "Retained correction"
+    );
+    assert_eq!(
+        send_req(server.addr, "POST", endpoint, auth, request)
+            .await
+            .status,
+        409
+    );
     let read = send_req(server.addr, "GET", endpoint, auth, b"").await;
     assert_eq!(read.json()["data"]["revision"], 2);
     assert_eq!(read.json()["data"]["facts"][0]["revision"], 2);
@@ -2291,8 +2365,14 @@ async fn wechat_qr_login_starts_and_confirms_natively() {
         ("Authorization", "Bearer tofu_live_channel_admin"),
         ("Content-Type", "application/json"),
     ];
-    let put = send_req(server.addr, "PUT", "/api/v4/channels/wechat", auth, br#"{"login":true}"#)
-        .await;
+    let put = send_req(
+        server.addr,
+        "PUT",
+        "/api/v4/channels/wechat",
+        auth,
+        br#"{"login":true}"#,
+    )
+    .await;
     assert_eq!(put.status, 200);
     let login = &put.json()["data"]["login"];
     assert_eq!(login["state"], "waiting");
@@ -2320,10 +2400,8 @@ async fn wechat_qr_login_starts_and_confirms_natively() {
         .unwrap()
         .starts_with("wechat:uid:"));
     assert_eq!(account["status"]["state"], "connected");
-    let vault = std::fs::read_to_string(
-        data_dir.join("config").join("credentials_vault.json"),
-    )
-    .unwrap();
+    let vault =
+        std::fs::read_to_string(data_dir.join("config").join("credentials_vault.json")).unwrap();
     assert!(vault.contains("channel.u1.wechat.token."));
 }
 
@@ -2346,17 +2424,20 @@ async fn wechat_qr_refresh_failure_preserves_the_previous_login() {
         }),
         1,
     );
-    let (server, _, _) = start_wave3_server_with_wechat(
-        store,
-        FakeWeChatNetwork::new(true, Vec::new()),
-    )
-    .await;
+    let (server, _, _) =
+        start_wave3_server_with_wechat(store, FakeWeChatNetwork::new(true, Vec::new())).await;
     let auth = &[
         ("Authorization", "Bearer tofu_live_channel_admin"),
         ("Content-Type", "application/json"),
     ];
-    let put = send_req(server.addr, "PUT", "/api/v4/channels/wechat", auth, br#"{"login":true}"#)
-        .await;
+    let put = send_req(
+        server.addr,
+        "PUT",
+        "/api/v4/channels/wechat",
+        auth,
+        br#"{"login":true}"#,
+    )
+    .await;
     assert_eq!(put.status, 503);
     assert_eq!(put.json()["code"], "wechat_unavailable");
     let account = read_wechat_account(&server, auth).await;
@@ -2376,8 +2457,14 @@ async fn wechat_qr_expiry_is_reported_as_refreshable() {
         ("Authorization", "Bearer tofu_live_channel_admin"),
         ("Content-Type", "application/json"),
     ];
-    let put = send_req(server.addr, "PUT", "/api/v4/channels/wechat", auth, br#"{"login":true}"#)
-        .await;
+    let put = send_req(
+        server.addr,
+        "PUT",
+        "/api/v4/channels/wechat",
+        auth,
+        br#"{"login":true}"#,
+    )
+    .await;
     assert_eq!(put.status, 200);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2412,10 +2499,18 @@ async fn bot_disable_requires_a_committed_account() {
     ] {
         *store.bot_account_write_fault.lock().unwrap() = Some(fault);
         let response = send_req(
-            server.addr, "PUT", "/api/v4/channels/qq", auth, br#"{"enabled":false}"#,
-        ).await;
+            server.addr,
+            "PUT",
+            "/api/v4/channels/qq",
+            auth,
+            br#"{"enabled":false}"#,
+        )
+        .await;
         assert_eq!(response.status, status, "{}", response.json());
-        assert_eq!(store.get_record("channels.v1", "u1/account/qq"), Some((account.clone(), 1)));
+        assert_eq!(
+            store.get_record("channels.v1", "u1/account/qq"),
+            Some((account.clone(), 1))
+        );
     }
 }
 
@@ -3039,7 +3134,10 @@ async fn router_reads_instruction_mutations_portfolio_and_delegation() {
     .await;
     assert_eq!(restart_fall.status, 200);
     assert_eq!(restart_fall.headers.get("x-proxied-by"), None);
-    assert_eq!(restart_fall.json()["data"]["actions"][0]["status"], "completed");
+    assert_eq!(
+        restart_fall.json()["data"]["actions"][0]["status"],
+        "completed"
+    );
 }
 
 // ── Test 8: Artifacts + Paper (Folders, Library, Notes)
@@ -3618,17 +3716,30 @@ async fn channel_approval_authenticates_owner_and_queues_once_without_proxying()
         5,
     );
     store.seed_record(ns, old, json!({"itemId":"ob123"}), 1);
-    let (server, _, _) = start_wave3_server_with_execution(store.clone(), None, Some(wake.clone())).await;
+    let (server, _, _) =
+        start_wave3_server_with_execution(store.clone(), None, Some(wake.clone())).await;
     let path = "/api/v4/channels/outbox/ob123/approve";
     store.seed_record(ns, new, json!({"itemId":"ob123"}), 1);
     let blocked = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        send_req(server.addr, "POST", path, &[("Authorization","Bearer tofu_live_owner1")], b""),
-    ).await.unwrap();
+        send_req(
+            server.addr,
+            "POST",
+            path,
+            &[("Authorization", "Bearer tofu_live_owner1")],
+            b"",
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(blocked.status, 409);
     assert_eq!(store.get_record(ns, item).unwrap().0["state"], "draft");
     assert_eq!(store.get_record(ns, thread).unwrap().0["outboxSeq"], 8);
-    store.records.lock().unwrap().remove(&(ns.to_owned(), new.to_owned()));
+    store
+        .records
+        .lock()
+        .unwrap()
+        .remove(&(ns.to_owned(), new.to_owned()));
     for (token, code) in [
         ("Bearer tofu_live_noscope", 403),
         ("Bearer tofu_live_owner2", 404),

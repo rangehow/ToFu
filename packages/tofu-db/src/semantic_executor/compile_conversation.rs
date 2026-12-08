@@ -1,8 +1,9 @@
-use serde_json::json;
-use serde_json::Map;
-use serde_json::Value;
-use sha2::Digest;
-use sha2::Sha256;
+use super::{
+    agent_id, canonical_json, command_effects, command_effects_with_outbox,
+    conversation_clone_identity_seed, is_python_falsy_json, missing_preference,
+    optional_nonnegative_integer, owner_user_id, payload_object, positive_identity, preference_key,
+    present_preference, required_text, SemanticExecutionError,
+};
 use crate::generated_tofudb_ir::EVENT_FORMAT_VERSION;
 use crate::semantic::AdmittedRequest;
 use crate::transaction_ir::EntityWriteCondition;
@@ -11,7 +12,11 @@ use crate::transaction_ir::IndexedStreamRetentionClass;
 use crate::transaction_ir::TransactionIr;
 use crate::transaction_ir::TransactionIrResult;
 use crate::transaction_ir::TransactionIrStep;
-use super::{SemanticExecutionError, agent_id, canonical_json, command_effects, command_effects_with_outbox, conversation_clone_identity_seed, is_python_falsy_json, missing_preference, optional_nonnegative_integer, owner_user_id, payload_object, positive_identity, preference_key, present_preference, required_text};
+use serde_json::json;
+use serde_json::Map;
+use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
 
 fn contains_private_wire_graph(value: &Value) -> bool {
     match value {
@@ -22,7 +27,6 @@ fn contains_private_wire_graph(value: &Value) -> bool {
         _ => false,
     }
 }
-
 
 fn event_cursor(payload: &Map<String, Value>) -> Result<Option<u64>, SemanticExecutionError> {
     match payload.get("after_sequence") {
@@ -35,7 +39,6 @@ fn event_cursor(payload: &Map<String, Value>) -> Result<Option<u64>, SemanticExe
         _ => Err(SemanticExecutionError::InvalidPayload),
     }
 }
-
 
 fn event_type_filters(
     payload: &Map<String, Value>,
@@ -71,7 +74,6 @@ fn event_type_filters(
     Ok((types, type_prefixes))
 }
 
-
 /// Stamp the durable event-format envelope onto one event before persistence.
 ///
 /// Every persisted task-event row carries a single integer format `v` so a
@@ -97,7 +99,6 @@ pub(super) fn stamp_event_format_envelope(event: Value) -> Result<Value, Semanti
     );
     Ok(Value::Object(object))
 }
-
 
 pub(super) fn compile_event_item(
     payload: &Map<String, Value>,
@@ -179,7 +180,6 @@ pub(super) fn compile_event_item(
         require_attempts_live,
     })
 }
-
 
 pub(super) fn compile_event(
     admitted: AdmittedRequest<'_>,
@@ -407,7 +407,6 @@ pub(super) fn compile_event(
     })
 }
 
-
 pub(super) fn compile_desktop(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -480,7 +479,6 @@ pub(super) fn compile_desktop(
         command_effects,
     })
 }
-
 
 pub(super) fn compile_conversation(
     admitted: AdmittedRequest<'_>,
@@ -1066,7 +1064,6 @@ pub(super) fn compile_conversation(
         command_effects: effects,
     })
 }
-
 
 pub(super) fn compile_compaction_archive(
     admitted: AdmittedRequest<'_>,

@@ -45,21 +45,37 @@ impl SwarmSessionRegistry {
     }
 
     pub fn register(&self, session: SwarmSessionState) {
-        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let key = (session.owner_user_id, session.swarm_id.clone());
         active.native_members.remove(&key);
         active.sessions.insert(key, session);
     }
 
     pub(crate) fn register_native_member(&self, mut session: SwarmSessionState, agent_id: &str) {
-        let Some(index) = session.agents.iter().position(|agent| agent.agent_id == agent_id) else {
+        let Some(index) = session
+            .agents
+            .iter()
+            .position(|agent| agent.agent_id == agent_id)
+        else {
             return;
         };
-        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let key = (session.owner_user_id, session.swarm_id.clone());
-        let Some(current) = active.sessions.get_mut(&key).filter(|entry| entry.swarm_run_id == session.swarm_run_id) else {
+        let Some(current) = active
+            .sessions
+            .get_mut(&key)
+            .filter(|entry| entry.swarm_run_id == session.swarm_run_id)
+        else {
             active.sessions.insert(key.clone(), session);
-            active.native_members.insert(key, [agent_id.to_owned()].into());
+            active
+                .native_members
+                .insert(key, [agent_id.to_owned()].into());
             return;
         };
         for alias in session.task_aliases {
@@ -73,7 +89,11 @@ impl SwarmSessionRegistry {
             member.cancel.cancel("swarm_abort");
             return;
         }
-        let Some(previous) = current.agents.iter_mut().find(|agent| agent.agent_id == agent_id) else {
+        let Some(previous) = current
+            .agents
+            .iter_mut()
+            .find(|agent| agent.agent_id == agent_id)
+        else {
             return;
         };
         // A sibling can expose this member's durable start before its own token
@@ -83,7 +103,11 @@ impl SwarmSessionRegistry {
             member.cancel.clone()
         });
         *previous = member;
-        active.native_members.entry(key).or_default().insert(agent_id.to_owned());
+        active
+            .native_members
+            .entry(key)
+            .or_default()
+            .insert(agent_id.to_owned());
         drop(active);
         if let Some(cancel) = accepted_stop {
             cancel.cancel("swarm_agent_stop");
@@ -91,13 +115,28 @@ impl SwarmSessionRegistry {
     }
 
     pub(crate) fn settle_native_member(
-        &self, owner_user_id: u64, swarm_id: &str, run: &str, agent_id: &str, status: &str,
+        &self,
+        owner_user_id: u64,
+        swarm_id: &str,
+        run: &str,
+        agent_id: &str,
+        status: &str,
     ) {
-        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let key = (owner_user_id, swarm_id.to_owned());
-        if let Some(agent) = active.sessions.get_mut(&key)
+        if let Some(agent) = active
+            .sessions
+            .get_mut(&key)
             .filter(|session| session.swarm_run_id == run)
-            .and_then(|session| session.agents.iter_mut().find(|agent| agent.agent_id == agent_id))
+            .and_then(|session| {
+                session
+                    .agents
+                    .iter_mut()
+                    .find(|agent| agent.agent_id == agent_id)
+            })
         {
             agent.status = status.to_owned();
             if let Some(members) = active.native_members.get_mut(&key) {
@@ -107,16 +146,26 @@ impl SwarmSessionRegistry {
     }
 
     pub fn unregister(&self, owner_user_id: u64, swarm_id: &str) -> bool {
-        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let key = (owner_user_id, swarm_id.to_owned());
         active.native_members.remove(&key);
         active.sessions.remove(&key).is_some()
     }
 
     pub(crate) fn unregister_run(&self, owner_user_id: u64, swarm_id: &str, run: &str) -> bool {
-        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let key = (owner_user_id, swarm_id.to_owned());
-        if active.sessions.get(&key).is_some_and(|session| session.swarm_run_id == run) {
+        if active
+            .sessions
+            .get(&key)
+            .is_some_and(|session| session.swarm_run_id == run)
+        {
             active.native_members.remove(&key);
             active.sessions.remove(&key);
             return true;
@@ -134,7 +183,8 @@ impl SwarmSessionRegistry {
             return map.get_mut(&exact);
         }
         let mut candidates = map.values_mut().filter(|s| {
-            s.owner_user_id == owner_user_id && !s.terminated
+            s.owner_user_id == owner_user_id
+                && !s.terminated
                 && (s.swarm_run_id == key || s.task_aliases.iter().any(|alias| alias == key))
         });
         let session = candidates.next()?;
@@ -167,17 +217,25 @@ impl SwarmSessionRegistry {
 
     #[cfg(target_os = "linux")]
     pub(in crate::engine) fn observes_native_members(
-        &self, owner: u64, key: &str, run: &str, agents: &[&str],
+        &self,
+        owner: u64,
+        key: &str,
+        run: &str,
+        agents: &[&str],
     ) -> bool {
-        let active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let key = (owner, key.to_owned());
         // A whole-run abort stops admission, but registered Workers still
         // own publication until their terminal outcomes commit.
         active.sessions.get(&key).is_some_and(|session| {
             session.swarm_run_id == run
-                && active.native_members.get(&key).is_some_and(|members| {
-                    agents.iter().all(|id| members.contains(*id))
-                })
+                && active
+                    .native_members
+                    .get(&key)
+                    .is_some_and(|members| agents.iter().all(|id| members.contains(*id)))
         })
     }
 
@@ -249,7 +307,8 @@ impl SwarmSessionRegistry {
 
     pub fn list_active_owned(&self, owner_user_id: u64) -> Vec<Value> {
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rows: Vec<Value> = active.sessions
+        let mut rows: Vec<Value> = active
+            .sessions
             .values()
             .filter(|s| s.owner_user_id == owner_user_id && s.active && !s.terminated)
             .map(|session| {

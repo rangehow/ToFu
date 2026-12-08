@@ -2,11 +2,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tofu_storage_client::{StorageError, StorageResult, StorageV2Client};
 use tofu_turn_lifecycle::project_domain::{mailbox_binding_key, prepare_submit_message};
 
-use tofu_turn_lifecycle::project_mailbox_write::{self, MailboxStore, limit};
+use tofu_turn_lifecycle::project_mailbox_write::{self, limit, MailboxStore};
 
 const CHANNELS: &str = "channels.v1";
 const BINDING: &str = "project.coordination.binding.v1";

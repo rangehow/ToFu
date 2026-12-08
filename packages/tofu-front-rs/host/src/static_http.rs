@@ -399,7 +399,6 @@ pub(crate) async fn serve_open_file_result(
     options: StaticOptions,
 ) -> Result<Response<BoxBody>, StatusCode> {
     let meta = match handle.metadata().await {
-
         Ok(meta) => meta,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Err(StatusCode::NOT_FOUND);

@@ -104,7 +104,10 @@ async fn fetch_skill_source_binding(
         Value::String(format!("{}{SKILL_SOURCE_ID}", scope.prefix)),
     );
     payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
-    payload.insert("automation_tenant".to_owned(), json!(scope.tenant_opt.as_deref().unwrap_or_default()));
+    payload.insert(
+        "automation_tenant".to_owned(),
+        json!(scope.tenant_opt.as_deref().unwrap_or_default()),
+    );
     let row = routes
         .query("record.get", payload)
         .await
@@ -638,7 +641,10 @@ pub(super) async fn handle_presentations(
         Value::String(NS_PRESENTATION.to_owned()),
     );
     list_payload.insert("user_id".to_owned(), Value::from(scope.owner_id));
-    list_payload.insert("automation_tenant".to_owned(), json!(scope.tenant_opt.as_deref().unwrap_or_default()));
+    list_payload.insert(
+        "automation_tenant".to_owned(),
+        json!(scope.tenant_opt.as_deref().unwrap_or_default()),
+    );
     list_payload.insert("prefix".to_owned(), Value::String(pres_prefix.clone()));
     list_payload.insert("limit".to_owned(), Value::from(limit as i64));
     if !after.is_empty() {

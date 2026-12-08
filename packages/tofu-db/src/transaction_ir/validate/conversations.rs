@@ -1,9 +1,9 @@
 //! Validation rules for conversation lifecycle, compaction archives, and worker admission guards.
 
-use std::io;
 use super::super::helpers::{invalid_input, validate_worker_job_slot};
 use super::super::types::TransactionIrStep;
 use super::ValidationState;
+use std::io;
 
 pub(super) fn validate_step(
     ctx: &mut ValidationState<'_>,
@@ -14,8 +14,7 @@ pub(super) fn validate_step(
         | TransactionIrStep::CompactionArchiveList { slot, .. }
         | TransactionIrStep::CompactionArchiveGet { slot, .. }
         | TransactionIrStep::CompactionArchiveDeleteConversation { slot, .. }
-        | TransactionIrStep::CompactionArchivePrune { slot, .. }
-        => {
+        | TransactionIrStep::CompactionArchivePrune { slot, .. } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
             if *initialized {
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
@@ -56,29 +55,26 @@ pub(super) fn validate_step(
                 || model.chars().count() > 256
                 || reason.chars().count() > 500
                 || *committed_at_ms == 0
-                || !serde_json::from_slice::<serde_json::Value>(messages_json).is_ok_and(
-                    |value| {
-                        value.as_array().is_some_and(|items| {
-                            items.iter().all(|item| {
-                                item.as_object().is_some_and(|message| {
-                                    !message.contains_key("_tofuArchivedMessageCodec")
-                                        && !message
-                                            .contains_key("_tofuStorageProjectionCodec")
-                                })
+                || !serde_json::from_slice::<serde_json::Value>(messages_json).is_ok_and(|value| {
+                    value.as_array().is_some_and(|items| {
+                        items.iter().all(|item| {
+                            item.as_object().is_some_and(|message| {
+                                !message.contains_key("_tofuArchivedMessageCodec")
+                                    && !message.contains_key("_tofuStorageProjectionCodec")
                             })
                         })
-                    },
-                )
+                    })
+                })
                 || !serde_json::from_slice::<serde_json::Value>(receipt_json)
                     .is_ok_and(|value| value.is_object())
             {
                 return Err(invalid_input("invalid compaction archive create step"));
             }
-            ctx.archive_document_bytes = ctx.archive_document_bytes
+            ctx.archive_document_bytes = ctx
+                .archive_document_bytes
                 .checked_add(messages_json.len())
                 .filter(|bytes| {
-                    *bytes
-                        <= crate::generated_tofudb_ir::MAX_COMPACTION_ARCHIVE_DOCUMENT_BYTES
+                    *bytes <= crate::generated_tofudb_ir::MAX_COMPACTION_ARCHIVE_DOCUMENT_BYTES
                 })
                 .ok_or_else(|| {
                     invalid_input("compaction archive transaction exceeds its body bound")
@@ -124,41 +120,35 @@ pub(super) fn validate_step(
                             .is_ok_and(|value| value.is_object())
                 })
                 || post_messages_json.as_ref().is_some_and(|value| {
-                    !serde_json::from_slice::<serde_json::Value>(value).is_ok_and(
-                        |document| {
-                            document.as_array().is_some_and(|items| {
-                                items.iter().all(|item| {
-                                    item.as_object().is_some_and(|message| {
-                                        !message.contains_key("_tofuArchivedMessageCodec")
-                                            && !message
-                                                .contains_key("_tofuStorageProjectionCodec")
-                                    })
+                    !serde_json::from_slice::<serde_json::Value>(value).is_ok_and(|document| {
+                        document.as_array().is_some_and(|items| {
+                            items.iter().all(|item| {
+                                item.as_object().is_some_and(|message| {
+                                    !message.contains_key("_tofuArchivedMessageCodec")
+                                        && !message.contains_key("_tofuStorageProjectionCodec")
                                 })
                             })
-                        },
-                    )
+                        })
+                    })
                 })
             {
                 return Err(invalid_input("invalid compaction archive summary step"));
             }
-            ctx.archive_document_bytes = ctx.archive_document_bytes
+            ctx.archive_document_bytes = ctx
+                .archive_document_bytes
                 .checked_add(post_messages_json.as_ref().map_or(0, Vec::len))
                 .filter(|bytes| {
-                    *bytes
-                        <= crate::generated_tofudb_ir::MAX_COMPACTION_ARCHIVE_DOCUMENT_BYTES
+                    *bytes <= crate::generated_tofudb_ir::MAX_COMPACTION_ARCHIVE_DOCUMENT_BYTES
                 })
                 .ok_or_else(|| {
                     invalid_input("compaction archive transaction exceeds its body bound")
                 })?;
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(archive_id.len())
                 .and_then(|bytes| bytes.checked_add(summary.len()))
-                .and_then(|bytes| {
-                    bytes.checked_add(receipt_json.as_ref().map_or(0, Vec::len))
-                })
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .and_then(|bytes| bytes.checked_add(receipt_json.as_ref().map_or(0, Vec::len)))
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationPortableImport {
             payload,
@@ -170,9 +160,10 @@ pub(super) fn validate_step(
                 return Err(invalid_input("invalid passive import step"));
             }
             *initialized = true;
-            ctx.literal_bytes = ctx.literal_bytes.checked_add(payload.len()).ok_or_else(|| {
-                invalid_input("Transaction IR literal byte count overflow")
-            })?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(payload.len())
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationCreate {
             conversation_id,
@@ -190,13 +181,12 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid conversation create step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
                 .and_then(|bytes| bytes.checked_add(title.len()))
                 .and_then(|bytes| bytes.checked_add(settings_json.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationDelete {
             conversation_id,
@@ -214,11 +204,10 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid conversation delete step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationRestore {
             conversation_id,
@@ -236,11 +225,10 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid conversation restore step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationPurge {
             conversation_id,
@@ -258,11 +246,10 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid conversation purge step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationTrashPrune {
             deleted_before_ms,
@@ -274,9 +261,7 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
             }
             *initialized = true;
-            if *deleted_before_ms == 0
-                || *maximum_conversations == 0
-                || *maximum_conversations > 64
+            if *deleted_before_ms == 0 || *maximum_conversations == 0 || *maximum_conversations > 64
             {
                 return Err(invalid_input("invalid conversation trash prune step"));
             }
@@ -284,11 +269,10 @@ pub(super) fn validate_step(
         TransactionIrStep::ConversationDiagnostic { request, slot } => {
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
             request.validate()?;
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(request.conversation_id.len())
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationGet {
             conversation_id,
@@ -316,16 +300,14 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid conversation get step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(anchor_turn_id.as_ref().map_or(0, String::len))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
-            ctx.literal_bytes = ctx.literal_bytes
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationSettingsUpdate {
             conversation_id,
@@ -341,9 +323,8 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
             }
             *initialized = true;
-            let updates_are_object =
-                serde_json::from_slice::<serde_json::Value>(updates_json)
-                    .is_ok_and(|value| value.is_object());
+            let updates_are_object = serde_json::from_slice::<serde_json::Value>(updates_json)
+                .is_ok_and(|value| value.is_object());
             let expected_is_object = expected_settings_json.as_ref().is_some_and(|value| {
                 serde_json::from_slice::<serde_json::Value>(value)
                     .is_ok_and(|value| value.is_object())
@@ -356,15 +337,14 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid conversation settings update step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
                 .and_then(|bytes| bytes.checked_add(updates_json.len()))
                 .and_then(|bytes| {
                     bytes.checked_add(expected_settings_json.as_ref().map_or(0, Vec::len))
                 })
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationMetadataUpdate {
             conversation_id,
@@ -386,13 +366,12 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid conversation metadata update step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
                 .and_then(|bytes| bytes.checked_add(title.as_ref().map_or(0, String::len)))
                 .and_then(|bytes| bytes.checked_add(expected_title.as_ref().map_or(0, String::len)))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ScheduledCompactionAdmission { worker, .. } => {
             if ctx.ir.operation != "record.put" {
@@ -400,7 +379,11 @@ pub(super) fn validate_step(
             }
             worker.validate()?;
         }
-        TransactionIrStep::WorkingFactWorkerGuard { conversation, admission, .. } => {
+        TransactionIrStep::WorkingFactWorkerGuard {
+            conversation,
+            admission,
+            ..
+        } => {
             if ctx.ir.operation != "record.put"
                 || conversation.is_empty()
                 || conversation.chars().count() > 128
@@ -427,20 +410,19 @@ pub(super) fn validate_step(
                 || destination_conversation_id.is_empty()
                 || destination_conversation_id.chars().count() > 256
                 || source_conversation_id == destination_conversation_id
-                || title.as_ref().is_some_and(|value| {
-                    value.trim().is_empty() || value.chars().count() > 500
-                })
+                || title
+                    .as_ref()
+                    .is_some_and(|value| value.trim().is_empty() || value.chars().count() > 500)
                 || *committed_at_ms == 0
             {
                 return Err(invalid_input("invalid conversation clone step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(source_conversation_id.len())
                 .and_then(|bytes| bytes.checked_add(destination_conversation_id.len()))
                 .and_then(|bytes| bytes.checked_add(title.as_ref().map_or(0, String::len)))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationCatalogPage {
             folder_id,
@@ -462,13 +444,14 @@ pub(super) fn validate_step(
                     .is_some_and(|value| value.is_empty() || value.chars().count() > 512)
                 || before_id.chars().count() > 256
                 || before_updated_at_ms.is_none() && !before_id.is_empty()
-                || settings_keys.as_ref().is_some_and(|keys| {
-                    keys.len() > 64 || keys.iter().any(String::is_empty)
-                })
+                || settings_keys
+                    .as_ref()
+                    .is_some_and(|keys| keys.len() > 64 || keys.iter().any(String::is_empty))
             {
                 return Err(invalid_input("invalid conversation catalog page step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(folder_id.as_ref().map_or(0, String::len))
                 .and_then(|bytes| bytes.checked_add(before_id.len()))
                 .and_then(|bytes| {
@@ -478,9 +461,7 @@ pub(super) fn validate_step(
                             .map_or(0, |keys| keys.iter().map(String::len).sum()),
                     )
                 })
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationList {
             project_path,
@@ -506,17 +487,16 @@ pub(super) fn validate_step(
                 || ids
                     .as_ref()
                     .is_some_and(|ids| ids.iter().any(String::is_empty))
-                || settings_keys.as_ref().is_some_and(|keys| {
-                    keys.len() > 64 || keys.iter().any(String::is_empty)
-                })
+                || settings_keys
+                    .as_ref()
+                    .is_some_and(|keys| keys.len() > 64 || keys.iter().any(String::is_empty))
             {
                 return Err(invalid_input("invalid conversation list step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(project_path.as_ref().map_or(0, String::len))
-                .and_then(|bytes| {
-                    bytes.checked_add(title_contains.as_ref().map_or(0, String::len))
-                })
+                .and_then(|bytes| bytes.checked_add(title_contains.as_ref().map_or(0, String::len)))
                 .and_then(|bytes| {
                     bytes.checked_add(
                         ids.as_ref()
@@ -530,9 +510,7 @@ pub(super) fn validate_step(
                             .map_or(0, |keys| keys.iter().map(String::len).sum()),
                     )
                 })
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationActivityDates {
             day_boundaries_ms,
@@ -551,11 +529,10 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid conversation activity-dates step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(day_boundaries_ms.len() * std::mem::size_of::<i64>())
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ConversationTurnUsage {
             conversation_id,
@@ -576,26 +553,42 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid conversation turn-usage step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         _ => unreachable!("step {step:?} dispatched to wrong validate domain (conversations)"),
     }
     let identity_bytes = match step {
         TransactionIrStep::ScheduledCompactionAdmission {
-            logical_key, conversation, turn, attempt, expected, worker, ..
+            logical_key,
+            conversation,
+            turn,
+            attempt,
+            expected,
+            worker,
+            ..
         } => {
-            logical_key.len() + conversation.len() + turn.len() + attempt.len()
-                + serde_json::to_vec(expected).map_err(io::Error::other)?.len()
+            logical_key.len()
+                + conversation.len()
+                + turn.len()
+                + attempt.len()
+                + serde_json::to_vec(expected)
+                    .map_err(io::Error::other)?
+                    .len()
                 + worker.worker_id.len()
         }
-        TransactionIrStep::WorkingFactWorkerGuard { conversation, api_tenant, admission } => {
+        TransactionIrStep::WorkingFactWorkerGuard {
+            conversation,
+            api_tenant,
+            admission,
+        } => {
             conversation.len()
                 + api_tenant.as_ref().map_or(0, String::len)
-                + serde_json::to_vec(admission).map_err(io::Error::other)?.len()
+                + serde_json::to_vec(admission)
+                    .map_err(io::Error::other)?
+                    .len()
         }
         TransactionIrStep::CompactionArchiveList {
             conversation_id,

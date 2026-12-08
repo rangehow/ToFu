@@ -99,13 +99,29 @@ impl OperatorKeyMutation {
     pub fn sqlite_actor_owner(&self, operation: &str) -> Option<u64> {
         use serde_json::Value;
 
-        let AccountPatchActor::Credential { owner_user_id, credential_id, tenant_id } = &self.actor else {
+        let AccountPatchActor::Credential {
+            owner_user_id,
+            credential_id,
+            tenant_id,
+        } = &self.actor
+        else {
             return None;
         };
         let fields: &[&str] = match operation {
             "credential.create" => &[
-                "owner_user_id", "tenant_id", "credential_id", "account_user_id", "name", "prefix",
-                "secret_hash", "scopes", "rate_limit_rpm", "rate_limit_tpd", "created_at", "expires_at", "metadata",
+                "owner_user_id",
+                "tenant_id",
+                "credential_id",
+                "account_user_id",
+                "name",
+                "prefix",
+                "secret_hash",
+                "scopes",
+                "rate_limit_rpm",
+                "rate_limit_tpd",
+                "created_at",
+                "expires_at",
+                "metadata",
             ],
             "credential.update" => &["owner_user_id", "tenant_id", "credential_id", "updates"],
             _ => return None,
@@ -115,13 +131,18 @@ impl OperatorKeyMutation {
             && *owner_user_id == self.requester_owner_user_id
             && nonempty_text(credential_id, 128)
             && tenant_id.is_empty()
-            && key.len() == fields.len() && fields.iter().all(|field| key.contains_key(*field))
+            && key.len() == fields.len()
+            && fields.iter().all(|field| key.contains_key(*field))
             && key.get("owner_user_id").and_then(Value::as_u64) == Some(*owner_user_id)
             && key.get("tenant_id").and_then(Value::as_str) == Some(""))
-            .then_some(*owner_user_id)
+        .then_some(*owner_user_id)
     }
 
-    pub fn sqlite_proof_message(&self, operation: &str, command_id: &str) -> serde_json::Result<Vec<u8>> {
+    pub fn sqlite_proof_message(
+        &self,
+        operation: &str,
+        command_id: &str,
+    ) -> serde_json::Result<Vec<u8>> {
         serde_json::to_vec(&("tofu.sqlite.operator-key/v1", operation, command_id, self))
     }
 }
@@ -199,7 +220,12 @@ pub struct AdminUserCreate {
 
 impl AdminUserCreate {
     pub fn sqlite_actor_owner(&self) -> Option<u64> {
-        let AccountPatchActor::Credential { owner_user_id, credential_id, tenant_id } = &self.actor else {
+        let AccountPatchActor::Credential {
+            owner_user_id,
+            credential_id,
+            tenant_id,
+        } = &self.actor
+        else {
             return None;
         };
         (positive_owner(*owner_user_id)

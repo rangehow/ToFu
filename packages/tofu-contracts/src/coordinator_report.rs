@@ -55,10 +55,18 @@ pub fn successor_scope(
     const CHANGED: &str = "Coordinator Attempt source scope changed";
     let requested = requested_config.get(ATTEMPT_SCOPE);
     let Some(source) = source_config else {
-        return if requested.is_none() { Ok(None) } else { Err(CHANGED) };
+        return if requested.is_none() {
+            Ok(None)
+        } else {
+            Err(CHANGED)
+        };
     };
     let Some(stored) = source.get(ATTEMPT_SCOPE) else {
-        return if requested.is_none() { Ok(None) } else { Err(CHANGED) };
+        return if requested.is_none() {
+            Ok(None)
+        } else {
+            Err(CHANGED)
+        };
     };
     if !attended || lane != "main" || requested != Some(stored) {
         return Err(CHANGED);

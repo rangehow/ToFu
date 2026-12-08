@@ -1,9 +1,9 @@
 //! Validation rules for turn attempts, events, sync replay, timing traces, recovery, and pruning steps.
 
-use std::io;
 use super::super::helpers::{invalid_input, validate_worker_job_slot};
 use super::super::types::TransactionIrStep;
 use super::ValidationState;
+use std::io;
 
 pub(super) fn validate_step(
     ctx: &mut ValidationState<'_>,
@@ -19,9 +19,10 @@ pub(super) fn validate_step(
             if task_id.is_empty() || task_id.chars().count() > 256 {
                 return Err(invalid_input("invalid timing trace task identity"));
             }
-            ctx.literal_bytes = ctx.literal_bytes.checked_add(task_id.len()).ok_or_else(|| {
-                invalid_input("Transaction IR literal byte count overflow")
-            })?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(task_id.len())
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnTimingTraceList {
             conversation_id,
@@ -43,11 +44,10 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid timing trace list"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnPerceptionRecord { request, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -72,14 +72,13 @@ pub(super) fn validate_step(
             let observation_bytes = serde_json::to_vec(&request.observation)
                 .map_err(|_| invalid_input("invalid perception observation"))?
                 .len();
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(request.conversation_id.len())
                 .and_then(|bytes| bytes.checked_add(request.turn_id.len()))
                 .and_then(|bytes| bytes.checked_add(request.attempt_id.len()))
                 .and_then(|bytes| bytes.checked_add(observation_bytes))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnRecover { request, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -99,23 +98,23 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid Turn recovery step"));
             }
-            ctx.literal_bytes = request.exclude_task_ids.iter().try_fold(
-                ctx.literal_bytes,
-                |bytes, task_id| {
-                    bytes.checked_add(task_id.len()).ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })
-                },
-            )?;
+            ctx.literal_bytes =
+                request
+                    .exclude_task_ids
+                    .iter()
+                    .try_fold(ctx.literal_bytes, |bytes, task_id| {
+                        bytes.checked_add(task_id.len()).ok_or_else(|| {
+                            invalid_input("Transaction IR literal byte count overflow")
+                        })
+                    })?;
         }
         TransactionIrStep::TurnEventRecord { request, slot } => {
             if let Some(claim) = &request.worker_claim {
                 claim.validate()?;
-                ctx.literal_bytes = ctx.literal_bytes
+                ctx.literal_bytes = ctx
+                    .literal_bytes
                     .checked_add(claim.worker_id.len())
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+                    .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             }
             for item in request
                 .task_event
@@ -124,7 +123,8 @@ pub(super) fn validate_step(
             {
                 if let Some(claim) = &item.worker_claim {
                     claim.validate()?;
-                    ctx.literal_bytes = ctx.literal_bytes
+                    ctx.literal_bytes = ctx
+                        .literal_bytes
                         .checked_add(claim.worker_id.len())
                         .ok_or_else(|| {
                             invalid_input("Transaction IR literal byte count overflow")
@@ -158,9 +158,10 @@ pub(super) fn validate_step(
                 }
             }
             if !request.preceding_task_events.is_empty() {
-                let last = request.task_event.as_ref().ok_or_else(|| {
-                    invalid_input("progress event batch needs a final carrier")
-                })?;
+                let last = request
+                    .task_event
+                    .as_ref()
+                    .ok_or_else(|| invalid_input("progress event batch needs a final carrier"))?;
                 if request.terminal
                     || request.preceding_task_events.len()
                         >= crate::generated_task_event_delivery::PROGRESS_BATCH_MAX_FRAMES
@@ -173,21 +174,18 @@ pub(super) fn validate_step(
                     .iter()
                     .chain(std::iter::once(last))
                     .try_fold(0usize, |total, item| {
-                        total.checked_add(item.payload_json.len()).ok_or_else(|| {
-                            invalid_input("progress event batch wire byte overflow")
-                        })
+                        total
+                            .checked_add(item.payload_json.len())
+                            .ok_or_else(|| invalid_input("progress event batch wire byte overflow"))
                     })?;
-                if wire_bytes
-                    > crate::generated_task_event_delivery::PROGRESS_BATCH_MAX_WIRE_BYTES
+                if wire_bytes > crate::generated_task_event_delivery::PROGRESS_BATCH_MAX_WIRE_BYTES
                 {
                     return Err(invalid_input("progress event batch exceeds wire budget"));
                 }
                 let mut expected = last
                     .application_sequence
                     .checked_sub(request.preceding_task_events.len() as u64)
-                    .ok_or_else(|| {
-                        invalid_input("invalid progress event batch sequence")
-                    })?;
+                    .ok_or_else(|| invalid_input("invalid progress event batch sequence"))?;
                 for item in request
                     .preceding_task_events
                     .iter()
@@ -200,13 +198,11 @@ pub(super) fn validate_step(
                             "delta" | "program_output" | "tool_progress"
                         )
                     {
-                        return Err(invalid_input(
-                            "invalid progress event batch scope/order",
-                        ));
+                        return Err(invalid_input("invalid progress event batch scope/order"));
                     }
-                    expected = expected.checked_add(1).ok_or_else(|| {
-                        invalid_input("progress event batch sequence overflow")
-                    })?;
+                    expected = expected
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_input("progress event batch sequence overflow"))?;
                 }
             }
             let request_bytes = serde_json::to_vec(&serde_json::json!({
@@ -233,7 +229,8 @@ pub(super) fn validate_step(
                                 invalid_input("progress event batch byte count overflow")
                             })
                     })?;
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(preceding_bytes)
                 .and_then(|bytes| bytes.checked_add(request.attempt_id.len()))
                 .and_then(|bytes| bytes.checked_add(request.task_id.len()))
@@ -248,9 +245,7 @@ pub(super) fn validate_step(
                             .map_or(0, |item| item.payload_json.len()),
                     )
                 })
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnAttemptCreate { request, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -275,9 +270,14 @@ pub(super) fn validate_step(
                 .as_object()
                 .and_then(|config| config.get("_humanGuidanceAnswer"));
             let valid_answer = if request.operation == "answer_guidance" {
-                answer.and_then(|answer| tofu_contracts::pending_guidance::requested_answer(
-                    answer, request.attended_dispatch.is_some(),
-                )).is_some()
+                answer
+                    .and_then(|answer| {
+                        tofu_contracts::pending_guidance::requested_answer(
+                            answer,
+                            request.attended_dispatch.is_some(),
+                        )
+                    })
+                    .is_some()
             } else {
                 answer.is_none()
             };
@@ -306,9 +306,10 @@ pub(super) fn validate_step(
                     && request.input_update.is_some()
                         != request.expected_input_projection_revision.is_some())
                 || (request.operation != "regenerate"
-                    && request.input_update.as_ref().is_some_and(|update| {
-                        !crate::turn::valid_resume_input_update(update)
-                    }))
+                    && request
+                        .input_update
+                        .as_ref()
+                        .is_some_and(|update| !crate::turn::valid_resume_input_update(update)))
             {
                 return Err(invalid_input("invalid Turn attempt create"));
             }
@@ -352,8 +353,7 @@ pub(super) fn validate_step(
             slot,
         } => {
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
-            if *created_before_ms
-                > crate::generated_tofudb_ir::MAX_WORKER_JOB_CLOCK_MILLISECONDS
+            if *created_before_ms > crate::generated_tofudb_ir::MAX_WORKER_JOB_CLOCK_MILLISECONDS
                 || !(1..=crate::generated_tofudb_ir::MAX_DISPATCHABLE_ATTEMPTS_PER_QUERY)
                     .contains(limit)
             {
@@ -369,25 +369,35 @@ pub(super) fn validate_step(
                 || request.attempt_id.chars().count() > 128
                 || request.user_id == 0
                 || !request.principal.is_object()
-                || request.project_scope_change_id.as_deref().is_some_and(|id| {
-                    request.project_assignment.is_some() || id.trim().is_empty() || id.chars().count() > 128
-                })
+                || request
+                    .project_scope_change_id
+                    .as_deref()
+                    .is_some_and(|id| {
+                        request.project_assignment.is_some()
+                            || id.trim().is_empty()
+                            || id.chars().count() > 128
+                    })
                 || request.tenant_label.chars().count() > 256
                 || usize::from(request.priority)
                     > crate::generated_tofudb_ir::MAX_WORKER_JOB_PRIORITY
-                || request.now_ms
-                    > crate::generated_tofudb_ir::MAX_WORKER_JOB_CLOCK_MILLISECONDS
+                || request.now_ms > crate::generated_tofudb_ir::MAX_WORKER_JOB_CLOCK_MILLISECONDS
             {
                 return Err(invalid_input("invalid Turn worker dispatch"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(request.attempt_id.len())
-                .and_then(|bytes| bytes.checked_add(request.project_scope_change_id.as_deref().map_or(0, str::len)))
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        request
+                            .project_scope_change_id
+                            .as_deref()
+                            .map_or(0, str::len),
+                    )
+                })
                 .and_then(|bytes| bytes.checked_add(request.tenant_label.len()))
                 .and_then(|bytes| bytes.checked_add(principal_bytes))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnAttemptGet {
             attempt_id, slot, ..
@@ -400,10 +410,10 @@ pub(super) fn validate_step(
             if attempt_id.is_empty() || attempt_id.chars().count() > 128 {
                 return Err(invalid_input("invalid Turn attempt identity"));
             }
-            ctx.literal_bytes =
-                ctx.literal_bytes.checked_add(attempt_id.len()).ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(attempt_id.len())
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnAttemptClaim {
             attempt_id,
@@ -423,12 +433,11 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid Turn attempt claim"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(attempt_id.len())
                 .and_then(|bytes| bytes.checked_add(dispatch_owner_id.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnAttemptBind {
             attempt_id,
@@ -451,13 +460,12 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid Turn attempt binding"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(attempt_id.len())
                 .and_then(|bytes| bytes.checked_add(task_id.len()))
                 .and_then(|bytes| bytes.checked_add(dispatch_owner_id.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnAttemptStart {
             attempt_id,
@@ -473,9 +481,9 @@ pub(super) fn validate_step(
                 context.validate()?;
             }
             if let Some(process) = worker_process {
-                let witness =
-                    crate::worker_job::execution_witness(process, worker_claim.as_ref())?;
-                ctx.literal_bytes = ctx.literal_bytes
+                let witness = crate::worker_job::execution_witness(process, worker_claim.as_ref())?;
+                ctx.literal_bytes = ctx
+                    .literal_bytes
                     .checked_add(
                         serde_json::to_vec(&witness)
                             .map_err(|_| {
@@ -483,17 +491,14 @@ pub(super) fn validate_step(
                             })?
                             .len(),
                     )
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+                    .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             }
             if let Some(claim) = worker_claim {
                 claim.validate()?;
-                ctx.literal_bytes = ctx.literal_bytes
+                ctx.literal_bytes = ctx
+                    .literal_bytes
                     .checked_add(claim.worker_id.len())
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+                    .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             }
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
             if *initialized {
@@ -508,12 +513,11 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid Turn attempt start"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(attempt_id.len())
                 .and_then(|bytes| bytes.checked_add(task_id.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnEventsList {
             attempt_id,
@@ -532,10 +536,10 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid Turn event list"));
             }
-            ctx.literal_bytes =
-                ctx.literal_bytes.checked_add(attempt_id.len()).ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(attempt_id.len())
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnEventsPrune { request, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -571,11 +575,10 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid Turn sync snapshot"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnSyncRoundDirectory {
             conversation_id,
@@ -599,13 +602,12 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid Turn round directory"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
                 .and_then(|n| n.checked_add(lane_id.len()))
                 .and_then(|n| n.checked_add(anchor_turn_id.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnSyncPage {
             conversation_id,
@@ -630,12 +632,11 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid Turn sync page"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
                 .and_then(|bytes| bytes.checked_add(lane_id.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnSyncChanges {
             conversation_id,
@@ -661,11 +662,10 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid Turn sync changes page"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(conversation_id.len())
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::TurnSyncPrune { request, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -719,12 +719,10 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid global search backfill page"));
             }
-            ctx.literal_bytes =
-                ctx.literal_bytes
-                    .checked_add(request.cursor.len())
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(request.cursor.len())
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?
         }
         _ => unreachable!("step {step:?} dispatched to wrong validate domain (turn_runtime)"),
     }

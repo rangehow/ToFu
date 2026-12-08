@@ -31,13 +31,7 @@ fn run(backend: &Backend, operation: &str, command: &str, payload: Value) -> Val
             spec.receipt_required,
             spec.transaction_timeout_s,
         )
-        .map(|value| {
-            if value["_storageCommitContract"].is_string() {
-                value["value"].clone()
-            } else {
-                value
-            }
-        })
+        .map(|value| if value["_storageCommitContract"].is_string() { value["value"].clone() } else { value })
         .unwrap()
 }
 

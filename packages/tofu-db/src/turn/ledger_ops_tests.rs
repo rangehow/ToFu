@@ -900,7 +900,11 @@ fn conversation_purge_ranges_retire_all_ledger_namespaces() {
     let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
     execute(
         &mut database,
-        &append(0, vec![user("ledger purge alpha"), assistant("ok")], 100_000),
+        &append(
+            0,
+            vec![user("ledger purge alpha"), assistant("ok")],
+            100_000,
+        ),
     )
     .unwrap();
     execute(
@@ -980,7 +984,9 @@ fn conversation_purge_ranges_retire_all_ledger_namespaces() {
     let prefix = conversation_prefix("conv-ledger").unwrap();
     for namespace in CONVERSATION_SCOPED_NAMESPACES {
         let (start, end) = record_prefix_range(&transaction, namespace, &prefix).unwrap();
-        let remaining = database.entity_scan(&mut transaction, &start, &end, 16).unwrap();
+        let remaining = database
+            .entity_scan(&mut transaction, &start, &end, 16)
+            .unwrap();
         assert!(
             remaining.is_empty(),
             "ledger namespace {namespace} leaked {} rows after conversation purge",
@@ -1014,7 +1020,10 @@ fn passive_recall_surfaces_recent_match_past_200_older_hits() {
             &mut database,
             &append(
                 0,
-                vec![user(&format!("checkpoint generic filler {index} {}", "z".repeat(1200)))],
+                vec![user(&format!(
+                    "checkpoint generic filler {index} {}",
+                    "z".repeat(1200)
+                ))],
                 8_000,
             ),
         )
@@ -1091,7 +1100,12 @@ fn cold_horizon_reclaims_tool_and_assistant_raw_blobs_and_recall_falls_back_to_l
             vec![
                 user("keep user prompt verbatim"),
                 assistant("assistant raw body marker_asst_9911"),
-                tool_result("read_file", r#"{"path":"a.rs"}"#, "tool raw body marker_tool_9922", false),
+                tool_result(
+                    "read_file",
+                    r#"{"path":"a.rs"}"#,
+                    "tool raw body marker_tool_9922",
+                    false,
+                ),
             ],
             100_000,
         ),
@@ -1105,16 +1119,25 @@ fn cold_horizon_reclaims_tool_and_assistant_raw_blobs_and_recall_falls_back_to_l
     meta.evicted_seq_upto = 3;
     let reclaimed =
         reclaim_cold_horizon_span_blobs(&database, &mut transaction, &owner(0), &mut meta).unwrap();
-    assert_eq!(reclaimed, 2, "assistant and tool_result raw blobs reclaimed");
+    assert_eq!(
+        reclaimed, 2,
+        "assistant and tool_result raw blobs reclaimed"
+    );
     assert_eq!(meta.reclaimed_blob_seq_upto, 3);
     store_meta(&database, &mut transaction, &owner(0), &meta, 5_000).unwrap();
     database.commit(transaction).unwrap();
 
     // Verify User raw span survives intact while Assistant/ToolResult raw blobs are gone.
     let mut verify_tx = database.begin(TENANT, OWNER).unwrap();
-    assert!(read_span(&database, &mut verify_tx, &owner(0), 1).unwrap().is_some());
-    assert!(read_span(&database, &mut verify_tx, &owner(0), 2).unwrap().is_none());
-    assert!(read_span(&database, &mut verify_tx, &owner(0), 3).unwrap().is_none());
+    assert!(read_span(&database, &mut verify_tx, &owner(0), 1)
+        .unwrap()
+        .is_some());
+    assert!(read_span(&database, &mut verify_tx, &owner(0), 2)
+        .unwrap()
+        .is_none());
+    assert!(read_span(&database, &mut verify_tx, &owner(0), 3)
+        .unwrap()
+        .is_none());
     drop(verify_tx);
 
     // `recall_span` over reclaimed range transparently falls back to inline L1 preview.

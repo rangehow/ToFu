@@ -9,13 +9,13 @@ use url::Url;
 
 use crate::controls::verify_reasoning_compiles;
 use crate::domain::normalize_document;
+use crate::error::RoutingError;
 use crate::inference::resolve_inference_profile;
 use crate::json_util::{
     as_finite_f64, as_plain_object, canonical_json_string, is_valid_iso_date, json_f64,
     py_float_or_zero, py_text_or_empty, py_truthy,
 };
 use crate::model_defaults::ModelDefaultsTable;
-use crate::error::RoutingError;
 
 pub const REGISTRATION_FACT_FIELDS: &[&str] = &[
     "release_date",

@@ -140,8 +140,16 @@ pub struct SteerWitness {
 }
 
 impl SteerWitness {
-    pub fn for_text(source: &ReportScope, text: &str, digest: impl FnOnce(&str) -> String) -> Option<Self> {
-        (text.chars().nth(crate::turn_steer::PREVIEW_CHARS - 1).is_some()).then(|| Self {
+    pub fn for_text(
+        source: &ReportScope,
+        text: &str,
+        digest: impl FnOnce(&str) -> String,
+    ) -> Option<Self> {
+        (text
+            .chars()
+            .nth(crate::turn_steer::PREVIEW_CHARS - 1)
+            .is_some())
+        .then(|| Self {
             source_conversation_id: source.coordinator_id.clone(),
             text_sha256: digest(text),
         })
@@ -174,7 +182,8 @@ impl SteerWitness {
         (text.starts_with(NOTICE_HEADER)
             && preview.chars().count() == crate::turn_steer::PREVIEW_CHARS
             && exact_preview.eq(preview.chars())
-            && self.text_sha256 == digest(text)).then_some(text)
+            && self.text_sha256 == digest(text))
+        .then_some(text)
     }
 }
 
@@ -277,9 +286,21 @@ mod tests {
     #[test]
     fn a_clipped_steer_requires_the_exact_saved_notice_and_body() {
         let command = format!("{RELAY_PREFIX}{}", "b".repeat(64));
-        let text = format!("{NOTICE_HEADER}\n{}\nVerified suffix", "字".repeat(crate::turn_steer::PREVIEW_CHARS));
-        let preview: String = text.chars().take(crate::turn_steer::PREVIEW_CHARS).collect();
-        let digest = |candidate: &str| if candidate == text { "a".repeat(64) } else { "c".repeat(64) };
+        let text = format!(
+            "{NOTICE_HEADER}\n{}\nVerified suffix",
+            "字".repeat(crate::turn_steer::PREVIEW_CHARS)
+        );
+        let preview: String = text
+            .chars()
+            .take(crate::turn_steer::PREVIEW_CHARS)
+            .collect();
+        let digest = |candidate: &str| {
+            if candidate == text {
+                "a".repeat(64)
+            } else {
+                "c".repeat(64)
+            }
+        };
         let scope = ReportScope {
             owner: 1,
             project_path: "/project".into(),
@@ -295,14 +316,25 @@ mod tests {
                 "content": text,
             },
         });
-        assert_eq!(proof.resolve(&turn, &command, "router", &preview, digest), Some(text.as_str()));
-        assert!(proof.resolve(&turn, &command, "foreign-router", &preview, digest).is_none());
-        assert!(proof.resolve(&turn, &command, "router", "different preview", digest).is_none());
+        assert_eq!(
+            proof.resolve(&turn, &command, "router", &preview, digest),
+            Some(text.as_str())
+        );
+        assert!(proof
+            .resolve(&turn, &command, "foreign-router", &preview, digest)
+            .is_none());
+        assert!(proof
+            .resolve(&turn, &command, "router", "different preview", digest)
+            .is_none());
         turn["projection"]["content"] = json!(text.replace("Verified suffix", "Changed suffix"));
-        assert!(proof.resolve(&turn, &command, "router", &preview, digest).is_none());
+        assert!(proof
+            .resolve(&turn, &command, "router", &preview, digest)
+            .is_none());
         turn["projection"]["content"] = json!(text);
         turn["projection"]["origin"]["sourceConversationId"] = json!("different-source");
-        assert!(proof.resolve(&turn, &command, "router", &preview, digest).is_none());
+        assert!(proof
+            .resolve(&turn, &command, "router", &preview, digest)
+            .is_none());
     }
 
     #[test]

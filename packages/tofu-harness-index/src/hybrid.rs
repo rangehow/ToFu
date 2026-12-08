@@ -338,9 +338,7 @@ impl HybridIndex {
         // 1. BM25 retrieval leg (defers DocMeta JSON decodes when unfiltered + no temporal boost).
         if let Some(text) = text_query {
             if defer_doc_meta {
-                let bm25_hits = self
-                    .bm25
-                    .search_bm25_deferred(kv, text, candidate_limit)?;
+                let bm25_hits = self.bm25.search_bm25_deferred(kv, text, candidate_limit)?;
                 for (idx, hit) in bm25_hits.into_iter().enumerate() {
                     let rank = idx + 1;
                     let (doc_loaded, namespace, metadata, created_at_ms) = match hit.loaded_doc {
@@ -539,7 +537,11 @@ impl HybridIndex {
 }
 
 #[inline]
-pub(crate) fn apply_temporal_boost(rrf_score: f64, created_at_ms: u64, boost: TemporalBoost) -> f64 {
+pub(crate) fn apply_temporal_boost(
+    rrf_score: f64,
+    created_at_ms: u64,
+    boost: TemporalBoost,
+) -> f64 {
     if boost.weight == 0.0 || boost.half_life_ms == 0 {
         return rrf_score;
     }

@@ -469,23 +469,40 @@ fn verify(
             "text":"Confirm the checklist evidence", "manual":false,
             "createdAt":now, "statusChangedAt":now, "startedAt":null, "completedAt":null,
         }));
-        seed("record.put", json!({
-            "namespace":"myday.goal.v1","user_id":1,"key":format!("1:{goal_id}"),
-            "expected_version":before["version"],"value":goal_record,
-        }), &format!("linked-suggestion-{index}"));
+        seed(
+            "record.put",
+            json!({
+                "namespace":"myday.goal.v1","user_id":1,"key":format!("1:{goal_id}"),
+                "expected_version":before["version"],"value":goal_record,
+            }),
+            &format!("linked-suggestion-{index}"),
+        );
         let pending = record();
         let body = json!({"decision":decision}).to_string();
         json_response(
-            &request_with_body(stranger.address, "POST", &suggestions_route, Some(OTHER_KEY), &body),
+            &request_with_body(
+                stranger.address,
+                "POST",
+                &suggestions_route,
+                Some(OTHER_KEY),
+                &body,
+            ),
             404,
         );
         assert_eq!(record(), pending);
         let view = owner_request("POST", &suggestions_route, &body);
         assert_eq!(view["progress"]["percent"], percent);
         let saved = record();
-        assert_eq!(saved["version"].as_u64(), pending["version"].as_u64().map(|v| v + 1));
-        let item = saved["value"]["items"].as_array().unwrap().iter()
-            .find(|item| item["id"] == id).unwrap();
+        assert_eq!(
+            saved["version"].as_u64(),
+            pending["version"].as_u64().map(|v| v + 1)
+        );
+        let item = saved["value"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap();
         assert_eq!(item["proposal"], expected);
         assert_eq!(owner_request("POST", &suggestions_route, &body), view);
         assert_eq!(record(), saved);

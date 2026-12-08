@@ -142,7 +142,9 @@ fn action_record(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }
     let log_id = required_text(payload, "log_id", 128)?;
     if log_id.starts_with(quality::ID_PREFIX) {
-        return Err(StorageError::new("database_forbidden", "Fetch rules require the native approval transition").into());
+        return Err(
+            StorageError::new("database_forbidden", "Fetch rules require the native approval transition").into()
+        );
     }
     let proposal_id = required_text(payload, "proposal_id", 128)?;
     if session
@@ -183,7 +185,9 @@ fn action_revert(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let reason = optional_text(payload, "reason", "", 500, "optimizer")?;
     let log_id = required_text(payload, "log_id", 128)?;
     if log_id.starts_with(quality::ID_PREFIX) {
-        return Err(StorageError::new("database_forbidden", "Fetch rules require the native revocation transition").into());
+        return Err(
+            StorageError::new("database_forbidden", "Fetch rules require the native revocation transition").into()
+        );
     }
     let count = session.execute(
         "UPDATE optimizer_action_log SET reverted_at = ?, revert_reason = ? WHERE user_id = ? AND id = ?",
@@ -221,12 +225,7 @@ fn fetch_rule_id(proposal_id: &str) -> String {
     format!("{}{:x}", quality::ID_PREFIX, Sha256::digest(proposal_id.as_bytes()))
 }
 
-fn fetch_quality_transition(
-    session: &Session<'_>,
-    payload: &Payload,
-    owner: i64,
-    operation: &str,
-) -> OpResult<Value> {
+fn fetch_quality_transition(session: &Session<'_>, payload: &Payload, owner: i64, operation: &str) -> OpResult<Value> {
     if !quality::owns_operation(owner as u64, operation, payload) {
         return Err(StorageError::new("database_forbidden", "Optimizer fetch-quality request escaped its scope").into());
     }
@@ -234,7 +233,8 @@ fn fetch_quality_transition(
     let Some(proposal) = session.fetch_one(
         "SELECT status, action_type, action_args FROM optimizer_proposals WHERE user_id = ? AND id = ?",
         &params![owner, &proposal_id],
-    )? else {
+    )?
+    else {
         return Ok(json!({"status":"missing"}));
     };
     let proposal = proposal.to_json()?;
@@ -316,9 +316,13 @@ fn active_fetch_quality(session: &Session<'_>, payload: &Payload, owner: i64) ->
     )? {
         let row = row.to_json()?;
         if row["id"] != fetch_rule_id(row["proposal_id"].as_str().unwrap_or_default()) {
-            return Err(StorageError::new("database_integrity", "Fetch rule receipt does not match its proposal").into());
+            return Err(
+                StorageError::new("database_integrity", "Fetch rule receipt does not match its proposal").into()
+            );
         }
-        let rule = row["pre_metric"].as_str().and_then(quality::Rule::from_metric)
+        let rule = row["pre_metric"]
+            .as_str()
+            .and_then(quality::Rule::from_metric)
             .ok_or_else(|| StorageError::new("database_integrity", "Fetch rule evidence missing"))?;
         if rule.is_active(now) {
             domains.insert(rule.domain);

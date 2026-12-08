@@ -2259,7 +2259,12 @@ pub fn repo_request_publication_apply(
     now: f64,
 ) -> ProjectResult<Value> {
     tofu_contracts::assignment_publication::authorize_file_publication(
-        assignment, expected_revision, result_revision, expected_checkpoint_sha, subject_id, now,
+        assignment,
+        expected_revision,
+        result_revision,
+        expected_checkpoint_sha,
+        subject_id,
+        now,
     )
     .map_err(ProjectError::project_dispatch)
 }

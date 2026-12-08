@@ -1289,8 +1289,8 @@ mod tests {
 
     #[test]
     fn verifying_stall_is_reaped_by_watchdog_after_lease_ttl() {
-        let mut nodes = compile_dag_plan(1, None, vec![spec("n1", vec![], vec![], vec!["dir_a"])])
-            .unwrap();
+        let mut nodes =
+            compile_dag_plan(1, None, vec![spec("n1", vec![], vec![], vec!["dir_a"])]).unwrap();
         pump_ready_frontier("/repo", &mut nodes, 2, 1_000);
         crate::topology_tracker::mark_worker_running(
             &mut nodes,

@@ -184,8 +184,11 @@ pub(super) async fn resume(
                     );
                 }
                 let availability = match routes.task_execution().cloned() {
-                    Some(port) => tokio::task::spawn_blocking(move || port.research_review_worker_availability(owner))
-                        .await.unwrap_or(DurableJobAvailability::ProbeUnavailable),
+                    Some(port) => tokio::task::spawn_blocking(move || {
+                        port.research_review_worker_availability(owner)
+                    })
+                    .await
+                    .unwrap_or(DurableJobAvailability::ProbeUnavailable),
                     None => DurableJobAvailability::Unsupported,
                 };
                 match availability {
@@ -403,7 +406,8 @@ async fn resume_survey(
         SurveyPhase::Synthesis | SurveyPhase::MultiSynthesis(_) => "survey_synthesis",
     };
     let state = phase.retained(record);
-    let is_recorded = |state: &Value| state["settlement"]["response"][phase.response_key()].is_object();
+    let is_recorded =
+        |state: &Value| state["settlement"]["response"][phase.response_key()].is_object();
     let recorded = || {
         v4_json_response(
             method,
@@ -417,15 +421,20 @@ async fn resume_survey(
     }
     let record_key = format!("{owner}:{task}");
     let reread_recorded = || async {
-        routes.query("record.get", lookup(RUNS_NAMESPACE, &record_key)).await
+        routes
+            .query("record.get", lookup(RUNS_NAMESPACE, &record_key))
+            .await
             .is_ok_and(|row| is_recorded(phase.retained(&row["value"])))
     };
     let job_id = phase.job_id(owner as u64, task);
-    let queued = |deduped| v4_json_response(
-        method, StatusCode::ACCEPTED,
-        &json!({"task_id":task,"stage":"survey",(field):"queued","queued":true,"deduped":deduped}),
-        request_id,
-    );
+    let queued = |deduped| {
+        v4_json_response(
+            method,
+            StatusCode::ACCEPTED,
+            &json!({"task_id":task,"stage":"survey",(field):"queued","queued":true,"deduped":deduped}),
+            request_id,
+        )
+    };
     if job_state == Some(SurveyJobState::Active) {
         return queued(true);
     }
@@ -434,23 +443,51 @@ async fn resume_survey(
             Ok(SurveyJobState::Active) => queued(true),
             Err(error) => survey_selection_problem(method, path, request_id, error),
             Ok(_) if reread_recorded().await => recorded(),
-            _ => conflict(method, path, request_id, "The Survey phase cannot be retried from its retained model evidence"),
+            _ => conflict(
+                method,
+                path,
+                request_id,
+                "The Survey phase cannot be retried from its retained model evidence",
+            ),
         };
     }
     let payload = json!({"task_id":job_id,"user_id":owner,"task_kind":phase.kind(),
         "idempotency_key":job_id,"now_ms":now_millis(),"payload":survey_worker_payload(phase, task)});
     let command = match random_hex(16) {
         Ok(nonce) => format!("{}-enqueue:{nonce}", phase.kind()),
-        Err(_) => return v4_internal_error(method, "Cannot identify Research Survey dispatch", path, request_id),
+        Err(_) => {
+            return v4_internal_error(
+                method,
+                "Cannot identify Research Survey dispatch",
+                path,
+                request_id,
+            )
+        }
     };
-    match routes.command("worker_job.enqueue", payload.as_object().cloned().expect("job payload"), Some(command)).await {
-        Ok(receipt) if receipt["job"]["taskId"] == job_id
-            && matches!(receipt["job"]["status"].as_str(), Some("queued" | "running")) =>
+    match routes
+        .command(
+            "worker_job.enqueue",
+            payload.as_object().cloned().expect("job payload"),
+            Some(command),
+        )
+        .await
+    {
+        Ok(receipt)
+            if receipt["job"]["taskId"] == job_id
+                && matches!(
+                    receipt["job"]["status"].as_str(),
+                    Some("queued" | "running")
+                ) =>
         {
             queued(receipt["created"] == false)
         }
         Ok(_) if reread_recorded().await => recorded(),
-        Ok(_) => conflict(method, path, request_id, "The resident Survey phase has no active job"),
+        Ok(_) => conflict(
+            method,
+            path,
+            request_id,
+            "The resident Survey phase has no active job",
+        ),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }
@@ -487,12 +524,18 @@ fn survey_selection_problem(
     error: SurveySelectionError,
 ) -> Response<BoxBody> {
     match error {
-        SurveySelectionError::GroupChanged => {
-            conflict(method, path, request_id, "The retained Survey reduction group changed")
-        }
-        SurveySelectionError::JobChanged => {
-            conflict(method, path, request_id, "The retained Survey job identity changed")
-        }
+        SurveySelectionError::GroupChanged => conflict(
+            method,
+            path,
+            request_id,
+            "The retained Survey reduction group changed",
+        ),
+        SurveySelectionError::JobChanged => conflict(
+            method,
+            path,
+            request_id,
+            "The retained Survey job identity changed",
+        ),
         SurveySelectionError::ProbeUnavailable => v4_problem_with_code(
             method,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -501,7 +544,9 @@ fn survey_selection_problem(
             path,
             request_id,
         ),
-        SurveySelectionError::Storage(error) => v4_storage_problem(method, &error, path, request_id, false),
+        SurveySelectionError::Storage(error) => {
+            v4_storage_problem(method, &error, path, request_id, false)
+        }
     }
 }
 
@@ -523,7 +568,10 @@ async fn survey_job_state(
         ("user_id".into(), json!(owner)),
         ("task_id".into(), json!(job_id)),
     ]);
-    let job = routes.query("worker_job.get", payload).await.map_err(SurveySelectionError::Storage)?;
+    let job = routes
+        .query("worker_job.get", payload)
+        .await
+        .map_err(SurveySelectionError::Storage)?;
     if job.is_null() {
         return Ok(SurveyJobState::Missing);
     }
@@ -552,10 +600,18 @@ async fn select_survey_phase(
         let summaries = [input["summary"].clone()];
         tofu_research::research::survey::reduce_groups(&summaries)["needed"] == false
     });
-    let multi_synthesis = survey_map::multi_synthesis_input(task, record, |bytes| format!("{:x}", Sha256::digest(bytes)))
-        .filter(|input| tofu_research::research::survey::synthesis_fits(&input.summaries, input.reduced_from.as_deref()))
-        .map(|input| SurveyPhase::MultiSynthesis(input.ordinal));
-    let [next_reduce, recorded_reduce] = survey_reduction_frontier(task, record).map_err(|_| SurveySelectionError::GroupChanged)?;
+    let multi_synthesis = survey_map::multi_synthesis_input(task, record, |bytes| {
+        format!("{:x}", Sha256::digest(bytes))
+    })
+    .filter(|input| {
+        tofu_research::research::survey::synthesis_fits(
+            &input.summaries,
+            input.reduced_from.as_deref(),
+        )
+    })
+    .map(|input| SurveyPhase::MultiSynthesis(input.ordinal));
+    let [next_reduce, recorded_reduce] =
+        survey_reduction_frontier(task, record).map_err(|_| SurveySelectionError::GroupChanged)?;
     let candidates = [
         valid_synthesis_input.then_some(SurveyPhase::Synthesis),
         multi_synthesis,
@@ -573,9 +629,11 @@ async fn select_survey_phase(
             return Ok(Some((phase, Some(job))));
         }
         let availability = if let Some(port) = routes.task_execution().cloned() {
-            tokio::task::spawn_blocking(move || port.survey_worker_availability(owner, phase.kind()))
-                .await
-                .map_err(|_| SurveySelectionError::ProbeUnavailable)?
+            tokio::task::spawn_blocking(move || {
+                port.survey_worker_availability(owner, phase.kind())
+            })
+            .await
+            .map_err(|_| SurveySelectionError::ProbeUnavailable)?
         } else {
             DurableJobAvailability::Unsupported
         };
@@ -584,7 +642,9 @@ async fn select_survey_phase(
                 return Ok(Some((phase, Some(job))));
             }
             DurableJobAvailability::Unsupported => {}
-            DurableJobAvailability::ProbeUnavailable => return Err(SurveySelectionError::ProbeUnavailable),
+            DurableJobAvailability::ProbeUnavailable => {
+                return Err(SurveySelectionError::ProbeUnavailable)
+            }
         }
     }
     Ok(None)
@@ -622,7 +682,10 @@ fn survey_reduction_frontier(task: &str, record: &Value) -> Result<[Option<Surve
         if state.is_null() {
             return Ok([Some(phase), last]);
         }
-        let expected_ids = group.as_array().into_iter().flatten()
+        let expected_ids = group
+            .as_array()
+            .into_iter()
+            .flatten()
             .flat_map(|summary| summary["paper_ids"].as_array().into_iter().flatten())
             .collect::<Vec<_>>();
         let result = &state["settlement"]["response"]["reduce_summary"];

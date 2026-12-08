@@ -667,9 +667,7 @@ fn payload_cache_matches_a_reference_lru_under_mixed_operations() {
                 if charge(length) <= capacity {
                     model.retain(|(existing, _)| *existing != id);
                     model.push((id, length));
-                    while model.iter().map(|(_, bytes)| charge(*bytes)).sum::<usize>()
-                        > capacity
-                    {
+                    while model.iter().map(|(_, bytes)| charge(*bytes)).sum::<usize>() > capacity {
                         model.remove(0);
                     }
                 }
@@ -741,9 +739,7 @@ fn catalog_addition_keeps_cached_payloads_but_dropping_a_segment_clears_them() {
     let cached = |store: &BlockStore| store.cache.read().unwrap().peek_shared(ids[0]).is_some();
     assert!(cached(&store));
     store
-        .install_payload_manifest(
-            PayloadManifest::new(vec![references[0], references[1]]).unwrap(),
-        )
+        .install_payload_manifest(PayloadManifest::new(vec![references[0], references[1]]).unwrap())
         .unwrap();
     assert!(
         cached(&store),
@@ -1114,10 +1110,7 @@ impl Vfs for LooseRaceVfs {
     fn read_directory(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
         self.inner.read_directory(path)
     }
-    fn read_directory_entries(
-        &self,
-        path: &Path,
-    ) -> io::Result<Vec<crate::vfs::DirectoryEntry>> {
+    fn read_directory_entries(&self, path: &Path) -> io::Result<Vec<crate::vfs::DirectoryEntry>> {
         self.inner.read_directory_entries(path)
     }
     fn read_directory_bounded(
@@ -1145,8 +1138,7 @@ impl Vfs for LooseRaceVfs {
 /// A store whose every read reaches the disk paths under test.
 fn race_store() -> (Arc<LooseRaceVfs>, Arc<BlockStore>) {
     let vfs = LooseRaceVfs::new();
-    let store =
-        Arc::new(BlockStore::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap());
+    let store = Arc::new(BlockStore::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap());
     store.set_cache_capacity_bytes(0).unwrap();
     (vfs, store)
 }
@@ -1575,9 +1567,8 @@ fn cold_loose_reads_skip_the_catalog_after_successive_publications() {
         let (index_reads, index_bytes, admissions) =
             crate::payload_segment::read_path_counters::take_index_work();
         let trace = vfs.trace().unwrap();
-        let count = |kind: Operation| {
-            trace.iter().filter(|operation| **operation == kind).count() as u64
-        };
+        let count =
+            |kind: Operation| trace.iter().filter(|operation| **operation == kind).count() as u64;
         [
             witness_checks,
             index_reads,
@@ -1691,8 +1682,7 @@ fn catalog_layout(segment_number: usize, blocks: usize, id: BlockId) -> (u64, u6
 }
 
 fn flip_segment_byte(vfs: &DeterministicVfs, segment_id: Uuid, offset: u64) {
-    let path =
-        Path::new("/data/payload-segments").join(format!("{}.pseg", segment_id.simple()));
+    let path = Path::new("/data/payload-segments").join(format!("{}.pseg", segment_id.simple()));
     let mut file = vfs
         .open(
             &path,
@@ -2035,8 +2025,7 @@ fn a_current_location_table_sends_uncatalogued_blocks_to_their_loose_copy() {
     let manifest = PayloadManifest::new(references).unwrap();
     let loose = store.put_loose(b"loose beside the catalog").unwrap();
     drop(store);
-    let reopened =
-        BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
+    let reopened = BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
     reopened.set_cache_capacity_bytes(0).unwrap();
     reopened
         .install_recovery_payload_manifest(manifest)
@@ -2603,8 +2592,8 @@ fn published_location_table_cold_read_measurement() {
     let segments = env("TOFU_DB_COLD_READ_BENCH_SEGMENTS", 1_024);
     let blocks = env("TOFU_DB_COLD_READ_BENCH_BLOCKS", 8_192);
     let reads = env("TOFU_DB_COLD_READ_BENCH_READS", 200).min(segments);
-    let directory = std::path::PathBuf::from(root)
-        .join(format!("located-read-{}", Uuid::new_v4().simple()));
+    let directory =
+        std::path::PathBuf::from(root).join(format!("located-read-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&directory).unwrap();
     let built = std::time::Instant::now();
     let references = {
@@ -2707,8 +2696,8 @@ fn concurrent_packed_read_measurement() {
     let hot = env("TOFU_DB_CONCURRENT_READ_BENCH_HOT_SEGMENTS", 16).clamp(1, segments);
     let threads = env("TOFU_DB_CONCURRENT_READ_BENCH_THREADS", 64);
     let reads = env("TOFU_DB_CONCURRENT_READ_BENCH_READS", 2_000);
-    let directory = std::path::PathBuf::from(root)
-        .join(format!("concurrent-read-{}", Uuid::new_v4().simple()));
+    let directory =
+        std::path::PathBuf::from(root).join(format!("concurrent-read-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&directory).unwrap();
     let references = {
         let store = BlockStore::initialize(&directory).unwrap();
@@ -2753,8 +2742,7 @@ fn concurrent_packed_read_measurement() {
                         state ^= state << 17;
                         let segment_number = (state % hot as u64) as usize;
                         let block_number = ((state >> 32) % blocks as u64) as usize;
-                        let bytes =
-                            format!("catalog-{segment_number}-{block_number}").into_bytes();
+                        let bytes = format!("catalog-{segment_number}-{block_number}").into_bytes();
                         assert_eq!(store.get(BlockId::for_payload(&bytes)).unwrap(), bytes);
                     }
                 });
@@ -2960,9 +2948,7 @@ fn traversal_reader_measurement() {
     let probes = |block_number: usize| -> Vec<BlockId> {
         (0..segments)
             .map(|segment_number| {
-                BlockId::for_payload(
-                    format!("catalog-{segment_number}-{block_number}").as_bytes(),
-                )
+                BlockId::for_payload(format!("catalog-{segment_number}-{block_number}").as_bytes())
             })
             .collect()
     };
@@ -3852,8 +3838,7 @@ fn overlapping_segment_catalog_skips_verified_negative_indexes() {
         .unwrap();
     store.verify_payload_segment(reference).unwrap();
     store.save_read_hints().unwrap();
-    let first_open =
-        BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
+    let first_open = BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
     first_open
         .install_recovery_payload_manifest(manifest.clone())
         .unwrap();
@@ -3883,8 +3868,7 @@ fn overlapping_segment_catalog_skips_verified_negative_indexes() {
         .count();
     assert!(opens < 12, "negative segment probes reopened {opens} files");
     store.save_read_hints().unwrap();
-    let reopened =
-        BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
+    let reopened = BlockStore::open_with_vfs(Path::new("/data"), Arc::new(vfs.clone())).unwrap();
     reopened
         .install_recovery_payload_manifest(manifest.clone())
         .unwrap();
@@ -4740,9 +4724,7 @@ fn block_listing_holds_one_shard_at_a_time_past_any_store_wide_total() {
         .unwrap();
     // Each callback held its own shard's 10 IDs, never the store's 40.
     assert_eq!(visited, expected);
-    assert!(
-        visited.values().map(Vec::len).sum::<usize>() > RETIRED_LISTING_TOTAL_AT_TEST_SCALE
-    );
+    assert!(visited.values().map(Vec::len).sum::<usize>() > RETIRED_LISTING_TOTAL_AT_TEST_SCALE);
 }
 
 #[test]
@@ -5200,8 +5182,7 @@ fn deep_duplicate_restages_but_full_reads_stay_complete() {
     packed_ids.push(floor_id);
     // The shared block exists only inside the packed segment — never as a
     // loose copy — so the windowed probe genuinely cannot reach it.
-    let mut offline: std::collections::HashMap<BlockId, Vec<u8>> =
-        std::collections::HashMap::new();
+    let mut offline: std::collections::HashMap<BlockId, Vec<u8>> = std::collections::HashMap::new();
     offline.insert(floor_id, floor_payload);
     offline.insert(shared_id, shared.clone());
     let original_segment = store

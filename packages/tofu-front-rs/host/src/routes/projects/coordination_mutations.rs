@@ -764,7 +764,10 @@ pub(super) async fn handle_browse(
 pub(crate) fn parse_browse_request(
     params: &Map<String, Value>,
 ) -> Result<(Option<String>, bool), &'static str> {
-    if params.keys().any(|key| !matches!(key.as_str(), "path" | "showHidden")) {
+    if params
+        .keys()
+        .any(|key| !matches!(key.as_str(), "path" | "showHidden"))
+    {
         return Err("Unknown project browse parameter");
     }
     let path = match params.get("path") {

@@ -16,8 +16,8 @@ use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use tofu_paper::build_runner::{
-    bundle, check_cancelled, compiler, contract, relative_posix, sources, synctex,
-    Cancel, Emit, Fault, Outcome, Supervisor, TemporaryDirectory,
+    bundle, check_cancelled, compiler, contract, relative_posix, sources, synctex, Cancel, Emit,
+    Fault, Outcome, Supervisor, TemporaryDirectory,
 };
 
 struct NodeSupervisor;

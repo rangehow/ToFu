@@ -14,9 +14,9 @@ use tofu_project::{
     dispatch_core::{scope_relative_allowed, scope_validate_profile_rules},
     error::ProjectError,
     git_lanes_engine::{
-        create_assignment_writer, integration_project_root, integration_writer,
-        managed_references, prepare_integration_checkpoint, prepare_managed_folder,
-        ManagedFolderOptions, ManagedReferences,
+        create_assignment_writer, integration_project_root, integration_writer, managed_references,
+        prepare_integration_checkpoint, prepare_managed_folder, ManagedFolderOptions,
+        ManagedReferences,
     },
 };
 
@@ -102,11 +102,18 @@ impl<'a> FileWorker<'a> {
         let mut workspace = worker.workspace()?;
         if workspace.is_null() {
             worker.check_workspace_admission(&row)?;
-            let options = ManagedFolderOptions { apply: true, ..Default::default() };
+            let options = ManagedFolderOptions {
+                apply: true,
+                ..Default::default()
+            };
             prepare_managed_folder(root, &options, || {
-                let current = read_grant(ctx, project, assignment).map_err(ProjectError::runtime)?;
-                worker.check_workspace_admission(&current).map_err(ProjectError::aborted)
-            }).map_err(|error| error.to_json_string())?;
+                let current =
+                    read_grant(ctx, project, assignment).map_err(ProjectError::runtime)?;
+                worker
+                    .check_workspace_admission(&current)
+                    .map_err(ProjectError::aborted)
+            })
+            .map_err(|error| error.to_json_string())?;
             let current = read_grant(ctx, project, assignment)?;
             worker.check_workspace_admission(&current)?;
             let writer = create_assignment_writer(
@@ -332,15 +339,13 @@ impl<'a> FileWorker<'a> {
             &row,
             &self.safe_work,
             |changed| {
-                if changed
-                    .iter()
-                    .all(|name| {
-                        scope_relative_allowed(&json!(name), paths, false)
-                            && self.references.as_ref().is_none_or(|references| {
-                                !references.overlaps_mutation(Path::new(name))
-                            })
-                    })
-                {
+                if changed.iter().all(|name| {
+                    scope_relative_allowed(&json!(name), paths, false)
+                        && self
+                            .references
+                            .as_ref()
+                            .is_none_or(|references| !references.overlaps_mutation(Path::new(name)))
+                }) {
                     Ok(())
                 } else {
                     Err(tofu_project::error::ProjectError::value(

@@ -13,7 +13,9 @@ use tofu_harness_index::{
 };
 
 fn random_unit_vec(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f32> {
-    let mut v: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0_f32..1.0_f32)).collect();
+    let mut v: Vec<f32> = (0..dim)
+        .map(|_| rng.random_range(-1.0_f32..1.0_f32))
+        .collect();
     let norm = l2_norm(&v);
     if norm > 0.0 {
         for x in &mut v {
@@ -106,7 +108,10 @@ fn hnsw_1600_clustered_128d_recall_at_10_and_latency() {
     assert_eq!(meta.count, n as u64);
     assert_eq!(meta.dim, dim as u32);
     assert!(meta.entry_point.is_some());
-    assert!(meta.max_level >= 1, "expected multi-layer HNSW graph for 1,600 vectors");
+    assert!(
+        meta.max_level >= 1,
+        "expected multi-layer HNSW graph for 1,600 vectors"
+    );
 
     // Generate 100 queries near clusters (80%) + uniform random directions (20%).
     let mut queries = Vec::with_capacity(num_queries);
@@ -179,7 +184,10 @@ fn hnsw_l2_and_dot_product_recall_above_exact_threshold() {
         let (centroids, vectors) = generate_clustered_vectors(&mut rng, n, dim, 12, 0.2);
 
         let mut kv = MemKv::new();
-        let idx = VectorIndex::new(IndexScope::for_tenant("bench", "metric_check").unwrap(), metric);
+        let idx = VectorIndex::new(
+            IndexScope::for_tenant("bench", "metric_check").unwrap(),
+            metric,
+        );
 
         let corpus: Vec<(String, Vec<f32>)> = vectors
             .into_iter()
@@ -434,12 +442,20 @@ fn cow_branch_isolation_with_500_shared_ancestors_and_conflicting_branches() {
     let a_hybrid = idx
         .search(
             &branch_a,
-            &HybridQuery::hybrid("release_target QuantumRouterAlpha NebulaProxyBeta", topic_vec.clone(), 40),
+            &HybridQuery::hybrid(
+                "release_target QuantumRouterAlpha NebulaProxyBeta",
+                topic_vec.clone(),
+                40,
+            ),
         )
         .unwrap();
     assert!(!a_hybrid.is_empty());
-    assert!(a_hybrid.iter().any(|h| h.doc_id.starts_with("branch_a_fact_")));
-    assert!(a_hybrid.iter().all(|h| !h.doc_id.starts_with("branch_b_fact_")));
+    assert!(a_hybrid
+        .iter()
+        .any(|h| h.doc_id.starts_with("branch_a_fact_")));
+    assert!(a_hybrid
+        .iter()
+        .all(|h| !h.doc_id.starts_with("branch_b_fact_")));
     assert!(idx
         .search(&branch_a, &HybridQuery::text("NebulaProxyBeta", 10))
         .unwrap()
@@ -459,12 +475,20 @@ fn cow_branch_isolation_with_500_shared_ancestors_and_conflicting_branches() {
     let b_hybrid = idx
         .search(
             &branch_b,
-            &HybridQuery::hybrid("release_target QuantumRouterAlpha NebulaProxyBeta", topic_vec.clone(), 40),
+            &HybridQuery::hybrid(
+                "release_target QuantumRouterAlpha NebulaProxyBeta",
+                topic_vec.clone(),
+                40,
+            ),
         )
         .unwrap();
     assert!(!b_hybrid.is_empty());
-    assert!(b_hybrid.iter().any(|h| h.doc_id.starts_with("branch_b_fact_")));
-    assert!(b_hybrid.iter().all(|h| !h.doc_id.starts_with("branch_a_fact_")));
+    assert!(b_hybrid
+        .iter()
+        .any(|h| h.doc_id.starts_with("branch_b_fact_")));
+    assert!(b_hybrid
+        .iter()
+        .all(|h| !h.doc_id.starts_with("branch_a_fact_")));
     assert!(idx
         .search(&branch_b, &HybridQuery::text("QuantumRouterAlpha", 10))
         .unwrap()
@@ -487,7 +511,11 @@ fn cow_branch_isolation_with_500_shared_ancestors_and_conflicting_branches() {
     assert!(b_ancestor_1[0]
         .matched_terms
         .contains(&"handle_branch_fork_1".to_string()));
-    assert!(idx.bm25().get_document(&branch_a, "ancestor_0001").unwrap().is_none());
+    assert!(idx
+        .bm25()
+        .get_document(&branch_a, "ancestor_0001")
+        .unwrap()
+        .is_none());
     let a_ancestor_1 = idx
         .search(&branch_a, &HybridQuery::text("handle_branch_fork_1", 20))
         .unwrap();
@@ -504,7 +532,10 @@ fn cow_branch_isolation_with_500_shared_ancestors_and_conflicting_branches() {
         let hit_cjk = idx
             .search(branch, &HybridQuery::text("分支隔离方案_398", 5))
             .unwrap();
-        assert!(!hit_cjk.is_empty(), "branch {name} missed CJK ancestor_0398");
+        assert!(
+            !hit_cjk.is_empty(),
+            "branch {name} missed CJK ancestor_0398"
+        );
         assert_eq!(hit_cjk[0].doc_id, "ancestor_0398");
     }
 
@@ -512,7 +543,10 @@ fn cow_branch_isolation_with_500_shared_ancestors_and_conflicting_branches() {
     assert_eq!(idx.bm25().corpus_stats(&base_kv).unwrap().doc_count, 500);
     assert_eq!(idx.vector().metadata(&base_kv).unwrap().unwrap().count, 500);
     assert!(idx
-        .search(&base_kv, &HybridQuery::text("QuantumRouterAlpha NebulaProxyBeta", 10))
+        .search(
+            &base_kv,
+            &HybridQuery::text("QuantumRouterAlpha NebulaProxyBeta", 10)
+        )
         .unwrap()
         .is_empty());
 }
@@ -528,7 +562,11 @@ fn deterministic_replay_produces_bit_identical_kv_and_search_results() {
         .enumerate()
         .map(|(i, emb)| HybridDoc {
             id: format!("replay_doc_{i:04}"),
-            text: format!("Replay event #{i}: commit_tx_{} 事务日志 checkpoint {}", i % 17, i),
+            text: format!(
+                "Replay event #{i}: commit_tx_{} 事务日志 checkpoint {}",
+                i % 17,
+                i
+            ),
             embedding: Some(emb),
             namespace: format!("ns_{}", i % 3),
             metadata: json!({"step": i, "group": i % 4}),
@@ -628,7 +666,11 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
     };
 
     let a_hits = tenant_a.search(&kv, &query).unwrap();
-    assert_eq!(a_hits.len(), 10, "expected all 10 VIP docs inside 380-node HNSW");
+    assert_eq!(
+        a_hits.len(),
+        10,
+        "expected all 10 VIP docs inside 380-node HNSW"
+    );
     for hit in &a_hits {
         assert!(hit.doc_id.starts_with("a_"));
         assert_eq!(hit.namespace, "vip");
@@ -643,11 +685,13 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
     // Verify Bm25Index independently confirms tenant isolation.
     let bm25_b = Bm25Index::new(IndexScope::for_tenant("tenant_b", "idx").unwrap());
     assert_eq!(bm25_b.corpus_stats(&kv).unwrap().doc_count, 1);
-    assert!(bm25_b
-        .search_bm25(&kv, "secret_tenant_b", &SearchFilter::default(), 5)
-        .unwrap()
-        .len()
-        == 1);
+    assert!(
+        bm25_b
+            .search_bm25(&kv, "secret_tenant_b", &SearchFilter::default(), 5)
+            .unwrap()
+            .len()
+            == 1
+    );
 }
 
 #[test]
@@ -663,7 +707,10 @@ fn exact_scan_to_hnsw_threshold_transition_and_back() {
     for (i, v) in vecs.iter().enumerate().take(EXACT_SCAN_THRESHOLD as usize) {
         idx.upsert_vector(&mut kv, &format!("v_{i:03}"), v).unwrap();
     }
-    assert_eq!(idx.metadata(&kv).unwrap().unwrap().count, EXACT_SCAN_THRESHOLD);
+    assert_eq!(
+        idx.metadata(&kv).unwrap().unwrap().count,
+        EXACT_SCAN_THRESHOLD
+    );
     let exact_hit = idx.search_vectors(&kv, &vecs[42], 1).unwrap();
     assert_eq!(exact_hit[0].doc_id, "v_042");
 
@@ -681,7 +728,10 @@ fn exact_scan_to_hnsw_threshold_transition_and_back() {
     for i in (EXACT_SCAN_THRESHOLD as usize)..270 {
         assert!(idx.delete_vector(&mut kv, &format!("v_{i:03}")).unwrap());
     }
-    assert_eq!(idx.metadata(&kv).unwrap().unwrap().count, EXACT_SCAN_THRESHOLD);
+    assert_eq!(
+        idx.metadata(&kv).unwrap().unwrap().count,
+        EXACT_SCAN_THRESHOLD
+    );
     let back_exact = idx.search_vectors(&kv, &vecs[42], 1).unwrap();
     assert_eq!(back_exact[0].doc_id, "v_042");
 }
@@ -738,19 +788,22 @@ fn corrupt_kv_and_invalid_inputs_return_explicit_errors_without_panicking() {
     let vidx = VectorIndex::cosine(scope.clone());
 
     let mut kv = MemKv::new();
-    kv.put(b"t/corrupt/vec/vmeta".to_vec(), vec![0u8; 5]).unwrap();
+    kv.put(b"t/corrupt/vec/vmeta".to_vec(), vec![0u8; 5])
+        .unwrap();
     assert!(matches!(vidx.metadata(&kv), Err(IndexError::Codec(_))));
 
     // Unknown metric tag in valid-length 31-byte vmeta.
     let mut bad_metric_meta = vec![0u8; 31];
     bad_metric_meta[0] = 4; // dim = 4
     bad_metric_meta[4] = 99; // invalid metric tag
-    kv.put(b"t/corrupt/vec/vmeta".to_vec(), bad_metric_meta).unwrap();
+    kv.put(b"t/corrupt/vec/vmeta".to_vec(), bad_metric_meta)
+        .unwrap();
     assert!(matches!(vidx.metadata(&kv), Err(IndexError::Codec(_))));
 
     // Corrupted vector payload containing NaN.
     let mut kv2 = MemKv::new();
-    vidx.upsert_vector(&mut kv2, "ok", &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    vidx.upsert_vector(&mut kv2, "ok", &[1.0, 0.0, 0.0, 0.0])
+        .unwrap();
     let mut nan_payload = Vec::new();
     nan_payload.extend_from_slice(&1.0_f32.to_le_bytes());
     nan_payload.extend_from_slice(&f32::NAN.to_le_bytes());
@@ -768,9 +821,13 @@ fn corrupt_kv_and_invalid_inputs_return_explicit_errors_without_panicking() {
     // Corrupted BM25 DocMeta JSON & non-UTF8 posting key.
     let mut kv3 = MemKv::new();
     let bm25 = Bm25Index::new(IndexScope::for_tenant("corrupt", "bm25").unwrap());
-    bm25.upsert_document(&mut kv3, "d1", "hello", json!({}), 1).unwrap();
-    kv3.put(b"t/corrupt/bm25/doc/d1".to_vec(), b"{not valid json".to_vec())
+    bm25.upsert_document(&mut kv3, "d1", "hello", json!({}), 1)
         .unwrap();
+    kv3.put(
+        b"t/corrupt/bm25/doc/d1".to_vec(),
+        b"{not valid json".to_vec(),
+    )
+    .unwrap();
     assert!(matches!(
         bm25.search_bm25(&kv3, "hello", &SearchFilter::default(), 5),
         Err(IndexError::Codec(_))

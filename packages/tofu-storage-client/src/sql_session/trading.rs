@@ -7,8 +7,7 @@ use tofu_contracts::trading_replay_read::{Projection, PERFORMANCE_STEPS};
 use crate::contract::{
     trading_key_in_owner_scope, trading_market_archive, trading_owner_prefix,
     trading_replay_step_prefix, trading_storage_manifest, TRADING_BATCH, TRADING_GET, TRADING_LIST,
-    TRADING_MANIFEST_GET,
-    TRADING_PUT,
+    TRADING_MANIFEST_GET, TRADING_PUT,
 };
 
 pub(super) fn operation_kind(

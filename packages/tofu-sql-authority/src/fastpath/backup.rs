@@ -127,16 +127,11 @@ fn pin(source: &Path, destination: &Path, require_hardlink: bool, at: Instant) -
     if error.raw_os_error() != Some(libc::EXDEV) {
         let sibling = storage::appended(source, &format!(".backup-link-{}", uuid::Uuid::new_v4().simple()));
         if fs::hard_link(source, &sibling).is_ok() {
-            let source_parent = source
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
+            let source_parent = source.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
             storage::sync_dir(source_parent)?;
             if fs::rename(&sibling, destination).is_ok() {
-                let destination_parent = destination
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
+                let destination_parent =
+                    destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
                 storage::sync_dir(destination_parent)?;
                 return Ok("hardlink-rename");
             }

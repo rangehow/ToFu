@@ -89,21 +89,20 @@ pub(super) async fn handle_digest(
     request_id: &str,
     owner_id: i64,
 ) -> Option<Response<BoxBody>> {
-    let window_hours: f64 =
-        match query_param(query, "window_hours").filter(|s| !s.is_empty()) {
-            None => 24.0,
-            Some(raw) => match raw.trim().parse::<f64>() {
-                Ok(v) if v.is_finite() => v,
-                _ => {
-                    return Some(v4_bad_request(
-                        method,
-                        "invalid numeric parameter",
-                        path,
-                        request_id,
-                    ));
-                }
-            },
-        };
+    let window_hours: f64 = match query_param(query, "window_hours").filter(|s| !s.is_empty()) {
+        None => 24.0,
+        Some(raw) => match raw.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                return Some(v4_bad_request(
+                    method,
+                    "invalid numeric parameter",
+                    path,
+                    request_id,
+                ));
+            }
+        },
+    };
     let max_items: i64 = match query_param(query, "max_items").filter(|s| !s.is_empty()) {
         None => 20,
         Some(raw) => match raw.trim().parse::<i64>() {
@@ -118,21 +117,21 @@ pub(super) async fn handle_digest(
             }
         },
     };
-    let escalate_factor: f64 =
-        match query_param(query, "escalate_factor").filter(|s| !s.is_empty()) {
-            None => 3.0,
-            Some(raw) => match raw.trim().parse::<f64>() {
-                Ok(v) if v.is_finite() => v,
-                _ => {
-                    return Some(v4_bad_request(
-                        method,
-                        "invalid numeric parameter",
-                        path,
-                        request_id,
-                    ));
-                }
-            },
-        };
+    let escalate_factor: f64 = match query_param(query, "escalate_factor").filter(|s| !s.is_empty())
+    {
+        None => 3.0,
+        Some(raw) => match raw.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                return Some(v4_bad_request(
+                    method,
+                    "invalid numeric parameter",
+                    path,
+                    request_id,
+                ));
+            }
+        },
+    };
     if !(1.0..=168.0).contains(&window_hours) {
         return Some(v4_bad_request(
             method,
@@ -174,7 +173,9 @@ pub(super) async fn handle_digest(
                 max_items as usize,
             )
             .await;
-            return Some(v4_conditional_read_response(method, headers, &data, request_id));
+            return Some(v4_conditional_read_response(
+                method, headers, &data, request_id,
+            ));
         }
     };
     let rows = raw
@@ -200,8 +201,7 @@ pub(super) async fn handle_digest(
             .and_then(|m| m.get("ts"))
             .map(|v| val_i64(Some(v)))
             .unwrap_or(0);
-        let should_refresh =
-            last_ts == 0 || ((now_ms - last_ts) as f64) >= interval_s * 1000.0;
+        let should_refresh = last_ts == 0 || ((now_ms - last_ts) as f64) >= interval_s * 1000.0;
         let refreshed = if should_refresh {
             let mut top: Vec<&Map<String, Value>> = rows_for_baseline
                 .iter()
@@ -571,8 +571,12 @@ pub(super) async fn handle_client_relay(
             request_id,
         ),
         Ok(Err(_)) | Err(_) => super::super::v4_problem_with_code(
-            method, StatusCode::SERVICE_UNAVAILABLE, "client_log_storage_unavailable",
-            "The browser log batch could not be durably stored.", path, request_id,
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_log_storage_unavailable",
+            "The browser log batch could not be durably stored.",
+            path,
+            request_id,
         ),
     })
 }
@@ -1847,7 +1851,13 @@ async fn incident_digest(
         });
     };
     if !is_admin {
-        for key in ["inventory", "maintenance", "policy", "evidence_paths", "output_bytes"] {
+        for key in [
+            "inventory",
+            "maintenance",
+            "policy",
+            "evidence_paths",
+            "output_bytes",
+        ] {
             report.remove(key);
         }
         if let Some(summary) = report.get_mut("summary").and_then(Value::as_object_mut) {

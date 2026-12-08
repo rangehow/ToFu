@@ -29,8 +29,7 @@ fn requested() -> BTreeSet<String> {
 pub fn status() -> Value {
     let enabled = enabled();
     let requested: Vec<String> = if enabled { requested().into_iter().collect() } else { Vec::new() };
-    let consumed: Vec<String> =
-        if enabled { lock_unpoisoned(&CONSUMED).iter().cloned().collect() } else { Vec::new() };
+    let consumed: Vec<String> = if enabled { lock_unpoisoned(&CONSUMED).iter().cloned().collect() } else { Vec::new() };
     json!({"enabled": enabled, "requested": requested, "consumed": consumed})
 }
 

@@ -6,4 +6,3 @@ pub mod contract;
 pub mod cron;
 pub mod manager;
 pub mod proactive;
-

@@ -425,7 +425,11 @@ mod tests {
         let scratch = ScratchRoot::open_at(root.clone()).unwrap();
         let mut stale = scratch.identity().clone();
         let pid = stale["pid"].as_u64().unwrap();
-        let start = stale["start_ticks"].as_u64().unwrap().checked_add(1).unwrap();
+        let start = stale["start_ticks"]
+            .as_u64()
+            .unwrap()
+            .checked_add(1)
+            .unwrap();
         stale["start_ticks"] = json!(start);
         let stale_dir = root.join(format!("engine-{pid}-{start}"));
         create_private_dir(&stale_dir).unwrap();

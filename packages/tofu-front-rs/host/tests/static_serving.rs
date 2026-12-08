@@ -39,10 +39,7 @@ fn temp_static_dir(label: &str) -> PathBuf {
     dir
 }
 
-async fn start_host(
-    static_root: PathBuf,
-    index_file: PathBuf,
-) -> std::net::SocketAddr {
+async fn start_host(static_root: PathBuf, index_file: PathBuf) -> std::net::SocketAddr {
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         static_root,

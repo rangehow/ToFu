@@ -729,7 +729,8 @@ impl Bridge {
         arguments: Value,
         options: CallOptions,
     ) -> Result<CallOutput, CallError> {
-        self.call_tool_authorized(namespaced, arguments, options, None).await
+        self.call_tool_authorized(namespaced, arguments, options, None)
+            .await
     }
 
     async fn call_tool_authorized(
@@ -960,7 +961,14 @@ impl Bridge {
 
         let started = Instant::now();
         let result = match self
-            .attempt(&server, &tool_name, &arguments_map, timeout, &options, automation_read)
+            .attempt(
+                &server,
+                &tool_name,
+                &arguments_map,
+                timeout,
+                &options,
+                automation_read,
+            )
             .await
         {
             Ok(result) => result,
@@ -994,7 +1002,14 @@ impl Bridge {
                         return Err(error);
                     }
                     return match self
-                        .attempt(&server, &tool_name, &arguments_map, timeout, &options, automation_read)
+                        .attempt(
+                            &server,
+                            &tool_name,
+                            &arguments_map,
+                            timeout,
+                            &options,
+                            automation_read,
+                        )
                         .await
                     {
                         Ok(result) => {
@@ -1040,7 +1055,14 @@ impl Bridge {
             &format!("[MCP:Call] {server}.{tool_name} repeating once with the renewed credential"),
         );
         match self
-            .attempt(&server, &tool_name, &arguments_map, timeout, &options, automation_read)
+            .attempt(
+                &server,
+                &tool_name,
+                &arguments_map,
+                timeout,
+                &options,
+                automation_read,
+            )
             .await
         {
             Ok(result) => Ok(CallOutput::Result(result)),
@@ -1166,8 +1188,14 @@ impl Bridge {
         state
             .servers
             .iter()
-            .filter(|(name, handle)| !confirmed_only || state.parked.contains(*name) ||
-                handle.session.as_ref().is_some_and(|session| !session.is_transport_closed()))
+            .filter(|(name, handle)| {
+                !confirmed_only
+                    || state.parked.contains(*name)
+                    || handle
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| !session.is_transport_closed())
+            })
             .map(|(name, h)| {
                 let tool_names: Vec<&str> = h
                     .tools

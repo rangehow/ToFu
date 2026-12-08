@@ -611,10 +611,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(
-            section,
-            "== bg_1 (background command) ==\ncompleted:\n\nok"
-        );
+        assert_eq!(section, "== bg_1 (background command) ==\ncompleted:\n\nok");
         assert_eq!(
             format_kill_handle_outcome("bg_1", "command", "running", true, false)["killed"],
             true

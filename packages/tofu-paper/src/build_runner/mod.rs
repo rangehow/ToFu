@@ -18,7 +18,6 @@ pub mod toolchain;
 #[cfg(test)]
 mod tests;
 
-
 use std::path::{Path, PathBuf};
 use std::process::ChildStdout;
 use std::sync::{Arc, OnceLock};
@@ -154,7 +153,9 @@ pub struct TemporaryDirectory {
 
 impl TemporaryDirectory {
     pub fn create(parent: Option<&Path>) -> Outcome<Self> {
-        let parent = parent.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+        let parent = parent
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
         let path = parent.join(format!("tofu-paper-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir(&path)?;
         Ok(Self { path })
@@ -230,27 +231,20 @@ pub fn build_streaming(
     let edited = sources::contained_path(&project, Path::new(edited_file)).map_err(fault)?;
     let edited = relative_posix(&project, &edited).unwrap_or_default();
     let temporary = TemporaryDirectory::create(None).map_err(fault)?;
-    let snapshot = sources::snapshot_sources(
-        &project,
-        &main,
-        &temporary.path.join("sources"),
-        cancel,
-    )
-    .map_err(fault)?;
+    let snapshot =
+        sources::snapshot_sources(&project, &main, &temporary.path.join("sources"), cancel)
+            .map_err(fault)?;
     let identity = compiler::Identity {
         owner_user_id,
         document_id: document_id.to_owned(),
         build_id: build_id.to_owned(),
         engine: engine.to_owned(),
     };
-    let build = compiler::compile_snapshot(
-        &snapshot,
-        &temporary.path.join("build"),
-        &identity,
-        cancel,
-    )
-    .map_err(fault)?;
-    let location = synctex::build_location(&build, &snapshot, &edited, line, needle).map_err(fault)?;
+    let build =
+        compiler::compile_snapshot(&snapshot, &temporary.path.join("build"), &identity, cancel)
+            .map_err(fault)?;
+    let location =
+        synctex::build_location(&build, &snapshot, &edited, line, needle).map_err(fault)?;
     let send = |stream: &str, data: String| -> Outcome<()> {
         emit(stream, data).map_err(|error| {
             if error.contains("exceeds") {
@@ -284,24 +278,16 @@ pub fn build_project_explicit(
     let project = sources::canonical(project_root)?;
     let main = sources::contained_path(&project, Path::new(main_file))?;
     let temporary = TemporaryDirectory::create(None)?;
-    let snapshot = sources::snapshot_sources(
-        &project,
-        &main,
-        &temporary.path.join("sources"),
-        cancel,
-    )?;
+    let snapshot =
+        sources::snapshot_sources(&project, &main, &temporary.path.join("sources"), cancel)?;
     let identity = compiler::Identity {
         owner_user_id,
         document_id: document_id.to_owned(),
         build_id: build_id.to_owned(),
         engine: engine.to_owned(),
     };
-    let build = compiler::compile_snapshot(
-        &snapshot,
-        &temporary.path.join("build"),
-        &identity,
-        cancel,
-    )?;
+    let build =
+        compiler::compile_snapshot(&snapshot, &temporary.path.join("build"), &identity, cancel)?;
     check_cancelled(cancel)?;
     let mut artifacts = Vec::new();
     for row in build
@@ -315,7 +301,10 @@ pub fn build_project_explicit(
         let name = row["name"].as_str().unwrap_or("");
         let path = build.directory.join(name);
         if &compiler::artifact_metadata(&path)? != row {
-            return Err(Fault::build("artifact_changed", "Paper artifact changed before transfer"));
+            return Err(Fault::build(
+                "artifact_changed",
+                "Paper artifact changed before transfer",
+            ));
         }
         let bytes = std::fs::read(&path)?;
         artifacts.push((name.to_owned(), bytes));

@@ -34,17 +34,18 @@ fn scoped_nonce(value: Option<&str>) -> bool {
 }
 
 fn task_id(payload: &Map<String, Value>) -> Option<&str> {
-    payload
-        .get("key")?
-        .as_str()
-        .filter(|id| is_task_id(id) || is_agent_id(id) || super::headless_client_sqlite::is_task_id(id))
+    payload.get("key")?.as_str().filter(|id| {
+        is_task_id(id) || is_agent_id(id) || super::headless_client_sqlite::is_task_id(id)
+    })
 }
 
 pub fn event_read(payload: &Map<String, Value>, page: bool) -> bool {
     payload
         .get("task_id")
         .and_then(Value::as_str)
-        .is_some_and(|id| is_task_id(id) || is_agent_id(id) || super::headless_client_sqlite::is_task_id(id))
+        .is_some_and(|id| {
+            is_task_id(id) || is_agent_id(id) || super::headless_client_sqlite::is_task_id(id)
+        })
         && payload.keys().all(|key| {
             matches!(key.as_str(), "task_id" | "user_id" | EVENTS_SCOPE)
                 || (page && matches!(key.as_str(), "after_sequence" | "limit"))

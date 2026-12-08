@@ -480,7 +480,14 @@ pub fn send(
     options: &Options,
     on_socket: &mut dyn FnMut(&TcpStream),
 ) -> Result<Response, Error> {
-    send_body(method, url, headers, RequestBody::Bytes(body), options, on_socket)
+    send_body(
+        method,
+        url,
+        headers,
+        RequestBody::Bytes(body),
+        options,
+        on_socket,
+    )
 }
 
 enum RequestBody<'a> {
@@ -500,7 +507,14 @@ pub(crate) fn send_interactive(
     options: &Options,
     on_socket: &mut dyn FnMut(&TcpStream),
 ) -> Result<Response, Error> {
-    send_body("PUT", url, headers, RequestBody::Stream(input), options, on_socket)
+    send_body(
+        "PUT",
+        url,
+        headers,
+        RequestBody::Stream(input),
+        options,
+        on_socket,
+    )
 }
 
 fn send_body(

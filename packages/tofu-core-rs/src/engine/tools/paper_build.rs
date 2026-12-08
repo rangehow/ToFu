@@ -181,12 +181,21 @@ pub(crate) fn run_for_owner(
             "namespace":paper_build_viewer::TASK_NAMESPACE,
             "key":paper_build_viewer::task_key(owner, task_id),
         });
-        let lease = storage.query("record.get", selector.as_object(), None, None)
-            .map_err(|_| PaperError::build_error("paper_runtime_unavailable", "The paper viewer store is unavailable"))?;
+        let lease = storage
+            .query("record.get", selector.as_object(), None, None)
+            .map_err(|_| {
+                PaperError::build_error(
+                    "paper_runtime_unavailable",
+                    "The paper viewer store is unavailable",
+                )
+            })?;
         if lease["value"]["conversation_id"] != conversation
             || !paper_build_viewer::is_attached(&lease["value"], owner, task_id, now_ms() as u64)
         {
-            return Err(PaperError::build_error(paper_build_viewer::CANCELLED_CODE, "The paper viewer subscription ended"));
+            return Err(PaperError::build_error(
+                paper_build_viewer::CANCELLED_CODE,
+                "The paper viewer subscription ended",
+            ));
         }
     }
     let request = OverleafPaperBuildRequest {
@@ -204,7 +213,10 @@ pub(crate) fn run_for_owner(
         owner,
         cancel,
     };
-    let store = StorageStore { client: storage, viewer_task_id };
+    let store = StorageStore {
+        client: storage,
+        viewer_task_id,
+    };
     run_overleaf_paper_build(&mcp, &store, &request)
 }
 
@@ -225,7 +237,10 @@ impl ProductionToolPort {
             .and_then(Value::as_str)
             .unwrap_or("compile");
         if action == "diagnostics" {
-            let store = StorageStore { client: storage, viewer_task_id: None };
+            let store = StorageStore {
+                client: storage,
+                viewer_task_id: None,
+            };
             return match read_paper_build_diagnostics(
                 &store,
                 self.owner_user_id,

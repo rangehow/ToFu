@@ -76,10 +76,7 @@ impl Dispatch<'_> {
         } else {
             ExecutionProjection::Full
         };
-        let execution = match self
-            .read_execution(row, false, projection)
-            .await?
-        {
+        let execution = match self.read_execution(row, false, projection).await? {
             Some((attempt, turn)) => {
                 let mut execution = execution_view(&attempt, &turn);
                 if preview {
@@ -110,8 +107,9 @@ impl Dispatch<'_> {
         legacy: Option<&Value>,
     ) -> Result<Option<Value>, Error> {
         match self.dispatch_document(collection, id).await? {
-            Some(document) if legacy.is_none() || !document.is_segmented() =>
-                Ok(Some(document.into_record())),
+            Some(document) if legacy.is_none() || !document.is_segmented() => {
+                Ok(Some(document.into_record()))
+            }
             _ => Ok(legacy
                 .and_then(|snapshot| snapshot[collection].as_array())
                 .and_then(|rows| rows.iter().find(|row| row["id"] == id).cloned())),

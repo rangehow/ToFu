@@ -114,12 +114,16 @@ pub(crate) fn verified_stream_usage(
                 if let Some(reported) = event.get("usage") {
                     let reported = reported.as_object()?;
                     update_billing_usage(retained, reported)?;
-                    terminal_output |= terminal_reason.is_some() && reported.contains_key("output_tokens");
+                    terminal_output |=
+                        terminal_reason.is_some() && reported.contains_key("output_tokens");
                 }
             }
             "message_stop" if terminal_output => stopped = true,
             "content_block_start" | "content_block_delta" | "content_block_stop"
-                if usage.is_some() && terminal_reason.is_none() => (),
+                if usage.is_some() && terminal_reason.is_none() =>
+            {
+                ()
+            }
             "ping" => (),
             _ => return None,
         }
@@ -127,11 +131,23 @@ pub(crate) fn verified_stream_usage(
     stopped.then_some(Value::Object(usage?))
 }
 
-fn update_billing_usage(retained: &mut Map<String, Value>, reported: &Map<String, Value>) -> Option<()> {
-    for field in ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"] {
+fn update_billing_usage(
+    retained: &mut Map<String, Value>,
+    reported: &Map<String, Value>,
+) -> Option<()> {
+    for field in [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ] {
         if let Some(value) = reported.get(field) {
             let count = value.as_u64()?;
-            if retained.get(field).and_then(Value::as_u64).is_some_and(|earlier| count < earlier) {
+            if retained
+                .get(field)
+                .and_then(Value::as_u64)
+                .is_some_and(|earlier| count < earlier)
+            {
                 return None;
             }
             retained.insert(field.to_owned(), value.clone());
@@ -160,11 +176,17 @@ mod billing_usage_tests {
     #[test]
     fn verified_anthropic_usage_keeps_native_partitions_and_cumulative_output() {
         let body = format!("{START}{DELTA}{STOP}");
-        assert_eq!(verified_stream_usage(body.as_bytes(), "wire", "tool_calls"), Some(json!({
-            "input_tokens": 25, "output_tokens": 15,
-            "cache_read_input_tokens": 12, "cache_creation_input_tokens": 10,
-        })));
-        assert_eq!(verified_stream_usage(body.as_bytes(), "other", "tool_calls"), None);
+        assert_eq!(
+            verified_stream_usage(body.as_bytes(), "wire", "tool_calls"),
+            Some(json!({
+                "input_tokens": 25, "output_tokens": 15,
+                "cache_read_input_tokens": 12, "cache_creation_input_tokens": 10,
+            }))
+        );
+        assert_eq!(
+            verified_stream_usage(body.as_bytes(), "other", "tool_calls"),
+            None
+        );
         assert_eq!(verified_stream_usage(body.as_bytes(), "wire", "stop"), None);
     }
 
@@ -179,9 +201,16 @@ mod billing_usage_tests {
             format!("{START}{}{STOP}", DELTA.replace(":15", ":0")),
             format!("{START}{}{STOP}", DELTA.replace(":15", ":null")),
             format!("{START}{}{STOP}", DELTA.replace("\"output_tokens\":15", "")),
-            format!("{START}{DELTA}{}{STOP}", DELTA.replace("tool_use", "end_turn")),
+            format!(
+                "{START}{DELTA}{}{STOP}",
+                DELTA.replace("tool_use", "end_turn")
+            ),
         ] {
-            assert_eq!(verified_stream_usage(body.as_bytes(), "wire", "tool_calls"), None, "{body:?}");
+            assert_eq!(
+                verified_stream_usage(body.as_bytes(), "wire", "tool_calls"),
+                None,
+                "{body:?}"
+            );
         }
     }
 }

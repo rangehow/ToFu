@@ -45,21 +45,41 @@ enum SurveyFixture {
 impl SurveyFixture {
     fn reduce(self) -> bool {
         self.remaining_reduce()
-            || matches!(self, Self::Reduce | Self::ReduceMissingUsage | Self::ReduceSettlementFault)
+            || matches!(
+                self,
+                Self::Reduce | Self::ReduceMissingUsage | Self::ReduceSettlementFault
+            )
     }
 
     fn remaining_reduce(self) -> bool {
-        matches!(self, Self::RemainingReduce | Self::RemainingReduceMissingUsage | Self::RemainingReduceSettlementFault
-            | Self::MultiSynthesis | Self::MultiSynthesisMissingUsage | Self::MultiSynthesisSettlementFault)
+        matches!(
+            self,
+            Self::RemainingReduce
+                | Self::RemainingReduceMissingUsage
+                | Self::RemainingReduceSettlementFault
+                | Self::MultiSynthesis
+                | Self::MultiSynthesisMissingUsage
+                | Self::MultiSynthesisSettlementFault
+        )
     }
 
     fn second_map(self) -> bool {
-        matches!(self, Self::SecondMap | Self::SecondMapMissingUsage | Self::SecondMapSettlementFault
-            | Self::DirectMultiSynthesis | Self::MapProbeFailure | Self::QueuedMapWithoutResident)
+        matches!(
+            self,
+            Self::SecondMap
+                | Self::SecondMapMissingUsage
+                | Self::SecondMapSettlementFault
+                | Self::DirectMultiSynthesis
+                | Self::MapProbeFailure
+                | Self::QueuedMapWithoutResident
+        )
     }
 
     fn synthesis(self) -> bool {
-        matches!(self, Self::Synthesis | Self::SynthesisMissingUsage | Self::SynthesisSettlementFault)
+        matches!(
+            self,
+            Self::Synthesis | Self::SynthesisMissingUsage | Self::SynthesisSettlementFault
+        )
     }
 }
 
@@ -259,8 +279,15 @@ fn native_survey_replays_the_durable_queued_batch_without_a_resident() {
 }
 
 fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
-    let multi_synthesis = matches!(survey, Some(SurveyFixture::MultiSynthesis | SurveyFixture::MultiSynthesisMissingUsage
-        | SurveyFixture::MultiSynthesisSettlementFault | SurveyFixture::DirectMultiSynthesis));
+    let multi_synthesis = matches!(
+        survey,
+        Some(
+            SurveyFixture::MultiSynthesis
+                | SurveyFixture::MultiSynthesisMissingUsage
+                | SurveyFixture::MultiSynthesisSettlementFault
+                | SurveyFixture::DirectMultiSynthesis
+        )
+    );
     let reduce = survey.is_some_and(SurveyFixture::reduce);
     let remaining_reduce = survey.is_some_and(SurveyFixture::remaining_reduce);
     let second_map = survey.is_some_and(SurveyFixture::second_map);
@@ -393,7 +420,10 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
     harvest["worker_claim"] = json!({"worker_id":old_worker,"fencing_token":old_fence});
     assert!(command("record.put", harvest, "stale-harvest-fence").is_err());
     assert_eq!(
-        query("record.get", json!({"namespace":"research.runs.v1","key":changed_key}))["version"],
+        query(
+            "record.get",
+            json!({"namespace":"research.runs.v1","key":changed_key})
+        )["version"],
         1
     );
     defer_job(new_worker, new_fence);
@@ -408,9 +438,19 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
     let (release_followup, wait_for_followup_intent) = mpsc::channel();
     let synthesize = survey.is_some_and(SurveyFixture::synthesis);
     let queued_without_resident = matches!(survey, Some(SurveyFixture::QueuedMapWithoutResident));
-    let map_calls = if reduce {7} else if second_map && !queued_without_resident {2} else {usize::from(survey.is_some())};
+    let map_calls = if reduce {
+        7
+    } else if second_map && !queued_without_resident {
+        2
+    } else {
+        usize::from(survey.is_some())
+    };
     let mock = thread::spawn(move || {
-                let calls = 2 + map_calls + usize::from(synthesize || reduce) + usize::from(remaining_reduce) + usize::from(multi_synthesis);
+        let calls = 2
+            + map_calls
+            + usize::from(synthesize || reduce)
+            + usize::from(remaining_reduce)
+            + usize::from(multi_synthesis);
         for call_index in 0..calls {
             let (socket, _) = listener.accept().unwrap();
             socket
@@ -441,9 +481,13 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                     "usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}})
             } else if call_index < 2 + map_calls && (call_index == 2 || reduce) {
                 if call_index == 2 {
-                    wait_for_intent.recv_timeout(Duration::from_secs(20)).unwrap();
+                    wait_for_intent
+                        .recv_timeout(Duration::from_secs(20))
+                        .unwrap();
                 } else {
-                    wait_for_followup_intent.recv_timeout(Duration::from_secs(20)).unwrap();
+                    wait_for_followup_intent
+                        .recv_timeout(Duration::from_secs(20))
+                        .unwrap();
                 }
                 let map = if reduce {
                     json!({"summary":"s".repeat(1600),"support":"p".repeat(1600),"counterevidence":"c".repeat(1600),"method_matrix":[{"paper":mock_seeds[(call_index - 2)*25],"method":"toy"}]})
@@ -454,11 +498,14 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 let mut data = json!({"choices":[{"index":0,"delta":{"content":map.to_string()},
                     "finish_reason":"stop"}]});
                 if !matches!(survey, Some(SurveyFixture::MissingUsage)) {
-                    data["usage"] = json!({"prompt_tokens":137,"completion_tokens":41,"total_tokens":178});
+                    data["usage"] =
+                        json!({"prompt_tokens":137,"completion_tokens":41,"total_tokens":178});
                 }
                 data
             } else {
-                wait_for_followup_intent.recv_timeout(Duration::from_secs(20)).unwrap();
+                wait_for_followup_intent
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap();
                 let final_synthesis = multi_synthesis && call_index + 1 == calls;
                 let mut result = if final_synthesis {
                     json!({"survey_md":"The complete frozen corpus was surveyed.",
@@ -473,9 +520,14 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                         "gap_map":{"open_gaps":[{"gap":"Unmeasured synthetic fixture result"}]}})
                 };
                 if result.get("survey_md").is_some() {
-                    let prompt: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                    let prompt: Value =
+                        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap())
+                            .unwrap();
                     let card = &prompt["evidence_cards"][0]["card_id"];
-                    assert!(card.is_string(), "missing the first map's card in synthesis: {prompt}");
+                    assert!(
+                        card.is_string(),
+                        "missing the first map's card in synthesis: {prompt}"
+                    );
                     result["evidence_refs"] = json!([
                         {"gap_index":0,"card_id":card},
                         {"gap_index":0,"card_id":card},
@@ -483,15 +535,28 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                         {"gap_index":1,"card_id":card},
                         {"gap_index":0,"card_id":card,"quote":"fabricated excerpt"}
                     ]);
-                    result["bound_evidence_refs"] = json!([{"source_span":{"quote":"fabricated proof"}}]);
+                    result["bound_evidence_refs"] =
+                        json!([{"source_span":{"quote":"fabricated proof"}}]);
                 }
                 let mut data = json!({"choices":[{"index":0,"delta":{"content":result.to_string()},
                     "finish_reason":"stop"}]});
                 let missing_final_group = call_index == 3 + map_calls
                     && matches!(survey, Some(SurveyFixture::RemainingReduceMissingUsage));
-                let missing_synthesis = final_synthesis && matches!(survey, Some(SurveyFixture::MultiSynthesisMissingUsage));
-                if !missing_final_group && !missing_synthesis && !matches!(survey, Some(SurveyFixture::SynthesisMissingUsage | SurveyFixture::SecondMapMissingUsage | SurveyFixture::ReduceMissingUsage)) {
-                    data["usage"] = json!({"prompt_tokens":70,"completion_tokens":24,"total_tokens":94});
+                let missing_synthesis = final_synthesis
+                    && matches!(survey, Some(SurveyFixture::MultiSynthesisMissingUsage));
+                if !missing_final_group
+                    && !missing_synthesis
+                    && !matches!(
+                        survey,
+                        Some(
+                            SurveyFixture::SynthesisMissingUsage
+                                | SurveyFixture::SecondMapMissingUsage
+                                | SurveyFixture::ReduceMissingUsage
+                        )
+                    )
+                {
+                    data["usage"] =
+                        json!({"prompt_tokens":70,"completion_tokens":24,"total_tokens":94});
                 }
                 data
             };
@@ -631,7 +696,11 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         "{detail}"
     );
     wait_for_survey_resume_ready(server.address, task);
-    assert!(query("worker_job.get", json!({"task_id":format!("research-survey-map:1:{task}"),"user_id":1})).is_null());
+    assert!(query(
+        "worker_job.get",
+        json!({"task_id":format!("research-survey-map:1:{task}"),"user_id":1})
+    )
+    .is_null());
     let index = get(server.address, "/api/v4/research/records");
     assert!(
         index.starts_with("HTTP/1.1 200 ") && index.contains(task),
@@ -641,7 +710,8 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         let route = format!("/api/v4/research/records/{task}/resume");
         let response = request_survey_dispatch(server.address, &route);
         assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
-        let request = captured.recv_timeout(Duration::from_secs(20))
+        let request = captured
+            .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|error| panic!("{error}: {}", std::fs::read_to_string(&log).unwrap()));
         assert_eq!(request["model"], "fixture");
         assert_eq!(request["stream_options"]["include_usage"], true);
@@ -667,7 +737,10 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         assert!(!survey_resume_hint(server.address, task));
         assert!(intent[0]["value"]["reserved_tokens"].as_u64().unwrap() >= 4_000);
         let dup = request_with_body(server.address, "POST", &route, None, "{}");
-        assert!(dup.starts_with("HTTP/1.1 202 ") && dup.contains("\"deduped\":true"), "{dup}");
+        assert!(
+            dup.starts_with("HTTP/1.1 202 ") && dup.contains("\"deduped\":true"),
+            "{dup}"
+        );
         if matches!(survey, SurveyFixture::SettlementFault) {
             sql.as_ref().unwrap().execute_fixture_sql(
                 "CREATE TRIGGER fail_survey_settlement BEFORE UPDATE ON storage_records
@@ -677,32 +750,53 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         }
         release_map.send(()).unwrap();
 
-        let completed = matches!(survey, SurveyFixture::Complete) || synthesize || second_map || reduce;
+        let completed =
+            matches!(survey, SurveyFixture::Complete) || synthesize || second_map || reduce;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let job = query("worker_job.get", json!({
-                "task_id":format!("research-survey-map:1:{task}"),"user_id":1
-            }));
+            let job = query(
+                "worker_job.get",
+                json!({
+                    "task_id":format!("research-survey-map:1:{task}"),"user_id":1
+                }),
+            );
             if matches!(job["status"].as_str(), Some("succeeded" | "failed")) {
-                assert_eq!(job["status"], if completed {"succeeded"} else {"failed"}, "{job}");
+                assert_eq!(
+                    job["status"],
+                    if completed { "succeeded" } else { "failed" },
+                    "{job}"
+                );
                 break;
             }
-            assert!(Instant::now() < deadline, "{job}: {}", std::fs::read_to_string(&log).unwrap());
+            assert!(
+                Instant::now() < deadline,
+                "{job}: {}",
+                std::fs::read_to_string(&log).unwrap()
+            );
             thread::sleep(Duration::from_millis(20));
         }
-        let run = query("record.get", json!({"namespace":"research.runs.v1","key":key}));
+        let run = query(
+            "record.get",
+            json!({"namespace":"research.runs.v1","key":key}),
+        );
         let checkpoint = &run["value"]["checkpoint"];
-        assert_eq!(run["version"], if completed {4} else {3});
+        assert_eq!(run["version"], if completed { 4 } else { 3 });
         assert!(checkpoint["stages"]["survey"].is_null());
         assert!(checkpoint["stages"]["ideate"].is_null());
         let evidence = &checkpoint["survey_map_v1"];
         assert_eq!(evidence["intent"]["paper_ids"], json!(seeds[..first_batch]));
         let rows = journal_rows();
-        assert_eq!(rows.as_array().unwrap().len(), if completed {2} else {1});
+        assert_eq!(
+            rows.as_array().unwrap().len(),
+            if completed { 2 } else { 1 }
+        );
         if completed {
             assert_eq!(rows[1]["value"]["reported_tokens"], 178);
             assert_eq!(rows[1]["value"]["account_observed_tokens"], 178);
-            assert_eq!(evidence["settlement"]["response"]["map_summary"]["summary"]["paper_ids"], json!(seeds[..first_batch]));
+            assert_eq!(
+                evidence["settlement"]["response"]["map_summary"]["summary"]["paper_ids"],
+                json!(seeds[..first_batch])
+            );
         } else {
             assert!(evidence["settlement"].is_null());
         }
@@ -729,11 +823,20 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             assert!(!survey_resume_hint(server.address, task));
             let replay = request_with_body(server.address, "POST", &route, None, "{}");
             let replay = knowledge_batch_upload::json_response(&replay, 202);
-            assert_eq!(replay["data"], json!({
-                "task_id":task,"stage":"survey","survey_map":"queued","queued":true,"deduped":true,
-            }));
+            assert_eq!(
+                replay["data"],
+                json!({
+                    "task_id":task,"stage":"survey","survey_map":"queued","queued":true,"deduped":true,
+                })
+            );
             assert_eq!(query("worker_job.get", job), receipt["job"]);
-            assert_eq!(query("record.get", json!({"namespace":"research.runs.v1","key":key})), run);
+            assert_eq!(
+                query(
+                    "record.get",
+                    json!({"namespace":"research.runs.v1","key":key})
+                ),
+                run
+            );
             assert_eq!(journal_rows(), rows);
             assert_eq!(
                 mock.join().unwrap().accept().unwrap_err().kind(),
@@ -754,24 +857,40 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 let mut stream = loop {
                     match connector.accept() {
                         Ok((stream, _)) => break stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
                             thread::sleep(Duration::from_millis(20));
                         }
                         Err(error) => panic!("expected resident health probe: {error}"),
                     }
                 };
-                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
                 stream.read_exact(&mut [0]).unwrap();
             });
             let response = request_with_body(server.address, "POST", &route, None, "{}");
             std::fs::write(&state, original).unwrap();
             refused.join().unwrap();
-            assert!(response.starts_with("HTTP/1.1 503 ") && response.contains("research_survey_runtime_unavailable"), "{response}");
-            assert!(query("worker_job.get", json!({
-                "task_id":format!("research-survey-map-batch:1:{task}:2"),"user_id":1
-            })).is_null());
+            assert!(
+                response.starts_with("HTTP/1.1 503 ")
+                    && response.contains("research_survey_runtime_unavailable"),
+                "{response}"
+            );
+            assert!(query(
+                "worker_job.get",
+                json!({
+                    "task_id":format!("research-survey-map-batch:1:{task}:2"),"user_id":1
+                })
+            )
+            .is_null());
             assert_eq!(
-                query("record.get", json!({"namespace":"research.runs.v1","key":key})),
+                query(
+                    "record.get",
+                    json!({"namespace":"research.runs.v1","key":key})
+                ),
                 run,
                 "an unavailable execution owner must not advance the saved Survey run"
             );
@@ -782,28 +901,54 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 let response = request_survey_dispatch(server.address, &route);
                 assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
                 let call = captured.recv_timeout(Duration::from_secs(20)).unwrap();
-                assert!(call["messages"][0]["content"].as_str().unwrap().contains("Phase: map"));
-                let payload: Value = serde_json::from_str(call["messages"][1]["content"].as_str().unwrap()).unwrap();
-                let ids = payload["cards"].as_array().unwrap().iter()
-                    .map(|card| card["arxiv_id"].as_str().unwrap()).collect::<Vec<_>>();
-                assert_eq!(ids, seeds[(ordinal - 1)*25..(ordinal*25).min(seeds.len())]);
+                assert!(call["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Phase: map"));
+                let payload: Value =
+                    serde_json::from_str(call["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let ids = payload["cards"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|card| card["arxiv_id"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    ids,
+                    seeds[(ordinal - 1) * 25..(ordinal * 25).min(seeds.len())]
+                );
                 release_followup.send(()).unwrap();
-                wait_survey_fixture_job(&query, &format!("research-survey-map-batch:1:{task}:{ordinal}"), "succeeded", &log);
+                wait_survey_fixture_job(
+                    &query,
+                    &format!("research-survey-map-batch:1:{task}:{ordinal}"),
+                    "succeeded",
+                    &log,
+                );
             }
             let maps = journal_rows();
             assert_eq!(maps.as_array().unwrap().len(), 14);
             assert_eq!(maps[13]["value"]["account_observed_tokens"], 1_246);
             let resumed = request_survey_dispatch(server.address, &route);
-            assert!(resumed.starts_with("HTTP/1.1 202 ") && resumed.contains("survey_reduce"), "{resumed}");
+            assert!(
+                resumed.starts_with("HTTP/1.1 202 ") && resumed.contains("survey_reduce"),
+                "{resumed}"
+            );
             let call = captured.recv_timeout(Duration::from_secs(20)).unwrap();
             assert_eq!(call["model"], "fixture");
             assert_eq!(call["stream_options"]["include_usage"], true);
-            assert!(call["messages"][0]["content"].as_str().unwrap().contains("Phase: reduce"));
-            let payload: Value = serde_json::from_str(call["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert!(call["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Phase: reduce"));
+            let payload: Value =
+                serde_json::from_str(call["messages"][1]["content"].as_str().unwrap()).unwrap();
             let summaries = payload["summaries"].as_array().unwrap();
             assert_eq!(summaries.len(), 4);
-            let ids = summaries.iter().flat_map(|summary| summary["paper_ids"].as_array().unwrap())
-                .map(|id| id.as_str().unwrap()).collect::<Vec<_>>();
+            let ids = summaries
+                .iter()
+                .flat_map(|summary| summary["paper_ids"].as_array().unwrap())
+                .map(|id| id.as_str().unwrap())
+                .collect::<Vec<_>>();
             assert_eq!(ids, seeds[..100]);
             let reserved = journal_rows();
             let entries = reserved.as_array().unwrap();
@@ -811,23 +956,36 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             assert_eq!(&entries[..14], maps.as_array().unwrap());
             assert_eq!(reserved[14]["value"]["attempt_ordinal"], 8);
             assert_eq!(reserved[14]["value"]["phase"], "dispatch_intent");
-            assert_eq!(reserved[14]["value"]["producer_id"], maps[0]["value"]["producer_id"]);
+            assert_eq!(
+                reserved[14]["value"]["producer_id"],
+                maps[0]["value"]["producer_id"]
+            );
             assert_eq!(reserved[14]["value"]["account_observed_tokens"], 1_246);
             let duplicate = request_with_body(server.address, "POST", &route, None, "{}");
-            assert!(duplicate.starts_with("HTTP/1.1 202 ") && duplicate.contains("\"deduped\":true"), "{duplicate}");
+            assert!(
+                duplicate.starts_with("HTTP/1.1 202 ") && duplicate.contains("\"deduped\":true"),
+                "{duplicate}"
+            );
             if matches!(survey, SurveyFixture::ReduceSettlementFault) {
                 sql.as_ref().unwrap().execute_fixture_sql(
                     "CREATE TRIGGER fail_survey_reduce_settlement BEFORE UPDATE ON storage_records
                     WHEN NEW.namespace='research.runs.v1'
                     BEGIN SELECT RAISE(ABORT, 'forced reduce settlement failure'); END",
                 );
-        }
+            }
             release_followup.send(()).unwrap();
             let settled = matches!(survey, SurveyFixture::Reduce) || remaining_reduce;
-            wait_survey_fixture_job(&query, &format!("research-survey-reduce:1:{task}"),
-                if settled {"succeeded"} else {"failed"}, &log);
-            let current = query("record.get", json!({"namespace":"research.runs.v1","key":key}));
-            assert_eq!(current["version"], if settled {18} else {17});
+            wait_survey_fixture_job(
+                &query,
+                &format!("research-survey-reduce:1:{task}"),
+                if settled { "succeeded" } else { "failed" },
+                &log,
+            );
+            let current = query(
+                "record.get",
+                json!({"namespace":"research.runs.v1","key":key}),
+            );
+            assert_eq!(current["version"], if settled { 18 } else { 17 });
             let checkpoint = &current["value"]["checkpoint"];
             assert!(checkpoint["stages"]["survey"].is_null());
             assert!(checkpoint["survey_synthesis_v1"].is_null());
@@ -844,14 +1002,18 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 assert_eq!(&result[..15], entries);
                 assert_eq!(actual[15]["value"]["reported_tokens"], 94);
                 assert_eq!(actual[15]["value"]["account_observed_tokens"], 1_340);
-        } else {
+            } else {
                 assert!(reduction["settlement"].is_null());
                 assert_eq!(actual, reserved);
-        }
+            }
             (settled, actual)
         } else if synthesize || second_map {
             let resumed = request_survey_dispatch(server.address, &route);
-            let phase = if second_map {"survey_map"} else {"survey_synthesis"};
+            let phase = if second_map {
+                "survey_map"
+            } else {
+                "survey_synthesis"
+            };
             assert!(
                 resumed.starts_with("HTTP/1.1 202 ") && resumed.contains(phase),
                 "{resumed}"
@@ -859,8 +1021,10 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             let request = captured.recv_timeout(Duration::from_secs(20)).unwrap();
             assert_eq!(request["model"], "fixture");
             assert_eq!(request["stream_options"]["include_usage"], true);
-            let expected_phase = if second_map {"map"} else {"synthesis"};
-            assert!(request["messages"][0]["content"].as_str().unwrap()
+            let expected_phase = if second_map { "map" } else { "synthesis" };
+            assert!(request["messages"][0]["content"]
+                .as_str()
+                .unwrap()
                 .contains(&format!("Phase: {expected_phase}")));
             let sent = request["messages"][1]["content"].as_str().unwrap();
             let prompt: Value = serde_json::from_str(sent).unwrap();
@@ -871,9 +1035,15 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 assert_eq!(cards[0]["entailment"], "unverified");
             } else {
                 assert_eq!(prompt["summaries"][0]["paper_ids"], json!(SEEDS));
-                assert_eq!(prompt["evidence_cards"][0]["arxiv_id"], SEEDS[0], "missing frozen synthesis evidence: {prompt}");
+                assert_eq!(
+                    prompt["evidence_cards"][0]["arxiv_id"], SEEDS[0],
+                    "missing frozen synthesis evidence: {prompt}"
+                );
                 assert_eq!(prompt["summaries"][0]["support"], "Three sources");
-                assert_eq!(prompt["summaries"][0]["counterevidence"], "Limited coverage");
+                assert_eq!(
+                    prompt["summaries"][0]["counterevidence"],
+                    "Limited coverage"
+                );
                 assert_eq!(prompt["method_matrix"][0]["paper"], SEEDS[0]);
             }
             let reserved = journal_rows();
@@ -883,13 +1053,19 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             assert_eq!(reserved[2]["value"]["attempt_ordinal"], 2);
             assert_eq!(reserved[2]["value"]["phase"], "dispatch_intent");
             assert_eq!(reserved[2]["value"]["account_observed_tokens"], 178);
-            assert_eq!(reserved[2]["value"]["producer_id"], reserved[0]["value"]["producer_id"]);
+            assert_eq!(
+                reserved[2]["value"]["producer_id"],
+                reserved[0]["value"]["producer_id"]
+            );
             let duplicate = request_with_body(server.address, "POST", &route, None, "{}");
             assert!(
                 duplicate.starts_with("HTTP/1.1 202 ") && duplicate.contains("\"deduped\":true"),
                 "{duplicate}"
             );
-            if matches!(survey, SurveyFixture::SynthesisSettlementFault | SurveyFixture::SecondMapSettlementFault) {
+            if matches!(
+                survey,
+                SurveyFixture::SynthesisSettlementFault | SurveyFixture::SecondMapSettlementFault
+            ) {
                 sql.as_ref().unwrap().execute_fixture_sql(
                     "CREATE TRIGGER fail_survey_synthesis_settlement BEFORE UPDATE ON storage_records
                      WHEN NEW.namespace='research.runs.v1'
@@ -898,38 +1074,72 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             }
             release_followup.send(()).unwrap();
 
-            let settled = matches!(survey, SurveyFixture::Synthesis | SurveyFixture::SecondMap | SurveyFixture::DirectMultiSynthesis | SurveyFixture::MapProbeFailure);
-            let job_id = if second_map {format!("research-survey-map-batch:1:{task}:2")}
-                else {format!("research-survey-synthesis:1:{task}")};
+            let settled = matches!(
+                survey,
+                SurveyFixture::Synthesis
+                    | SurveyFixture::SecondMap
+                    | SurveyFixture::DirectMultiSynthesis
+                    | SurveyFixture::MapProbeFailure
+            );
+            let job_id = if second_map {
+                format!("research-survey-map-batch:1:{task}:2")
+            } else {
+                format!("research-survey-synthesis:1:{task}")
+            };
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
-                let job = query("worker_job.get", json!({
-                    "task_id":job_id,"user_id":1
-                }));
+                let job = query(
+                    "worker_job.get",
+                    json!({
+                        "task_id":job_id,"user_id":1
+                    }),
+                );
                 if matches!(job["status"].as_str(), Some("succeeded" | "failed")) {
-                    assert_eq!(job["status"], if settled {"succeeded"} else {"failed"}, "{job}");
+                    assert_eq!(
+                        job["status"],
+                        if settled { "succeeded" } else { "failed" },
+                        "{job}"
+                    );
                     break;
                 }
-                assert!(Instant::now() < deadline, "{job}: {}", std::fs::read_to_string(&log).unwrap());
+                assert!(
+                    Instant::now() < deadline,
+                    "{job}: {}",
+                    std::fs::read_to_string(&log).unwrap()
+                );
                 thread::sleep(Duration::from_millis(20));
             }
-            let current = query("record.get", json!({"namespace":"research.runs.v1","key":key}));
-            assert_eq!(current["version"], if settled {6} else {5});
+            let current = query(
+                "record.get",
+                json!({"namespace":"research.runs.v1","key":key}),
+            );
+            assert_eq!(current["version"], if settled { 6 } else { 5 });
             let current_checkpoint = &current["value"]["checkpoint"];
             assert!(current_checkpoint["stages"]["survey"].is_null());
-            assert_eq!(current_checkpoint["survey_map_v1"], checkpoint["survey_map_v1"]);
-            let followup = if second_map {&current_checkpoint["survey_map_batches_v1"][0]}
-                else {&current_checkpoint["survey_synthesis_v1"]};
+            assert_eq!(
+                current_checkpoint["survey_map_v1"],
+                checkpoint["survey_map_v1"]
+            );
+            let followup = if second_map {
+                &current_checkpoint["survey_map_batches_v1"][0]
+            } else {
+                &current_checkpoint["survey_synthesis_v1"]
+            };
             let actual = journal_rows();
             if settled {
                 if second_map {
                     assert_eq!(followup["intent"]["paper_ids"], json!([seeds[25]]));
-                    assert_eq!(followup["settlement"]["response"]["map_summary"]["summary"]["paper_ids"],
-                               json!([seeds[25]]));
+                    assert_eq!(
+                        followup["settlement"]["response"]["map_summary"]["summary"]["paper_ids"],
+                        json!([seeds[25]])
+                    );
                     assert!(current_checkpoint["survey_synthesis_v1"].is_null());
                 } else {
                     let result = &followup["settlement"]["response"]["synthesis"];
-                    assert_eq!(result["survey_md"], "The reviewed snapshots compared toy methods.");
+                    assert_eq!(
+                        result["survey_md"],
+                        "The reviewed snapshots compared toy methods."
+                    );
                     assert_eq!(result["gap_evidence_verified"], false);
                     assert_bound_evidence(result, &text.replacen("Toy", "Two", 1));
 
@@ -939,7 +1149,10 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                             assert_other_owner_cannot_read_survey_evidence(sql, task);
                         }
                     }
-                    assert_eq!(result["gap_map"]["hierarchy_summaries"][0]["paper_ids"], json!(SEEDS));
+                    assert_eq!(
+                        result["gap_map"]["hierarchy_summaries"][0]["paper_ids"],
+                        json!(SEEDS)
+                    );
                     assert_eq!(result["gap_map"]["method_matrix"][0]["paper"], SEEDS[0]);
                 }
                 let entries = actual.as_array().unwrap();
@@ -948,7 +1161,10 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 assert_eq!(actual[3]["value"]["attempt_ordinal"], 2);
                 assert_eq!(actual[3]["value"]["reported_tokens"], 94);
                 assert_eq!(actual[3]["value"]["account_observed_tokens"], 272);
-                assert_eq!(actual[3]["value"]["producer_id"], actual[0]["value"]["producer_id"]);
+                assert_eq!(
+                    actual[3]["value"]["producer_id"],
+                    actual[0]["value"]["producer_id"]
+                );
             } else {
                 assert!(followup["settlement"].is_null());
                 assert_eq!(actual, reserved);
@@ -963,16 +1179,26 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             let first_rows = first_group.as_array().unwrap();
             assert_eq!(first_rows.len(), 16);
             let resumed = request_survey_dispatch(server.address, &route);
-            assert!(resumed.starts_with("HTTP/1.1 202 ") && resumed.contains("survey_reduce"), "{resumed}");
+            assert!(
+                resumed.starts_with("HTTP/1.1 202 ") && resumed.contains("survey_reduce"),
+                "{resumed}"
+            );
             let call = captured.recv_timeout(Duration::from_secs(20)).unwrap();
             assert_eq!(call["model"], "fixture");
             assert_eq!(call["stream_options"]["include_usage"], true);
-            assert!(call["messages"][0]["content"].as_str().unwrap().contains("Phase: reduce"));
-            let payload: Value = serde_json::from_str(call["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert!(call["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Phase: reduce"));
+            let payload: Value =
+                serde_json::from_str(call["messages"][1]["content"].as_str().unwrap()).unwrap();
             let summaries = payload["summaries"].as_array().unwrap();
             assert_eq!(summaries.len(), 3);
-            let ids = summaries.iter().flat_map(|summary| summary["paper_ids"].as_array().unwrap())
-                .map(|id| id.as_str().unwrap()).collect::<Vec<_>>();
+            let ids = summaries
+                .iter()
+                .flat_map(|summary| summary["paper_ids"].as_array().unwrap())
+                .map(|id| id.as_str().unwrap())
+                .collect::<Vec<_>>();
             assert_eq!(ids, seeds[100..]);
             let reserved = journal_rows();
             let entries = reserved.as_array().unwrap();
@@ -980,10 +1206,16 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             assert_eq!(&entries[..16], first_rows);
             assert_eq!(reserved[16]["value"]["attempt_ordinal"], 9);
             assert_eq!(reserved[16]["value"]["phase"], "dispatch_intent");
-            assert_eq!(reserved[16]["value"]["producer_id"], first_group[0]["value"]["producer_id"]);
+            assert_eq!(
+                reserved[16]["value"]["producer_id"],
+                first_group[0]["value"]["producer_id"]
+            );
             assert_eq!(reserved[16]["value"]["account_observed_tokens"], 1_340);
             let duplicate = request_with_body(server.address, "POST", &route, None, "{}");
-            assert!(duplicate.starts_with("HTTP/1.1 202 ") && duplicate.contains("\"deduped\":true"), "{duplicate}");
+            assert!(
+                duplicate.starts_with("HTTP/1.1 202 ") && duplicate.contains("\"deduped\":true"),
+                "{duplicate}"
+            );
             if matches!(survey, SurveyFixture::RemainingReduceSettlementFault) {
                 sql.as_ref().unwrap().execute_fixture_sql(
                     "CREATE TRIGGER fail_remaining_survey_reduce_settlement BEFORE UPDATE ON storage_records
@@ -992,15 +1224,32 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 );
             }
             release_followup.send(()).unwrap();
-            let settled = matches!(survey, SurveyFixture::RemainingReduce | SurveyFixture::MultiSynthesis | SurveyFixture::MultiSynthesisMissingUsage | SurveyFixture::MultiSynthesisSettlementFault);
-            wait_survey_fixture_job(&query, &format!("research-survey-reduce-group:1:{task}:2"),
-                if settled {"succeeded"} else {"failed"}, &log);
-            let current = query("record.get", json!({"namespace":"research.runs.v1","key":key}));
-            assert_eq!(current["version"], if settled {20} else {19});
+            let settled = matches!(
+                survey,
+                SurveyFixture::RemainingReduce
+                    | SurveyFixture::MultiSynthesis
+                    | SurveyFixture::MultiSynthesisMissingUsage
+                    | SurveyFixture::MultiSynthesisSettlementFault
+            );
+            wait_survey_fixture_job(
+                &query,
+                &format!("research-survey-reduce-group:1:{task}:2"),
+                if settled { "succeeded" } else { "failed" },
+                &log,
+            );
+            let current = query(
+                "record.get",
+                json!({"namespace":"research.runs.v1","key":key}),
+            );
+            assert_eq!(current["version"], if settled { 20 } else { 19 });
             let checkpoint = &current["value"]["checkpoint"];
             assert!(checkpoint["stages"]["survey"].is_null());
             assert!(checkpoint["survey_synthesis_v1"].is_null());
-            assert_eq!(checkpoint["survey_reduce_v1"]["settlement"]["response"]["reduce_summary"]["paper_ids"], json!(seeds[..100]));
+            assert_eq!(
+                checkpoint["survey_reduce_v1"]["settlement"]["response"]["reduce_summary"]
+                    ["paper_ids"],
+                json!(seeds[..100])
+            );
             let reduction = &checkpoint["survey_reduce_groups_v1"][0];
             assert_eq!(reduction["intent"]["paper_ids"], json!(seeds[100..]));
             let actual = journal_rows();
@@ -1024,37 +1273,63 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         let (settled, retained_rows) = if multi_synthesis {
             assert!(settled);
             let prefix = retained_rows;
-            let expected_count = if reduce {18} else {4};
-            let previous_tokens = if reduce {1_434} else {272};
+            let expected_count = if reduce { 18 } else { 4 };
+            let previous_tokens = if reduce { 1_434 } else { 272 };
             let published_ordinal = expected_count / 2 + 1;
             let original_rows = prefix.as_array().unwrap();
             assert_eq!(original_rows.len(), expected_count);
             let resumed = request_survey_dispatch(server.address, &route);
-            assert!(resumed.starts_with("HTTP/1.1 202 ") && resumed.contains("survey_synthesis"), "{resumed}");
+            assert!(
+                resumed.starts_with("HTTP/1.1 202 ") && resumed.contains("survey_synthesis"),
+                "{resumed}"
+            );
             let call = captured.recv_timeout(Duration::from_secs(20)).unwrap();
             assert_eq!(call["model"], "fixture");
             assert_eq!(call["stream_options"]["include_usage"], true);
-            assert!(call["messages"][0]["content"].as_str().unwrap().contains("Phase: synthesis"));
-            let payload: Value = serde_json::from_str(call["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert!(call["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Phase: synthesis"));
+            let payload: Value =
+                serde_json::from_str(call["messages"][1]["content"].as_str().unwrap()).unwrap();
             let summaries = payload["summaries"].as_array().unwrap();
             assert_eq!(summaries.len(), 2);
-            let split = if reduce {100} else {25};
+            let split = if reduce { 100 } else { 25 };
             assert_eq!(summaries[0]["paper_ids"], json!(seeds[..split]));
             assert_eq!(summaries[1]["paper_ids"], json!(seeds[split..]));
             let methods = payload["method_matrix"].as_array().unwrap();
-            assert_eq!(methods.len(), if reduce {7} else {2});
+            assert_eq!(methods.len(), if reduce { 7 } else { 2 });
             assert_eq!(methods[0]["paper"], seeds[0]);
-            assert_eq!(methods[methods.len()-1]["paper"], if reduce {seeds[150].as_str()} else {seeds[25].as_str()});
+            assert_eq!(
+                methods[methods.len() - 1]["paper"],
+                if reduce {
+                    seeds[150].as_str()
+                } else {
+                    seeds[25].as_str()
+                }
+            );
             let reserved = journal_rows();
             let entries = reserved.as_array().unwrap();
             assert_eq!(entries.len(), expected_count + 1);
             assert_eq!(&entries[..expected_count], original_rows);
-            assert_eq!(entries[expected_count]["value"]["attempt_ordinal"], published_ordinal);
+            assert_eq!(
+                entries[expected_count]["value"]["attempt_ordinal"],
+                published_ordinal
+            );
             assert_eq!(entries[expected_count]["value"]["phase"], "dispatch_intent");
-            assert_eq!(entries[expected_count]["value"]["producer_id"], prefix[0]["value"]["producer_id"]);
-            assert_eq!(entries[expected_count]["value"]["account_observed_tokens"], previous_tokens);
+            assert_eq!(
+                entries[expected_count]["value"]["producer_id"],
+                prefix[0]["value"]["producer_id"]
+            );
+            assert_eq!(
+                entries[expected_count]["value"]["account_observed_tokens"],
+                previous_tokens
+            );
             let duplicate = request_with_body(server.address, "POST", &route, None, "{}");
-            assert!(duplicate.starts_with("HTTP/1.1 202 ") && duplicate.contains("\"deduped\":true"), "{duplicate}");
+            assert!(
+                duplicate.starts_with("HTTP/1.1 202 ") && duplicate.contains("\"deduped\":true"),
+                "{duplicate}"
+            );
             if matches!(survey, SurveyFixture::MultiSynthesisSettlementFault) {
                 sql.as_ref().unwrap().execute_fixture_sql(
                     "CREATE TRIGGER fail_multi_synthesis_settlement BEFORE UPDATE ON storage_records
@@ -1063,11 +1338,24 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 );
             }
             release_followup.send(()).unwrap();
-            let settled = matches!(survey, SurveyFixture::MultiSynthesis | SurveyFixture::DirectMultiSynthesis);
-            wait_survey_fixture_job(&query, &format!("research-survey-multi-synthesis:1:{task}"),
-                if settled {"succeeded"} else {"failed"}, &log);
-            let current = query("record.get", json!({"namespace":"research.runs.v1","key":key}));
-            assert_eq!(current["version"], expected_count + 3 + usize::from(settled));
+            let settled = matches!(
+                survey,
+                SurveyFixture::MultiSynthesis | SurveyFixture::DirectMultiSynthesis
+            );
+            wait_survey_fixture_job(
+                &query,
+                &format!("research-survey-multi-synthesis:1:{task}"),
+                if settled { "succeeded" } else { "failed" },
+                &log,
+            );
+            let current = query(
+                "record.get",
+                json!({"namespace":"research.runs.v1","key":key}),
+            );
+            assert_eq!(
+                current["version"],
+                expected_count + 3 + usize::from(settled)
+            );
             let checkpoint = &current["value"]["checkpoint"];
             assert!(checkpoint["stages"]["survey"].is_null());
             assert!(checkpoint["survey_synthesis_v1"].is_null());
@@ -1076,7 +1364,10 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             let actual = journal_rows();
             if settled {
                 let result = &synthesis["settlement"]["response"]["synthesis"];
-                assert_eq!(result["survey_md"], "The complete frozen corpus was surveyed.");
+                assert_eq!(
+                    result["survey_md"],
+                    "The complete frozen corpus was surveyed."
+                );
                 assert_eq!(result["gap_evidence_verified"], false);
                 assert_bound_evidence(result, &text.replacen("Toy", "Two", 1));
                 assert_public_survey_evidence(&server, task, result);
@@ -1086,7 +1377,10 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 assert_eq!(result.len(), expected_count + 2);
                 assert_eq!(&result[..expected_count + 1], entries);
                 assert_eq!(result[expected_count + 1]["value"]["reported_tokens"], 94);
-                assert_eq!(result[expected_count + 1]["value"]["account_observed_tokens"], previous_tokens + 94);
+                assert_eq!(
+                    result[expected_count + 1]["value"]["account_observed_tokens"],
+                    previous_tokens + 94
+                );
             } else {
                 assert!(synthesis["settlement"].is_null());
                 assert_eq!(actual, reserved);
@@ -1098,12 +1392,25 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         resident.child.kill().unwrap();
         resident.child.wait().unwrap();
         let replay = request_with_body(server.address, "POST", &route, None, "{}");
-        assert!(replay.starts_with(if settled {"HTTP/1.1 200 "} else {"HTTP/1.1 409 "}), "{replay}");
+        assert!(
+            replay.starts_with(if settled {
+                "HTTP/1.1 200 "
+            } else {
+                "HTTP/1.1 409 "
+            }),
+            "{replay}"
+        );
         if (synthesize || multi_synthesis) && settled {
-            assert!(replay.contains("\"survey_synthesis\":\"recorded\""), "{replay}");
+            assert!(
+                replay.contains("\"survey_synthesis\":\"recorded\""),
+                "{replay}"
+            );
         }
         if reduce && !multi_synthesis && settled {
-            assert!(replay.contains("\"survey_reduce\":\"recorded\""), "{replay}");
+            assert!(
+                replay.contains("\"survey_reduce\":\"recorded\""),
+                "{replay}"
+            );
         }
         assert_eq!(journal_rows(), retained_rows);
         if !settled {
@@ -1132,7 +1439,11 @@ fn wait_survey_fixture_job(
             assert_eq!(job["status"], status, "{job}");
             return;
         }
-        assert!(Instant::now() < deadline, "{job}: {}", std::fs::read_to_string(log).unwrap());
+        assert!(
+            Instant::now() < deadline,
+            "{job}: {}",
+            std::fs::read_to_string(log).unwrap()
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1144,13 +1455,19 @@ fn assert_bound_evidence(result: &Value, quote: &str) {
     assert_eq!(binding["gap_index"], 0);
     let gap = &result["gap_map"]["open_gaps"][0]["gap"];
     let canonical_gap = format!("{{\"gap\": {gap}}}");
-    assert_eq!(binding["claim_sha256"], format!("{:x}", Sha256::digest(canonical_gap)));
+    assert_eq!(
+        binding["claim_sha256"],
+        format!("{:x}", Sha256::digest(canonical_gap))
+    );
     let span = &binding["source_span"];
     assert_eq!(span["arxiv_id"], SEEDS[0]);
     assert_eq!(span["start"], 0);
     assert_eq!(span["end"], quote.chars().count());
     assert_eq!(span["quote"], quote);
-    assert_eq!(span["snapshot_sha256"], format!("{:x}", Sha256::digest(quote)));
+    assert_eq!(
+        span["snapshot_sha256"],
+        format!("{:x}", Sha256::digest(quote))
+    );
     assert_eq!(span["verification"], "snapshot_span_verified");
     assert_eq!(span["entailment"], "unverified");
 }
@@ -1175,7 +1492,13 @@ fn assert_public_survey_evidence(server: &RunningServer, task: &str, synthesis: 
     let record = &detail["data"]["record"];
     assert_eq!(record["task_id"], task);
     assert_eq!(record["resumable"], false);
-    for hidden in ["checkpoint", "request", "settlement", "response", "survey_md"] {
+    for hidden in [
+        "checkpoint",
+        "request",
+        "settlement",
+        "response",
+        "survey_md",
+    ] {
         assert!(record.get(hidden).is_none(), "{hidden}: {record}");
     }
     let evidence = &record["survey_evidence"];
@@ -1189,23 +1512,35 @@ fn assert_public_survey_evidence(server: &RunningServer, task: &str, synthesis: 
     assert_eq!(public["source_span"], bound["source_span"]);
     let listed = get(server.address, "/api/v4/research/records");
     let index = knowledge_batch_upload::json_response(&listed, 200);
-    let summary = index["data"]["items"].as_array().unwrap().iter()
-        .find(|item| item["task_id"] == task).unwrap();
+    let summary = index["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["task_id"] == task)
+        .unwrap();
     assert!(summary.get("survey_evidence").is_none());
 }
 
-fn assert_other_owner_cannot_read_survey_evidence(sql: &manual_compaction_sql::Sidecar, task: &str) {
+fn assert_other_owner_cannot_read_survey_evidence(
+    sql: &manual_compaction_sql::Sidecar,
+    task: &str,
+) {
     knowledge_batch_upload::seed_other(|operation, body, id| sql.seed(operation, body, id));
     let other = start_server_at_connection(
         scratch("research-evidence-other-owner"),
         json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
             "backend":"sqlite","protocol":"storage.v1","ownerId":2}),
         |_, cmd| {
-            cmd.env("TOFUDB_OWNER_ID", "2").env("TOFU_AUTH_MODE", "multi-user");
+            cmd.env("TOFUDB_OWNER_ID", "2")
+                .env("TOFU_AUTH_MODE", "multi-user");
         },
     );
-    let response = request_with_token(other.address, "GET", &format!("/api/v4/research/records/{task}"),
-        Some(knowledge_batch_upload::OTHER_KEY));
+    let response = request_with_token(
+        other.address,
+        "GET",
+        &format!("/api/v4/research/records/{task}"),
+        Some(knowledge_batch_upload::OTHER_KEY),
+    );
     let detail = knowledge_batch_upload::json_response(&response, 200);
     assert!(detail["data"]["record"].is_null(), "{detail}");
 }
@@ -1213,7 +1548,8 @@ fn assert_other_owner_cannot_read_survey_evidence(sql: &manual_compaction_sql::S
 fn survey_resume_hint(address: SocketAddr, task: &str) -> bool {
     let detail = get(address, &format!("/api/v4/research/records/{task}"));
     knowledge_batch_upload::json_response(&detail, 200)["data"]["record"]["resumable"]
-        .as_bool().unwrap_or_else(|| panic!("missing Survey resume hint: {detail}"))
+        .as_bool()
+        .unwrap_or_else(|| panic!("missing Survey resume hint: {detail}"))
 }
 
 fn wait_for_survey_resume_ready(address: SocketAddr, task: &str) {
@@ -1222,7 +1558,10 @@ fn wait_for_survey_resume_ready(address: SocketAddr, task: &str) {
         if survey_resume_hint(address, task) {
             return;
         }
-        assert!(Instant::now() < deadline, "Survey did not offer resume for {task}");
+        assert!(
+            Instant::now() < deadline,
+            "Survey did not offer resume for {task}"
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }

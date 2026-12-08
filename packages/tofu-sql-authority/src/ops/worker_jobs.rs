@@ -183,9 +183,7 @@ fn job_row(session: &Session<'_>, task_id: &str) -> OpResult<Option<Row>> {
     )
 }
 
-fn scoped_job_row(
-    session: &Session<'_>, task_id: &str, owner: Option<i64>, lock: bool,
-) -> OpResult<Option<Row>> {
+fn scoped_job_row(session: &Session<'_>, task_id: &str, owner: Option<i64>, lock: bool) -> OpResult<Option<Row>> {
     let mut parameters = vec![SqlValue::from(task_id)];
     let owner = owner_clause(owner, &mut parameters);
     let sql = format!("SELECT {WORKER_JOB_COLUMNS} FROM storage_worker_jobs WHERE task_id=?{owner}");
@@ -292,18 +290,21 @@ fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     use crate::ops::workflows::text_role;
     let kind = required_text(payload, "task_kind", 128)?;
     if kind == tofu_contracts::router_report_notice::JOB_KIND
-        || payload.get("task_id").and_then(Value::as_str)
+        || payload
+            .get("task_id")
+            .and_then(Value::as_str)
             .is_some_and(|task| task.starts_with(tofu_contracts::router_report_notice::RELAY_PREFIX))
     {
         return fail("database_protocol_error", "Router report jobs require their report publication");
     }
-    if kind == text_role::TASK_KIND
-        || payload.get("task_id").and_then(Value::as_str).is_some_and(text_role::is_task_id)
+    if kind == text_role::TASK_KIND || payload.get("task_id").and_then(Value::as_str).is_some_and(text_role::is_task_id)
     {
         return fail("database_protocol_error", "Orchestration role jobs require their workflow authority");
     }
     if kind == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND
-        || payload.get("task_id").and_then(Value::as_str)
+        || payload
+            .get("task_id")
+            .and_then(Value::as_str)
             .is_some_and(|task| task.starts_with(tofu_contracts::swarm_native_dispatch::WORKER_TASK_PREFIX))
     {
         return fail("database_protocol_error", "Native Swarm jobs require their exact launch");
@@ -311,7 +312,9 @@ fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     if reserved_task_kinds().contains(&kind) {
         return fail("database_protocol_error", "Automation jobs require their atomic owner");
     }
-    if kind == tofu_contracts::integration_execution::JOB_KIND || kind == tofu_contracts::assignment_publication::JOB_KIND {
+    if kind == tofu_contracts::integration_execution::JOB_KIND
+        || kind == tofu_contracts::assignment_publication::JOB_KIND
+    {
         return fail("database_protocol_error", "Integration jobs require a checkpoint submission");
     }
     worker_job_enqueue_owned(session, payload)
@@ -576,8 +579,7 @@ pub(crate) fn start_timer_check(
     payer: Option<tofu_contracts::timer_management::ModelCheckPayer>,
 ) -> OpResult<tofu_contracts::timer_management::EvaluationAdmission> {
     use tofu_contracts::timer_management::{
-        evaluation_job_id, EvaluationAdmission, EvaluationClaim, EVALUATION_JOB_KIND,
-        EVALUATION_WORKER_LEASE_MS,
+        evaluation_job_id, EvaluationAdmission, EvaluationClaim, EVALUATION_JOB_KIND, EVALUATION_WORKER_LEASE_MS,
     };
     let task_id = evaluation_job_id(owner as u64, timer, poll_count);
     let mut payload = json!({"timerId":timer,"pollCount":poll_count});
@@ -682,8 +684,11 @@ pub(crate) fn defer_router_report(session: &Session<'_>, payload: &Payload) -> O
 }
 
 fn defer_job(session: &Session<'_>, payload: &Payload, router_report: bool) -> OpResult<Value> {
-    let fields: BTreeSet<&str> =
-        payload.keys().map(String::as_str).filter(|key| !matches!(*key, "observed_wake_sequence" | "user_id" | "automation_clock")).collect();
+    let fields: BTreeSet<&str> = payload
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !matches!(*key, "observed_wake_sequence" | "user_id" | "automation_clock"))
+        .collect();
     if fields != DEFER_FIELDS.iter().copied().collect::<BTreeSet<&str>>() {
         return fail("database_protocol_error", "Invalid worker defer fields");
     }
@@ -712,9 +717,7 @@ fn defer_job(session: &Session<'_>, payload: &Payload, router_report: bool) -> O
     if automation_clock && (task_kind != "automation-clock" || cursor > now_ms) {
         return fail("database_protocol_error", "Calendar horizon requires an owned clock job");
     }
-    if task_kind == tofu_contracts::timer_management::EVALUATION_JOB_KIND
-        && cursor > col_int(&row, "replay_cursor")?
-    {
+    if task_kind == tofu_contracts::timer_management::EVALUATION_JOB_KIND && cursor > col_int(&row, "replay_cursor")? {
         return fail("database_protocol_error", "Timer evaluation cursor requires timer admission");
     }
     let observed_cancel = integer(payload, "observed_cancel_sequence", None, Some(0), None)?;
@@ -857,7 +860,8 @@ pub(crate) fn has_live_router_attempt_job(
     let Some(fence) = job["fencingToken"].as_i64().filter(|fence| *fence > 0) else {
         return Ok(false);
     };
-    if job["tenantId"] != "" || job["taskKind"] != "conversation-attempt"
+    if job["tenantId"] != ""
+        || job["taskKind"] != "conversation-attempt"
         || job["cancelRequestedAtMs"] != 0
         || !tofu_contracts::router_report_notice::matches_attempt_job(&job["payload"], conversation, turn, attempt)
     {
@@ -898,13 +902,16 @@ fn timer_evaluation_job(
     use tofu_contracts::timer_management::evaluation_job_id;
 
     let job_id = evaluation_job_id(owner as u64, timer, admission.poll_count);
-    let job = claimed_job(session, &job_id, owner, &json!({
-        "worker_id": admission.worker_claim.worker_id,
-        "fencing_token": admission.worker_claim.fencing_token,
-    }))?;
-    if !timer_evaluation_identity(&job, timer, admission)
-        || (job["cancelRequestedAtMs"] != 0) != cancelled
-    {
+    let job = claimed_job(
+        session,
+        &job_id,
+        owner,
+        &json!({
+            "worker_id": admission.worker_claim.worker_id,
+            "fencing_token": admission.worker_claim.fencing_token,
+        }),
+    )?;
+    if !timer_evaluation_identity(&job, timer, admission) || (job["cancelRequestedAtMs"] != 0) != cancelled {
         return fail("database_conflict", "Worker claim cannot evaluate this timer");
     }
     Ok((job_id, job))
@@ -999,9 +1006,9 @@ pub(crate) fn timer_model_transport_cursor(
     cancelled: bool,
 ) -> OpResult<u64> {
     let (_, job) = timer_evaluation_job(session, owner, timer, admission, cancelled)?;
-    job["replayCursor"].as_u64().ok_or_else(|| {
-        crate::error::StorageError::new("database_integrity", "Invalid timer evaluation cursor").into()
-    })
+    job["replayCursor"]
+        .as_u64()
+        .ok_or_else(|| crate::error::StorageError::new("database_integrity", "Invalid timer evaluation cursor").into())
 }
 
 pub(crate) fn settle_timer_evaluation(
@@ -1028,16 +1035,13 @@ pub(crate) fn settle_timer_evaluation(
     Ok(())
 }
 
-pub(crate) fn timer_evaluation_admitted(
-    session: &Session<'_>, owner: i64, timer: &str, count: i64,
-) -> OpResult<bool> {
+pub(crate) fn timer_evaluation_admitted(session: &Session<'_>, owner: i64, timer: &str, count: i64) -> OpResult<bool> {
     use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
     let id = evaluation_job_id(owner as u64, timer, count);
     let Some(row) = scoped_job_row(session, &id, Some(owner), false)? else {
         return Ok(false);
     };
-    Ok(col_str(&row, "task_kind")? == EVALUATION_JOB_KIND
-        && col_int(&row, "replay_cursor")? != 0)
+    Ok(col_str(&row, "task_kind")? == EVALUATION_JOB_KIND && col_int(&row, "replay_cursor")? != 0)
 }
 
 pub(crate) fn request_timer_evaluation_cancel(
@@ -1101,7 +1105,8 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
     let queued = status == "queued";
     // Conversation cancellation still owes a terminal Turn. Keep its queued
     // job claimable for the domain cancel handler; transport is not settlement.
-    let domain_cancel = queued && (tofu_contracts::conversation_dispatch::is_conversation_job(&job_kind) || role || chain_role);
+    let domain_cancel =
+        queued && (tofu_contracts::conversation_dispatch::is_conversation_job(&job_kind) || role || chain_role);
     let next_status = if queued && !domain_cancel { "cancelled".to_owned() } else { status.clone() };
     let terminal_at_ms = if queued && !domain_cancel { now_ms } else { 0 };
     let cancel_sequence = col_int(&row, "cancel_sequence")? + 1;
@@ -1134,20 +1139,22 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
 }
 
 fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    if payload.get("task_id").and_then(Value::as_str)
+    if payload
+        .get("task_id")
+        .and_then(Value::as_str)
         .is_some_and(|task| task.starts_with(tofu_contracts::swarm_native_dispatch::WORKER_TASK_PREFIX))
     {
         return fail("database_protocol_error", "Native Swarm jobs finish with their exact agent result");
     }
-    if payload.get("task_id").and_then(Value::as_str).is_some_and(|task| {
-        task.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX)
-    }) {
+    if payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .is_some_and(|task| task.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX))
+    {
         return fail("database_protocol_error", "Orchestration role chain jobs finish with graph settlement");
     }
     use tofu_contracts::timer_management::EVALUATION_JOB_PREFIX;
-    if payload.get("task_id").and_then(Value::as_str)
-        .is_some_and(|task| task.starts_with(EVALUATION_JOB_PREFIX))
-    {
+    if payload.get("task_id").and_then(Value::as_str).is_some_and(|task| task.starts_with(EVALUATION_JOB_PREFIX)) {
         return complete_timer_evaluation_cancellation(session, payload);
     }
     complete_job(session, payload)
@@ -1174,9 +1181,9 @@ fn complete_timer_evaluation_cancellation(session: &Session<'_>, payload: &Paylo
     let Some((timer, count)) = evaluation_job_identity(owner as u64, &task, &job["payload"]) else {
         return stale();
     };
-    if job["taskKind"] != EVALUATION_JOB_KIND || job["cancelRequestedAtMs"] == 0
-        || integer(payload, "replay_cursor", Some(0), Some(0), None)?
-            > col_int(&row, "replay_cursor")?
+    if job["taskKind"] != EVALUATION_JOB_KIND
+        || job["cancelRequestedAtMs"] == 0
+        || integer(payload, "replay_cursor", Some(0), Some(0), None)? > col_int(&row, "replay_cursor")?
         || !super::timers::cancelled_evaluation_frontier(session, owner, timer, count)?
     {
         return stale();
@@ -1192,11 +1199,7 @@ pub(crate) fn complete_job(session: &Session<'_>, payload: &Payload) -> OpResult
     complete_job_with_claim(session, payload, None)
 }
 
-fn complete_job_with_claim(
-    session: &Session<'_>,
-    payload: &Payload,
-    recovered_epoch: Option<&str>,
-) -> OpResult<Value> {
+fn complete_job_with_claim(session: &Session<'_>, payload: &Payload, recovered_epoch: Option<&str>) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let worker_id = required_text(payload, "worker_id", 256)?;
     let fence = integer(payload, "fencing_token", None, Some(1), None)?;
@@ -1277,12 +1280,7 @@ fn complete_job_with_claim(
     if task_id.starts_with("conversation-attempt:") {
         let row = row.as_ref().expect("validated live worker");
         let scheduler_status = if terminal_status == "succeeded" { "ok" } else { "error" };
-        crate::ops::scheduler::settle_worker_execution(
-            session,
-            col_int(row, "user_id")?,
-            &task_id,
-            scheduler_status,
-        )?;
+        crate::ops::scheduler::settle_worker_execution(session, col_int(row, "user_id")?, &task_id, scheduler_status)?;
     }
     Ok(
         json!({"ok": true, "job": existing_document(job_row(session, &task_id)?, "'NoneType' object is not subscriptable")?}),

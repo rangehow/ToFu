@@ -1628,10 +1628,7 @@ mod tests {
     #[test]
     fn contract_tables_match_the_enforcement_functions() {
         let tables = contract_tables();
-        assert_eq!(
-            tables["retired_arguments"]["execute"],
-            json!(["execution"])
-        );
+        assert_eq!(tables["retired_arguments"]["execute"], json!(["execution"]));
         assert_eq!(
             tables["never_clamp_params"]["delegate_project_work"]
                 .as_array()
@@ -1657,7 +1654,9 @@ mod tests {
         );
         assert_eq!(
             tables["argument_alternatives"]["read_files"]["next_action"],
-            argument_alternatives_rule("read_files").unwrap().next_action
+            argument_alternatives_rule("read_files")
+                .unwrap()
+                .next_action
         );
     }
 

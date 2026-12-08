@@ -32,7 +32,10 @@ impl ApiStoragePort for HubMockStore {
     ) -> Result<Value, RouteStorageError> {
         match operation {
             "record.get" => {
-                let ns = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
                 let guard = self.records.lock().unwrap();
                 match guard.get(&(ns.to_owned(), key.to_owned())) {
@@ -41,9 +44,15 @@ impl ApiStoragePort for HubMockStore {
                 }
             }
             "record.list" => {
-                let ns = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
-                let after = payload.get("after_key").and_then(Value::as_str).unwrap_or("");
+                let after = payload
+                    .get("after_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(256) as usize;
                 let guard = self.records.lock().unwrap();
                 let mut rows = Vec::new();
@@ -70,7 +79,10 @@ impl ApiStoragePort for HubMockStore {
     ) -> Result<Value, RouteStorageError> {
         match operation {
             "record.put" => {
-                let ns = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
                 let expected = payload
                     .get("expected_version")
@@ -78,7 +90,9 @@ impl ApiStoragePort for HubMockStore {
                     .unwrap_or(0);
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
                 let mut guard = self.records.lock().unwrap();
-                let current = guard.get(&(ns.to_owned(), key.to_owned())).map_or(0, |(_, v)| *v);
+                let current = guard
+                    .get(&(ns.to_owned(), key.to_owned()))
+                    .map_or(0, |(_, v)| *v);
                 if current != expected {
                     return Err(RouteStorageError::new(
                         "version_conflict",
@@ -93,7 +107,10 @@ impl ApiStoragePort for HubMockStore {
                 Ok(json!({ "version": next }))
             }
             "record.delete" => {
-                let ns = payload.get("namespace").and_then(Value::as_str).unwrap_or("");
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
                 let mut guard = self.records.lock().unwrap();
                 guard.remove(&(ns.to_owned(), key.to_owned()));
@@ -111,7 +128,8 @@ impl ResourceEndpointProbe for FakeProbe {
         &'a self,
         _owner: u64,
         _url: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<StatusCode, ResourceEndpointNetworkError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<StatusCode, ResourceEndpointNetworkError>> + Send + 'a>>
+    {
         let code = self.0;
         Box::pin(async move { Ok(code) })
     }
@@ -121,7 +139,10 @@ fn principal(owner: i64, scopes: &[&str]) -> AuthContext {
     AuthContext {
         key_id: format!("k-{owner}"),
         name: format!("owner-{owner}"),
-        scopes: scopes.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>(),
+        scopes: scopes
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<BTreeSet<_>>(),
         rate_limit_rpm: 0,
         rate_limit_tpd: 0,
         via_open_mode: false,
@@ -148,7 +169,15 @@ async fn send(
         None => bytes::Bytes::new(),
     };
     let resp = routes
-        .handle(&method, path, query, &headers, bytes, Some(auth), "req-hub-test")
+        .handle(
+            &method,
+            path,
+            query,
+            &headers,
+            bytes,
+            Some(auth),
+            "req-hub-test",
+        )
         .await
         .expect("hub route must match");
     let status = resp.status();
@@ -170,7 +199,15 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     let admin_b = principal(2, &["capabilities", "admin"]);
 
     // 1. Initial hub snapshot includes Home node, storage engine, Google Colab & presets.
-    let (status, body) = send(&routes, Method::GET, "/api/v4/resources/hub", None, &reader_a, None).await;
+    let (status, body) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub",
+        None,
+        &reader_a,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let data = &body["data"];
     assert_eq!(data["schema"], "tofu.resource-hub/v1");
@@ -301,10 +338,26 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     assert_eq!(matched[0]["id"], "custom:gdrive-local");
 
     // 8. Owner B cannot see or mutate Owner A's custom resources.
-    let (status, b_list) = send(&routes, Method::GET, "/api/v4/resources/hub/items", None, &admin_b, None).await;
+    let (status, b_list) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/items",
+        None,
+        &admin_b,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(b_list["data"]["items"].as_array().unwrap().len(), 0);
-    let (status, _) = send(&routes, Method::DELETE, "/api/v4/resources/hub/items/dav-work", None, &admin_b, None).await;
+    let (status, _) = send(
+        &routes,
+        Method::DELETE,
+        "/api/v4/resources/hub/items/dav-work",
+        None,
+        &admin_b,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // 9. CAS conflict on stale expected_version, then valid PATCH & DELETE.

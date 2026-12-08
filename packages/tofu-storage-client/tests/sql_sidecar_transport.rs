@@ -83,8 +83,10 @@ fn workspace_write_tickets_use_owner_scoped_sidecar_cas() {
     let sidecar = Sidecar::start();
     let owner = sidecar.client("sqlite", TOKEN, 11);
     let other = sidecar.client("sqlite", TOKEN, 12);
-    let fabric: Value =
-        serde_json::from_str(include_str!("../../../contracts/resource_fabric_v1.schema.json")).unwrap();
+    let fabric: Value = serde_json::from_str(include_str!(
+        "../../../contracts/resource_fabric_v1.schema.json"
+    ))
+    .unwrap();
     let namespace = &fabric["x-tofu-storage-records"]["workspace_write"];
     let key = "11:project:files";
     let scope = json!({"namespace":namespace,"key":key,"user_id":11});
@@ -96,18 +98,41 @@ fn workspace_write_tickets_use_owner_scoped_sidecar_cas() {
         "stream":"a".repeat(32),"sequence":1,
         "pending":{"transport":"native","node":"paired","tenant":"","credential_id":"bridge"},
     });
-    assert_eq!(command(&owner, "record.put", "workspace-reserve", reserve.clone())["version"], 1);
-    assert_eq!(query(&owner, "record.get", scope.clone())["value"], reserve["value"]);
+    assert_eq!(
+        command(&owner, "record.put", "workspace-reserve", reserve.clone())["version"],
+        1
+    );
+    assert_eq!(
+        query(&owner, "record.get", scope.clone())["value"],
+        reserve["value"]
+    );
 
     let mut clear = reserve.clone();
     clear["expected_version"] = json!(1);
     clear["value"]["pending"] = Value::Null;
     let mut spoof = clear.clone();
     spoof["user_id"] = json!(12);
-    let error = other.command("record.put", spoof.as_object(), Some("workspace-spoof"), None).unwrap_err();
+    let error = other
+        .command(
+            "record.put",
+            spoof.as_object(),
+            Some("workspace-spoof"),
+            None,
+        )
+        .unwrap_err();
     assert_eq!(error.code, "database_forbidden");
-    assert_eq!(command(&owner, "record.put", "workspace-clear", clear.clone())["version"], 2);
-    let stale = owner.command("record.put", reserve.as_object(), Some("workspace-stale"), None).unwrap_err();
+    assert_eq!(
+        command(&owner, "record.put", "workspace-clear", clear.clone())["version"],
+        2
+    );
+    let stale = owner
+        .command(
+            "record.put",
+            reserve.as_object(),
+            Some("workspace-stale"),
+            None,
+        )
+        .unwrap_err();
     assert_eq!(stale.code, "database_conflict");
     assert_eq!(query(&owner, "record.get", scope)["value"], clear["value"]);
 }
@@ -359,10 +384,12 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
             "attempt_id":attempt,"task_id":task,"worker_claim":proof,
         }),
     );
-    let marker = |id: &str| json!({
-        "owner":11,"conversationId":"owned-events","requestId":id,"requestedAt":now,
-        "reason":"compaction_conversation_busy",
-    });
+    let marker = |id: &str| {
+        json!({
+            "owner":11,"conversationId":"owned-events","requestId":id,"requestedAt":now,
+            "reason":"compaction_conversation_busy",
+        })
+    };
     let selector = json!({
         "namespace":"conversation.working_view_compaction.v1",
         "key":format!("11:{:x}", Sha256::digest(b"owned-events")),
@@ -378,7 +405,10 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
     let mut cancel = selector.clone();
     cancel["expected_version"] = json!(1);
     cancel["expected_value"] = marker("before-replacement");
-    assert_eq!(command(&owner, "record.delete", "replace-schedule", cancel)["deleted"], true);
+    assert_eq!(
+        command(&owner, "record.delete", "replace-schedule", cancel)["deleted"],
+        true
+    );
     assert_eq!(schedule("after-replacement")["version"], 1);
 
     let mut claim_marker = selector.clone();
@@ -388,7 +418,10 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
         "turn_id":turn,"attempt_id":attempt,"worker_claim":proof,
     });
     let refuse_claim = |client: &StorageV2Client, payload: &Value, id: &str| {
-        client.command("record.put", payload.as_object(), Some(id), None).unwrap_err().code
+        client
+            .command("record.put", payload.as_object(), Some(id), None)
+            .unwrap_err()
+            .code
     };
     let mut generic_claim = selector.clone();
     generic_claim["expected_version"] = json!(0);
@@ -397,34 +430,76 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
         "turnId":turn, "attemptId":attempt, "workerId":"event-worker",
         "fencingToken":job["fencingToken"],
     });
-    assert_eq!(refuse_claim(&owner, &generic_claim, "unfenced-create-marker"), "database_forbidden");
+    assert_eq!(
+        refuse_claim(&owner, &generic_claim, "unfenced-create-marker"),
+        "database_forbidden"
+    );
     generic_claim["expected_version"] = json!(1);
     generic_claim["value"] = marker("unfenced-replace-marker");
-    assert_eq!(refuse_claim(&owner, &generic_claim, "unfenced-replace-marker"), "database_forbidden");
-    assert_eq!(refuse_claim(&owner, &claim_marker, "stale-marker"), "database_conflict");
+    assert_eq!(
+        refuse_claim(&owner, &generic_claim, "unfenced-replace-marker"),
+        "database_forbidden"
+    );
+    assert_eq!(
+        refuse_claim(&owner, &claim_marker, "stale-marker"),
+        "database_conflict"
+    );
     claim_marker["expected_value"] = marker("after-replacement");
-    assert_eq!(refuse_claim(&foreign, &claim_marker, "foreign-marker"), "database_forbidden");
+    assert_eq!(
+        refuse_claim(&foreign, &claim_marker, "foreign-marker"),
+        "database_forbidden"
+    );
     let mut expired = claim_marker.clone();
     expired["scheduled_compaction_claim"]["worker_claim"]["fencing_token"] =
         json!(job["fencingToken"].as_u64().unwrap() + 100);
-    assert_eq!(refuse_claim(&owner, &expired, "stale-marker-worker"), "database_conflict");
-    assert_eq!(query(&owner, "record.get", selector.clone())["value"], marker("after-replacement"));
-    let stored = command(&owner, "record.put", "claim-scheduled", claim_marker.clone());
+    assert_eq!(
+        refuse_claim(&owner, &expired, "stale-marker-worker"),
+        "database_conflict"
+    );
+    assert_eq!(
+        query(&owner, "record.get", selector.clone())["value"],
+        marker("after-replacement")
+    );
+    let stored = command(
+        &owner,
+        "record.put",
+        "claim-scheduled",
+        claim_marker.clone(),
+    );
     assert_eq!(stored["version"], 2);
-    assert_eq!(command(&owner, "record.put", "claim-scheduled", claim_marker.clone()), stored);
+    assert_eq!(
+        command(
+            &owner,
+            "record.put",
+            "claim-scheduled",
+            claim_marker.clone()
+        ),
+        stored
+    );
     let stored = query(&owner, "record.get", selector.clone());
     assert_eq!(stored["value"]["requestId"], "after-replacement");
     assert_eq!(stored["value"]["claim"]["attemptId"], attempt);
     assert_eq!(stored["value"]["claim"]["turnId"], turn);
-    assert_eq!(stored["value"]["claim"]["fencingToken"], job["fencingToken"]);
+    assert_eq!(
+        stored["value"]["claim"]["fencingToken"],
+        job["fencingToken"]
+    );
     claim_marker["expected_version"] = stored["version"].clone();
     claim_marker["expected_value"] = stored["value"].clone();
-    assert_eq!(refuse_claim(&owner, &claim_marker, "duplicate-applying-worker"), "database_conflict");
+    assert_eq!(
+        refuse_claim(&owner, &claim_marker, "duplicate-applying-worker"),
+        "database_conflict"
+    );
     let mut cancel_claim = selector;
     cancel_claim["expected_version"] = stored["version"].clone();
     cancel_claim["expected_value"] = stored["value"].clone();
     assert_eq!(
-        command(&owner, "record.delete", "cancel-applying", cancel_claim.clone()),
+        command(
+            &owner,
+            "record.delete",
+            "cancel-applying",
+            cancel_claim.clone()
+        ),
         json!({"deleted":false,"applying":true}),
     );
     let read_owned_turn = || {
@@ -564,9 +639,14 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
     terminal["event_type"] = json!("terminal_settlement");
     terminal["task_event"]["event"]["type"] = json!("done");
     let continuation = json!({"user_id":11,"conversation_id":"owned-events","lane_id":"main"});
-    let proof = query(&owner, "turn.context.read", json!({
-        "user_id":11,"conversation_id":"owned-events","turn_id":turn,"replay":false,
-    }))["historyProof"].clone();
+    let proof = query(
+        &owner,
+        "turn.context.read",
+        json!({
+            "user_id":11,"conversation_id":"owned-events","turn_id":turn,"replay":false,
+        }),
+    )["historyProof"]
+        .clone();
     assert_eq!(proof["version"], 2);
     terminal["model_continuation"] = json!({
         "content":"answer",
@@ -580,9 +660,14 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
     stale_terminal["worker_claim"]["fencing_token"] =
         json!(job["fencingToken"].as_u64().unwrap() + 100);
     assert_eq!(
-        write(&owner, "turn.event.record", "stale-terminal", &stale_terminal)
-            .unwrap_err()
-            .code,
+        write(
+            &owner,
+            "turn.event.record",
+            "stale-terminal",
+            &stale_terminal
+        )
+        .unwrap_err()
+        .code,
         "database_conflict"
     );
     assert!(query(&owner, "model_continuation.get", continuation.clone()).is_null());
@@ -600,15 +685,24 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
     assert_eq!(read_events(&task).as_array().unwrap().len(), 4);
     assert_eq!(read_owned_turn()["projection"]["content"], "answer");
     let stored = query(&owner, "model_continuation.get", continuation.clone());
-    assert_eq!(stored["messages"], terminal["model_continuation"]["projection"]["messages"]);
+    assert_eq!(
+        stored["messages"],
+        terminal["model_continuation"]["projection"]["messages"]
+    );
     assert_eq!(stored["turns"][0][0], turn);
     let digest = stored["turns"][0][1].as_str().unwrap();
     assert_eq!(digest.len(), 64);
     assert_ne!(digest, "0".repeat(64));
     let unauthorized = |client: &StorageV2Client, payload: Value| {
-        client.query("model_continuation.get", payload.as_object(), None, None).unwrap_err().code
+        client
+            .query("model_continuation.get", payload.as_object(), None, None)
+            .unwrap_err()
+            .code
     };
-    assert_eq!(unauthorized(&foreign, continuation.clone()), "database_forbidden");
+    assert_eq!(
+        unauthorized(&foreign, continuation.clone()),
+        "database_forbidden"
+    );
     let mut cross_tenant = continuation.clone();
     cross_tenant["tenant_id"] = json!("other-tenant");
     assert_eq!(unauthorized(&owner, cross_tenant), "database_forbidden");
@@ -616,15 +710,27 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
         &foreign,
         "model_continuation.get",
         json!({"user_id":12,"conversation_id":"owned-events","lane_id":"main"}),
-    ).is_null());
-    let revision = query(&owner, "conversation.get", json!({
-        "conv_id":"owned-events",
-    }))["metadata"]["rev"].as_u64().unwrap();
-    let next = command(&owner, "turn.create_pair", "next-owner-events", json!({
-        "conversation_id":"owned-events","command_id":"next-owner-events",
-        "expected_conversation_revision":revision,"parent_turn_id":turn,
-        "input_projection":{"content":"Next"},
-    }));
+    )
+    .is_null());
+    let revision = query(
+        &owner,
+        "conversation.get",
+        json!({
+            "conv_id":"owned-events",
+        }),
+    )["metadata"]["rev"]
+        .as_u64()
+        .unwrap();
+    let next = command(
+        &owner,
+        "turn.create_pair",
+        "next-owner-events",
+        json!({
+            "conversation_id":"owned-events","command_id":"next-owner-events",
+            "expected_conversation_revision":revision,"parent_turn_id":turn,
+            "input_projection":{"content":"Next"},
+        }),
+    );
     let next_turn = &next["turn"]["turnId"];
     let request = json!({"user_id":11,"conversation_id":"owned-events","turn_id":next_turn});
     let context = query(&owner, "turn.context.read", request.clone());
@@ -634,7 +740,10 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
     assert_eq!(context["turns"].as_array().unwrap().len(), 2);
     assert_eq!(context["turns"][1]["turnId"], *next_turn);
     assert_eq!(
-        foreign.query("turn.context.read", request.as_object(), None, None).unwrap_err().code,
+        foreign
+            .query("turn.context.read", request.as_object(), None, None)
+            .unwrap_err()
+            .code,
         "database_forbidden",
     );
 
@@ -683,18 +792,39 @@ fn paper_build_task_checkpoints_are_owner_scoped_and_compare_and_set() {
     let mut write = key.clone();
     write["expected_version"] = json!(0);
     write["value"] = json!({"owner_user_id":11,"task_id":"pb-1","status":"queued"});
-    let invalid = other.query("record.get", key.as_object(), None, None).unwrap_err();
+    let invalid = other
+        .query("record.get", key.as_object(), None, None)
+        .unwrap_err();
     assert_eq!(invalid.code, "database_forbidden");
-    let invalid = other.command("record.put", write.as_object(), Some("cross-owner-paper"), None).unwrap_err();
+    let invalid = other
+        .command(
+            "record.put",
+            write.as_object(),
+            Some("cross-owner-paper"),
+            None,
+        )
+        .unwrap_err();
     assert_eq!(invalid.code, "database_forbidden");
 
     let mut mismatched = write.clone();
     mismatched["value"]["task_id"] = json!("pb-2");
-    let invalid = owner.command("record.put", mismatched.as_object(), Some("mismatched-paper"), None).unwrap_err();
+    let invalid = owner
+        .command(
+            "record.put",
+            mismatched.as_object(),
+            Some("mismatched-paper"),
+            None,
+        )
+        .unwrap_err();
     assert_eq!(invalid.code, "database_forbidden");
     assert!(query(&owner, "record.get", key.clone()).is_null());
-    assert_eq!(command(&owner, "record.put", "paper-initial", write.clone())["version"], 1);
-    let stale = owner.command("record.put", write.as_object(), Some("paper-stale"), None).unwrap_err();
+    assert_eq!(
+        command(&owner, "record.put", "paper-initial", write.clone())["version"],
+        1
+    );
+    let stale = owner
+        .command("record.put", write.as_object(), Some("paper-stale"), None)
+        .unwrap_err();
     assert_eq!(stale.code, "database_conflict");
     assert_eq!(query(&owner, "record.get", key)["value"], write["value"]);
 }
@@ -708,34 +838,51 @@ fn sqlite_trading_manifest_lookup_is_read_only_and_bound_to_the_configured_owner
     let scope = json!({"namespace":manifest["namespace"]});
     assert!(query(&storage, TRADING_MANIFEST_GET, scope.clone()).is_null());
     let wrong_owner = json!({"namespace":manifest["namespace"],"user_id":12});
-    let error = storage.query(TRADING_MANIFEST_GET, wrong_owner.as_object(), None, None).unwrap_err();
+    let error = storage
+        .query(TRADING_MANIFEST_GET, wrong_owner.as_object(), None, None)
+        .unwrap_err();
     assert_eq!(error.code, "database_forbidden");
-    command(&storage, "plugin.register", "register-trading-manifest-fixture", json!({"manifest":manifest}));
-    assert_eq!(query(&storage, TRADING_MANIFEST_GET, scope)["namespace"], manifest["namespace"]);
+    command(
+        &storage,
+        "plugin.register",
+        "register-trading-manifest-fixture",
+        json!({"manifest":manifest}),
+    );
+    assert_eq!(
+        query(&storage, TRADING_MANIFEST_GET, scope)["namespace"],
+        manifest["namespace"]
+    );
 }
 
 #[test]
 fn sqlite_trading_only_deletes_canonical_owned_holdings_and_keeps_the_sale_atomic() {
     use tofu_storage_client::contract::{
-        trading_owner_prefix, trading_row_key, trading_storage_manifest, TRADING_BATCH, TRADING_GET, TRADING_PUT,
+        trading_owner_prefix, trading_row_key, trading_storage_manifest, TRADING_BATCH,
+        TRADING_GET, TRADING_PUT,
     };
 
     let sidecar = Sidecar::start();
     let storage = sidecar.client("sqlite", TOKEN, 11);
     command(
-        &storage, "plugin.register", "register-trading-holding-removal",
+        &storage,
+        "plugin.register",
+        "register-trading-holding-removal",
         json!({"manifest":trading_storage_manifest()}),
     );
     let owner = 11;
     let holding_key = trading_row_key(owner, "trading_holdings", &[json!(2)]).unwrap();
     let transaction_key = trading_row_key(owner, "trading_transactions", &[json!(3)]).unwrap();
     let other_key = trading_row_key(12, "trading_holdings", &[json!(2)]).unwrap();
-    let document = |table: &str, key: &str, id| json!({
-        "key":key, "logical_table":table, "owner_user_id":owner, "row":{"id":id,"user_id":owner},
-        "source":"runtime", "schema_version":1,
-    });
+    let document = |table: &str, key: &str, id| {
+        json!({
+            "key":key, "logical_table":table, "owner_user_id":owner, "row":{"id":id,"user_id":owner},
+            "source":"runtime", "schema_version":1,
+        })
+    };
     command(
-        &storage, TRADING_PUT, "seed-trading-holding-removal",
+        &storage,
+        TRADING_PUT,
+        "seed-trading-holding-removal",
         json!({"expected_version":0,"document":document("trading_holdings", &holding_key, 2)}),
     );
     for unsafe_mutation in [
@@ -745,23 +892,46 @@ fn sqlite_trading_only_deletes_canonical_owned_holdings_and_keeps_the_sale_atomi
         json!({"action":"delete","key":format!("{}eyJpZCI6Mn0",trading_owner_prefix(owner, "trading_holdings").unwrap()),"expected_version":1}),
     ] {
         let body = json!({"mutations":[unsafe_mutation]});
-        let error = storage.command(TRADING_BATCH, body.as_object(), Some("rejected-delete"), None).unwrap_err();
+        let error = storage
+            .command(
+                TRADING_BATCH,
+                body.as_object(),
+                Some("rejected-delete"),
+                None,
+            )
+            .unwrap_err();
         assert_eq!(error.code, "database_forbidden");
     }
 
     let put_sale = json!({"action":"put","expected_version":0,
         "document":document("trading_transactions", &transaction_key, 3)});
-    let body = json!({"mutations":[put_sale, {"action":"delete","key":holding_key,"expected_version":2}]});
-    let error = storage.command(TRADING_BATCH, body.as_object(), Some("stale-delete"), None).unwrap_err();
+    let body =
+        json!({"mutations":[put_sale, {"action":"delete","key":holding_key,"expected_version":2}]});
+    let error = storage
+        .command(TRADING_BATCH, body.as_object(), Some("stale-delete"), None)
+        .unwrap_err();
     assert_eq!(error.code, "database_conflict");
     assert!(query(&storage, TRADING_GET, json!({"key":transaction_key})).is_null());
-    assert_eq!(query(&storage, TRADING_GET, json!({"key":holding_key}))["version"], 1);
+    assert_eq!(
+        query(&storage, TRADING_GET, json!({"key":holding_key}))["version"],
+        1
+    );
 
-    let body = json!({"mutations":[put_sale, {"action":"delete","key":holding_key,"expected_version":1}]});
+    let body =
+        json!({"mutations":[put_sale, {"action":"delete","key":holding_key,"expected_version":1}]});
     let committed = command(&storage, TRADING_BATCH, "accepted-delete", body.clone());
-    assert_eq!(committed["results"][1], json!({"key":holding_key,"deleted":true}));
+    assert_eq!(
+        committed["results"][1],
+        json!({"key":holding_key,"deleted":true})
+    );
     let reopened = sidecar.client("sqlite", TOKEN, owner);
-    assert_eq!(command(&reopened, TRADING_BATCH, "accepted-delete", body), committed);
+    assert_eq!(
+        command(&reopened, TRADING_BATCH, "accepted-delete", body),
+        committed
+    );
     assert!(query(&reopened, TRADING_GET, json!({"key":holding_key})).is_null());
-    assert_eq!(query(&reopened, TRADING_GET, json!({"key":transaction_key}))["version"], 1);
+    assert_eq!(
+        query(&reopened, TRADING_GET, json!({"key":transaction_key}))["version"],
+        1
+    );
 }

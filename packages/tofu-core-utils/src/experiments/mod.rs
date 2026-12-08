@@ -128,9 +128,8 @@ mod tests {
     fn spec_validation_assignment_and_decision_promote() {
         let spec = sample_resolved_spec();
 
-        let validated =
-            contracts::validate_resolved_spec(&spec, Some(&spec["specDigest"]))
-                .expect("validate spec");
+        let validated = contracts::validate_resolved_spec(&spec, Some(&spec["specDigest"]))
+            .expect("validate spec");
         assert_eq!(validated["specDigest"], spec["specDigest"]);
 
         let mut tampered = spec.clone();

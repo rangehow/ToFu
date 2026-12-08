@@ -46,14 +46,18 @@ fn resource_query_sends_placement_to_the_authenticated_home_without_storage_infe
     let response = expected.clone();
     let mut alternatives = call.clone();
     let mut input: Value = serde_json::from_str(&alternatives.arguments).unwrap();
-    input["placement"].as_object_mut().unwrap().remove("workspace");
+    input["placement"]
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace");
     input["placement"]["workspace_candidates"] = json!(["Build Project", "Report Project"]);
     input["placement"]["runtimes"] = json!(["git"]);
     alternatives.arguments = input.to_string();
     let mut observe = call.clone();
     let observation = json!({"workspace":"Report Project","dimensions":["compute","storage"]});
     observe.arguments = json!({"observations":observation}).to_string();
-    let observed = json!({"evidence":"resource_observations","nodes":[{"node_id":"paired","online":true}]});
+    let observed =
+        json!({"evidence":"resource_observations","nodes":[{"node_id":"paired","online":true}]});
     let evidence = observed.clone();
     let server = thread::spawn(move || {
         for use_alternatives in [false, true] {
@@ -72,7 +76,10 @@ fn resource_query_sends_placement_to_the_authenticated_home_without_storage_infe
             assert_eq!(input["services"]["DB"], "tofu://service/reports");
             if use_alternatives {
                 assert!(input["workspace"].is_null());
-                assert_eq!(input["workspace_candidates"], json!(["Build Project", "Report Project"]));
+                assert_eq!(
+                    input["workspace_candidates"],
+                    json!(["Build Project", "Report Project"])
+                );
                 assert_eq!(input["runtimes"], json!(["git"]));
             } else {
                 assert_eq!(input["workspace"], "Report Project");
@@ -83,14 +90,24 @@ fn resource_query_sends_placement_to_the_authenticated_home_without_storage_infe
         let (mut socket, _) = listener.accept().unwrap();
         let mut header = [0; 10];
         socket.read_exact(&mut header).unwrap();
-        assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), OWNER_ID);
+        assert_eq!(
+            u64::from_be_bytes(header[..8].try_into().unwrap()),
+            OWNER_ID
+        );
         let mut request = vec![0; usize::from(u16::from_be_bytes(header[8..].try_into().unwrap()))];
         socket.read_exact(&mut request).unwrap();
         assert_eq!(request[0], relay_socket::RESOURCE_OBSERVATION_FRAME);
-        assert_eq!(serde_json::from_slice::<Value>(&request[1..]).unwrap(), observation);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request[1..]).unwrap(),
+            observation
+        );
         serde_json::to_writer(socket, &Ok::<_, FabricError>(&evidence)).unwrap();
     });
-    for (request, expected) in [(&call, &expected), (&alternatives, &expected), (&observe, &observed)] {
+    for (request, expected) in [
+        (&call, &expected),
+        (&alternatives, &expected),
+        (&observe, &observed),
+    ] {
         let result = port.run(request, &CancelToken::new());
         let ToolRun::Finished {
             output,

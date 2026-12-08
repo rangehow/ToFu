@@ -64,7 +64,8 @@ pub(super) fn paper_library_delete(session: &Session<'_>, payload: &Payload) -> 
     let paper_id = required_text(payload, "id", 256)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let expected = if let Some(reference) = payload.get("expected_reference") {
-        let Ok(reference) = serde_json::from_value::<tofu_contracts::paper_library::PaperReference>(reference.clone()) else {
+        let Ok(reference) = serde_json::from_value::<tofu_contracts::paper_library::PaperReference>(reference.clone())
+        else {
             return fail("database_protocol_error", "Invalid paper library reference");
         };
         let Ok(updated_at) = i64::try_from(reference.updated_at) else {

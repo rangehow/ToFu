@@ -33,7 +33,10 @@ pub(super) async fn handle_rename_conversation(
         .collect::<String>()
         .trim_end()
         .to_owned();
-    persist_title(routes, owner_id, conv_id, method, path, headers, title, request_id).await
+    persist_title(
+        routes, owner_id, conv_id, method, path, headers, title, request_id,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -542,4 +545,3 @@ pub(super) async fn handle_clone_conversation(
         request_id,
     )
 }
-

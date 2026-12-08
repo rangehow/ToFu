@@ -73,14 +73,23 @@ pub(in crate::engine) fn poll_specification() -> Value {
 pub(in crate::engine) fn permits_poll(context: &Map<String, Value>) -> bool {
     cfg!(target_os = "linux")
         && ProductionToolPort::permits_owner_conversation_tools(context)
-        && !context.get("disabledTools").or_else(|| context.get("disabled_tools"))
+        && !context
+            .get("disabledTools")
+            .or_else(|| context.get("disabled_tools"))
             .and_then(Value::as_array)
-            .is_some_and(|names| names.iter().any(|name| {
-                name == "poll" || name == "check_background_command"
-            }))
+            .is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name == "poll" || name == "check_background_command")
+            })
 }
 
-pub(super) fn poll(port: &ProductionToolPort, name: &str, args: &Value, cancel: &CancelToken) -> ToolRun {
+pub(super) fn poll(
+    port: &ProductionToolPort,
+    name: &str,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
     }
@@ -108,15 +117,21 @@ impl PolledHandle {
     fn finished(&self) -> bool {
         match self {
             Self::Command(info) => info["status"] == "completed",
-            Self::Swarm(info) => matches!(info["agent_status"].as_str(),
-                Some("completed" | "failed" | "cancelled" | "stopped" | "aborted")),
+            Self::Swarm(info) => matches!(
+                info["agent_status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "stopped" | "aborted")
+            ),
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn poll_owned(
-    port: &ProductionToolPort, delivery: &Delivery, name: &str, args: &Value, cancel: &CancelToken,
+    port: &ProductionToolPort,
+    delivery: &Delivery,
+    name: &str,
+    args: &Value,
+    cancel: &CancelToken,
 ) -> ToolRun {
     use crate::engine::resident::BackgroundCommandScope;
     use tofu_tasks::background;
@@ -124,11 +139,20 @@ fn poll_owned(
     let storage = &delivery.storage;
     let conversation = &delivery.conversation;
     let scope = BackgroundCommandScope::from_storage(storage).expect("admitted background storage");
-    let registry = port.registry.as_ref().expect("admitted background registry");
+    let registry = port
+        .registry
+        .as_ref()
+        .expect("admitted background registry");
     let legacy = name == "check_background_command";
     let ids = if legacy {
-        let Some(id) = args["command_id"].as_str().map(str::trim).filter(|id| !id.is_empty()) else {
-            return ToolRun::RefusedBeforeEntry { reason: "command_id is required.".into() };
+        let Some(id) = args["command_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "command_id is required.".into(),
+            };
         };
         vec![id.to_owned()]
     } else {
@@ -146,9 +170,12 @@ fn poll_owned(
         })
     };
     if ids.is_empty() {
-        let active = registry.background_commands_in_conversation(port.owner_user_id, conversation, scope);
+        let active =
+            registry.background_commands_in_conversation(port.owner_user_id, conversation, scope);
         let swarm_agents = read_swarm().map(|swarm| {
-            swarm.as_ref().map_or_else(Vec::new, super::swarm_current::CurrentSwarm::agents)
+            swarm
+                .as_ref()
+                .map_or_else(Vec::new, super::swarm_current::CurrentSwarm::agents)
         });
         let mut output = background::format_poll_dashboard(
             &active.into_values().collect::<Vec<_>>(),
@@ -160,37 +187,61 @@ fn poll_owned(
                 output.push_str(&format!("\nSwarm status unavailable ({}).", error.code));
             }
         }
-        return ToolRun::Finished { output, is_error: false };
+        return ToolRun::Finished {
+            output,
+            is_error: false,
+        };
     }
 
     let wait_s = background::coerce_wait_s(args, BACKGROUND_POLL_WAIT_CAP_S as f64);
     let deadline = Instant::now() + std::time::Duration::from_secs_f64(wait_s);
     let wait_all = args["mode"] == "all";
-    let requested_run = args["swarm_run_id"].as_str().map(str::trim).filter(|run| !run.is_empty());
+    let requested_run = args["swarm_run_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|run| !run.is_empty());
     let mut bound_run: Option<String> = None;
     let mut rechecked_after_owner_exit = false;
     let mut durable_swarm_watch: Option<super::command_background_wait::DurableSwarmWatch> = None;
     // Register before reading the first command snapshot. The exact Swarm
     // run is bound after its durable resolution, then sampled again.
-    let subscription = (wait_s > 0.0).then(|| registry.background_poll_events.subscribe(
-        port.owner_user_id, conversation, scope, &port.task_id,
-    ));
-    let _cancel_wake = subscription.as_ref().map(|waiter| cancel.on_cancel(waiter.cancel_waker()));
+    let subscription = (wait_s > 0.0).then(|| {
+        registry.background_poll_events.subscribe(
+            port.owner_user_id,
+            conversation,
+            scope,
+            &port.task_id,
+        )
+    });
+    let _cancel_wake = subscription
+        .as_ref()
+        .map(|waiter| cancel.on_cancel(waiter.cancel_waker()));
     let (snapshots, pending_input, swarm_owner_missing, swarm_error) = loop {
         if cancel.is_cancelled() {
             return ToolRun::Cancelled { entered: true };
         }
-        let active = registry.background_commands_in_conversation(port.owner_user_id, conversation, scope);
-        let selected = ids.iter().filter(|id| !active.get(id.as_str())
-            .is_some_and(|state| state["status"] == "running"))
-            .map(|id| format!("background:{id}")).collect();
-        let completed = match super::command_background_wake::background_rows(storage, conversation, &selected) {
-            Ok(rows) => rows,
-            Err(error) => return ToolRun::Finished {
-                output: format!("Background command results unavailable ({}).", error.code),
-                is_error: true,
-            },
-        };
+        let active =
+            registry.background_commands_in_conversation(port.owner_user_id, conversation, scope);
+        let selected = ids
+            .iter()
+            .filter(|id| {
+                !active
+                    .get(id.as_str())
+                    .is_some_and(|state| state["status"] == "running")
+            })
+            .map(|id| format!("background:{id}"))
+            .collect();
+        let completed =
+            match super::command_background_wake::background_rows(storage, conversation, &selected)
+            {
+                Ok(rows) => rows,
+                Err(error) => {
+                    return ToolRun::Finished {
+                        output: format!("Background command results unavailable ({}).", error.code),
+                        is_error: true,
+                    }
+                }
+            };
         let mut snapshots: Vec<_> = ids.iter().map(|id| {
             let key = format!("background:{id}");
             let durable = completed.get(&key).and_then(|row| {
@@ -202,10 +253,12 @@ fn poll_owned(
         }).collect();
 
         let swarm = if !legacy && snapshots.iter().any(Option::is_none) {
-            read_swarm().map(|roster| roster.filter(|swarm| {
-                requested_run.is_none_or(|run| swarm.run_id == run)
-                    && bound_run.as_ref().is_none_or(|run| &swarm.run_id == run)
-            }))
+            read_swarm().map(|roster| {
+                roster.filter(|swarm| {
+                    requested_run.is_none_or(|run| swarm.run_id == run)
+                        && bound_run.as_ref().is_none_or(|run| &swarm.run_id == run)
+                })
+            })
         } else {
             Ok(None)
         };
@@ -216,31 +269,51 @@ fn poll_owned(
                 }
             }
         }
-        let swarm_error = swarm.as_ref().err().filter(|error| error.code != "database_unsupported")
+        let swarm_error = swarm
+            .as_ref()
+            .err()
+            .filter(|error| error.code != "database_unsupported")
             .map(|error| error.code.clone());
-        let Some(waiter) = &subscription else { break (snapshots, false, false, swarm_error) };
+        let Some(waiter) = &subscription else {
+            break (snapshots, false, false, swarm_error);
+        };
 
-        let finished = snapshots.iter().flatten().filter(|info| info.finished()).count();
+        let finished = snapshots
+            .iter()
+            .flatten()
+            .filter(|info| info.finished())
+            .count();
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || snapshots.iter().any(Option::is_none)
-            || finished == ids.len() || (!wait_all && finished > 0)
+        if remaining.is_zero()
+            || snapshots.iter().any(Option::is_none)
+            || finished == ids.len()
+            || (!wait_all && finished > 0)
         {
             break (snapshots, false, false, swarm_error);
         }
         if let Ok(Some(swarm)) = &swarm {
-            let pending_members: Vec<_> = ids.iter().zip(snapshots.iter()).filter_map(|(id, info)| {
-                match info {
+            let pending_members: Vec<_> = ids
+                .iter()
+                .zip(snapshots.iter())
+                .filter_map(|(id, info)| match info {
                     Some(info @ PolledHandle::Swarm(_)) if !info.finished() => Some(id.as_str()),
                     _ => None,
-                }
-            }).collect();
+                })
+                .collect();
             if !pending_members.is_empty() {
                 let has_owner = port.swarm_sessions.as_ref().is_some_and(|sessions| {
                     sessions.observes_native_members(
-                        port.owner_user_id, &swarm.key, &swarm.run_id, &pending_members,
+                        port.owner_user_id,
+                        &swarm.key,
+                        &swarm.run_id,
+                        &pending_members,
                     )
                 });
-                if !has_owner && durable_swarm_watch.as_ref().is_none_or(|watch| watch.failed()) {
+                if !has_owner
+                    && durable_swarm_watch
+                        .as_ref()
+                        .is_none_or(|watch| watch.failed())
+                {
                     if !rechecked_after_owner_exit {
                         // The worker can disappear between the durable read and the
                         // local owner check. Confirm its now-committed result first.
@@ -248,11 +321,18 @@ fn poll_owned(
                         continue;
                     }
                     if durable_swarm_watch.is_none()
-                        && tofu_contracts::swarm_native_dispatch::native_run_digest(&swarm.run_id).is_some()
+                        && tofu_contracts::swarm_native_dispatch::native_run_digest(&swarm.run_id)
+                            .is_some()
                     {
-                        durable_swarm_watch = super::command_background_wait::DurableSwarmWatch::attach(
-                            Arc::clone(storage), conversation, &swarm.run_id, deadline, cancel, waiter,
-                        );
+                        durable_swarm_watch =
+                            super::command_background_wait::DurableSwarmWatch::attach(
+                                Arc::clone(storage),
+                                conversation,
+                                &swarm.run_id,
+                                deadline,
+                                cancel,
+                                waiter,
+                            );
                         if durable_swarm_watch.is_some() {
                             waiter.bind_swarm(&swarm.key, &swarm.run_id);
                             bound_run = Some(swarm.run_id.clone());
@@ -268,11 +348,21 @@ fn poll_owned(
                 }
             }
         }
-        let foreign_result_ids = waiter.take_changed().into_iter()
-            .filter(|id| !ids.contains(id)).map(|id| format!("background:{id}")).collect();
-        let other_receipt = super::command_background_wake::background_rows(storage, conversation, &foreign_result_ids)
-            .is_ok_and(|rows| !rows.is_empty());
-        if other_receipt || registry.has_pending_steer(port.owner_user_id, &port.task_id, conversation) {
+        let foreign_result_ids = waiter
+            .take_changed()
+            .into_iter()
+            .filter(|id| !ids.contains(id))
+            .map(|id| format!("background:{id}"))
+            .collect();
+        let other_receipt = super::command_background_wake::background_rows(
+            storage,
+            conversation,
+            &foreign_result_ids,
+        )
+        .is_ok_and(|rows| !rows.is_empty());
+        if other_receipt
+            || registry.has_pending_steer(port.owner_user_id, &port.task_id, conversation)
+        {
             break (snapshots, true, false, swarm_error);
         }
         waiter.wait(deadline.saturating_duration_since(Instant::now()));
@@ -290,10 +380,15 @@ fn poll_owned(
                 format!("{id}: the command exited and its result is being saved.")
             }
             Some(PolledHandle::Command(info)) if legacy => {
-                background::format_check_background_result(id, info, &[], 0.0, 0.0, "")["tool_content"]
-                    .as_str().unwrap_or_default().to_owned()
+                background::format_check_background_result(id, info, &[], 0.0, 0.0, "")
+                    ["tool_content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
             }
-            Some(PolledHandle::Command(info)) => background::format_poll_command_section(info, false, None, None),
+            Some(PolledHandle::Command(info)) => {
+                background::format_poll_command_section(info, false, None, None)
+            }
             None => {
                 unavailable.push(id.as_str());
                 continue;
@@ -306,17 +401,24 @@ fn poll_owned(
         if let Some(code) = swarm_error {
             sections.push(format!("Swarm status unavailable ({code})."));
         }
-        sections.push(format!("Background handle(s) unavailable in this conversation: {}.", unavailable.join(", ")));
+        sections.push(format!(
+            "Background handle(s) unavailable in this conversation: {}.",
+            unavailable.join(", ")
+        ));
     } else if swarm_owner_missing {
         sections.push("No completion watch is available for the pending Swarm members. Their current snapshots are shown above.".into());
     } else if pending_input {
         sections.push("The wait ended because new input is ready for this conversation.".into());
-    } else if wait_s > 0.0 && Instant::now() >= deadline
+    } else if wait_s > 0.0
+        && Instant::now() >= deadline
         && snapshots.iter().flatten().any(|info| !info.finished())
     {
         sections.push("The wait limit was reached. Pending work continues.".into());
     }
-    ToolRun::Finished { output: sections.join("\n\n"), is_error }
+    ToolRun::Finished {
+        output: sections.join("\n\n"),
+        is_error,
+    }
 }
 
 pub(super) fn kill(port: &ProductionToolPort, args: &Value, cancel: &CancelToken) -> ToolRun {
@@ -395,7 +497,11 @@ fn kill_owned(
         let signalled = match target {
             BackgroundStopTarget::Recorded(identity) => {
                 super::command_background_records::request_stop(
-                    root, storage, &port.conversation_id, id, &identity,
+                    root,
+                    storage,
+                    &port.conversation_id,
+                    id,
+                    &identity,
                 )
                 .unwrap_or(false)
             }
@@ -432,7 +538,8 @@ impl Delivery {
         }
         let delivery = Self::owned(port)?;
         let scope = json!({"conv_id":delivery.conversation,"user_id":delivery.storage.owner_id(),"derive_messages":false});
-        let saved = delivery.storage
+        let saved = delivery
+            .storage
             .query_with_wait("conversation.get", scope.as_object(), None, None, false)
             .map_err(|_| ToolRun::RefusedBeforeEntry {
                 reason: "The saved conversation for background command completion is unavailable."
@@ -462,7 +569,10 @@ impl Delivery {
         }
         let Some(storage) = port.storage_client.as_ref().filter(|client| {
             cfg!(unix)
-                && matches!(client.backend(), StorageBackend::TofuDb | StorageBackend::Sqlite)
+                && matches!(
+                    client.backend(),
+                    StorageBackend::TofuDb | StorageBackend::Sqlite
+                )
                 && client.owner_id() == port.owner_user_id
         }) else {
             return Err(ToolRun::RefusedBeforeEntry {
@@ -473,32 +583,57 @@ impl Delivery {
             storage: Arc::clone(storage),
             conversation: port.conversation_id.clone(),
             #[cfg(target_os = "linux")]
-            data_root: port.command_background_root.as_ref().expect("admitted root").clone(),
+            data_root: port
+                .command_background_root
+                .as_ref()
+                .expect("admitted root")
+                .clone(),
             #[cfg(target_os = "linux")]
             wake: port.command_background_wake.clone(),
             #[cfg(target_os = "linux")]
-            poll_events: Arc::clone(&port.registry.as_ref().expect("admitted registry").background_poll_events),
+            poll_events: Arc::clone(
+                &port
+                    .registry
+                    .as_ref()
+                    .expect("admitted registry")
+                    .background_poll_events,
+            ),
         })
     }
 
     #[cfg(target_os = "linux")]
     pub(in crate::engine) fn prepare_handoff(
-        self, command: &str, pid: u32, deadline: Option<Instant>,
+        self,
+        command: &str,
+        pid: u32,
+        deadline: Option<Instant>,
     ) -> std::io::Result<Completion> {
         let command_id = format!("bg_{}", crate::round::random_hex(6));
         let mut record = Record::create(
-            &self.data_root, &self.storage, &self.conversation, &command_id, command,
+            &self.data_root,
+            &self.storage,
+            &self.conversation,
+            &command_id,
+            command,
             self.wake.as_ref().map(|(attempt, _)| attempt.as_str()),
         )?;
         record.prepare_handoff(pid)?;
-        Ok(Completion { delivery: self, command_id, deadline, record })
+        Ok(Completion {
+            delivery: self,
+            command_id,
+            deadline,
+            record,
+        })
     }
 
     #[cfg(target_os = "linux")]
     fn drive_wakes(&self) {
         if let Some((_, shutdown)) = &self.wake {
             super::command_background_records::drive_wakes(
-                &self.data_root, &self.storage, shutdown, Some(&self.conversation),
+                &self.data_root,
+                &self.storage,
+                shutdown,
+                Some(&self.conversation),
             );
         }
     }
@@ -691,7 +826,9 @@ impl Completion {
     }
 
     #[cfg(target_os = "linux")]
-    pub(in crate::engine) fn storage_scope(&self) -> Option<crate::engine::resident::BackgroundCommandScope> {
+    pub(in crate::engine) fn storage_scope(
+        &self,
+    ) -> Option<crate::engine::resident::BackgroundCommandScope> {
         crate::engine::resident::BackgroundCommandScope::from_storage(&self.delivery.storage)
     }
 
@@ -755,7 +892,10 @@ impl Completion {
     ) {
         if self.record.captures_handoff() {
             let Some(status) = status else {
-                eprintln!("background command {} could not establish a subprocess exit", self.command_id);
+                eprintln!(
+                    "background command {} could not establish a subprocess exit",
+                    self.command_id
+                );
                 self.record.discard();
                 self.delivery.drive_wakes();
                 return;
@@ -773,8 +913,14 @@ impl Completion {
                 stderr,
                 pid: None,
             };
-            if let Err(error) = self.record.stage_handoff_result(&self.delivery.storage, &outcome) {
-                eprintln!("background command {} completion capture failed ({error})", self.command_id);
+            if let Err(error) = self
+                .record
+                .stage_handoff_result(&self.delivery.storage, &outcome)
+            {
+                eprintln!(
+                    "background command {} completion capture failed ({error})",
+                    self.command_id
+                );
                 match self.record.discard_unstaged_handoff() {
                     Ok(true) => {
                         self.delivery.drive_wakes();
@@ -782,13 +928,19 @@ impl Completion {
                     }
                     Ok(false) => {}
                     Err(error) => {
-                        eprintln!("background handoff {} journal cleanup failed ({error})", self.command_id);
+                        eprintln!(
+                            "background handoff {} journal cleanup failed ({error})",
+                            self.command_id
+                        );
                         return;
                     }
                 }
             }
         }
-        if let Err(error) = self.record.publish(&self.delivery.storage, status, timed_out) {
+        if let Err(error) = self
+            .record
+            .publish(&self.delivery.storage, status, timed_out)
+        {
             eprintln!(
                 "background command {} completion publication failed ({error})",
                 self.command_id

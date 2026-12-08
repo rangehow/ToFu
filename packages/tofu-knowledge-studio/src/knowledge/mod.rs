@@ -5,9 +5,9 @@ pub mod chunking;
 pub mod enrichment;
 pub mod indexed_document;
 pub mod ingest;
+pub mod search;
 #[cfg(unix)]
 pub mod source_files;
-pub mod search;
 pub mod store_domain;
 pub mod tables;
 pub mod tokenize;

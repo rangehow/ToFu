@@ -2009,8 +2009,12 @@ mod tests {
             "digest":"fdaed5b2838ea877dfa9034cb26ceeb1261f9632ee1de635076dfae52de70341",
             "original":record,
         });
-        let checked = pd_seg_check_legacy(&marker, &marker["binding"], "tofu.project-dispatch-cutover/v2")
-            .unwrap();
+        let checked = pd_seg_check_legacy(
+            &marker,
+            &marker["binding"],
+            "tofu.project-dispatch-cutover/v2",
+        )
+        .unwrap();
         assert_eq!(checked["original"], record);
     }
 

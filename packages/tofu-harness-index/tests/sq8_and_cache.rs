@@ -595,13 +595,17 @@ fn cow_root_invalidation_branch_isolation_and_exact_cache_parity() {
     let probe_q = HybridQuery::hybrid("cow_snapshot checkpoint_3", vec![0.25; dim], 10);
 
     // Querying Branch A populates the cache; Branch B hits the EXACT SAME cached snapshot!
-    let a0_cached = idx.search_cached(&branch_a, &cache, root_a, &probe_q).unwrap();
+    let a0_cached = idx
+        .search_cached(&branch_a, &cache, root_a, &probe_q)
+        .unwrap();
     let a0_uncached = idx.search(&branch_a, &probe_q).unwrap();
     assert_eq!(a0_cached, a0_uncached);
     assert_eq!(cache.misses(), 1);
     assert_eq!(cache.hits(), 0);
 
-    let b0_cached = idx.search_cached(&branch_b, &cache, root_b, &probe_q).unwrap();
+    let b0_cached = idx
+        .search_cached(&branch_b, &cache, root_b, &probe_q)
+        .unwrap();
     assert_eq!(b0_cached, a0_uncached);
     assert_eq!(cache.misses(), 1);
     assert_eq!(cache.hits(), 1);
@@ -649,7 +653,13 @@ fn cow_root_invalidation_branch_isolation_and_exact_cache_parity() {
         },
     )
     .unwrap();
-    for del in ["base_0001", "base_0002", "base_0003", "base_0004", "base_0005"] {
+    for del in [
+        "base_0001",
+        "base_0002",
+        "base_0003",
+        "base_0004",
+        "base_0005",
+    ] {
         assert!(idx.delete(&mut branch_a, del).unwrap());
     }
     let root_a2 = branch_a.root_fingerprint();
@@ -683,9 +693,7 @@ fn cow_root_invalidation_branch_isolation_and_exact_cache_parity() {
         15,
     );
     filtered_q.namespace = Some("vip".to_string());
-    filtered_q
-        .metadata_eq
-        .insert("group".to_string(), json!(0));
+    filtered_q.metadata_eq.insert("group".to_string(), json!(0));
 
     let mut temporal_q = HybridQuery::hybrid(
         "protocol cow_snapshot SolarisOverrideOne",
@@ -701,7 +709,11 @@ fn cow_root_invalidation_branch_isolation_and_exact_cache_parity() {
     let query_suite = [
         HybridQuery::text("HyperNovaAlpha DeepQuasarBeta SolarisOverrideOne", 20),
         HybridQuery::vector(topic_vec.clone(), 20),
-        HybridQuery::hybrid("protocol HyperNovaAlpha DeepQuasarBeta", topic_vec.clone(), 20),
+        HybridQuery::hybrid(
+            "protocol HyperNovaAlpha DeepQuasarBeta",
+            topic_vec.clone(),
+            20,
+        ),
         filtered_q,
         temporal_q,
     ];
@@ -790,7 +802,10 @@ fn backward_compatibility_legacy_fp32_mixed_with_sq8_and_rerank_tag() {
                 &mut kv,
                 HybridDoc {
                     id: format!("legacy_{i:04}"),
-                    text: format!("Legacy FP32 document #{i} compatibility_suite cluster_{}", i % 10),
+                    text: format!(
+                        "Legacy FP32 document #{i} compatibility_suite cluster_{}",
+                        i % 10
+                    ),
                     embedding: Some(emb.clone()),
                     namespace: "legacy_ns".into(),
                     metadata: json!({"format": "legacy_fp32", "i": i}),
@@ -843,7 +858,10 @@ fn backward_compatibility_legacy_fp32_mixed_with_sq8_and_rerank_tag() {
                 &mut kv,
                 HybridDoc {
                     id: format!("sq8_{i:04}"),
-                    text: format!("Upgraded SQ8 document #{i} compatibility_suite cluster_{}", i % 10),
+                    text: format!(
+                        "Upgraded SQ8 document #{i} compatibility_suite cluster_{}",
+                        i % 10
+                    ),
                     embedding: Some(emb.clone()),
                     namespace: "sq8_ns".into(),
                     metadata: json!({"format": "sq8", "i": i}),
@@ -882,7 +900,10 @@ fn backward_compatibility_legacy_fp32_mixed_with_sq8_and_rerank_tag() {
         let vq = HybridQuery::vector(vecs[target_idx].clone(), 10);
         let vu = sq8_idx.search(&kv, &vq).unwrap();
         let vc = sq8_idx.search_cached(&kv, &cache, root_mixed, &vq).unwrap();
-        assert_eq!(vc, vu, "mixed-format vector parity failed for target {target_idx}");
+        assert_eq!(
+            vc, vu,
+            "mixed-format vector parity failed for target {target_idx}"
+        );
         assert_eq!(
             vc[0].doc_id, expected_id,
             "expected {expected_id} as #1 vector hit in mixed HNSW graph"
@@ -896,7 +917,10 @@ fn backward_compatibility_legacy_fp32_mixed_with_sq8_and_rerank_tag() {
         );
         let u = sq8_idx.search(&kv, &q).unwrap();
         let c = sq8_idx.search_cached(&kv, &cache, root_mixed, &q).unwrap();
-        assert_eq!(c, u, "mixed-format hybrid parity failed for target {target_idx}");
+        assert_eq!(
+            c, u,
+            "mixed-format hybrid parity failed for target {target_idx}"
+        );
     }
 
     // Filtered query targeting ONLY legacy FP32 docs inside the mixed HNSW graph.

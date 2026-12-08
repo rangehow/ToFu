@@ -47,7 +47,9 @@ pub(in crate::routes) async fn read_durable_events(
     Ok(out)
 }
 
-pub(in crate::routes) fn project_bounded_replay_payload(payload: &Map<String, Value>) -> Map<String, Value> {
+pub(in crate::routes) fn project_bounded_replay_payload(
+    payload: &Map<String, Value>,
+) -> Map<String, Value> {
     let source_events = payload
         .get("events")
         .and_then(Value::as_array)
@@ -200,7 +202,12 @@ pub(super) async fn handle_task_events(
         match current_attempt::read(routes, owner, task_id, attempt, view).await {
             Ok(current_attempt::Read::Snapshot(snapshot)) => {
                 return read_task_event_page(
-                    routes, method, path, headers, request_id, requested_cursor,
+                    routes,
+                    method,
+                    path,
+                    headers,
+                    request_id,
+                    requested_cursor,
                     TaskEventSnapshot::Native(snapshot),
                 )
                 .await;
@@ -220,9 +227,18 @@ pub(super) async fn handle_task_events(
             || routes.route_store().bound_tofudb_tenant().is_some())
     {
         return match read_headless_event_snapshot(routes, task_id, owner, requested_cursor).await {
-            Ok(Some(snapshot)) => read_task_event_page(
-                routes, method, path, headers, request_id, requested_cursor, snapshot,
-            ).await,
+            Ok(Some(snapshot)) => {
+                read_task_event_page(
+                    routes,
+                    method,
+                    path,
+                    headers,
+                    request_id,
+                    requested_cursor,
+                    snapshot,
+                )
+                .await
+            }
             Ok(None) => Some(v4_not_found(method, "Task not found", path, request_id)),
             Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
         };
@@ -296,7 +312,12 @@ pub(super) async fn handle_task_events(
     }
 
     read_task_event_page(
-        routes, method, path, headers, request_id, requested_cursor,
+        routes,
+        method,
+        path,
+        headers,
+        request_id,
+        requested_cursor,
         TaskEventSnapshot::Legacy(snapshot),
     )
     .await
@@ -324,20 +345,47 @@ async fn read_headless_event_snapshot(
     if raw.is_null() {
         return Ok(None);
     }
-    let invalid = || RouteStorageError::new(
-        "database_protocol_error", "Invalid headless task replay page.", false, None, None,
-    );
+    let invalid = || {
+        RouteStorageError::new(
+            "database_protocol_error",
+            "Invalid headless task replay page.",
+            false,
+            None,
+            None,
+        )
+    };
     let record = raw["record"].as_object().ok_or_else(invalid)?;
     let record_version = raw["record"]["version"].as_u64().ok_or_else(invalid)?;
-    let bounds = raw.get("bounds").filter(|bounds| bounds.is_object()).ok_or_else(invalid)?;
-    let snapshot = DurableSnapshot::from_record(task_id, owner, record,
-        nonneg_i64(record.get("updated_at_ms")), event_bounds(bounds)).map_err(|_| invalid())?;
-    let rows = raw["events"].as_array().ok_or_else(invalid)?.iter().map(|row| {
-        let sequence = row["sequence"].as_i64().ok_or_else(invalid)?;
-        let event = row.get("event").filter(|event| event.is_object()).ok_or_else(invalid)?;
-        Ok((sequence, event.clone()))
-    }).collect::<Result<Vec<_>, RouteStorageError>>()?;
-    Ok(Some(TaskEventSnapshot::Headless { snapshot, rows, record_version }))
+    let bounds = raw
+        .get("bounds")
+        .filter(|bounds| bounds.is_object())
+        .ok_or_else(invalid)?;
+    let snapshot = DurableSnapshot::from_record(
+        task_id,
+        owner,
+        record,
+        nonneg_i64(record.get("updated_at_ms")),
+        event_bounds(bounds),
+    )
+    .map_err(|_| invalid())?;
+    let rows = raw["events"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|row| {
+            let sequence = row["sequence"].as_i64().ok_or_else(invalid)?;
+            let event = row
+                .get("event")
+                .filter(|event| event.is_object())
+                .ok_or_else(invalid)?;
+            Ok((sequence, event.clone()))
+        })
+        .collect::<Result<Vec<_>, RouteStorageError>>()?;
+    Ok(Some(TaskEventSnapshot::Headless {
+        snapshot,
+        rows,
+        record_version,
+    }))
 }
 
 async fn read_task_event_page(
@@ -352,9 +400,11 @@ async fn read_task_event_page(
     let (snapshot, needs_terminal_payload, snapshot_rows, record_version) = match snapshot {
         TaskEventSnapshot::Native(snapshot) => (snapshot, false, None, None),
         TaskEventSnapshot::Legacy(snapshot) => (snapshot, true, None, None),
-        TaskEventSnapshot::Headless { snapshot, rows, record_version } => {
-            (snapshot, true, Some(rows), Some(record_version))
-        }
+        TaskEventSnapshot::Headless {
+            snapshot,
+            rows,
+            record_version,
+        } => (snapshot, true, Some(rows), Some(record_version)),
     };
     let task_id = snapshot.task_id.as_str();
     let base_cursor = snapshot.base_cursor;
@@ -461,7 +511,10 @@ async fn read_task_event_page(
 
     let mut projected = project_bounded_replay_payload(&replay);
     let terminal_caught_up = snapshot.is_terminal()
-        && projected.get("caught_up").and_then(Value::as_bool).unwrap_or(false);
+        && projected
+            .get("caught_up")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     if terminal_caught_up && !needs_terminal_payload {
         let enriched = enrich_terminal_replay(&snapshot, &replay);
         projected = project_bounded_replay_payload(&enriched);
@@ -490,8 +543,12 @@ async fn read_task_event_page(
             full_owned.0.get("version").and_then(Value::as_u64) != Some(version)
         }) {
             return Some(super::super::v4_problem_with_code(
-                method, StatusCode::CONFLICT, "task_replay_changed",
-                "The terminal task changed during replay.", path, request_id,
+                method,
+                StatusCode::CONFLICT,
+                "task_replay_changed",
+                "The terminal task changed during replay.",
+                path,
+                request_id,
             ));
         }
         let Ok(full_snap) =
@@ -729,9 +786,13 @@ pub(in crate::routes) async fn handle_task_stream(
         }
 
         let notifier_guard = TaskNotifierGuard::new(task_id_owned.clone());
-        let mut cursor = native_terminal.as_ref().map_or(requested_cursor, |snapshot| {
-            requested_cursor.min(snapshot.next_cursor).max(snapshot.base_cursor)
-        });
+        let mut cursor = native_terminal
+            .as_ref()
+            .map_or(requested_cursor, |snapshot| {
+                requested_cursor
+                    .min(snapshot.next_cursor)
+                    .max(snapshot.base_cursor)
+            });
         let mut settled = false;
         let mut last_heartbeat = tokio::time::Instant::now();
         let poll_interval = Duration::from_millis(200);
@@ -743,7 +804,9 @@ pub(in crate::routes) async fn handle_task_stream(
             }
             if let Some(snapshot) = &native_terminal {
                 if cursor >= snapshot.next_cursor {
-                    let _ = tx.send(Bytes::from(synthesize_terminal_sse_line(snapshot))).await;
+                    let _ = tx
+                        .send(Bytes::from(synthesize_terminal_sse_line(snapshot)))
+                        .await;
                     break;
                 }
             }
@@ -780,7 +843,10 @@ pub(in crate::routes) async fn handle_task_stream(
                         .or_else(|| obj.get("seq"))
                         .and_then(Value::as_i64)
                         .unwrap_or(cursor);
-                    if native_terminal.as_ref().is_some_and(|snapshot| seq >= snapshot.next_cursor) {
+                    if native_terminal
+                        .as_ref()
+                        .is_some_and(|snapshot| seq >= snapshot.next_cursor)
+                    {
                         break;
                     }
                     let payload = obj
@@ -822,7 +888,9 @@ pub(in crate::routes) async fn handle_task_stream(
 
             if let Some(snapshot) = &native_terminal {
                 if read_succeeded {
-                    let _ = tx.send(Bytes::from(synthesize_terminal_sse_line(snapshot))).await;
+                    let _ = tx
+                        .send(Bytes::from(synthesize_terminal_sse_line(snapshot)))
+                        .await;
                 }
                 break;
             }
@@ -845,7 +913,10 @@ pub(in crate::routes) async fn handle_task_stream(
             .await;
 
             if let Ok(Ok(Value::Object(wrapper))) = rec_res {
-                let rec = wrapper.get("record").and_then(Value::as_object).unwrap_or(&wrapper);
+                let rec = wrapper
+                    .get("record")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&wrapper);
                 let st = rec
                     .get("status")
                     .and_then(Value::as_str)

@@ -20,10 +20,7 @@ fn research_lang(payload: &Payload) -> OpResult<String> {
     Ok(lang)
 }
 
-pub(super) fn research_artifact_upsert(
-    session: &Session<'_>,
-    payload: &Payload,
-) -> OpResult<Value> {
+pub(super) fn research_artifact_upsert(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let Some(pair) = payload.get("publication_pair") else {
         return put_artifact(session, user_id, payload, false);
@@ -31,24 +28,14 @@ pub(super) fn research_artifact_upsert(
     publish_artifact_pair(session, user_id, pair)
 }
 
-pub(crate) fn publish_artifact_pair(
-    session: &Session<'_>,
-    user_id: i64,
-    pair: &Value,
-) -> OpResult<Value> {
-    let Some([Value::Object(survey), Value::Object(ideas)]) = pair.as_array().map(Vec::as_slice)
-    else {
-        return fail(
-            "database_protocol_error",
-            "Invalid research publication pair",
-        );
+pub(crate) fn publish_artifact_pair(session: &Session<'_>, user_id: i64, pair: &Value) -> OpResult<Value> {
+    let Some([Value::Object(survey), Value::Object(ideas)]) = pair.as_array().map(Vec::as_slice) else {
+        return fail("database_protocol_error", "Invalid research publication pair");
     };
     let survey_key = required_text(survey, "lang_key", 64)?;
     let ideas_key = required_text(ideas, "lang_key", 64)?;
     let paper_hash = required_text(survey, "paper_hash", 128)?;
-    let direction = survey
-        .get("meta")
-        .and_then(|meta| meta["direction"].as_str());
+    let direction = survey.get("meta").and_then(|meta| meta["direction"].as_str());
     let language = survey_key.strip_prefix("survey:");
     if !matches!(language, Some("en" | "zh"))
         || ideas_key.strip_prefix("ideate:") != language
@@ -56,17 +43,10 @@ pub(crate) fn publish_artifact_pair(
         || survey.get("meta").and_then(|meta| meta["kind"].as_str()) != Some("survey")
         || ideas.get("meta").and_then(|meta| meta["kind"].as_str()) != Some("ideate")
         || direction.is_none_or(|value| value.trim().is_empty())
-        || ideas
-            .get("meta")
-            .and_then(|meta| meta["direction"].as_str())
-            != direction
-        || integer(survey, "created_at", None, Some(0), None)?
-            != integer(ideas, "created_at", None, Some(0), None)?
+        || ideas.get("meta").and_then(|meta| meta["direction"].as_str()) != direction
+        || integer(survey, "created_at", None, Some(0), None)? != integer(ideas, "created_at", None, Some(0), None)?
     {
-        return fail(
-            "database_protocol_error",
-            "Invalid research publication identity",
-        );
+        return fail("database_protocol_error", "Invalid research publication identity");
     }
 
     let survey = put_artifact(session, user_id, survey, true)?;
@@ -74,12 +54,7 @@ pub(crate) fn publish_artifact_pair(
     Ok(json!([survey, ideas]))
 }
 
-fn put_artifact(
-    session: &Session<'_>,
-    user_id: i64,
-    payload: &Payload,
-    publication_only: bool,
-) -> OpResult<Value> {
+fn put_artifact(session: &Session<'_>, user_id: i64, payload: &Payload, publication_only: bool) -> OpResult<Value> {
     let paper_hash = required_text(payload, "paper_hash", 128)?;
     let lang_key = required_text(payload, "lang_key", 64)?;
     if !(lang_key.starts_with("survey:") || lang_key.starts_with("ideate:")) {
@@ -90,13 +65,7 @@ fn put_artifact(
         return fail("database_protocol_error", "Invalid research metadata");
     }
     let created_at = integer(payload, "created_at", None, Some(0), None)?;
-    session.lock_key(
-        "research.artifact",
-        &format!(
-            "{user_id}:{}:{paper_hash}{lang_key}",
-            paper_hash.chars().count()
-        ),
-    );
+    session.lock_key("research.artifact", &format!("{user_id}:{}:{paper_hash}{lang_key}", paper_hash.chars().count()));
     let report = optional_text(payload, "report", "", 10_000_000, "research")?;
     let model = optional_text(payload, "model", "", 512, "research")?;
     if publication_only {
@@ -111,10 +80,7 @@ fn put_artifact(
             {
                 return Ok(json!({"saved":true}));
             }
-            return fail(
-                "database_conflict",
-                "A different research artifact is already published",
-            );
+            return fail("database_conflict", "A different research artifact is already published");
         }
     }
     let meta = json_text(meta)?;

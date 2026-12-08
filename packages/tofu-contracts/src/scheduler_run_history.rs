@@ -49,7 +49,9 @@ pub fn last_recorded_run(task: &Map<String, Value>) -> Option<Value> {
         task.get("name").and_then(Value::as_str).unwrap_or_default(),
         time,
         success,
-        task.get("last_result").and_then(Value::as_str).unwrap_or_default(),
+        task.get("last_result")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
     ))
 }
 

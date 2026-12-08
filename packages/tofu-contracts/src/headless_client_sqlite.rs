@@ -19,8 +19,11 @@ pub struct ReplayPage {
 
 impl ReplayPage {
     pub fn valid_for(&self, owner: u64) -> bool {
-        owner > 0 && self.user_id == owner && is_task_id(&self.key)
-            && self.cursor >= 0 && (1..=1000).contains(&self.limit)
+        owner > 0
+            && self.user_id == owner
+            && is_task_id(&self.key)
+            && self.cursor >= 0
+            && (1..=1000).contains(&self.limit)
     }
 
     pub fn after_sequence(&self, bounds: &Value) -> Option<i64> {

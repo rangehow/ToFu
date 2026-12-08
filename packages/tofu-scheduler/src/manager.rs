@@ -2,7 +2,9 @@
 //! evaluation, listing enrichment, built-in task specifications, and system
 //! result formatters.
 
-use chrono::{DateTime, Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike};
+use chrono::{
+    DateTime, Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike,
+};
 use serde_json::{json, Map, Value};
 
 use crate::authority::{attribution, encode_json_value, json_truthy, row_scope};
@@ -848,7 +850,9 @@ pub fn daily_optimizer_local_timestamp(date: &str) -> Option<String> {
     if !(1..=9999).contains(&day.year()) || day.to_string() != date {
         return None;
     }
-    Some(format!("{date}T{DAILY_OPTIMIZER_HOUR:02}:{DAILY_OPTIMIZER_MINUTE:02}:00"))
+    Some(format!(
+        "{date}T{DAILY_OPTIMIZER_HOUR:02}:{DAILY_OPTIMIZER_MINUTE:02}:00"
+    ))
 }
 
 /// The current local run date and the next scheduled wake for the built-in.
@@ -867,10 +871,11 @@ fn daily_optimizer_clock_in(
 ) -> Option<DailyOptimizerClock> {
     let local = DateTime::from_timestamp(now_unix_seconds, 0)?.with_timezone(zone);
     let today = local.date_naive();
-    let due_date = (local.hour() == DAILY_OPTIMIZER_HOUR && local.minute() == DAILY_OPTIMIZER_MINUTE)
+    let due_date = (local.hour() == DAILY_OPTIMIZER_HOUR
+        && local.minute() == DAILY_OPTIMIZER_MINUTE)
         .then(|| today.to_string());
-    let next_unix_seconds = std::iter::successors(Some(today), NaiveDate::succ_opt)
-        .find_map(|date| {
+    let next_unix_seconds =
+        std::iter::successors(Some(today), NaiveDate::succ_opt).find_map(|date| {
             let wall = date.and_hms_opt(DAILY_OPTIMIZER_HOUR, DAILY_OPTIMIZER_MINUTE, 0)?;
             match zone.from_local_datetime(&wall) {
                 LocalResult::Single(instant) => {
@@ -883,7 +888,10 @@ fn daily_optimizer_clock_in(
                 LocalResult::None => None,
             }
         })?;
-    Some(DailyOptimizerClock { due_date, next_unix_seconds })
+    Some(DailyOptimizerClock {
+        due_date,
+        next_unix_seconds,
+    })
 }
 
 /// Canonical built-in default task specifications registered by `ScheduledTaskManager`.
@@ -1331,9 +1339,18 @@ mod tests {
         assert_eq!(before.next_unix_seconds, slot);
         let within = daily_optimizer_clock_in(slot + 59, &zone).unwrap();
         assert_eq!(within.due_date.as_deref(), Some("2026-12-06"));
-        assert_eq!(within.next_unix_seconds, seconds("2026-12-07T03:30:00+08:00"));
-        assert!(daily_optimizer_clock_in(slot + 60, &zone).unwrap().due_date.is_none());
-        assert_eq!(daily_optimizer_local_timestamp("2026-12-06").as_deref(), Some("2026-12-06T03:30:00"));
+        assert_eq!(
+            within.next_unix_seconds,
+            seconds("2026-12-07T03:30:00+08:00")
+        );
+        assert!(daily_optimizer_clock_in(slot + 60, &zone)
+            .unwrap()
+            .due_date
+            .is_none());
+        assert_eq!(
+            daily_optimizer_local_timestamp("2026-12-06").as_deref(),
+            Some("2026-12-06T03:30:00")
+        );
         assert!(daily_optimizer_local_timestamp("2026-2-31").is_none());
     }
 
@@ -1343,13 +1360,19 @@ mod tests {
         let seconds = |value: &str| DateTime::parse_from_rfc3339(value).unwrap().timestamp();
         let before_gap = seconds("2026-03-28T04:00:00+02:00");
         let clock = daily_optimizer_clock_in(before_gap, &zone).unwrap();
-        assert_eq!(clock.next_unix_seconds, seconds("2026-03-30T03:30:00+03:00"));
+        assert_eq!(
+            clock.next_unix_seconds,
+            seconds("2026-03-30T03:30:00+03:00")
+        );
 
         let first = seconds("2026-10-25T03:30:00+03:00");
         let second = seconds("2026-10-25T03:30:00+02:00");
         let clock = daily_optimizer_clock_in(first, &zone).unwrap();
         assert_eq!(clock.next_unix_seconds, second);
-        assert_eq!(clock.due_date, daily_optimizer_clock_in(second, &zone).unwrap().due_date);
+        assert_eq!(
+            clock.due_date,
+            daily_optimizer_clock_in(second, &zone).unwrap().due_date
+        );
     }
 
     #[test]

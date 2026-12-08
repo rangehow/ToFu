@@ -1,10 +1,10 @@
 //! Execution arms for conversation lifecycle, compaction archives, and worker admission guards.
 
-use std::io;
-use serde_json::{Value};
 use super::super::response::IrResponse;
-use super::super::types::{TransactionIrStep};
+use super::super::types::TransactionIrStep;
 use super::PrepareContext;
+use serde_json::Value;
+use std::io;
 
 pub(super) fn execute_step<F: Fn() -> bool>(
     ctx: &mut PrepareContext<'_, F>,
@@ -432,24 +432,51 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             )?));
         }
         TransactionIrStep::ScheduledCompactionAdmission {
-            key, logical_key, conversation, turn, attempt, version, expected, worker,
+            key,
+            logical_key,
+            conversation,
+            turn,
+            attempt,
+            version,
+            expected,
+            worker,
         } => {
             let task = format!("conversation-attempt:{attempt}");
             crate::worker_job::require_conversation_publication_claim(
-                ctx.database, ctx.transaction, attempt, &task, Some(worker), false, false,
+                ctx.database,
+                ctx.transaction,
+                attempt,
+                &task,
+                Some(worker),
+                false,
+                false,
             )?;
             if crate::turn::current_main_attempt_config(
-                ctx.database, ctx.transaction, conversation, turn, attempt, &task, None,
-            )?.is_none() {
+                ctx.database,
+                ctx.transaction,
+                conversation,
+                turn,
+                attempt,
+                &task,
+                None,
+            )?
+            .is_none()
+            {
                 return Err(crate::semantic_executor::conflict_fence(
                     "Scheduled compaction needs the current running Turn",
                 ));
             }
             let current = crate::versioned_document::get(
-                ctx.database, ctx.transaction, key, tofu_contracts::scheduled_compaction::NAMESPACE, logical_key,
+                ctx.database,
+                ctx.transaction,
+                key,
+                tofu_contracts::scheduled_compaction::NAMESPACE,
+                logical_key,
             )?
-                .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).map_err(io::Error::other))
-                .transpose()?;
+            .map(|bytes| {
+                serde_json::from_slice::<serde_json::Value>(&bytes).map_err(io::Error::other)
+            })
+            .transpose()?;
             if current.as_ref().is_none_or(|row| {
                 row["version"].as_u64() != Some(*version) || row.get("value") != Some(expected)
             }) {
@@ -457,28 +484,51 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     "Scheduled compaction marker changed",
                 ));
             }
-            if crate::versioned_document::scheduled_compaction_applying(ctx.database, ctx.transaction, expected)? {
+            if crate::versioned_document::scheduled_compaction_applying(
+                ctx.database,
+                ctx.transaction,
+                expected,
+            )? {
                 return Err(crate::semantic_executor::conflict_fence(
                     "Scheduled compaction is already applying",
                 ));
             }
         }
-        TransactionIrStep::WorkingFactWorkerGuard { conversation, api_tenant, admission } => {
+        TransactionIrStep::WorkingFactWorkerGuard {
+            conversation,
+            api_tenant,
+            admission,
+        } => {
             let task = admission.task_id();
             let claim = crate::worker_job::PublicationClaim::parse(Some(&admission.worker_claim))?;
             crate::worker_job::require_conversation_publication_claim(
-                ctx.database, ctx.transaction, &admission.attempt_id, &task,
-                claim.as_ref(), false, false,
+                ctx.database,
+                ctx.transaction,
+                &admission.attempt_id,
+                &task,
+                claim.as_ref(),
+                false,
+                false,
             )?;
             let config = crate::turn::current_main_attempt_config(
-                ctx.database, ctx.transaction, conversation, &admission.turn_id,
-                &admission.attempt_id, &task, None,
+                ctx.database,
+                ctx.transaction,
+                conversation,
+                &admission.turn_id,
+                &admission.attempt_id,
+                &task,
+                None,
             )?;
-            let tenant = config.as_ref().and_then(Value::as_object).and_then(|config| {
-                tofu_contracts::working_facts_records::attempt_tenant(
-                    config, ctx.transaction.owner_user_id(), conversation,
-                )
-            });
+            let tenant = config
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|config| {
+                    tofu_contracts::working_facts_records::attempt_tenant(
+                        config,
+                        ctx.transaction.owner_user_id(),
+                        conversation,
+                    )
+                });
             if tenant != Some(api_tenant.as_deref()) {
                 return Err(crate::semantic_executor::conflict_fence(
                     "Working facts require the current scope of the running attempt",

@@ -111,7 +111,8 @@ pub(crate) fn redeem(session: &Session<'_>, payload: &Payload) -> OpResult<Value
 
 pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<()> {
     let namespace = payload.get("namespace").and_then(Value::as_str);
-    if operation == "record.put" && namespace == Some(tofu_contracts::desktop_pairing::DEVICE_POLICY)
+    if operation == "record.put"
+        && namespace == Some(tofu_contracts::desktop_pairing::DEVICE_POLICY)
         && payload.contains_key("owner_user_id")
     {
         let Some(owner) = payload["owner_user_id"].as_u64().filter(|owner| *owner > 0) else {
@@ -162,7 +163,8 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
 /// Recheck the allowed registry edit in the same transaction as the policy commit.
 pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) -> OpResult<()> {
     use tofu_contracts::desktop_pairing::{
-        confirms_current_node, renames_current_node, sqlite_ceiling, sqlite_confirmation, sqlite_defaults, sqlite_rename,
+        confirms_current_node, renames_current_node, sqlite_ceiling, sqlite_confirmation, sqlite_defaults,
+        sqlite_rename,
     };
     if session.sqlite_connection().is_none() {
         return fail("database_unsupported", "Desktop node edits require SQLite");
@@ -176,14 +178,14 @@ pub(crate) fn authorize_device_policy(session: &Session<'_>, payload: &Payload) 
     if sqlite_defaults(owner, "record.device_policy_commit", payload) {
         return authorize_defaults(session, owner, payload);
     }
-    let (witness, allowed): (&Value, fn(&Value, &Value) -> bool) =
-        if let Some(witness) = sqlite_rename(owner, payload) {
-            (witness, renames_current_node)
-        } else if let Some(witness) = sqlite_confirmation(owner, payload) {
-            (witness, confirms_current_node)
-        } else {
-            return fail("database_forbidden", "Desktop node edit escaped the configured owner");
-        };
+    let (witness, allowed): (&Value, fn(&Value, &Value) -> bool) = if let Some(witness) = sqlite_rename(owner, payload)
+    {
+        (witness, renames_current_node)
+    } else if let Some(witness) = sqlite_confirmation(owner, payload) {
+        (witness, confirms_current_node)
+    } else {
+        return fail("database_forbidden", "Desktop node edit escaped the configured owner");
+    };
     let Some(id) = witness["id"].as_str() else {
         return fail("database_integrity", "Desktop node witness id is missing");
     };
@@ -202,9 +204,12 @@ fn authorize_defaults(session: &Session<'_>, owner: u64, payload: &Payload) -> O
 
     let (version, mut expected) = current_policy(session, owner)?;
     let proposed = &payload["value"];
-    let conflict = || crate::error::Failure::Storage(crate::error::StorageError::new(
-        "database_conflict", "Device policy or defaults scope changed",
-    ));
+    let conflict = || {
+        crate::error::Failure::Storage(crate::error::StorageError::new(
+            "database_conflict",
+            "Device policy or defaults scope changed",
+        ))
+    };
     if payload["expected_version"] != version {
         return Err(conflict());
     }
@@ -221,10 +226,12 @@ fn authorize_defaults(session: &Session<'_>, owner: u64, payload: &Payload) -> O
         if defaults.get(kind) == Some(target) {
             continue;
         }
-        if kind != "browser" && !target.is_null()
-            && !payload.get("nodes").and_then(Value::as_array).is_some_and(|nodes| {
-                nodes.iter().any(|node| node["id"] == *target)
-            })
+        if kind != "browser"
+            && !target.is_null()
+            && !payload
+                .get("nodes")
+                .and_then(Value::as_array)
+                .is_some_and(|nodes| nodes.iter().any(|node| node["id"] == *target))
         {
             return Err(conflict());
         }
@@ -268,9 +275,8 @@ fn current_policy(session: &Session<'_>, owner: u64) -> OpResult<(u64, Value)> {
     let row = record_get_owned(session, &lookup)?;
     let version = row["version"].as_u64().unwrap_or(0);
     let policy = if row.is_null() {
-        let defaults: serde_json::Map<String, Value> = DEVICE_KINDS.into_iter()
-            .map(|kind| (kind.to_owned(), Value::Null))
-            .collect();
+        let defaults: serde_json::Map<String, Value> =
+            DEVICE_KINDS.into_iter().map(|kind| (kind.to_owned(), Value::Null)).collect();
         json!({"version":1, "owner":owner, "ceilings":{}, "defaults":defaults})
     } else {
         row["value"].clone()
@@ -413,8 +419,11 @@ pub(crate) fn detach(session: &Session<'_>, payload: &Payload) -> OpResult<Value
                 record_delete_owned(session, &req)
             }
         },
-        || crate::error::Failure::Storage(crate::error::StorageError::new(
-            "database_conflict", "Desktop credential binding changed",
-        )),
+        || {
+            crate::error::Failure::Storage(crate::error::StorageError::new(
+                "database_conflict",
+                "Desktop credential binding changed",
+            ))
+        },
     )
 }

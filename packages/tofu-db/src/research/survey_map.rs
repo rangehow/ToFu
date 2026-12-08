@@ -99,6 +99,8 @@ pub(crate) fn transition(
         index_version,
         updated_at,
     )?;
-    serde_json::to_vec(&json!({"version":version+1,"changed":true,"attempt_ordinal":phase.ordinal()}))
-        .map_err(io::Error::other)
+    serde_json::to_vec(
+        &json!({"version":version+1,"changed":true,"attempt_ordinal":phase.ordinal()}),
+    )
+    .map_err(io::Error::other)
 }

@@ -160,9 +160,7 @@ fn step_source_re() -> &'static Regex {
 
 fn array_idx_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^(?:0|[1-9][0-9]*)$").expect("valid static array index regex")
-    })
+    RE.get_or_init(|| Regex::new(r"^(?:0|[1-9][0-9]*)$").expect("valid static array index regex"))
 }
 
 pub fn definition_schema_op(_payload: &Value) -> RpcResult<Value> {
@@ -574,11 +572,7 @@ fn resolve_arguments_inner(value: &Value, evidence: &Value) -> RpcResult<Value> 
                     ));
                 }
                 let resolved = resolve_source(src, evidence, false)?.ok_or_else(|| {
-                    RpcError::automation_error(
-                        "evidence_missing",
-                        "No evidence for source",
-                        None,
-                    )
+                    RpcError::automation_error("evidence_missing", "No evidence for source", None)
                 })?;
                 return Ok(resolved.clone());
             }

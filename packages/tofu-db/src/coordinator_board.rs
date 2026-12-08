@@ -119,7 +119,12 @@ pub(crate) fn commit(
     index(database, tx, scope, &write.head, now)?;
     let receipt = put(database, tx, namespace, key, version, &write.head, now)?;
     crate::coordinator_deadline::reserve(
-        database, tx, scope, &write.head, config["model"].as_str().unwrap_or_default(), now,
+        database,
+        tx,
+        scope,
+        &write.head,
+        config["model"].as_str().unwrap_or_default(),
+        now,
     )?;
     tx.note_conversation_watch_hint(scope.coordinator_id.clone());
     Ok(receipt)

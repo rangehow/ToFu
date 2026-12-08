@@ -7,11 +7,11 @@ use serde_json::{json, Map, Value};
 
 use crate::creator_identity::strip_routing_decoration;
 use crate::domain::MANAGED_TIER_TAGS;
+use crate::error::RoutingError;
 use crate::json_util::{as_exact_i64, as_plain_object, py_text_or_empty};
 use crate::offering::{
     apply_inherited_model_fields_val, declared_context_window_val, inherited_model_fields_val,
 };
-use crate::error::RoutingError;
 
 fn catalog_matches<'a>(
     by_name: &'a BTreeMap<String, Vec<&'a Map<String, Value>>>,

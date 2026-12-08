@@ -64,7 +64,9 @@ async fn settings_snapshot(
             let principal = principal.clone();
             let port = port.clone();
             tokio::task::spawn_blocking(move || port.mcp_settings_snapshot(&principal))
-                .await.ok()?.ok()?
+                .await
+                .ok()?
+                .ok()?
         }
         _ => None,
     };
@@ -73,8 +75,12 @@ async fn settings_snapshot(
 
 fn settings_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
     crate::routes::v4_problem_with_code(
-        method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-        "The owner MCP Settings snapshot is unavailable.", path, request_id,
+        method,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "mcp_runtime_unavailable",
+        "The owner MCP Settings snapshot is unavailable.",
+        path,
+        request_id,
     )
 }
 
@@ -100,7 +106,11 @@ fn apply_cached_status(row: &mut Value, settings: &McpSettingsSnapshot, name: &s
         row["compatibility_notice"] = json!(live.compatibility_notice);
     }
     row["breaker"] = settings.breaker.get(name).cloned().unwrap_or(Value::Null);
-    row["cred_health"] = settings.cred_health.get(name).cloned().unwrap_or(Value::Null);
+    row["cred_health"] = settings
+        .cred_health
+        .get(name)
+        .cloned()
+        .unwrap_or(Value::Null);
 }
 
 pub(super) fn load_config(routes: &NativeRoutes, owner_user_id: i64) -> Option<Map<String, Value>> {
@@ -614,7 +624,9 @@ pub async fn handle(
             });
             if let Some(live) = settings.servers.get(name) {
                 row["tool_names"] = json!(live.tool_names);
-                row["enabled_tools_count"] = json!(live.tool_names.iter()
+                row["enabled_tools_count"] = json!(live
+                    .tool_names
+                    .iter()
                     .filter(|tool| !disabled.contains(tool))
                     .count());
             }
@@ -634,7 +646,11 @@ pub async fn handle(
         let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        let inventory = match (load_config(routes, owner), principal, routes.task_execution()) {
+        let inventory = match (
+            load_config(routes, owner),
+            principal,
+            routes.task_execution(),
+        ) {
             (Some(config), _, _) if !has_any_enabled_server(&config) => {
                 Some(crate::routes::execution::McpToolInventory::default())
             }
@@ -642,19 +658,27 @@ pub async fn handle(
                 let principal = principal.clone();
                 let port = port.clone();
                 tokio::task::spawn_blocking(move || port.mcp_tool_inventory(&principal))
-                    .await.ok().flatten()
+                    .await
+                    .ok()
+                    .flatten()
             }
             _ => None,
         };
         let Some(inventory) = inventory else {
             return Some(crate::routes::v4_problem_with_code(
-                method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
-                "The owner MCP tool inventory is unavailable.", path, request_id,
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "mcp_runtime_unavailable",
+                "The owner MCP tool inventory is unavailable.",
+                path,
+                request_id,
             ));
         };
         let server = query_param(query, "server").unwrap_or_default();
         let server = server.trim();
-        let tools: Vec<_> = inventory.tools.into_iter()
+        let tools: Vec<_> = inventory
+            .tools
+            .into_iter()
             .filter(|tool| server.is_empty() || tool.server == server)
             .collect();
         return Some(v4_conditional_read_response(
@@ -903,7 +927,12 @@ pub async fn handle(
                 return Some(live_settings_required(method, path, request_id));
             }
             Err(JsonFileError::Mutator(SaveError::BadConfig)) => {
-                return Some(v4_bad_request(method, "MCP config is not a JSON object", path, request_id));
+                return Some(v4_bad_request(
+                    method,
+                    "MCP config is not a JSON object",
+                    path,
+                    request_id,
+                ));
             }
             Err(_) => {
                 return Some(v4_internal_error(
@@ -929,11 +958,20 @@ pub async fn handle(
                     let port = port.clone();
                     let result = tokio::task::spawn_blocking(move || {
                         port.remove_mcp_server(&principal, &name)
-                    }).await;
+                    })
+                    .await;
                     return Some(match result {
-                        Ok(Ok(receipt)) => v4_json_response(method, StatusCode::OK, &receipt, request_id),
+                        Ok(Ok(receipt)) => {
+                            v4_json_response(method, StatusCode::OK, &receipt, request_id)
+                        }
                         Ok(Err(error)) => crate::routes::v4_problem(
-                            method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                            method,
+                            error.status,
+                            &error.code,
+                            &error.title,
+                            &error.detail,
+                            path,
+                            request_id,
                         ),
                         Err(_) => settings_unavailable(method, path, request_id),
                     });
@@ -1058,11 +1096,20 @@ pub async fn handle(
                         let port = port.clone();
                         let result = tokio::task::spawn_blocking(move || {
                             port.replace_mcp_tool_filter(&principal, &name, &disabled_raw)
-                        }).await;
+                        })
+                        .await;
                         return Some(match result {
-                            Ok(Ok(receipt)) => v4_json_response(method, StatusCode::OK, &receipt, request_id),
+                            Ok(Ok(receipt)) => {
+                                v4_json_response(method, StatusCode::OK, &receipt, request_id)
+                            }
                             Ok(Err(error)) => crate::routes::v4_problem(
-                                method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                                method,
+                                error.status,
+                                &error.code,
+                                &error.title,
+                                &error.detail,
+                                path,
+                                request_id,
                             ),
                             Err(_) => settings_unavailable(method, path, request_id),
                         });

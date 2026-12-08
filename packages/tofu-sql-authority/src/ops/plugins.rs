@@ -465,10 +465,10 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
                 Some(row) => {
                     let mut receipt = row_document(&row)?;
                     if let Some(replay) = replay {
-                        let document = receipt["document"].as_object_mut()
-                            .ok_or_else(|| crate::error::StorageError::protocol("Invalid retained trading replay document"))?;
-                        replay.project(document)
-                            .map_err(|message| crate::error::StorageError::protocol(message))?;
+                        let document = receipt["document"].as_object_mut().ok_or_else(|| {
+                            crate::error::StorageError::protocol("Invalid retained trading replay document")
+                        })?;
+                        replay.project(document).map_err(|message| crate::error::StorageError::protocol(message))?;
                     }
                     Ok(receipt)
                 }
@@ -526,7 +526,8 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
                 }
                 if filters.iter().all(|(key, value)| py_eq(document_map.get(key).unwrap_or(&Value::Null), value)) {
                     if let Some(projection) = projection {
-                        projection.project(document_map)
+                        projection
+                            .project(document_map)
                             .map_err(|message| StorageError::new("database_protocol_error", message))?;
                     }
                     if let Some(coverage) = coverage {

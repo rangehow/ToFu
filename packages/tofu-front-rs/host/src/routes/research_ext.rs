@@ -9,7 +9,8 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, require_owner_id, v4_bad_request,
-    v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -17,8 +18,8 @@ use serde_json::Value;
 
 mod direction_draft_source;
 mod manuscript_resume;
-mod published_resume;
 mod protocol_draft;
+mod published_resume;
 mod workspace_save;
 
 pub(super) use published_resume::survey_resume_ready;
@@ -100,35 +101,81 @@ pub(crate) async fn handle(
                 Ok(parsed) => parsed,
                 Err(message) => return Some(v4_bad_request(method, &message, path, request_id)),
             };
-            let direction = parsed.get("direction").and_then(Value::as_str).map(str::trim).unwrap_or("");
-            let Some(workspace) = parsed.get("workspace").and_then(Value::as_object).filter(|_| !direction.is_empty()) else {
-                return Some(v4_bad_request(method, "direction and workspace are required", path, request_id));
+            let direction = parsed
+                .get("direction")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let Some(workspace) = parsed
+                .get("workspace")
+                .and_then(Value::as_object)
+                .filter(|_| !direction.is_empty())
+            else {
+                return Some(v4_bad_request(
+                    method,
+                    "direction and workspace are required",
+                    path,
+                    request_id,
+                ));
             };
-            let Some(expected_revision) = parsed.get("expected_revision").and_then(is_strict_int).filter(|value| *value >= 0) else {
-                return Some(v4_bad_request(method, "expected_revision must be a non-negative integer", path, request_id));
+            let Some(expected_revision) = parsed
+                .get("expected_revision")
+                .and_then(is_strict_int)
+                .filter(|value| *value >= 0)
+            else {
+                return Some(v4_bad_request(
+                    method,
+                    "expected_revision must be a non-negative integer",
+                    path,
+                    request_id,
+                ));
             };
             let kind = if matches!(kind, ResearchExtRoute::ManuscriptScaffold) {
                 workspace_save::SaveKind::ManuscriptScaffold
             } else {
                 workspace_save::SaveKind::Draft
             };
-            let lang = parsed.get("lang").and_then(Value::as_str).unwrap_or("en").trim();
-            let saved =
-                workspace_save::save(routes, owner, direction, lang, expected_revision, workspace, kind).await;
+            let lang = parsed
+                .get("lang")
+                .and_then(Value::as_str)
+                .unwrap_or("en")
+                .trim();
+            let saved = workspace_save::save(
+                routes,
+                owner,
+                direction,
+                lang,
+                expected_revision,
+                workspace,
+                kind,
+            )
+            .await;
             use workspace_save::Error;
             Some(match saved {
                 Ok(result) => v4_json_response(method, StatusCode::OK, &result, request_id),
                 Err(Error::BadDraft(message)) => v4_bad_request(method, &message, path, request_id),
                 Err(Error::Stale) => v4_problem_with_code(
-                    method, StatusCode::CONFLICT, "research_workspace_stale",
-                    "Research workspace revision changed", path, request_id,
+                    method,
+                    StatusCode::CONFLICT,
+                    "research_workspace_stale",
+                    "Research workspace revision changed",
+                    path,
+                    request_id,
                 ),
                 Err(Error::ProtectedWorkspace) => v4_problem_with_code(
-                    method, StatusCode::NOT_IMPLEMENTED, "research_workspace_workflow_required",
-                    "Stored Research workspace requires its evidence or artifact workflow", path, request_id,
+                    method,
+                    StatusCode::NOT_IMPLEMENTED,
+                    "research_workspace_workflow_required",
+                    "Stored Research workspace requires its evidence or artifact workflow",
+                    path,
+                    request_id,
                 ),
-                Err(Error::Integrity) => v4_internal_error(method, "internal_error", path, request_id),
-                Err(Error::Storage(error)) => v4_storage_problem(method, &error, path, request_id, false),
+                Err(Error::Integrity) => {
+                    v4_internal_error(method, "internal_error", path, request_id)
+                }
+                Err(Error::Storage(error)) => {
+                    v4_storage_problem(method, &error, path, request_id, false)
+                }
             })
         }
         ResearchExtRoute::DraftProtocol => {
@@ -136,7 +183,12 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
-            Some(protocol_draft::draft(routes, method, path, headers, request_id, owner, principal, &parsed).await)
+            Some(
+                protocol_draft::draft(
+                    routes, method, path, headers, request_id, owner, principal, &parsed,
+                )
+                .await,
+            )
         }
         ResearchExtRoute::RecordResume(task_id) => {
             if !valid_task_id(&task_id) {

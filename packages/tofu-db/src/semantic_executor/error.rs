@@ -65,7 +65,6 @@ pub enum SemanticExecutionError {
     PluginStorageIncompatible,
 }
 
-
 impl SemanticExecutionError {
     pub fn code(&self) -> &'static str {
         match self {
@@ -109,7 +108,6 @@ impl SemanticExecutionError {
     }
 }
 
-
 /// Cap one integrity or internal diagnostic for the wire: a single line within the
 /// protocol error-message budget, so the response encoder never rejects an
 /// error frame of its own. The cap counts BYTES: multibyte input must stay
@@ -127,11 +125,9 @@ fn bounded_integrity_message(message: &str) -> String {
     format!("{}...", &single_line[..end])
 }
 
-
 /// Literal reason of a caller-correctable storage validation failure.
 #[derive(Debug)]
 struct ValidationFence(&'static str);
-
 
 impl fmt::Display for ValidationFence {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -139,9 +135,7 @@ impl fmt::Display for ValidationFence {
     }
 }
 
-
 impl std::error::Error for ValidationFence {}
-
 
 /// `InvalidInput` storage error whose literal reason reaches the client.
 /// Ordinary `InvalidInput` messages may be formatted from request values and
@@ -150,11 +144,9 @@ pub(crate) fn validation_fence(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, ValidationFence(reason))
 }
 
-
 /// Literal reason of a deterministic ownership or identity conflict.
 #[derive(Debug)]
 struct ConflictReason(&'static str);
-
 
 /// A command ID whose stored receipt names another request or operation. The
 /// SQL authority refuses with the same text (`receipt_codec.py`); clients tell
@@ -162,16 +154,13 @@ struct ConflictReason(&'static str);
 /// (`lib.agent_core.storage_errors.is_command_id_reuse`).
 pub(crate) const COMMAND_ID_REUSED: &str = "command_id was reused for a different request";
 
-
 impl fmt::Display for ConflictReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.0)
     }
 }
 
-
 impl std::error::Error for ConflictReason {}
-
 
 /// `AlreadyExists` storage error whose literal reason reaches the client.
 /// Other conflicts keep the bare code; only this typed literal is forwarded.
@@ -179,18 +168,15 @@ pub(crate) fn conflict_fence(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, ConflictReason(reason))
 }
 
-
 /// Build the integrity variant with a bounded diagnostic message.
 pub(crate) fn integrity_failure(message: impl AsRef<str>) -> SemanticExecutionError {
     SemanticExecutionError::Integrity(bounded_integrity_message(message.as_ref()))
 }
 
-
 /// Build the internal variant with a bounded diagnostic message.
 pub(crate) fn internal_failure(message: impl AsRef<str>) -> SemanticExecutionError {
     SemanticExecutionError::Internal(bounded_integrity_message(message.as_ref()))
 }
-
 
 /// Failures a retry can outlive, which answer the retryable
 /// `database_unavailable`: the authority's latch (its recycle reopens it), an
@@ -214,16 +200,13 @@ fn retry_can_outlive(error: &io::Error) -> bool {
         )
 }
 
-
 impl fmt::Display for SemanticExecutionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.code())
     }
 }
 
-
 impl std::error::Error for SemanticExecutionError {}
-
 
 pub(crate) fn map_storage_error(error: io::Error) -> SemanticExecutionError {
     if let Some((code, retryable)) = crate::artifact::query::failure_classification(&error) {

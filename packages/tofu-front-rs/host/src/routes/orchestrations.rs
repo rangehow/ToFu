@@ -22,11 +22,11 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_personal_deployment, is_strict_int, json_bytes_response, optional_bool,
-    optional_str, parse_json_body, percent_decode_segment, query_param, random_hex,
-    require_owner_id, sort_json_value, tenant_id_str, v4_bad_request,
-    v4_conditional_read_response, v4_conflict, v4_internal_error, v4_json_response,
-    v4_json_response_with_headers, v4_not_found, v4_unauthorized, NativeRoutes,
+    is_personal_deployment, is_strict_int, json_bytes_response, optional_bool, optional_str,
+    parse_json_body, percent_decode_segment, query_param, random_hex, require_owner_id,
+    sort_json_value, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict,
+    v4_internal_error, v4_json_response, v4_json_response_with_headers, v4_not_found,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::header::{HeaderValue, ETAG, IF_MATCH};
@@ -297,11 +297,7 @@ pub(crate) async fn handle(
                 )),
                 Ok(_) => Some(v4_not_found(method, "not_found", path, request_id)),
                 Err(error) => Some(crate::routes::v4_storage_problem(
-                    method,
-                    &error,
-                    path,
-                    request_id,
-                    false,
+                    method, &error, path, request_id, false,
                 )),
             }
         }
@@ -338,7 +334,8 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            handle_run_human_approve(routes, method, path, headers, body, principal, request_id).await
+            handle_run_human_approve(routes, method, path, headers, body, principal, request_id)
+                .await
         }
         OrchRoute::RunHumanInput => {
             if *method != Method::POST {
@@ -1069,8 +1066,11 @@ async fn handle_list_tasks(
             continue;
         };
         if runs.len() < limit_usize {
-            if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut obj).await {
-                return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
+            if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut obj).await
+            {
+                return Some(crate::routes::v4_storage_problem(
+                    method, &error, path, request_id, false,
+                ));
             }
             project_run_layout(&mut obj);
         }
@@ -1129,7 +1129,9 @@ async fn handle_get_task(
         }
     };
     if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut run).await {
-        return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
+        return Some(crate::routes::v4_storage_problem(
+            method, &error, path, request_id, false,
+        ));
     }
     project_run_layout(&mut run);
     project_run_outcome(&mut run);
@@ -1212,7 +1214,9 @@ async fn handle_task_events(
     };
 
     if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut run).await {
-        return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
+        return Some(crate::routes::v4_storage_problem(
+            method, &error, path, request_id, false,
+        ));
     }
     project_run_outcome(&mut run);
 
@@ -1382,7 +1386,9 @@ async fn handle_abort_task(
         ));
     };
     if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut run).await {
-        return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
+        return Some(crate::routes::v4_storage_problem(
+            method, &error, path, request_id, false,
+        ));
     }
     let status = run
         .get("status")
@@ -1453,12 +1459,22 @@ async fn handle_abort_task(
         let receipt = match durable_role::request_cancel(routes, owner_id, run_id).await {
             Ok(receipt) => receipt,
             Err(error) => {
-                return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
+                return Some(crate::routes::v4_storage_problem(
+                    method, &error, path, request_id, false,
+                ));
             }
         };
         if receipt["accepted"] == true {
             let mut mutation = orch_mutation_envelope(
-                "abort_run", true, "", run_id, "aborting", Some(false), Some(true), false, false,
+                "abort_run",
+                true,
+                "",
+                run_id,
+                "aborting",
+                Some(false),
+                Some(true),
+                false,
+                false,
             );
             mutation["request_id"] = json!(request_id);
             return Some(raw_json_response(method, StatusCode::OK, &mutation));
@@ -1466,10 +1482,22 @@ async fn handle_abort_task(
         if receipt["alreadyTerminal"] == true {
             let terminal_status = receipt["taskStatus"].as_str().unwrap_or(&status);
             let mutation = orch_mutation_envelope(
-                "abort_run", false, "terminal", run_id, terminal_status, Some(true), Some(true), false, true,
+                "abort_run",
+                false,
+                "terminal",
+                run_id,
+                terminal_status,
+                Some(true),
+                Some(true),
+                false,
+                true,
             );
             return Some(raw_mutation_error(
-                method, StatusCode::CONFLICT, "Run is already terminal", mutation, request_id,
+                method,
+                StatusCode::CONFLICT,
+                "Run is already terminal",
+                mutation,
+                request_id,
             ));
         }
     }
@@ -1821,8 +1849,10 @@ fn durable_human_effect(
     let (effect_key, digest) = flow.effect_identity();
     let expected =
         build_human_request(run_id, &effect_key, &flow.node, &flow.context, &digest, 0.0);
-    if !same_branch_events(flow.before_gate(), opening.get(3..opening.len().checked_sub(2)?)?)
-        || !["request_id", "node_id", "name", "mode"]
+    if !same_branch_events(
+        flow.before_gate(),
+        opening.get(3..opening.len().checked_sub(2)?)?,
+    ) || !["request_id", "node_id", "name", "mode"]
         .into_iter()
         .all(|field| expected[field] == gate[field])
         || !["key", "input_hash", "context"]
@@ -2067,7 +2097,10 @@ async fn observe_human_gate_expiry(
                 gate,
                 &flow,
                 now,
-                HumanGateSettlement::Expiry { event: expiry_event, legacy },
+                HumanGateSettlement::Expiry {
+                    event: expiry_event,
+                    legacy,
+                },
             ) else {
                 return Ok(());
             };
@@ -2232,7 +2265,11 @@ async fn resolve_durable_human_gate(
         let Some(status @ ("done" | "aborted")) = complete["lifecycle_status"].as_str() else {
             return conflict();
         };
-        let expected = if status == "done" { flow.after_gate() } else { &[] };
+        let expected = if status == "done" {
+            flow.after_gate()
+        } else {
+            &[]
+        };
         if !tofu_contracts::orchestration_human_gate::same_branch_events(expected, picks) {
             return conflict();
         }
@@ -2250,9 +2287,14 @@ async fn resolve_durable_human_gate(
         return conflict();
     }
     let now = crate::routes::now_millis() as f64 / 1000.0;
-    let Some((proof, receipt_id)) =
-        human_gate_decision_payload(&run, &page, gate, &flow, now, HumanGateSettlement::Answer(&answer))
-    else {
+    let Some((proof, receipt_id)) = human_gate_decision_payload(
+        &run,
+        &page,
+        gate,
+        &flow,
+        now,
+        HumanGateSettlement::Answer(&answer),
+    ) else {
         return conflict();
     };
     scope.insert(FIELD.into(), proof);
@@ -2283,13 +2325,25 @@ pub(super) fn completed_live_abort(
     request_id: &str,
 ) -> Response<BoxBody> {
     let (status, reason, run_status, detail) = if exists {
-        (StatusCode::CONFLICT, "terminal", "done", "Run is already terminal")
+        (
+            StatusCode::CONFLICT,
+            "terminal",
+            "done",
+            "Run is already terminal",
+        )
     } else {
         (StatusCode::NOT_FOUND, "not_found", "", "Run not found")
     };
     let mutation = orch_mutation_envelope(
-        "abort_run", false, reason, task_id, run_status, exists.then_some(true),
-        Some(exists), false, true,
+        "abort_run",
+        false,
+        reason,
+        task_id,
+        run_status,
+        exists.then_some(true),
+        Some(exists),
+        false,
+        true,
     );
     raw_mutation_error(method, status, detail, mutation, request_id)
 }

@@ -542,11 +542,16 @@ fn an_unknown_submission_restarts_read_only_at_the_shared_recovery_time() {
     .run_pass()
     .unwrap();
     let mut waiting = item(&store.client, FIRST);
-    let at = waiting["notBeforeMs"].as_i64().expect("durable route retry time");
+    let at = waiting["notBeforeMs"]
+        .as_i64()
+        .expect("durable route retry time");
     assert_eq!(deferred.retry_at_ms, Some(at));
     assert_eq!(waiting["state"], "unknown");
     assert_eq!(waiting["error"], before["error"]);
-    assert_eq!(waiting["githubDeliveryBinding"], before["githubDeliveryBinding"]);
+    assert_eq!(
+        waiting["githubDeliveryBinding"],
+        before["githubDeliveryBinding"]
+    );
     assert_eq!(
         get(&store.client, &index_key("u7", FIRST, THREAD, 1))["value"]["itemId"],
         FIRST
@@ -561,7 +566,10 @@ fn an_unknown_submission_restarts_read_only_at_the_shared_recovery_time() {
     waiting["notBeforeMs"] = json!(1);
     put(&store.client, &format!("u7/outbox/{FIRST}"), waiting);
     executor(&store.client, |request| {
-        assert!(request.body.is_none(), "the uncertain POST must never be repeated");
+        assert!(
+            request.body.is_none(),
+            "the uncertain POST must never be repeated"
+        );
         Ok(response(200, json!([comment(20, 19, FIRST)]), &[]))
     })
     .run_pass()

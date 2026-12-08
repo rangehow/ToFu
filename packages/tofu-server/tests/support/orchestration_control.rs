@@ -1286,7 +1286,11 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
     let has_fork = fork != ForkPlacement::Absent;
     let entry_fork = fork == ForkPlacement::Entry;
     let body_fork = fork == ForkPlacement::Body;
-    let fork_end = if entry_fork || body_fork { "cycle" } else { "stop" };
+    let fork_end = if entry_fork || body_fork {
+        "cycle"
+    } else {
+        "stop"
+    };
     let root = scratch("orchestration-passive-loop");
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -1351,7 +1355,10 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
         };
         definition["edges"][edge_before_fork]["to"] = json!("fork");
         if body_fork {
-            definition["edges"][edge_before_fork].as_object_mut().unwrap().remove("kind");
+            definition["edges"][edge_before_fork]
+                .as_object_mut()
+                .unwrap()
+                .remove("kind");
         }
         let mut join = json!({"from":"fork-join","to":fork_end});
         if body_fork {
@@ -1458,7 +1465,10 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
             .iter()
             .filter(|event| event["type"] == "parallel_start")
             .collect();
-        assert_eq!(fork_events.len(), if body_fork { 2 } else { usize::from(has_fork) });
+        assert_eq!(
+            fork_events.len(),
+            if body_fork { 2 } else { usize::from(has_fork) }
+        );
         for event in fork_events {
             assert_eq!(event["node_id"], "fork");
             assert_eq!(event["branches"], 2);
@@ -1579,8 +1589,14 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
         let mut too_large = definition.clone();
         too_large["nodes"][1]["params"]["max_iterations"] = json!(12);
         for path in [LIVE, DURABLE] {
-            let response = post(path, &json!({"definition":too_large,"input":"x".repeat(8000)}));
-            assert_eq!(json_response(&response, 501)["code"], "execution_operation_unsupported");
+            let response = post(
+                path,
+                &json!({"definition":too_large,"input":"x".repeat(8000)}),
+            );
+            assert_eq!(
+                json_response(&response, 501)["code"],
+                "execution_operation_unsupported"
+            );
         }
     }
 
@@ -1618,7 +1634,10 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
             events.insert(5, parallel_event.clone());
             events.insert(7, parallel_event);
         } else {
-            events.insert(if entry_fork { 3 } else { events.len() - 1 }, parallel_event);
+            events.insert(
+                if entry_fork { 3 } else { events.len() - 1 },
+                parallel_event,
+            );
         }
     }
     let mut missing = evidence.clone();
@@ -1677,7 +1696,9 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
         if body_fork {
             let mut missing_fork = evidence.clone();
             missing_fork["completed_control_flow"]["events"]
-                .as_array_mut().unwrap().remove(7);
+                .as_array_mut()
+                .unwrap()
+                .remove(7);
             invalid_proofs.push(("missing-second-fork", missing_fork));
             let mut merged_once = evidence.clone();
             merged_once["completed_control_flow"]["final"] = json!([input; 3].join("\n\n"));
@@ -1737,7 +1758,11 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
     }
 
     if let Some(sql) = &sql {
-        let event = if body_fork { "parallel_start" } else { "loop_iteration" };
+        let event = if body_fork {
+            "parallel_start"
+        } else {
+            "loop_iteration"
+        };
         sql.execute_fixture_sql(&format!(
             "CREATE TRIGGER fail_control_loop BEFORE INSERT ON orchestration_run_events \
              WHEN NEW.type='{event}' BEGIN SELECT RAISE(ABORT, 'fixture loop failure'); END",
@@ -1784,8 +1809,14 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
     assert_eq!(reopened["data"]["run"]["outcome"], outcome.clone());
     assert_eq!(reopened["data"]["run"]["final"], expected_final);
     if body_fork {
-        let suffix = json_response(&get(server.address, &format!("{events_path}?cursor=6")), 200);
-        assert_eq!(suffix["data"]["cursor"], json!({"requested":6,"next":10,"reset":false}));
+        let suffix = json_response(
+            &get(server.address, &format!("{events_path}?cursor=6")),
+            200,
+        );
+        assert_eq!(
+            suffix["data"]["cursor"],
+            json!({"requested":6,"next":10,"reset":false})
+        );
         let suffix = suffix["data"]["events"].as_array().unwrap();
         assert_eq!(suffix, &durable["events"].as_array().unwrap()[5..]);
         assert_eq!(suffix[0]["type"], "parallel_start");
@@ -1822,18 +1853,35 @@ fn owned_orchestration_definitions_round_trip_through_both_authorities() {
                      {"id":"stop","type":"control","kind":"stop"}],
             "edges":[{"from":"start","to":"stop"}],
         });
-        let created = json_response(&request_with_body(address, "POST", COLLECTION, None,
-            &json!({"id":"native-definition-roundtrip","definition":graph}).to_string()), 201);
+        let created = json_response(
+            &request_with_body(
+                address,
+                "POST",
+                COLLECTION,
+                None,
+                &json!({"id":"native-definition-roundtrip","definition":graph}).to_string(),
+            ),
+            201,
+        );
         let id = created["data"]["id"].as_str().unwrap();
         let endpoint = format!("{COLLECTION}/{id}");
         let original = created["data"]["updatedAt"].as_i64().unwrap();
         let listed = json_response(&get(address, COLLECTION), 200);
-        assert!(listed["data"]["items"].as_array().unwrap().iter().any(|item| item["id"] == id));
-        assert_eq!(json_response(&get(address, &endpoint), 200)["data"]["definition"], graph);
+        assert!(listed["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == id));
+        assert_eq!(
+            json_response(&get(address, &endpoint), 200)["data"]["definition"],
+            graph
+        );
 
         let conditional = |method, version, body: &str| {
             let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
-            stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+            stream
+                .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+                .unwrap();
             write!(stream, "{method} {endpoint} HTTP/1.1\r\nHost: test\r\nIf-Match: \"{version}\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             let mut response = String::new();
             stream.read_to_string(&mut response).unwrap();
@@ -1847,8 +1895,16 @@ fn owned_orchestration_definitions_round_trip_through_both_authorities() {
         json_response(&conditional("PUT", original, &body), 409);
         json_response(&conditional("DELETE", original, ""), 409);
 
-        let run = json_response(&request_with_body(address, "POST", DURABLE, None,
-            &json!({"id":id,"input":"stored definition input"}).to_string()), 201);
+        let run = json_response(
+            &request_with_body(
+                address,
+                "POST",
+                DURABLE,
+                None,
+                &json!({"id":id,"input":"stored definition input"}).to_string(),
+            ),
+            201,
+        );
         let run_id = run["data"]["start"]["id"].as_str().unwrap();
         let settled = json_response(&get(address, &format!("{DURABLE}/{run_id}")), 200);
         assert_eq!(settled["data"]["run"]["final"], "stored definition input");

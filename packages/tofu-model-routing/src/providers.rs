@@ -7,10 +7,10 @@ use serde_json::{json, Map, Value};
 
 use crate::catalog::{inherit_discovered_metadata, reconcile_catalog_identities};
 use crate::creator_identity::merge_keys;
+use crate::error::RoutingError;
 use crate::inference::profile_from_metadata;
 use crate::json_util::{as_exact_i64, as_plain_object, py_text_or_empty, sha256_hex};
 use crate::offering::discovery_context_budget_val;
-use crate::error::RoutingError;
 
 pub const DISCOVERY_RETAINED_MODEL_COUNT: usize = 512;
 
@@ -604,7 +604,10 @@ pub fn remove_provider_resources_in_place(document: &mut Value, provider_id: &st
     if let Some(arr) = doc.get_mut("providers").and_then(Value::as_array_mut) {
         arr.retain(|r| r.get("provider_id").and_then(Value::as_str) != Some(provider_id));
     }
-    if let Some(arr) = doc.get_mut("provider_accesses").and_then(Value::as_array_mut) {
+    if let Some(arr) = doc
+        .get_mut("provider_accesses")
+        .and_then(Value::as_array_mut)
+    {
         arr.retain(|r| r.get("provider_id").and_then(Value::as_str) != Some(provider_id));
     }
     remove_access_dependents(doc, &access_ids)
@@ -617,12 +620,17 @@ pub fn remove_provider_accesses(
     access_ids: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut provider_has_access = false;
-    if let Some(accesses) = doc.get_mut("provider_accesses").and_then(Value::as_array_mut) {
+    if let Some(accesses) = doc
+        .get_mut("provider_accesses")
+        .and_then(Value::as_array_mut)
+    {
         accesses.retain(|row| {
             if row["provider_id"] != provider_id {
                 return true;
             }
-            let retained = !row["provider_access_id"].as_str().is_some_and(|id| access_ids.contains(id));
+            let retained = !row["provider_access_id"]
+                .as_str()
+                .is_some_and(|id| access_ids.contains(id));
             provider_has_access |= retained;
             retained
         });

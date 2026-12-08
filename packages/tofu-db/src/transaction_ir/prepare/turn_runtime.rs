@@ -1,9 +1,9 @@
 //! Execution arms for turn attempts, events, sync replay, timing traces, recovery, and pruning steps.
 
-use std::io;
 use super::super::response::IrResponse;
-use super::super::types::{TransactionIrStep};
+use super::super::types::TransactionIrStep;
 use super::PrepareContext;
+use std::io;
 
 pub(super) fn execute_step<F: Fn() -> bool>(
     ctx: &mut PrepareContext<'_, F>,
@@ -88,7 +88,9 @@ pub(super) fn execute_step<F: Fn() -> bool>(
         TransactionIrStep::TurnEventRecord { request, slot } => {
             let carried_before = match ctx.turn_events.carried_after_previous_step {
                 Some(bytes) => bytes,
-                None if ctx.turn_events.batched_turn_events => ctx.database.carried_payload_bytes(ctx.transaction)?,
+                None if ctx.turn_events.batched_turn_events => {
+                    ctx.database.carried_payload_bytes(ctx.transaction)?
+                }
                 None => 0,
             };
             let response = if ctx.turn_events.batched_turn_events {
@@ -125,8 +127,10 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 // it off would only repeat its work while the rest fits.
                 if applied {
                     let carried = ctx.database.carried_payload_bytes(ctx.transaction)?;
-                    ctx.turn_events.largest_turn_event_carried =
-                        ctx.turn_events.largest_turn_event_carried.max(carried.saturating_sub(carried_before));
+                    ctx.turn_events.largest_turn_event_carried = ctx
+                        .turn_events
+                        .largest_turn_event_carried
+                        .max(carried.saturating_sub(carried_before));
                     if !ctx.database.commits_as_one_ordinary_delta(
                         ctx.transaction,
                         carried.saturating_sub(ctx.turn_events.largest_turn_event_carried),

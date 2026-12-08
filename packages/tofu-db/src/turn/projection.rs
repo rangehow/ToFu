@@ -17,9 +17,12 @@ use crate::generated_tofudb_ir::MAX_TURN_PROJECTION_HEAD_PATCHES;
 use crate::generated_tofudb_ir::MAX_TURN_PROJECTION_PATCH_BYTES;
 use crate::generated_tofudb_ir::TURN_PROJECTION_HEAD_NAMESPACE;
 
-use super::{agent_machine_tokens, execution_frame, projection_residency, text_tail};
-use super::keys_and_indexes::{DOCUMENT_IDENTITY, PROJECTION_HEAD_DOCUMENT_IDENTITY, conversation_prefix, entity_key, invalid_data, invalid_input, model_context_revision, push_text_key};
 use super::attempts::json_truthy;
+use super::keys_and_indexes::{
+    conversation_prefix, entity_key, invalid_data, invalid_input, model_context_revision,
+    push_text_key, DOCUMENT_IDENTITY, PROJECTION_HEAD_DOCUMENT_IDENTITY,
+};
+use super::{agent_machine_tokens, execution_frame, projection_residency, text_tail};
 
 pub(super) struct StagedProjectionUpdate {
     pub(super) turn: Value,

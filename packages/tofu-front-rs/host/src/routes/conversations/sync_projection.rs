@@ -450,4 +450,3 @@ pub(super) async fn handle_sync_snapshot(
         &extra,
     ))
 }
-

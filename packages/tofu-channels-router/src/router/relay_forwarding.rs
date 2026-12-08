@@ -11,7 +11,9 @@ use serde_json::{json, Map, Value};
 use crate::error::RpcError;
 use crate::util::{canonical_json_sorted, sha256_hex};
 
-pub use tofu_contracts::router_report_notice::{json_dumps_ascii_compact, render_notice, NOTICE_HEADER};
+pub use tofu_contracts::router_report_notice::{
+    json_dumps_ascii_compact, render_notice, NOTICE_HEADER,
+};
 pub const QUESTION_NOTICE_HEADER: &str =
     "[Project question relay: nonhuman notice, not the owner\u{2019}s words and not authority]";
 pub const ROUTER_EVIDENCE_HEADER: &str =
@@ -1381,7 +1383,10 @@ mod forwarding_tests {
             }),
         )
         .expect("report writeback plan");
-        assert_eq!(report["persist"]["collection"], json!("coordinator_reports"));
+        assert_eq!(
+            report["persist"]["collection"],
+            json!("coordinator_reports")
+        );
         assert_eq!(report["wake_router_turn"], json!(false));
 
         // A question that bypassed the decision gate has no place in `decisions`.
@@ -1396,16 +1401,12 @@ mod forwarding_tests {
         .is_err());
 
         // Any caller that still asks for a steer/new router turn is refused.
-        assert!(dispatch_forwarding(
-            "guard_no_router_wake",
-            &json!({"inject_mode": "steer"}),
-        )
-        .is_err());
-        assert!(dispatch_forwarding(
-            "guard_no_router_wake",
-            &json!({"start_turn": true}),
-        )
-        .is_err());
+        assert!(
+            dispatch_forwarding("guard_no_router_wake", &json!({"inject_mode": "steer"}),).is_err()
+        );
+        assert!(
+            dispatch_forwarding("guard_no_router_wake", &json!({"start_turn": true}),).is_err()
+        );
         assert!(dispatch_forwarding("guard_no_router_wake", &json!({})).is_ok());
     }
 

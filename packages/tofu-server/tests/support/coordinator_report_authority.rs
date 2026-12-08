@@ -481,7 +481,9 @@ fn verify(
         attached_receipt,
     );
     let mut reordered_metadata = attached_report.clone();
-    let info = reordered_metadata["files"][1]["info"].as_object_mut().unwrap();
+    let info = reordered_metadata["files"][1]["info"]
+        .as_object_mut()
+        .unwrap();
     let mut entries: Vec<_> = std::mem::take(info).into_iter().collect();
     entries.reverse();
     info.extend(entries);

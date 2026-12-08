@@ -1,10 +1,17 @@
 //! Validation rules for queue, orchestration, swarm, coordinator, worker-job, and task-result steps.
 
-use std::io;
-use crate::generated_tofudb_ir::{MAX_TASK_RESULT_CACHE_FACT, MAX_TASK_RESULT_COST_EXPERIMENT_ROWS, MAX_TASK_RESULT_COST_EXPERIMENT_SCAN_ROWS, MAX_TASK_RESULT_DOCUMENT_BYTES, MAX_TASK_RESULT_RECOVERY_ROWS, MAX_TASK_RESULT_RECOVERY_SCAN_ROWS, MAX_TASK_RESULT_SUMMARY_ROWS, MAX_TASK_RESULT_SUMMARY_SCAN_ROWS, MAX_WORKER_JOB_CLAIM_KINDS, MAX_WORKER_JOB_CLOCK_MILLISECONDS, MAX_WORKER_JOB_ERROR_BYTES, MAX_WORKER_JOB_PAYLOAD_BYTES, MAX_WORKER_JOB_PRIORITY};
 use super::super::helpers::{invalid_input, valid_worker_job_text, validate_worker_job_slot};
 use super::super::types::TransactionIrStep;
 use super::ValidationState;
+use crate::generated_tofudb_ir::{
+    MAX_TASK_RESULT_CACHE_FACT, MAX_TASK_RESULT_COST_EXPERIMENT_ROWS,
+    MAX_TASK_RESULT_COST_EXPERIMENT_SCAN_ROWS, MAX_TASK_RESULT_DOCUMENT_BYTES,
+    MAX_TASK_RESULT_RECOVERY_ROWS, MAX_TASK_RESULT_RECOVERY_SCAN_ROWS,
+    MAX_TASK_RESULT_SUMMARY_ROWS, MAX_TASK_RESULT_SUMMARY_SCAN_ROWS, MAX_WORKER_JOB_CLAIM_KINDS,
+    MAX_WORKER_JOB_CLOCK_MILLISECONDS, MAX_WORKER_JOB_ERROR_BYTES, MAX_WORKER_JOB_PAYLOAD_BYTES,
+    MAX_WORKER_JOB_PRIORITY,
+};
+use std::io;
 
 pub(super) fn validate_step(
     ctx: &mut ValidationState<'_>,
@@ -28,40 +35,46 @@ pub(super) fn validate_step(
         } => {
             if let Some(event) = headless_event {
                 let role = crate::orchestration::text_role::is_task_id(task_id);
-                if !*guarded || *require_parent || worker_claim.is_some() != role
-                    || event.task_id != *task_id || !event.require_attempts_live.is_empty()
+                if !*guarded
+                    || *require_parent
+                    || worker_claim.is_some() != role
+                    || event.task_id != *task_id
+                    || !event.require_attempts_live.is_empty()
                     || event.worker_claim.is_some()
-                    || !matches!(event.event_type.as_str(), "start" | "done" | "error" | "aborted")
+                    || !matches!(
+                        event.event_type.as_str(),
+                        "start" | "done" | "error" | "aborted"
+                    )
                 {
                     return Err(invalid_input("invalid task checkpoint event"));
                 }
-                ctx.literal_bytes = ctx.literal_bytes.checked_add(event.payload_json.len())
+                ctx.literal_bytes = ctx
+                    .literal_bytes
+                    .checked_add(event.payload_json.len())
                     .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             }
             if let Some(intent) = tool_effect_intent {
                 if intent.is_empty() || !*guarded || !*require_parent {
                     return Err(invalid_input("invalid child tool effect admission"));
                 }
-                ctx.literal_bytes =
-                    ctx.literal_bytes.checked_add(intent.len()).ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+                ctx.literal_bytes = ctx
+                    .literal_bytes
+                    .checked_add(intent.len())
+                    .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             }
             if let Some(claim) = worker_claim {
                 claim.validate()?;
-                ctx.literal_bytes = ctx.literal_bytes
+                ctx.literal_bytes = ctx
+                    .literal_bytes
                     .checked_add(claim.worker_id.len())
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+                    .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
             }
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
-            ctx.task_result_bytes = ctx.task_result_bytes
+            ctx.task_result_bytes = ctx
+                .task_result_bytes
                 .checked_add(value_json.len())
                 .filter(|bytes| *bytes <= MAX_TASK_RESULT_DOCUMENT_BYTES)
-                .ok_or_else(|| {
-                    invalid_input("task result transaction exceeds its 64 MiB bound")
-                })?;
+                .ok_or_else(|| invalid_input("task result transaction exceeds its 64 MiB bound"))?;
             if task_id.is_empty()
                 || task_id.chars().count() > 512
                 || *updated_at_ms == 0
@@ -74,8 +87,7 @@ pub(super) fn validate_step(
                     && (!*guarded || !*require_parent)
                 || cache_prefix_hwm
                     .is_some_and(|value| !(1..=MAX_TASK_RESULT_CACHE_FACT).contains(&value))
-                || last_turn_cache_read
-                    .is_some_and(|value| value > MAX_TASK_RESULT_CACHE_FACT)
+                || last_turn_cache_read.is_some_and(|value| value > MAX_TASK_RESULT_CACHE_FACT)
                 || (cache_baseline.is_some() && last_turn_cache_read.is_none())
                 || cache_baseline
                     .as_ref()
@@ -108,10 +120,7 @@ pub(super) fn validate_step(
                 _ => unreachable!(),
             };
             validate_worker_job_slot(&mut ctx.initialized_slots, slot)?;
-            if task_id.is_empty()
-                || task_id.chars().count() > 512
-                || *requested_user_id == 0
-            {
+            if task_id.is_empty() || task_id.chars().count() > 512 || *requested_user_id == 0 {
                 return Err(invalid_input("invalid task result identity step"));
             }
         }
@@ -216,15 +225,22 @@ pub(super) fn validate_step(
                 ));
             }
         }
-        TransactionIrStep::VerifyCoordinatorDueWitness { proposal, observed_at_ms } => {
+        TransactionIrStep::VerifyCoordinatorDueWitness {
+            proposal,
+            observed_at_ms,
+        } => {
             if !proposal.witness.valid()
                 || proposal.witness.scope.owner != ctx.ir.owner_user_id
                 || *observed_at_ms == 0
                 || !ctx.ir.operation_kind.mutates_state()
             {
-                return Err(invalid_input("Invalid Coordinator continuation due witness"));
+                return Err(invalid_input(
+                    "Invalid Coordinator continuation due witness",
+                ));
             }
-            ctx.literal_bytes = ctx.literal_bytes.checked_add(serde_json::to_vec(proposal)?.len())
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(serde_json::to_vec(proposal)?.len())
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::Queue { request, slot } => {
@@ -233,12 +249,10 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
             }
             *initialized = true;
-            ctx.literal_bytes =
-                ctx.literal_bytes
-                    .checked_add(request.validate()?)
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(request.validate()?)
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::ModelContinuation { request, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -246,12 +260,10 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
             }
             *initialized = true;
-            ctx.literal_bytes =
-                ctx.literal_bytes
-                    .checked_add(request.validate()?)
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(request.validate()?)
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::Invocation { request, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -259,12 +271,10 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
             }
             *initialized = true;
-            ctx.literal_bytes =
-                ctx.literal_bytes
-                    .checked_add(request.validate()?)
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(request.validate()?)
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::Orchestration { request, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -272,12 +282,10 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
             }
             *initialized = true;
-            ctx.literal_bytes =
-                ctx.literal_bytes
-                    .checked_add(request.validate()?)
-                    .ok_or_else(|| {
-                        invalid_input("Transaction IR literal byte count overflow")
-                    })?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(request.validate()?)
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::Swarm { request, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -287,15 +295,12 @@ pub(super) fn validate_step(
             *initialized = true;
             // Blob-capable checkpoints have their own aggregate budget,
             // like task results; do not charge their bodies to inline IR.
-            ctx.swarm_document_bytes = ctx.swarm_document_bytes
+            ctx.swarm_document_bytes = ctx
+                .swarm_document_bytes
                 .checked_add(request.validate()?)
-                .filter(|bytes| {
-                    *bytes <= crate::generated_tofudb_ir::MAX_SWARM_RESPONSE_BYTES
-                })
+                .filter(|bytes| *bytes <= crate::generated_tofudb_ir::MAX_SWARM_RESPONSE_BYTES)
                 .ok_or_else(|| {
-                    invalid_input(
-                        "swarm documents exceed their aggregate transaction bound",
-                    )
+                    invalid_input("swarm documents exceed their aggregate transaction bound")
                 })?;
         }
         TransactionIrStep::Scheduler { request, slot } => {
@@ -304,11 +309,10 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
             }
             *initialized = true;
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(request.validate(ctx.ir.owner_user_id)?)
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::Timer { request, slot } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
@@ -316,59 +320,102 @@ pub(super) fn validate_step(
                 return Err(invalid_input("Transaction IR initializes a slot twice"));
             }
             *initialized = true;
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(request.validate(ctx.ir.owner_user_id)?)
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
-        TransactionIrStep::CoordinatorDeadline { delivery, updated_at_ms, slot } => {
-            if !delivery.valid() || delivery.user_id != ctx.ir.owner_user_id
-                || *updated_at_ms == 0 || *ctx.initialized_slots.get_or_insert(*slot)
+        TransactionIrStep::CoordinatorDeadline {
+            delivery,
+            updated_at_ms,
+            slot,
+        } => {
+            if !delivery.valid()
+                || delivery.user_id != ctx.ir.owner_user_id
+                || *updated_at_ms == 0
+                || *ctx.initialized_slots.get_or_insert(*slot)
             {
                 return Err(invalid_input("Invalid Coordinator deadline Transaction IR"));
             }
             *ctx.initialized_slots.get_or_insert(*slot) = true;
-            ctx.literal_bytes = ctx.literal_bytes.checked_add(serde_json::to_vec(delivery)?.len())
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(serde_json::to_vec(delivery)?.len())
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
-        TransactionIrStep::RecoverCoordinatorDeadline { request, updated_at_ms, slot } => {
-            if !request.valid() || request.user_id != ctx.ir.owner_user_id
-                || *updated_at_ms == 0 || *ctx.initialized_slots.get_or_insert(*slot)
+        TransactionIrStep::RecoverCoordinatorDeadline {
+            request,
+            updated_at_ms,
+            slot,
+        } => {
+            if !request.valid()
+                || request.user_id != ctx.ir.owner_user_id
+                || *updated_at_ms == 0
+                || *ctx.initialized_slots.get_or_insert(*slot)
             {
-                return Err(invalid_input("Invalid retained Coordinator deadline Transaction IR"));
+                return Err(invalid_input(
+                    "Invalid retained Coordinator deadline Transaction IR",
+                ));
             }
             *ctx.initialized_slots.get_or_insert(*slot) = true;
-            ctx.literal_bytes = ctx.literal_bytes.checked_add(serde_json::to_vec(request)?.len())
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(serde_json::to_vec(request)?.len())
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
-        TransactionIrStep::CoordinatorBoard { write, updated_at_ms, slot } => {
-            if !write.valid() || write.scope.owner != ctx.ir.owner_user_id
-                || *updated_at_ms == 0 || *ctx.initialized_slots.get_or_insert(*slot)
+        TransactionIrStep::CoordinatorBoard {
+            write,
+            updated_at_ms,
+            slot,
+        } => {
+            if !write.valid()
+                || write.scope.owner != ctx.ir.owner_user_id
+                || *updated_at_ms == 0
+                || *ctx.initialized_slots.get_or_insert(*slot)
             {
                 return Err(invalid_input("Invalid Coordinator board Transaction IR"));
             }
             *ctx.initialized_slots.get_or_insert(*slot) = true;
-            ctx.literal_bytes = ctx.literal_bytes.checked_add(serde_json::to_vec(write)?.len())
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(serde_json::to_vec(write)?.len())
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
-        TransactionIrStep::CoordinatorReport { report, updated_at_ms, slot } => {
-            if !report.valid() || report.scope.owner != ctx.ir.owner_user_id
-                || *updated_at_ms == 0 || *ctx.initialized_slots.get_or_insert(*slot)
+        TransactionIrStep::CoordinatorReport {
+            report,
+            updated_at_ms,
+            slot,
+        } => {
+            if !report.valid()
+                || report.scope.owner != ctx.ir.owner_user_id
+                || *updated_at_ms == 0
+                || *ctx.initialized_slots.get_or_insert(*slot)
             {
                 return Err(invalid_input("Invalid Coordinator report Transaction IR"));
             }
             *ctx.initialized_slots.get_or_insert(*slot) = true;
-            ctx.literal_bytes = ctx.literal_bytes.checked_add(serde_json::to_vec(report)?.len())
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(serde_json::to_vec(report)?.len())
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
-        TransactionIrStep::RouterReportNotice { delivery, updated_at_ms, slot } => {
+        TransactionIrStep::RouterReportNotice {
+            delivery,
+            updated_at_ms,
+            slot,
+        } => {
             let initialized = ctx.initialized_slots.get_or_insert(*slot);
-            if !delivery.valid() || delivery.user_id != ctx.ir.owner_user_id || *updated_at_ms == 0 || *initialized {
+            if !delivery.valid()
+                || delivery.user_id != ctx.ir.owner_user_id
+                || *updated_at_ms == 0
+                || *initialized
+            {
                 return Err(invalid_input("Invalid Router report delivery IR"));
             }
             *initialized = true;
-            ctx.literal_bytes = ctx.literal_bytes.checked_add(serde_json::to_vec(delivery)?.len())
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(serde_json::to_vec(delivery)?.len())
                 .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::WorkerJobEnqueue {
@@ -409,16 +456,15 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid worker job enqueue step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(task_id.len())
                 .and_then(|bytes| bytes.checked_add(tenant_label.len()))
                 .and_then(|bytes| bytes.checked_add(task_kind.len()))
                 .and_then(|bytes| bytes.checked_add(payload_json.len()))
                 .and_then(|bytes| bytes.checked_add(idempotency_key.len()))
                 .and_then(|bytes| bytes.checked_add(request_digest.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::WorkerJobGet {
             task_id,
@@ -429,9 +475,10 @@ pub(super) fn validate_step(
             if !valid_worker_job_text(task_id, 256, false) || *user_id == 0 {
                 return Err(invalid_input("invalid worker job get step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes.checked_add(task_id.len()).ok_or_else(|| {
-                invalid_input("Transaction IR literal byte count overflow")
-            })?;
+            ctx.literal_bytes = ctx
+                .literal_bytes
+                .checked_add(task_id.len())
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::WorkerJobClaimNext {
             worker_id,
@@ -459,9 +506,7 @@ pub(super) fn validate_step(
                 .try_fold(ctx.literal_bytes + worker_id.len(), |bytes, kind| {
                     bytes.checked_add(kind.len())
                 })
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::WorkerJobActiveList {
             user_id: Some(0), ..
@@ -485,10 +530,10 @@ pub(super) fn validate_step(
             }
             ctx.literal_bytes = task_kinds
                 .iter()
-                .try_fold(ctx.literal_bytes, |bytes, kind| bytes.checked_add(kind.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .try_fold(ctx.literal_bytes, |bytes, kind| {
+                    bytes.checked_add(kind.len())
+                })
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::WorkerJobDefer {
             task_id,
@@ -501,18 +546,23 @@ pub(super) fn validate_step(
             ..
         } => {
             validate_worker_job_slot(&mut ctx.initialized_slots, *slot)?;
-            if !valid_worker_job_text(task_id,256,false) || !valid_worker_job_text(worker_id,256,false)
-                || *fencing_token==0 || *now_ms>MAX_WORKER_JOB_CLOCK_MILLISECONDS
-                || *available_at_ms < *now_ms || *available_at_ms > MAX_WORKER_JOB_CLOCK_MILLISECONDS
-                || (!*automation_clock && available_at_ms.saturating_sub(*now_ms)>crate::generated_tofudb_ir::MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS) {
+            if !valid_worker_job_text(task_id, 256, false)
+                || !valid_worker_job_text(worker_id, 256, false)
+                || *fencing_token == 0
+                || *now_ms > MAX_WORKER_JOB_CLOCK_MILLISECONDS
+                || *available_at_ms < *now_ms
+                || *available_at_ms > MAX_WORKER_JOB_CLOCK_MILLISECONDS
+                || (!*automation_clock
+                    && available_at_ms.saturating_sub(*now_ms)
+                        > crate::generated_tofudb_ir::MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS)
+            {
                 return Err(invalid_input("invalid worker suspension step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(task_id.len())
                 .and_then(|b| b.checked_add(worker_id.len()))
-                .ok_or_else(|| {
-                    invalid_input("worker suspension literal bytes exceed bound")
-                })?;
+                .ok_or_else(|| invalid_input("worker suspension literal bytes exceed bound"))?;
         }
         TransactionIrStep::WorkerJobHeartbeat {
             task_id,
@@ -532,12 +582,11 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid worker job heartbeat step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(task_id.len())
                 .and_then(|bytes| bytes.checked_add(worker_id.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::WorkerJobClaimState {
             task_id,
@@ -554,12 +603,11 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid worker job claim-state step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(task_id.len())
                 .and_then(|bytes| bytes.checked_add(worker_id.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::WorkerJobRequestCancel {
             task_id,
@@ -576,12 +624,11 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid worker job cancellation step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(task_id.len())
                 .and_then(|bytes| bytes.checked_add(reason.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
         TransactionIrStep::WorkerJobComplete {
             task_id,
@@ -612,17 +659,18 @@ pub(super) fn validate_step(
             {
                 return Err(invalid_input("invalid worker job completion step"));
             }
-            ctx.literal_bytes = ctx.literal_bytes
+            ctx.literal_bytes = ctx
+                .literal_bytes
                 .checked_add(task_id.len())
                 .and_then(|bytes| bytes.checked_add(worker_id.len()))
                 .and_then(|bytes| bytes.checked_add(terminal_status.len()))
                 .and_then(|bytes| bytes.checked_add(result_ref.len()))
                 .and_then(|bytes| bytes.checked_add(error_json.len()))
-                .ok_or_else(|| {
-                    invalid_input("Transaction IR literal byte count overflow")
-                })?;
+                .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
         }
-        _ => unreachable!("step {step:?} dispatched to wrong validate domain (orchestration_workers)"),
+        _ => unreachable!(
+            "step {step:?} dispatched to wrong validate domain (orchestration_workers)"
+        ),
     }
     Ok(())
 }

@@ -1,4 +1,3 @@
-use std::io;
 use crate::authority::AuthorityDatabase;
 use crate::authority::AuthorityTransaction;
 use crate::entity::EntityKey;
@@ -6,21 +5,17 @@ use crate::generated_tofudb_ir::KNOWLEDGE_ASSET_DOCUMENT_NAMESPACE;
 use crate::generated_tofudb_ir::KNOWLEDGE_CHUNK_DOCUMENT_NAMESPACE;
 use crate::generated_tofudb_ir::KNOWLEDGE_DOCUMENT_NAMESPACE;
 use crate::generated_tofudb_ir::KNOWLEDGE_ENRICHMENT_OWNER_INDEX_NAMESPACE;
+use std::io;
 
 pub(super) const DOCUMENT_LOGICAL_NAMESPACE: &str = "knowledge_documents";
 
-
 pub(super) const CHUNK_LOGICAL_NAMESPACE: &str = "knowledge_chunks";
-
 
 pub(super) const ASSET_LOGICAL_NAMESPACE: &str = "knowledge_assets";
 
-
 pub(super) const SETTINGS_KEY: &[u8] = b"settings";
 
-
 pub(super) const DOCUMENT_SEQUENCE_KEY: &[u8] = b"document_sequence";
-
 
 pub(super) const ENRICHMENT_STATUSES: [&str; 6] = [
     "not_requested",
@@ -31,9 +26,7 @@ pub(super) const ENRICHMENT_STATUSES: [&str; 6] = [
     "failed",
 ];
 
-
 pub(super) const DOCUMENT_SCOPES: [&str; 4] = ["draft", "library", "attachment", "shared"];
-
 
 pub(super) const DOCUMENT_CATEGORIES: [&str; 10] = [
     "all",
@@ -48,9 +41,8 @@ pub(super) const DOCUMENT_CATEGORIES: [&str; 10] = [
     "other",
 ];
 
-
-pub(super) const DOCUMENT_SORTS: [&str; 4] = ["updated_desc", "created_desc", "name_asc", "size_desc"];
-
+pub(super) const DOCUMENT_SORTS: [&str; 4] =
+    ["updated_desc", "created_desc", "name_asc", "size_desc"];
 
 pub(super) const MUTABLE_ASSET_FIELDS: [&str; 6] = [
     "caption",
@@ -61,36 +53,29 @@ pub(super) const MUTABLE_ASSET_FIELDS: [&str; 6] = [
     "enrichment_error",
 ];
 
-
 pub(super) fn invalid_input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
-
 
 pub(super) fn invalid_data(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-
 pub(super) fn conflict(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, message)
 }
-
 
 pub(super) fn is_scoped(scope: &str) -> bool {
     matches!(scope, "library" | "shared")
 }
 
-
 pub(super) fn in_queue_class(status: &str) -> bool {
     matches!(status, "pending" | "running")
 }
 
-
 pub(super) fn in_issue_class(status: &str) -> bool {
     matches!(status, "no_vision" | "failed")
 }
-
 
 fn kind_rank(kind: &str) -> u8 {
     match kind {
@@ -100,7 +85,6 @@ fn kind_rank(kind: &str) -> u8 {
         _ => 3,
     }
 }
-
 
 pub(super) fn category_of(kind: &str) -> &'static str {
     match kind.to_ascii_lowercase().as_str() {
@@ -120,26 +104,21 @@ pub(super) fn category_of(kind: &str) -> &'static str {
     }
 }
 
-
 pub(super) fn is_python_whitespace(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
 }
-
 
 pub(crate) fn python_strip(value: &str) -> &str {
     value.trim_matches(is_python_whitespace)
 }
 
-
 pub(super) fn python_casefold(value: &str) -> String {
     crate::artifact::python_casefold(value)
 }
 
-
 pub(super) fn seconds(now_unix_ms: u64) -> f64 {
     now_unix_ms as f64 / 1000.0
 }
-
 
 // ---------------------------------------------------------------------------
 // Physical key encodings. Length-prefixed text keeps composite keys
@@ -154,7 +133,6 @@ pub(super) fn push_text(output: &mut Vec<u8>, value: &str) -> io::Result<()> {
     Ok(())
 }
 
-
 pub(super) fn read_text(input: &[u8]) -> io::Result<(String, usize)> {
     if input.len() < 2 {
         return Err(invalid_data("knowledge index value is truncated"));
@@ -167,7 +145,6 @@ pub(super) fn read_text(input: &[u8]) -> io::Result<(String, usize)> {
         .map_err(|_| invalid_data("knowledge index value is not UTF-8"))?;
     Ok((text, 2 + length))
 }
-
 
 pub(super) fn owner_key(
     transaction: &AuthorityTransaction,
@@ -182,13 +159,11 @@ pub(super) fn owner_key(
     )
 }
 
-
 pub(super) fn document_raw(document_id: &str) -> io::Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(document_id.len() + 2);
     push_text(&mut raw, document_id)?;
     Ok(raw)
 }
-
 
 pub(super) fn parse_chunk_key(raw: &[u8]) -> io::Result<(String, u64)> {
     let (document_id, consumed) = read_text(raw)?;
@@ -200,7 +175,6 @@ pub(super) fn parse_chunk_key(raw: &[u8]) -> io::Result<(String, u64)> {
     Ok((document_id, u64::from(ordinal)))
 }
 
-
 fn chunk_raw(document_id: &str, ordinal: u64) -> io::Result<Vec<u8>> {
     let ordinal = u32::try_from(ordinal)
         .map_err(|_| invalid_input("knowledge chunk ordinal exceeds its encoded bound"))?;
@@ -209,18 +183,15 @@ fn chunk_raw(document_id: &str, ordinal: u64) -> io::Result<Vec<u8>> {
     Ok(raw)
 }
 
-
 pub(super) fn asset_raw(asset_id: &str) -> io::Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(asset_id.len() + 2);
     push_text(&mut raw, asset_id)?;
     Ok(raw)
 }
 
-
 pub(super) fn ordinal_raw(document_id: &str, ordinal: u64) -> io::Result<Vec<u8>> {
     chunk_raw(document_id, ordinal)
 }
-
 
 pub(super) fn link_raw(
     document_id: &str,
@@ -240,8 +211,11 @@ pub(super) fn link_raw(
     Ok(raw)
 }
 
-
-pub(super) fn reverse_raw(asset_id: &str, document_id: &str, chunk_ordinal: u64) -> io::Result<Vec<u8>> {
+pub(super) fn reverse_raw(
+    asset_id: &str,
+    document_id: &str,
+    chunk_ordinal: u64,
+) -> io::Result<Vec<u8>> {
     let chunk_ordinal = u32::try_from(chunk_ordinal)
         .map_err(|_| invalid_input("knowledge chunk ordinal exceeds its encoded bound"))?;
     let mut raw = asset_raw(asset_id)?;
@@ -249,7 +223,6 @@ pub(super) fn reverse_raw(asset_id: &str, document_id: &str, chunk_ordinal: u64)
     raw.extend_from_slice(&chunk_ordinal.to_be_bytes());
     Ok(raw)
 }
-
 
 pub(super) fn term_raw(term: &str, document_id: &str, chunk_ordinal: u64) -> io::Result<Vec<u8>> {
     let chunk_ordinal = u32::try_from(chunk_ordinal)
@@ -261,8 +234,12 @@ pub(super) fn term_raw(term: &str, document_id: &str, chunk_ordinal: u64) -> io:
     Ok(raw)
 }
 
-
-pub(super) fn queue_raw(kind: &str, created_at: f64, document_id: &str, ordinal: u64) -> io::Result<Vec<u8>> {
+pub(super) fn queue_raw(
+    kind: &str,
+    created_at: f64,
+    document_id: &str,
+    ordinal: u64,
+) -> io::Result<Vec<u8>> {
     let ordinal = u32::try_from(ordinal)
         .map_err(|_| invalid_input("knowledge asset ordinal exceeds its encoded bound"))?;
     // created_at is validated finite and non-negative with -0.0 normalized, so
@@ -275,11 +252,9 @@ pub(super) fn queue_raw(kind: &str, created_at: f64, document_id: &str, ordinal:
     Ok(raw)
 }
 
-
 pub(super) fn document_chunk_logical_key(document_id: &str, ordinal: u64) -> String {
     format!("{}:{document_id}:{ordinal}", document_id.len())
 }
-
 
 pub(super) fn document_entity_key(
     transaction: &AuthorityTransaction,
@@ -291,7 +266,6 @@ pub(super) fn document_entity_key(
         &document_raw(document_id)?,
     )
 }
-
 
 pub(super) fn chunk_entity_key(
     transaction: &AuthorityTransaction,
@@ -305,15 +279,16 @@ pub(super) fn chunk_entity_key(
     )
 }
 
-
-pub(super) fn asset_entity_key(transaction: &AuthorityTransaction, asset_id: &str) -> io::Result<EntityKey> {
+pub(super) fn asset_entity_key(
+    transaction: &AuthorityTransaction,
+    asset_id: &str,
+) -> io::Result<EntityKey> {
     owner_key(
         transaction,
         KNOWLEDGE_ASSET_DOCUMENT_NAMESPACE,
         &asset_raw(asset_id)?,
     )
 }
-
 
 pub(super) fn owner_index_entity_key(transaction: &AuthorityTransaction) -> io::Result<EntityKey> {
     EntityKey::new(
@@ -323,7 +298,6 @@ pub(super) fn owner_index_entity_key(transaction: &AuthorityTransaction) -> io::
         &transaction.owner_user_id().to_be_bytes(),
     )
 }
-
 
 // ---------------------------------------------------------------------------
 // Bounded scans. Completeness is fail-closed: a scan that reaches its bound

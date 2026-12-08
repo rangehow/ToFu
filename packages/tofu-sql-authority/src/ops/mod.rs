@@ -218,10 +218,7 @@ pub const NATIVE_ONLY_OPERATIONS: &[(&str, &str)] = &[
 ];
 
 pub fn native_only_operation(name: &str) -> Option<&'static str> {
-    NATIVE_ONLY_OPERATIONS
-        .iter()
-        .find(|(operation, _)| *operation == name)
-        .map(|(_, owner)| *owner)
+    NATIVE_ONLY_OPERATIONS.iter().find(|(operation, _)| *operation == name).map(|(_, owner)| *owner)
 }
 
 pub fn unported_operations() -> Vec<String> {

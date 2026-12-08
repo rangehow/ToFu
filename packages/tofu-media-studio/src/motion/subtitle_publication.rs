@@ -174,7 +174,10 @@ fn sync_candidate(stage: &Path, receipt: &Publication) -> io::Result<()> {
     sync_directory(stage)
 }
 
-pub(super) fn finish_pending(job: &Path, owner: u64) -> io::Result<Option<PublishedSubtitleRevision>> {
+pub(super) fn finish_pending(
+    job: &Path,
+    owner: u64,
+) -> io::Result<Option<PublishedSubtitleRevision>> {
     let pending = job.join(PENDING);
     let retired = job.join(RETIRED);
     // Detaching the directory first protects the receipt from a restart during cleanup.

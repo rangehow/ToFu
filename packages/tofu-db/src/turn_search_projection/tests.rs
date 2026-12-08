@@ -8,8 +8,7 @@ fn cached_grams_preserve_exact_bloom_bits_with_unicode_and_collisions() {
                 let gram: String = window.iter().collect();
                 let hash = super::digest(b"tofu-db:turn-search:gram:v1\0", &[gram.as_bytes()]);
                 for index in 0..super::BLOOM_HASHES {
-                    let bit = u16::from_be_bytes([hash[index * 2], hash[index * 2 + 1]])
-                        as usize
+                    let bit = u16::from_be_bytes([hash[index * 2], hash[index * 2 + 1]]) as usize
                         % (super::BLOOM_BYTES * 8);
                     bloom[bit / 8] |= 1 << (bit % 8);
                 }
@@ -62,12 +61,9 @@ fn stop_during_posting_updates_rolls_back_and_allows_clean_checkpoint() {
     for phase in ["append", "retract"] {
         let vfs = Arc::new(StopVfs::new());
         vfs.create_dir(Path::new("/index")).unwrap();
-        let mut projection = OpenTurnSearchProjection::initialize_with_vfs(
-            Path::new("/index"),
-            vfs.clone(),
-            BUDGET,
-        )
-        .unwrap();
+        let mut projection =
+            OpenTurnSearchProjection::initialize_with_vfs(Path::new("/index"), vfs.clone(), BUDGET)
+                .unwrap();
         let text: String = (0..200).map(|i| format!("oldneedle word{i:04} ")).collect();
         replace(
             &mut projection,
@@ -196,8 +192,7 @@ fn startup_admission_blocks_foreign_source_before_any_worker_runs() {
     let directory = tempdir().unwrap();
     let source = uuid::Uuid::new_v4();
     let other_source = uuid::Uuid::new_v4();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     let (activation, _) = projection.prepare_owner(7, 11, source, None).unwrap();
     projection
         .acknowledge_owner_backfill(7, 11, source, activation)
@@ -248,8 +243,7 @@ fn startup_admission_blocks_foreign_source_before_any_worker_runs() {
 fn startup_admission_rechecks_stale_ready_flags_per_owner() {
     let directory = tempdir().unwrap();
     let source = uuid::Uuid::new_v4();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     let mut activations = Vec::new();
     for owner in [11, 22] {
         let (activation, _) = projection.prepare_owner(7, owner, source, None).unwrap();
@@ -299,8 +293,7 @@ fn startup_admission_rechecks_stale_ready_flags_per_owner() {
 #[test]
 fn phrase_multi_turn_and_owner_order_semantics_match_contract() {
     let directory = tempdir().unwrap();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     replace(
         &mut projection,
         11,
@@ -350,8 +343,7 @@ fn phrase_multi_turn_and_owner_order_semantics_match_contract() {
 #[test]
 fn a_new_scope_is_invisible_until_published_and_a_changed_item_retracts_old_text() {
     let directory = tempdir().unwrap();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     projection
         .stage_conversation(
             7,
@@ -428,8 +420,7 @@ fn a_new_scope_is_invisible_until_published_and_a_changed_item_retracts_old_text
 #[test]
 fn phrase_pass_precedes_word_pass_and_equal_timestamps_sort_id_descending() {
     let directory = tempdir().unwrap();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     replace(
         &mut projection,
         11,
@@ -498,8 +489,7 @@ fn logical_budget_rejects_page_without_exposing_it() {
 fn owner_activation_fences_old_index_without_rebuilding_unchanged_launches() {
     let directory = tempdir().unwrap();
     let source = uuid::Uuid::new_v4();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     let (a, _) = projection.prepare_owner(7, 11, source, None).unwrap();
     projection
         .acknowledge_owner_backfill(7, 11, source, a)
@@ -566,8 +556,7 @@ fn owner_activation_fences_old_index_without_rebuilding_unchanged_launches() {
 fn legacy_uuid_only_marker_rebuilds_once() {
     let directory = tempdir().unwrap();
     let source = uuid::Uuid::new_v4();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     let (activation, _) = projection.prepare_owner(7, 11, source, None).unwrap();
     projection
         .acknowledge_owner_backfill(7, 11, source, activation)
@@ -655,8 +644,7 @@ fn every_earlier_format_marker_wipes_and_rebuilds_the_projection() {
 fn newer_format_marker_fails_closed_without_wiping() {
     let directory = tempdir().unwrap();
     let source = uuid::Uuid::new_v4();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     let (activation, _) = projection.prepare_owner(7, 11, source, None).unwrap();
     projection
         .acknowledge_owner_backfill(7, 11, source, activation)
@@ -693,8 +681,7 @@ fn newer_format_marker_fails_closed_without_wiping() {
 #[test]
 fn disposable_upgrade_binds_source_and_preserves_other_owners() {
     let directory = tempdir().unwrap();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     let first_source = uuid::Uuid::new_v4();
     let (activation, pending) = projection.prepare_owner(7, 11, first_source, None).unwrap();
     assert!(pending);
@@ -888,8 +875,7 @@ fn empty_headers_and_titles_consume_the_owner_budget_and_are_reclaimed() {
             .entity_scan(&mut transaction, &start, &end, 1000)
             .unwrap();
         eprintln!("leftover usage {leftover}, {} gram rows", rows.len());
-        let (start, end) =
-            EntityKey::prefix_range(7, 11, GRAM_EXCLUSION_NAMESPACE, b"").unwrap();
+        let (start, end) = EntityKey::prefix_range(7, 11, GRAM_EXCLUSION_NAMESPACE, b"").unwrap();
         let rows = projection
             .database
             .entity_scan(&mut transaction, &start, &end, 1000)
@@ -935,11 +921,7 @@ fn gram_list_for(
     }
 }
 
-fn scope_of(
-    projection: &OpenTurnSearchProjection,
-    owner: u64,
-    conversation_id: &str,
-) -> String {
+fn scope_of(projection: &OpenTurnSearchProjection, owner: u64, conversation_id: &str) -> String {
     let mut transaction = projection.database.begin(7, owner).unwrap();
     projection
         .current_scope(&mut transaction, conversation_id)
@@ -1020,8 +1002,7 @@ fn gram_row_count(projection: &OpenTurnSearchProjection, owner: u64) -> usize {
 #[test]
 fn gram_postings_follow_the_scope_lifecycle() {
     let directory = tempdir().unwrap();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     projection
         .replace_conversation(
             7,
@@ -1083,8 +1064,7 @@ fn one_retraction_removes_more_items_than_a_transaction_can_retire_as_ranges() {
     // most MAX_ENTITY_RETIRED_RANGES of them.
     let items = crate::generated_tofudb_ir::MAX_ENTITY_RETIRED_RANGES as u64;
     let directory = tempdir().unwrap();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     let many: Vec<_> = (0..items)
         .map(|index| document(&format!("t{index:03}"), index, &format!("oldneedle{index}")))
         .collect();
@@ -1114,8 +1094,7 @@ fn one_retraction_removes_more_items_than_a_transaction_can_retire_as_ranges() {
     // Exact accounting: the same owner bytes as a projection that only
     // ever indexed the remaining Turn.
     let fresh_directory = tempdir().unwrap();
-    let mut fresh =
-        OpenTurnSearchProjection::initialize(fresh_directory.path(), BUDGET).unwrap();
+    let mut fresh = OpenTurnSearchProjection::initialize(fresh_directory.path(), BUDGET).unwrap();
     replace(
         &mut fresh,
         11,
@@ -1133,8 +1112,7 @@ fn one_retraction_removes_more_items_than_a_transaction_can_retire_as_ranges() {
 #[test]
 fn an_item_record_past_one_entity_value_pages_its_entries_and_retracts_exactly() {
     let directory = tempdir().unwrap();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     let usage = |projection: &OpenTurnSearchProjection| {
         let mut transaction = projection.database.begin(7, 11).unwrap();
         read_usage(&projection.database, &mut transaction).unwrap()
@@ -1212,8 +1190,7 @@ fn an_item_record_past_one_entity_value_pages_its_entries_and_retracts_exactly()
 #[test]
 fn interrupted_item_postings_retract_before_it_is_indexed_again() {
     let directory = tempdir().unwrap();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     // The first page of a two-page item: its record stays incomplete.
     let key = ScopeItemKey::turn("t1");
     let documents = [document("t1", 1, "abandoned text")];
@@ -1271,8 +1248,7 @@ fn gram_emission_budget_trip_degrades_and_the_walk_still_answers() {
     let directory = tempdir().unwrap();
     // Room for one conversation's content plus a bounded slice of its
     // postings; the emission must trip into DEGRADED, never overspend.
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), 16 * 1024).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), 16 * 1024).unwrap();
     let key = ScopeItemKey::turn("t1");
     let documents = [document(
         "t1",
@@ -1315,8 +1291,7 @@ fn gram_emission_budget_trip_degrades_and_the_walk_still_answers() {
 #[test]
 fn common_gram_list_promotes_to_universal_and_search_stays_exact() {
     let directory = tempdir().unwrap();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     for index in 0..(GRAM_LIST_MAX_ENTRIES + 5) {
         replace(
             &mut projection,
@@ -1365,12 +1340,7 @@ fn gram_list_codec_rejects_malformed_values() {
     assert!(encode_gram_entries(&entries).is_err());
 }
 
-fn diverse_document(
-    turn_id: &str,
-    ordinal: u64,
-    seed: u64,
-    chars: usize,
-) -> TurnSearchDocument {
+fn diverse_document(turn_id: &str, ordinal: u64, seed: u64, chars: usize) -> TurnSearchDocument {
     // A deterministic high-diversity alphabet stream: thousands of
     // distinct grams per document, to force posting-write overflow.
     let mut value = String::new();
@@ -1387,8 +1357,7 @@ fn diverse_document(
 #[test]
 fn overflowing_page_excludes_one_conversation_and_keeps_the_index() {
     let directory = tempdir().unwrap();
-    let mut projection =
-        OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
+    let mut projection = OpenTurnSearchProjection::initialize(directory.path(), BUDGET).unwrap();
     projection
         .replace_conversation(
             7,
@@ -1463,8 +1432,7 @@ fn prepared_simulated_projection(vfs: Arc<DeterministicVfs>) -> OpenTurnSearchPr
     vfs.create_dir(Path::new("/search")).unwrap();
     vfs.sync_directory(Path::new("/")).unwrap();
     let mut projection =
-        OpenTurnSearchProjection::initialize_with_vfs(Path::new("/search"), vfs, BUDGET)
-            .unwrap();
+        OpenTurnSearchProjection::initialize_with_vfs(Path::new("/search"), vfs, BUDGET).unwrap();
     replace(
         &mut projection,
         11,
@@ -1634,8 +1602,7 @@ fn gram_dense_rebuilds_stay_within_transaction_reference_boundary() {
             .collect();
         let result =
             projection.replace_conversation(7, 11, &conversation, index + 1, "", &documents);
-        let pages =
-            crate::fsync_stats::stage_calls(crate::fsync_stats::STAGE_STORE_PAGE) - before;
+        let pages = crate::fsync_stats::stage_calls(crate::fsync_stats::STAGE_STORE_PAGE) - before;
         eprintln!("dense_search_reference_probe conversation={index} stored_pages={pages} append_error={:?}", result.as_ref().err());
         result.unwrap_or_else(|error| {
             panic!("dense conversation {index} failed after {pages} page stores: {error}")

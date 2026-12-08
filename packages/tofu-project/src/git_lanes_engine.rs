@@ -17,14 +17,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod integration;
-pub(crate) use integration::refresh_managed_exclude;
 pub(crate) use integration::linear_checkpoint;
+pub(crate) use integration::refresh_managed_exclude;
 pub use integration::{
-    create_assignment_writer, create_integration_writer, integration_checkpoint_diff, integration_porcelain,
-    integration_project_root, integration_status_facts, integration_writer,
-    managed_references, prepare_integration_checkpoint, prepare_managed_folder, prune_integration_worktrees,
-    CandidatePreparation, update_integration_refs, CandidateTransaction, CheckpointPin,
-    IntegrationRefAction, ManagedFolderOptions, ManagedReferences,
+    create_assignment_writer, create_integration_writer, integration_checkpoint_diff,
+    integration_porcelain, integration_project_root, integration_status_facts, integration_writer,
+    managed_references, prepare_integration_checkpoint, prepare_managed_folder,
+    prune_integration_worktrees, update_integration_refs, CandidatePreparation,
+    CandidateTransaction, CheckpointPin, IntegrationRefAction, ManagedFolderOptions,
+    ManagedReferences,
 };
 
 use crate::deep_retire_core::{ln_cleanup_dry_run_entry, ln_cleanup_wip_ref_entry};
@@ -44,9 +45,7 @@ use crate::landing_ops_core::{
     ln_free_path, ln_move_checkout, ln_unreachable_spares, sr_match_discarded_batch,
     sr_replace_file,
 };
-use crate::managed_repo_core::{
-    excludes_file_text, outermost, plan_content, validate_manifest,
-};
+use crate::managed_repo_core::{excludes_file_text, outermost, plan_content, validate_manifest};
 use crate::workspace_meta::{sr_is_staged, sr_match_superseded, sr_parse_head_entry};
 
 const WIP_REF_PREFIX: &str = "refs/tofu/lanes/";
@@ -98,13 +97,10 @@ impl TempDirGuard {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = parent.join(format!(
-            "{prefix}{}-{}-{}",
-            std::process::id(),
-            now_ns,
-            seq
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&dir)
+        let dir = parent.join(format!("{prefix}{}-{}-{}", std::process::id(), now_ns, seq));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
             .map_err(|e| ProjectError::os(format!("cannot create temp dir: {e}")))?;
         Ok(Self(dir))
     }
@@ -198,9 +194,7 @@ fn run_git_cmd(
 fn lanes_env(caller_env: &HashMap<String, String>) -> HashMap<String, String> {
     let mut env = HashMap::with_capacity(caller_env.len() + 2);
     for (k, v) in caller_env {
-        if !k.starts_with("GIT_")
-            || k.starts_with("GIT_AUTHOR_")
-            || k.starts_with("GIT_COMMITTER_")
+        if !k.starts_with("GIT_") || k.starts_with("GIT_AUTHOR_") || k.starts_with("GIT_COMMITTER_")
         {
             env.insert(k.clone(), v.clone());
         }
@@ -241,7 +235,13 @@ fn lanes_git(
 /// Pin the exact commit before admitting write-capable project work.
 pub fn lanes_head_commit(checkout: &Path) -> ProjectResult<String> {
     let result = lanes_git(
-        checkout, &["rev-parse", "--verify", "HEAD"], &HashMap::new(), &[], "", None, true,
+        checkout,
+        &["rev-parse", "--verify", "HEAD"],
+        &HashMap::new(),
+        &[],
+        "",
+        None,
+        true,
     )?;
     Ok(result.stdout_str().trim().to_owned())
 }
@@ -257,20 +257,45 @@ pub fn lanes_scoped_checkpoint(
         return Err(lane_err("Invalid worker worktree base"));
     }
     let env = HashMap::new();
-    let checkpoint = lanes_commit_checkpoint(checkout, None, "Checkpoint project DAG worker", &env)?;
-    let checkpoint = checkpoint.as_str().ok_or_else(|| lane_err("Worker checkpoint unavailable"))?;
+    let checkpoint =
+        lanes_commit_checkpoint(checkout, None, "Checkpoint project DAG worker", &env)?;
+    let checkpoint = checkpoint
+        .as_str()
+        .ok_or_else(|| lane_err("Worker checkpoint unavailable"))?;
     let changed = lanes_git(
         Path::new(checkout),
-        &["diff", "--name-only", "--no-renames", "-z", base, checkpoint, "--"],
-        &env, &[], "", None, true,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            base,
+            checkpoint,
+            "--",
+        ],
+        &env,
+        &[],
+        "",
+        None,
+        true,
     )?;
-    for raw in changed.stdout.split(|byte| *byte == 0).filter(|bytes| !bytes.is_empty()) {
-        let path = std::str::from_utf8(raw).map_err(|_| lane_err("Non-UTF-8 worker publication path"))?;
+    for raw in changed
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|bytes| !bytes.is_empty())
+    {
+        let path =
+            std::str::from_utf8(raw).map_err(|_| lane_err("Non-UTF-8 worker publication path"))?;
         if !scopes.iter().any(|scope| {
-            scope.is_empty() || path == *scope
-                || path.strip_prefix(scope).is_some_and(|tail| tail.starts_with('/'))
+            scope.is_empty()
+                || path == *scope
+                || path
+                    .strip_prefix(scope)
+                    .is_some_and(|tail| tail.starts_with('/'))
         }) {
-            return Err(lane_err(format!("Worker changed a path outside its write scope: {path}")));
+            return Err(lane_err(format!(
+                "Worker changed a path outside its write scope: {path}"
+            )));
         }
     }
     Ok(checkpoint.to_owned())
@@ -460,7 +485,11 @@ pub fn branch_tip(top: &Path, branch: &str, caller_env: &HashMap<String, String>
     .unwrap_or_default()
 }
 
-fn reflog_trees(cwd: &Path, git_ref: &str, caller_env: &HashMap<String, String>) -> Map<String, Value> {
+fn reflog_trees(
+    cwd: &Path,
+    git_ref: &str,
+    caller_env: &HashMap<String, String>,
+) -> Map<String, Value> {
     let Ok(out) = lanes_git(
         cwd,
         &["reflog", "show", "--format=%H %T", git_ref],
@@ -555,11 +584,7 @@ fn move_checkout_rust(
     Ok(status == "moved")
 }
 
-fn take_spare_rust(
-    root: &Path,
-    target: &Path,
-    caller_env: &HashMap<String, String>,
-) -> bool {
+fn take_spare_rust(root: &Path, target: &Path, caller_env: &HashMap<String, String>) -> bool {
     let Ok(rd) = fs::read_dir(root) else {
         return false;
     };
@@ -763,7 +788,13 @@ fn capture_working_tree(
     let extra = [("GIT_INDEX_FILE", priv_str.as_str())];
     if manifest.is_some() {
         lanes_git(
-            checkout_p, &["read-tree", &head], caller_env, &extra, "", None, true,
+            checkout_p,
+            &["read-tree", &head],
+            caller_env,
+            &extra,
+            "",
+            None,
+            true,
         )?;
     } else if index_p.exists() {
         fs::copy(&index_p, &private)
@@ -824,7 +855,13 @@ fn capture_working_tree(
             String::new()
         };
         lanes_git(
-            checkout_p, &["add", "-A"], caller_env, &extra, &excludes_path_str, None, true,
+            checkout_p,
+            &["add", "-A"],
+            caller_env,
+            &extra,
+            &excludes_path_str,
+            None,
+            true,
         )?;
     }
     let tree = lanes_git(
@@ -2439,7 +2476,13 @@ pub fn sr_superseded_git(
     if oid.is_empty() || head.is_empty() {
         return Ok(None);
     }
-    let rev_out = cl_git(top, &["rev-list", head, "--", path], caller_env, None, false)?;
+    let rev_out = cl_git(
+        top,
+        &["rev-list", head, "--", path],
+        caller_env,
+        None,
+        false,
+    )?;
     let revisions: Vec<String> = rev_out
         .stdout_str()
         .split_whitespace()
@@ -2477,7 +2520,16 @@ fn sr_wrote_it_git(
         }
         let out = cl_git(
             top,
-            &["diff", "--no-renames", "--name-only", "-z", base, tip, "--", path],
+            &[
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                base,
+                tip,
+                "--",
+                path,
+            ],
             caller_env,
             None,
             true,
@@ -2522,7 +2574,10 @@ pub fn sr_prove_git(
         let mut queries = String::new();
         for p in &rest_paths {
             for entry in discarded {
-                let ck = entry.get("checkpoint").and_then(Value::as_str).unwrap_or("");
+                let ck = entry
+                    .get("checkpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 queries.push_str(ck);
                 queries.push(':');
                 queries.push_str(p);
@@ -2549,7 +2604,10 @@ pub fn sr_prove_git(
             };
             if sr_wrote_it_git(top_p, entry, path, caller_env)? {
                 let label = entry.get("label").and_then(Value::as_str).unwrap_or("");
-                let ck = entry.get("checkpoint").and_then(Value::as_str).unwrap_or("");
+                let ck = entry
+                    .get("checkpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let short = truncate_chars(ck, 12);
                 proofs.insert(
                     path.to_owned(),
@@ -2694,8 +2752,7 @@ pub fn sr_discard_git(
         .stdout_str()
         .trim()
         .to_owned();
-        let info2 = fs::symlink_metadata(&target)
-            .map_err(|e| ProjectError::os(e.to_string()))?;
+        let info2 = fs::symlink_metadata(&target).map_err(|e| ProjectError::os(e.to_string()))?;
         if oid2 != oid || stat_key(&info2) != stat_key(&info) {
             results.push(json!({
                 "path": path,
@@ -2854,7 +2911,10 @@ pub fn gom_apply_git(
 
     let mut steps: Vec<(&str, Option<Vec<&str>>)> = vec![
         ("pack-refs", Some(vec!["pack-refs", "--all", "--prune"])),
-        ("repack", Some(vec!["repack", "-d", "-l", "-A", &unpack_arg])),
+        (
+            "repack",
+            Some(vec!["repack", "-d", "-l", "-A", &unpack_arg]),
+        ),
         ("prune", Some(vec!["prune", &expire_arg])),
         (
             "commit-graph",

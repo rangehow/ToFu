@@ -8,7 +8,8 @@ use crate::engine::tools::ClientOnlyToolPort;
 use crate::engine::types::{ProviderOutcome, ToolRun};
 use tofu_contracts::direct_model_pricing::DirectModelPriceWitness;
 use tofu_contracts::swarm_native_dispatch::{
-    NativeSwarmAgent, NativeSwarmLaunch, LAUNCH_MODE, MODEL_OUTCOME_UNCONFIRMED, RUN_CANCELLED, WORKER_JOB_CONTRACT,
+    NativeSwarmAgent, NativeSwarmLaunch, LAUNCH_MODE, MODEL_OUTCOME_UNCONFIRMED, RUN_CANCELLED,
+    WORKER_JOB_CONTRACT,
 };
 
 pub(super) const TOOL: &str = "spawn_agents";
@@ -131,11 +132,19 @@ impl LaunchPort {
         if args.as_object().is_none_or(|fields| fields.len() != 1) {
             return refuse("Native Swarm accepts an agent ID, role and objective");
         }
-        let Ok(agents) = serde_json::from_value::<Vec<NativeSwarmAgent>>(Value::Array(agents.clone())) else {
+        let Ok(agents) =
+            serde_json::from_value::<Vec<NativeSwarmAgent>>(Value::Array(agents.clone()))
+        else {
             return refuse("Native Swarm accepts an agent ID, role and objective");
         };
         let mut agents = agents.into_iter();
-        let Some(NativeSwarmAgent { agent_id, role, objective, depends_on }) = agents.next() else {
+        let Some(NativeSwarmAgent {
+            agent_id,
+            role,
+            objective,
+            depends_on,
+        }) = agents.next()
+        else {
             return refuse("Native Swarm requires at least one agent");
         };
         let launch = NativeSwarmLaunch {
@@ -248,40 +257,53 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
             )
         };
     }
-    let mut agents: Vec<_> = entry.as_ref().ok().and_then(|receipt| receipt["agents"].as_array())
-        .into_iter().flatten().filter_map(|member| {
+    let mut agents: Vec<_> = entry
+        .as_ref()
+        .ok()
+        .and_then(|receipt| receipt["agents"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|member| {
             let agent_id = member["agent_id"].as_str()?;
             Some(SwarmAgentState {
-                agent_id:agent_id.into(),
-                role:member["role"].as_str()?.into(),
-                status:member["status"].as_str()?.into(),
-                cancel:if agent_id == launch.agent_id { cancel.clone() } else { CancelToken::new() },
+                agent_id: agent_id.into(),
+                role: member["role"].as_str()?.into(),
+                status: member["status"].as_str()?.into(),
+                cancel: if agent_id == launch.agent_id {
+                    cancel.clone()
+                } else {
+                    CancelToken::new()
+                },
             })
-        }).collect();
+        })
+        .collect();
     if agents.is_empty() {
         // Before roster replies the acknowledged entry carried only this single Worker.
         agents.push(SwarmAgentState {
-            agent_id:launch.agent_id.clone(),
-            role:launch.role.clone(),
-            status:"running".into(),
-            cancel:cancel.clone(),
+            agent_id: launch.agent_id.clone(),
+            role: launch.role.clone(),
+            status: "running".into(),
+            cancel: cancel.clone(),
         });
     }
-    ctx.swarms.register_native_member(SwarmSessionState {
-        owner_user_id: ctx.owner_user_id,
-        swarm_id: swarm.into(),
-        swarm_run_id: run.into(),
-        active: true,
-        task_aliases: vec![
-            launch.conversation_id.clone(),
-            plan["caller_task_id"].as_str().unwrap_or("").into(),
-            task_id.into(),
-        ],
-        terminated: false,
-        awaiting_continue: false,
-        cancel: CancelToken::new(),
-        agents,
-    }, &launch.agent_id);
+    ctx.swarms.register_native_member(
+        SwarmSessionState {
+            owner_user_id: ctx.owner_user_id,
+            swarm_id: swarm.into(),
+            swarm_run_id: run.into(),
+            active: true,
+            task_aliases: vec![
+                launch.conversation_id.clone(),
+                plan["caller_task_id"].as_str().unwrap_or("").into(),
+                task_id.into(),
+            ],
+            terminated: false,
+            awaiting_continue: false,
+            cancel: CancelToken::new(),
+            agents,
+        },
+        &launch.agent_id,
+    );
     let provider = ResilientStreamingProvider {
         routes: HashMap::from([(price.model.clone(), vec![target])]),
         transport: Arc::clone(&ctx.transport),
@@ -319,11 +341,15 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
     let mut objective = launch.objective.clone();
     if let [prerequisite] = launch.depends_on.as_slice() {
         let evidence = entry.as_ref().ok().map(|receipt| &receipt["prerequisite"]);
-        let Some(evidence) = evidence.filter(|archive| archive["agentId"] == prerequisite.as_str()) else {
-            return store.finish("failed", json!({
-                "error_message":"The accepted prerequisite result was unavailable",
-                "recovery_reason":MODEL_OUTCOME_UNCONFIRMED,
-            }));
+        let Some(evidence) = evidence.filter(|archive| archive["agentId"] == prerequisite.as_str())
+        else {
+            return store.finish(
+                "failed",
+                json!({
+                    "error_message":"The accepted prerequisite result was unavailable",
+                    "recovery_reason":MODEL_OUTCOME_UNCONFIRMED,
+                }),
+            );
         };
         let result = json!({
             "agent_id":prerequisite,"role":evidence["role"],"objective":evidence["objective"],
@@ -332,9 +358,8 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         objective.push_str("\n\nResults from prerequisite tasks:\n");
         objective.push_str(&result.to_string());
     }
-    let messages =
-        super::parse_checkpoint_messages(&json!([{"role":"user","content":objective}]))
-            .map_err(|error| error.to_string())?;
+    let messages = super::parse_checkpoint_messages(&json!([{"role":"user","content":objective}]))
+        .map_err(|error| error.to_string())?;
     let outcome = run_with_runtime(
         &session,
         messages,
@@ -461,16 +486,28 @@ impl WorkerStore<'_> {
         if response["settled"] == true {
             // The older single-Worker receipt settled and terminated together.
             if response["terminated"].as_bool().unwrap_or(true) {
-                self.ctx.swarms.unregister_run(self.ctx.owner_user_id, self.swarm, self.run);
+                self.ctx
+                    .swarms
+                    .unregister_run(self.ctx.owner_user_id, self.swarm, self.run);
             } else {
                 self.ctx.swarms.settle_native_member(
-                    self.ctx.owner_user_id, self.swarm, self.run, self.agent_id, status,
+                    self.ctx.owner_user_id,
+                    self.swarm,
+                    self.run,
+                    self.agent_id,
+                    status,
                 );
             }
             #[cfg(target_os = "linux")]
-            if let Some(scope) = super::super::resident::BackgroundCommandScope::from_storage(&self.ctx.client) {
+            if let Some(scope) =
+                super::super::resident::BackgroundCommandScope::from_storage(&self.ctx.client)
+            {
                 self.ctx.registry.background_poll_events.swarm_changed(
-                    self.ctx.owner_user_id, self.conversation, scope, self.swarm, self.run,
+                    self.ctx.owner_user_id,
+                    self.conversation,
+                    scope,
+                    self.swarm,
+                    self.run,
                 );
             }
             Ok(())
@@ -494,27 +531,27 @@ impl DurableStore for WorkerStore<'_> {
         Ok(())
     }
     fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError> {
-        let (status, mut result) = match (terminal["type"].as_str(), terminal["finishReason"].as_str())
-        {
-            (Some("done"), Some("stop"))
-                if projection["content"]
-                    .as_str()
-                    .is_some_and(|content| !content.trim().is_empty()) =>
-            {
-                (
-                    "completed",
-                    json!({"final_answer":projection["content"],"rounds_used":1}),
-                )
-            }
-            (Some("done"), Some("aborted")) => (
-                "cancelled",
-                json!({"error_message":"The Swarm worker was stopped"}),
-            ),
-            _ => (
-                "failed",
-                json!({"error_message":"The Swarm model did not complete"}),
-            ),
-        };
+        let (status, mut result) =
+            match (terminal["type"].as_str(), terminal["finishReason"].as_str()) {
+                (Some("done"), Some("stop"))
+                    if projection["content"]
+                        .as_str()
+                        .is_some_and(|content| !content.trim().is_empty()) =>
+                {
+                    (
+                        "completed",
+                        json!({"final_answer":projection["content"],"rounds_used":1}),
+                    )
+                }
+                (Some("done"), Some("aborted")) => (
+                    "cancelled",
+                    json!({"error_message":"The Swarm worker was stopped"}),
+                ),
+                _ => (
+                    "failed",
+                    json!({"error_message":"The Swarm model did not complete"}),
+                ),
+            };
         if status == "cancelled" {
             match self.cancel.reason().as_deref() {
                 Some("swarm_abort") => result["recovery_reason"] = json!(RUN_CANCELLED),

@@ -11,13 +11,13 @@ use url::{Host, Url};
 
 use crate::domain::{ModelRef, NativeModelSelection, ProviderOfferingRef};
 use crate::envelope::decode_credential_secret;
+use crate::error::RoutingError;
 use crate::headers::{merge_header_layers, sanitise_extra_headers};
 use crate::inference::candidate_inference_metadata;
 use crate::json_util::{
     as_exact_i64, as_plain_object, canonical_json_string, py_int_or, py_text_or_empty, sha256_hex,
 };
 use crate::locality::is_local_inference;
-use crate::error::RoutingError;
 use crate::selection::CompiledAuthority;
 use crate::traversal::{compile_candidates, CompileOptions};
 

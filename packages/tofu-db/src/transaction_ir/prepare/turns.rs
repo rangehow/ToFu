@@ -1,11 +1,11 @@
 //! Execution arms for turn crud, reads, branches, compaction, and projection update steps.
 
-use std::io;
-use serde_json::{Value};
-use super::super::helpers::{invalid_input};
+use super::super::helpers::invalid_input;
 use super::super::response::IrResponse;
-use super::super::types::{TransactionIrStep};
+use super::super::types::TransactionIrStep;
 use super::PrepareContext;
+use serde_json::Value;
+use std::io;
 
 pub(super) fn execute_step<F: Fn() -> bool>(
     ctx: &mut PrepareContext<'_, F>,
@@ -140,8 +140,7 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 == attempt
-                            && row.get("status").and_then(Value::as_str)
-                                == Some(status.as_str())
+                            && row.get("status").and_then(Value::as_str) == Some(status.as_str())
                     })
                 });
                 if !matched {

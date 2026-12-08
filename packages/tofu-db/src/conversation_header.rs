@@ -3006,9 +3006,11 @@ pub(crate) fn update_metadata(
         .get("rev")
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid_data("conversation revision is malformed"))?;
-    if request.expected_title.as_deref().is_some_and(|expected| {
-        header.get("title").and_then(Value::as_str) != Some(expected)
-    }) {
+    if request
+        .expected_title
+        .as_deref()
+        .is_some_and(|expected| header.get("title").and_then(Value::as_str) != Some(expected))
+    {
         return serde_json::to_vec(&json!({
             "applied": false, "missing": false, "conflict": true, "rev": revision
         }))

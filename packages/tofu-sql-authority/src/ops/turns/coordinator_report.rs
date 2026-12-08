@@ -92,9 +92,15 @@ pub(super) fn publish(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         owner,
         &json!(report.worker_claim),
     )?;
-    let Some((config, _, _)) = super::current_main_attempt(session, owner, conversation, &report.turn_id, &report.attempt_id, &report.task_id)?
-        .filter(|(config, _, mode)| mode == "conversation_executor" && report.authorized_attempt(config))
-    else {
+    let Some((config, _, _)) = super::current_main_attempt(
+        session,
+        owner,
+        conversation,
+        &report.turn_id,
+        &report.attempt_id,
+        &report.task_id,
+    )?
+    .filter(|(config, _, mode)| mode == "conversation_executor" && report.authorized_attempt(config)) else {
         return fail("database_conflict", DENIED);
     };
     require_scope(session, scope)?;

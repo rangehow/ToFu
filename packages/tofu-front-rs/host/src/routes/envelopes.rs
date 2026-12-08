@@ -519,13 +519,7 @@ pub(crate) fn v4_storage_problem(
             "The resource changed concurrently; retry the request."
         };
         return v4_problem(
-            method,
-            status,
-            "conflict",
-            "Conflict",
-            detail,
-            instance,
-            request_id,
+            method, status, "conflict", "Conflict", detail, instance, request_id,
         );
     }
     if db_safe && status == StatusCode::SERVICE_UNAVAILABLE {
@@ -964,8 +958,8 @@ mod tests {
 
     #[test]
     fn require_principal_fails_closed_with_401() {
-        let missing = require_principal(None, &Method::GET, "/api/v4/router/projects", "req-1")
-            .unwrap_err();
+        let missing =
+            require_principal(None, &Method::GET, "/api/v4/router/projects", "req-1").unwrap_err();
         assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
 
         let make_auth = |owner_user_id: Option<i64>| AuthContext {

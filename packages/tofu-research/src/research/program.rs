@@ -303,7 +303,10 @@ pub fn validate_receipt_page(row: &Value, reference: &Value) -> ResearchResult<(
         || page.as_object().is_none_or(|value| value.len() != 3)
         || reference["count"].as_u64() != Some(count)
         || !(1..=PAGE_RECEIPTS).contains(&receipts.len())
-        || previous["count"].as_u64().and_then(|value| value.checked_add(receipts.len() as u64)) != Some(count)
+        || previous["count"]
+            .as_u64()
+            .and_then(|value| value.checked_add(receipts.len() as u64))
+            != Some(count)
     {
         return Err(invalid());
     }
@@ -1136,9 +1139,18 @@ pub fn validate_observation_page<'a>(
     let invalid = || ResearchError::value_error("Research history page is missing or invalid");
     let value = &row["value"];
     let page = value.as_object().ok_or_else(invalid)?;
-    let previous = page.get("previous").and_then(Value::as_str).ok_or_else(invalid)?;
-    let previous_count = page.get("previous_count").and_then(Value::as_u64).ok_or_else(invalid)?;
-    let runs = page.get("runs").and_then(Value::as_array).ok_or_else(invalid)?;
+    let previous = page
+        .get("previous")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    let previous_count = page
+        .get("previous_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    let runs = page
+        .get("runs")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
     if row["version"].as_i64() != Some(1)
         || !is_hex64(head)
         || count == 0
@@ -1152,11 +1164,14 @@ pub fn validate_observation_page<'a>(
         return Err(invalid());
     }
     let encoded = crate::json_util::canonical_json_sorted(value);
-    if encoded.len() > MAX_PROGRAM_BYTES || crate::json_util::sha256_hex(encoded.as_bytes()) != head {
+    if encoded.len() > MAX_PROGRAM_BYTES || crate::json_util::sha256_hex(encoded.as_bytes()) != head
+    {
         return Err(invalid());
     }
     if normalize_run_evidence(&page["runs"])? != *runs
-        || runs.iter().any(|run| run["execution_status"] != "completed")
+        || runs
+            .iter()
+            .any(|run| run["execution_status"] != "completed")
     {
         return Err(invalid());
     }

@@ -34,12 +34,41 @@ use crate::generated_tofudb_ir::TURN_LANE_INDEX_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_SEARCH_DIRTY_NAMESPACE;
 use crate::generated_tofudb_ir::TURN_TOMBSTONE_NAMESPACE;
 
-use super::{AttemptCreateRequest, AttemptDispatchWorkerRequest, PerceptionRecordRequest, ProjectionUpdateRequest, TurnConflictKind, dispatchable_index, metadata_read, metadata_summary, project_birth, typed_conflict};
-use super::keys_and_indexes::{AttemptEventAppend, AttemptLocator, DOCUMENT_IDENTITY, DeleteTurnRow, INDEX_PAGE_ROWS, MAX_DELETE_ROWS, activity_index_key, after_key, append_attempt_event, append_attempt_turn_directory, attempt_command_key, attempt_is_live, attempt_key, attempt_key_for_owner, attempt_turn_count_key, conflict, conversation_prefix, decode_attempt_locator, decode_tombstone_turn_id, decode_turn_value, decode_u64, dispatchable_index_key, dispatchable_index_value, effective_activity_timestamp, encode_activity_index_value, encode_attempt_locator, encode_response_raw, encode_updated_index_value, global_identity_claim_key, invalid_data, invalid_input, lane_index_key, lane_prefix, legacy_attempt_key, not_found, projection_patch, push_text_key, put_lane_compaction_index, put_legacy_recovery_index, set_lane_live_attempt, store_changed_lane_turn, store_delete_sync_event, store_projection_sync_event, terminal_attempt_settled_at, turn_key, turn_key_for_owner, turn_logical_key, update_attempt_event_retention_index, update_attempt_timing_indexes, update_attempt_turn_directory, update_recovery_index, updated_index_key};
-use super::projection::{LoadedAttemptForUpdate, LoadedTurnForAttempt, ProjectionHeadDescriptor, ProjectionUpdateMode, StagedProjectionUpdate, encode_response, materialize_projection_head, materialize_turn, projection_head_from_document, projection_head_id, projection_head_value, public_turn, retire_projection_head, store_projection_checkpoint, store_projection_head_patch};
-use super::mutations::{apply_attended_input_edit, apply_deletion_rows, attended_discard_review, collect_deletion_closure, complete_guidance_round, has_conversation_references, require_acknowledged_later_turn_discard, stage_projection_update, valid_conversation_references, valid_reply_quotes};
 use super::events_and_recovery::pending_stop_matches;
+use super::keys_and_indexes::{
+    activity_index_key, after_key, append_attempt_event, append_attempt_turn_directory,
+    attempt_command_key, attempt_is_live, attempt_key, attempt_key_for_owner,
+    attempt_turn_count_key, conflict, conversation_prefix, decode_attempt_locator,
+    decode_tombstone_turn_id, decode_turn_value, decode_u64, dispatchable_index_key,
+    dispatchable_index_value, effective_activity_timestamp, encode_activity_index_value,
+    encode_attempt_locator, encode_response_raw, encode_updated_index_value,
+    global_identity_claim_key, invalid_data, invalid_input, lane_index_key, lane_prefix,
+    legacy_attempt_key, not_found, projection_patch, push_text_key, put_lane_compaction_index,
+    put_legacy_recovery_index, set_lane_live_attempt, store_changed_lane_turn,
+    store_delete_sync_event, store_projection_sync_event, terminal_attempt_settled_at, turn_key,
+    turn_key_for_owner, turn_logical_key, update_attempt_event_retention_index,
+    update_attempt_timing_indexes, update_attempt_turn_directory, update_recovery_index,
+    updated_index_key, AttemptEventAppend, AttemptLocator, DeleteTurnRow, DOCUMENT_IDENTITY,
+    INDEX_PAGE_ROWS, MAX_DELETE_ROWS,
+};
+use super::mutations::{
+    apply_attended_input_edit, apply_deletion_rows, attended_discard_review,
+    collect_deletion_closure, complete_guidance_round, has_conversation_references,
+    require_acknowledged_later_turn_discard, stage_projection_update,
+    valid_conversation_references, valid_reply_quotes,
+};
+use super::projection::{
+    encode_response, materialize_projection_head, materialize_turn, projection_head_from_document,
+    projection_head_id, projection_head_value, public_turn, retire_projection_head,
+    store_projection_checkpoint, store_projection_head_patch, LoadedAttemptForUpdate,
+    LoadedTurnForAttempt, ProjectionHeadDescriptor, ProjectionUpdateMode, StagedProjectionUpdate,
+};
 use super::reads::get;
+use super::{
+    dispatchable_index, metadata_read, metadata_summary, project_birth, typed_conflict,
+    AttemptCreateRequest, AttemptDispatchWorkerRequest, PerceptionRecordRequest,
+    ProjectionUpdateRequest, TurnConflictKind,
+};
 
 /// Scoped Attempt rows are detached by range retirement. Legacy random-key
 /// rows predate epochs and must stay inaccessible after delete/restore.
@@ -716,22 +745,37 @@ pub(crate) fn attempt_dispatch_worker(
     };
     if let Some(assignment_id) = &request.project_assignment {
         project_birth::check_queue_association(
-            database, transaction, &loaded.document, &loaded.conversation_id,
-            assignment_id, &request.principal["tenant_id"],
+            database,
+            transaction,
+            &loaded.document,
+            &loaded.conversation_id,
+            assignment_id,
+            &request.principal["tenant_id"],
             request.cancel_staged_project_assignment,
         )?;
     }
     if let Some(change_id) = &request.project_scope_change_id {
         project_birth::check_scope_cancellation(
-            database, transaction, &loaded.document, &loaded.conversation_id,
-            &request.principal["tenant_id"], change_id,
+            database,
+            transaction,
+            &loaded.document,
+            &loaded.conversation_id,
+            &request.principal["tenant_id"],
+            change_id,
         )?;
     }
     crate::automation_run::authorize_agent_queue(
-        database, transaction, &loaded.document, &loaded.conversation_id, request,
+        database,
+        transaction,
+        &loaded.document,
+        &loaded.conversation_id,
+        request,
     )?;
     let task_id = format!("conversation-attempt:{}", request.attempt_id);
-    let actor = turn.document.get("actor").and_then(Value::as_str)
+    let actor = turn
+        .document
+        .get("actor")
+        .and_then(Value::as_str)
         .ok_or_else(|| invalid_data("worker Turn actor is missing"))?;
     let (job_kind, job_contract) = tofu_contracts::conversation_dispatch::attempt_job_kind(actor);
     let job_payload = json!({
@@ -768,9 +812,12 @@ pub(crate) fn attempt_dispatch_worker(
         .get("taskId")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_data("attempt task identity is malformed"))?;
-    let cancel_only = request.project_scope_change_id.is_some() || request.cancel_staged_project_assignment;
+    let cancel_only =
+        request.project_scope_change_id.is_some() || request.cancel_staged_project_assignment;
     if cancel_only && !existing_task_id.is_empty() {
-        return Err(conflict("Use the existing worker job for scope cancellation"));
+        return Err(conflict(
+            "Use the existing worker job for scope cancellation",
+        ));
     }
     let replay = if existing_task_id.is_empty() {
         if loaded.document.get("status").and_then(Value::as_str) != Some("pending")
@@ -836,10 +883,20 @@ pub(crate) fn attempt_dispatch_worker(
         bound
     };
     if cancel_only {
-        let reason = if request.cancel_staged_project_assignment { "project_assignment_revoked" } else { "project_scope_change" };
+        let reason = if request.cancel_staged_project_assignment {
+            "project_assignment_revoked"
+        } else {
+            "project_scope_change"
+        };
         let receipt = crate::worker_job::request_cancel(
-            database, transaction, &task_id, request.user_id, request.now_ms, reason,
-        )?.ok_or_else(|| conflict("Scope cancellation lost its worker job"))?;
+            database,
+            transaction,
+            &task_id,
+            request.user_id,
+            request.now_ms,
+            reason,
+        )?
+        .ok_or_else(|| conflict("Scope cancellation lost its worker job"))?;
         let receipt: Value = serde_json::from_slice(&receipt)
             .map_err(|_| invalid_data("Invalid scope cancellation receipt"))?;
         if receipt["accepted"] != true || receipt["job"]["taskId"] != task_id {
@@ -1142,8 +1199,13 @@ pub(crate) fn desktop_wait_attempt_config(
     task_id: &str,
 ) -> io::Result<Option<Value>> {
     current_main_attempt_config(
-        database, transaction, &request.conversation_id, &request.turn_id,
-        &request.attempt_id, task_id, None,
+        database,
+        transaction,
+        &request.conversation_id,
+        &request.turn_id,
+        &request.attempt_id,
+        task_id,
+        None,
     )
 }
 
@@ -1170,14 +1232,20 @@ pub(crate) fn current_main_attempt_config(
         return Ok(None);
     }
     let Some(turn) = load_current_turn_header_for_attempt(
-        database, transaction, attempt_id, document, &attempt.conversation_id,
-    )? else {
+        database,
+        transaction,
+        attempt_id,
+        document,
+        &attempt.conversation_id,
+    )?
+    else {
         return Ok(None);
     };
     if turn.document["status"] != "running" || turn.document["laneId"] != "main" {
         return Ok(None);
     }
-    let config = document["_config"].as_object()
+    let config = document["_config"]
+        .as_object()
         .ok_or_else(|| invalid_data("attempt execution config is malformed"))?;
     Ok(Some(Value::Object(config.clone())))
 }
@@ -1540,7 +1608,9 @@ fn trim_trace_lane(
     Ok(())
 }
 
-pub(super) fn compact_timing_trace(document: &Map<String, Value>) -> io::Result<Map<String, Value>> {
+pub(super) fn compact_timing_trace(
+    document: &Map<String, Value>,
+) -> io::Result<Map<String, Value>> {
     let mut out = Map::new();
     for field in [
         "version",
@@ -2176,11 +2246,14 @@ pub(crate) fn timing_trace_list(
             if include_request_counts {
                 if let Some(task_id) = indexed["taskId"].as_str().filter(|task_id| {
                     indexed["attemptId"].as_str().is_some_and(|attempt_id| {
-                        tofu_contracts::conversation_task_read::attempt_id(task_id) == Some(attempt_id)
+                        tofu_contracts::conversation_task_read::attempt_id(task_id)
+                            == Some(attempt_id)
                     })
                 }) {
                     record["request_count"] = json!(crate::indexed_stream::model_round_count(
-                        database, transaction, task_id,
+                        database,
+                        transaction,
+                        task_id,
                     )?);
                 }
             }
@@ -2305,14 +2378,18 @@ pub(super) fn attempt_source(
         .map(str::to_owned);
     let current_attempt = match current_attempt_id.as_deref() {
         None => None,
-        Some(attempt_id) => read_attempt_document(database, transaction, attempt_id)?
-            .filter(|attempt| {
+        Some(attempt_id) => {
+            read_attempt_document(database, transaction, attempt_id)?.filter(|attempt| {
                 attempt.get("attemptId").and_then(Value::as_str) == Some(attempt_id)
                     && attempt.get("conversationId") == public.get("conversationId")
                     && attempt.get("turnId") == public.get("turnId")
-            }),
+            })
+        }
     };
-    let source_config = current_attempt.as_ref().and_then(|attempt| attempt.get("_config")).cloned();
+    let source_config = current_attempt
+        .as_ref()
+        .and_then(|attempt| attempt.get("_config"))
+        .cloned();
     let current_attempt = current_attempt.as_ref().map(public_attempt).transpose()?;
     if current_attempt.as_ref().is_some_and(|attempt| {
         matches!(
@@ -2392,17 +2469,24 @@ fn attended_recovery_checkpoint(
     anchor: &mut Map<String, Value>,
     source: Option<&Value>,
 ) -> io::Result<String> {
-    let unavailable = || conflict("The interrupted Turn has no eligible checkpoint for the requested resume");
+    let unavailable =
+        || conflict("The interrupted Turn has no eligible checkpoint for the requested resume");
     let rewind = request.operation == "checkpoint_resume";
     let late_guidance = request.operation == "answer_guidance";
-    let anchor_type = if rewind { "tool_checkpoint" }
-        else if late_guidance { "human_guidance" }
-        else { "replay_only" };
+    let anchor_type = if rewind {
+        "tool_checkpoint"
+    } else if late_guidance {
+        "human_guidance"
+    } else {
+        "replay_only"
+    };
     let source = source.ok_or_else(unavailable)?;
     let source_id = source["attemptId"].as_str().ok_or_else(unavailable)?;
     let task_id = format!("conversation-attempt:{source_id}");
-    if turn["status"] != "interrupted" || source["status"] != "interrupted"
-        || source["taskId"] != task_id || source["operation"] != "generate"
+    if turn["status"] != "interrupted"
+        || source["status"] != "interrupted"
+        || source["taskId"] != task_id
+        || source["operation"] != "generate"
         || !(anchor.is_empty() || anchor.get("type").and_then(Value::as_str) == Some(anchor_type))
         || json_truthy(&turn["projection"]["content"]) != rewind
         || turn["projection"]["usageComplete"] == false
@@ -2411,10 +2495,15 @@ fn attended_recovery_checkpoint(
     {
         return Err(unavailable());
     }
-    let source_document = read_attempt_document(database, transaction, source_id)?.ok_or_else(unavailable)?;
+    let source_document =
+        read_attempt_document(database, transaction, source_id)?.ok_or_else(unavailable)?;
     let source_config = source_document.get("_config").ok_or_else(unavailable)?;
     let source_identity = &source_config["_conversationExecutionIdentity"];
-    let principal = &request.attended_dispatch.as_ref().ok_or_else(unavailable)?.principal;
+    let principal = &request
+        .attended_dispatch
+        .as_ref()
+        .ok_or_else(unavailable)?
+        .principal;
     if source_identity["attended"] != true
         || source_identity["principal"]["kind"] != "user"
         || source_identity["principal"]["owner_user_id"] != principal["owner_user_id"]
@@ -2424,21 +2513,30 @@ fn attended_recovery_checkpoint(
         return Err(unavailable());
     }
     let archive_id = format!("ckpt-{source_id}");
-    let bytes = crate::compaction_archive::get(database, transaction, &crate::compaction_archive::GetRequest {
-        conversation_id: request.conversation_id.clone(),
-        archive_id: archive_id.clone(),
-        archive_scope: String::new(),
-        include_messages: false,
-        include_post_messages: false,
-    })?.ok_or_else(unavailable)?;
+    let bytes = crate::compaction_archive::get(
+        database,
+        transaction,
+        &crate::compaction_archive::GetRequest {
+            conversation_id: request.conversation_id.clone(),
+            archive_id: archive_id.clone(),
+            archive_scope: String::new(),
+            include_messages: false,
+            include_post_messages: false,
+        },
+    )?
+    .ok_or_else(unavailable)?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| invalid_data("Could not decode the Continue checkpoint"))?;
     let archive = &value["archive"];
     let receipt = &archive["receipt"];
-    if archive["resultStatus"] != "completed" || archive["taskId"] != task_id
-        || receipt["attemptId"] != source_id || receipt["turnId"] != request.turn_id
-        || receipt["implementation"] != "suspended_working_context" || receipt["trigger"] != "checkpoint"
-        || receipt["resumeWitness"]["version"] != 1 || receipt["resumeWitness"]["turnId"] != request.turn_id
+    if archive["resultStatus"] != "completed"
+        || archive["taskId"] != task_id
+        || receipt["attemptId"] != source_id
+        || receipt["turnId"] != request.turn_id
+        || receipt["implementation"] != "suspended_working_context"
+        || receipt["trigger"] != "checkpoint"
+        || receipt["resumeWitness"]["version"] != 1
+        || receipt["resumeWitness"]["turnId"] != request.turn_id
         || !archive["msgsAfter"].as_u64().is_some_and(|count| count > 0)
     {
         return Err(unavailable());
@@ -2446,22 +2544,31 @@ fn attended_recovery_checkpoint(
     if late_guidance {
         use tofu_contracts::pending_guidance::{PendingGuidanceWitness, SOURCE_EVENT_TYPES};
         let witness = PendingGuidanceWitness::from_checkpoint(receipt).ok_or_else(unavailable)?;
-        let canonical = witness.anchor(&turn["projection"]).ok_or_else(unavailable)?;
+        let canonical = witness
+            .anchor(&turn["projection"])
+            .ok_or_else(unavailable)?;
         if canonical.as_object() != Some(anchor)
             || json_truthy(&turn["projection"]["thinking"])
             || turn["settlement"]["cause"] != "server_restart"
         {
             return Err(unavailable());
         }
-        let encoded = crate::indexed_stream::list(database, transaction, &crate::indexed_stream::ListRequest {
-            task_id: task_id.clone(),
-            after_sequence: None,
-            limit: 1000,
-            types: SOURCE_EVENT_TYPES.iter().map(|kind| (*kind).to_owned()).collect(),
-            type_prefixes: Vec::new(),
-            payload_types: None,
-            inspector_projection: false,
-        })?;
+        let encoded = crate::indexed_stream::list(
+            database,
+            transaction,
+            &crate::indexed_stream::ListRequest {
+                task_id: task_id.clone(),
+                after_sequence: None,
+                limit: 1000,
+                types: SOURCE_EVENT_TYPES
+                    .iter()
+                    .map(|kind| (*kind).to_owned())
+                    .collect(),
+                type_prefixes: Vec::new(),
+                payload_types: None,
+                inspector_projection: false,
+            },
+        )?;
         let events: Vec<Value> = serde_json::from_slice(&encoded)
             .map_err(|_| invalid_data("Malformed source guidance events"))?;
         if witness.paid_round(&events).is_none() {
@@ -2469,14 +2576,24 @@ fn attended_recovery_checkpoint(
         }
     }
     if rewind {
-        let rounds = turn["projection"]["toolRounds"].as_array().ok_or_else(unavailable)?;
+        let rounds = turn["projection"]["toolRounds"]
+            .as_array()
+            .ok_or_else(unavailable)?;
         let count = rounds.len();
-        if count == 0 || receipt["resumeWitness"]["toolRoundCount"] != count
+        if count == 0
+            || receipt["resumeWitness"]["toolRoundCount"] != count
             || rounds.iter().any(|round| {
-                !round["toolCallId"].as_str().is_some_and(|id| !id.is_empty())
-                    || !round["toolName"].as_str().is_some_and(|name| !name.is_empty())
+                !round["toolCallId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+                    || !round["toolName"]
+                        .as_str()
+                        .is_some_and(|name| !name.is_empty())
                     || !round["toolContent"].is_string()
-                    || !matches!(round["status"].as_str(), Some("done" | "completed" | "error"))
+                    || !matches!(
+                        round["status"].as_str(),
+                        Some("done" | "completed" | "error")
+                    )
             })
         {
             return Err(unavailable());
@@ -2491,7 +2608,10 @@ fn attended_recovery_checkpoint(
         if !anchor.is_empty() && Value::Object(anchor.clone()) != canonical {
             return Err(unavailable());
         }
-        *anchor = canonical.as_object().expect("checkpoint anchor object").clone();
+        *anchor = canonical
+            .as_object()
+            .expect("checkpoint anchor object")
+            .clone();
     }
     Ok(archive_id)
 }
@@ -2582,10 +2702,17 @@ pub(crate) fn attempt_create(
     transaction: &mut AuthorityTransaction,
     request: &AttemptCreateRequest,
 ) -> io::Result<Vec<u8>> {
-    let late_answer = request.attended_dispatch.as_ref().filter(|_| request.operation == "answer_guidance")
-        .map(|_| tofu_contracts::pending_guidance::requested_answer(
-            &request.config["_humanGuidanceAnswer"], true,
-        ).ok_or_else(|| invalid_input("Invalid attended guidance answer")))
+    let late_answer = request
+        .attended_dispatch
+        .as_ref()
+        .filter(|_| request.operation == "answer_guidance")
+        .map(|_| {
+            tofu_contracts::pending_guidance::requested_answer(
+                &request.config["_humanGuidanceAnswer"],
+                true,
+            )
+            .ok_or_else(|| invalid_input("Invalid attended guidance answer"))
+        })
         .transpose()?;
     let command_key =
         attempt_command_key(transaction, &request.conversation_id, &request.command_id)?;
@@ -2607,11 +2734,14 @@ pub(crate) fn attempt_create(
             let accepted = read_attempt_document(database, transaction, existing_attempt_id)?
                 .ok_or_else(|| invalid_data("Guidance replay Attempt is missing"))?;
             if accepted["_config"]["_humanGuidanceAnswer"]["response"] != response
-                || request.resume_anchor.as_ref().is_some_and(|anchor| {
-                    attempt["resumeAnchor"].as_object() != Some(anchor)
-                })
+                || request
+                    .resume_anchor
+                    .as_ref()
+                    .is_some_and(|anchor| attempt["resumeAnchor"].as_object() != Some(anchor))
             {
-                return Err(conflict("Human guidance command already accepted differently"));
+                return Err(conflict(
+                    "Human guidance command already accepted differently",
+                ));
             }
         }
         let turn_id = attempt
@@ -2630,16 +2760,19 @@ pub(crate) fn attempt_create(
             .get("createdAt")
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid_data("attempt replay creation timestamp is malformed"))?;
-        let submitted = if request.attended_dispatch.is_some() && request.input_update.is_some() {
-            let parent_id = turn["parentTurnId"].as_str()
-                .ok_or_else(|| invalid_data("Regenerate replay parent identity is missing"))?;
-            let parent = get(database, transaction, &request.conversation_id, parent_id)?
-                .ok_or_else(|| invalid_data("Regenerate replay submitted Turn is missing"))?;
-            Some(serde_json::from_slice(&parent)
-                .map_err(|_| invalid_data("Regenerate replay submitted Turn cannot be decoded"))?)
-        } else {
-            None
-        };
+        let submitted =
+            if request.attended_dispatch.is_some() && request.input_update.is_some() {
+                let parent_id = turn["parentTurnId"]
+                    .as_str()
+                    .ok_or_else(|| invalid_data("Regenerate replay parent identity is missing"))?;
+                let parent = get(database, transaction, &request.conversation_id, parent_id)?
+                    .ok_or_else(|| invalid_data("Regenerate replay submitted Turn is missing"))?;
+                Some(serde_json::from_slice(&parent).map_err(|_| {
+                    invalid_data("Regenerate replay submitted Turn cannot be decoded")
+                })?)
+            } else {
+                None
+            };
         let mut response = Map::from_iter([
             ("turn".to_owned(), turn),
             ("attempt".to_owned(), attempt),
@@ -2657,8 +2790,15 @@ pub(crate) fn attempt_create(
                 Value::Array(Vec::new())
             } else {
                 Value::Array(
-                    tombstones_at(database, transaction, &request.conversation_id, attempt_created_at)?
-                        .into_iter().map(Value::String).collect(),
+                    tombstones_at(
+                        database,
+                        transaction,
+                        &request.conversation_id,
+                        attempt_created_at,
+                    )?
+                    .into_iter()
+                    .map(Value::String)
+                    .collect(),
                 )
             },
         );
@@ -2667,8 +2807,11 @@ pub(crate) fn attempt_create(
 
     if let Some(dispatch) = &request.attended_dispatch {
         if pending_stop_matches(
-            database, transaction, &request.conversation_id,
-            request.config.get("_dispatchRequestStartedAtMs"), request.committed_at_ms,
+            database,
+            transaction,
+            &request.conversation_id,
+            request.config.get("_dispatchRequestStartedAtMs"),
+            request.committed_at_ms,
         )? {
             return encode_response(&json!({"aborted": true}));
         }
@@ -2690,7 +2833,9 @@ pub(crate) fn attempt_create(
     let raw_turn = materialize_turn(database, transaction, &stored)?;
     let public = public_turn(raw_turn.clone(), execution_epoch)?;
     if request.attended_dispatch.is_some() {
-        let parent = public["parentTurnId"].as_str().ok_or_else(|| typed_conflict(TurnConflictKind::ParentInvalid))?;
+        let parent = public["parentTurnId"]
+            .as_str()
+            .ok_or_else(|| typed_conflict(TurnConflictKind::ParentInvalid))?;
         let parent = get(database, transaction, &request.conversation_id, parent)?
             .ok_or_else(|| typed_conflict(TurnConflictKind::ParentInvalid))?;
         let parent: Value = serde_json::from_slice(&parent)
@@ -2699,38 +2844,63 @@ pub(crate) fn attempt_create(
         let retained_images = tofu_contracts::image_attachments::valid_retained_images(images);
         let videos = &parent["projection"]["videos"];
         let retained_videos = tofu_contracts::video_attachments::valid_retained_videos(videos);
-        if public["actor"] != "assistant" || public["kind"] != "reply" || parent["actor"] != "human"
-            || json_truthy(&public["runId"]) || json_truthy(&parent["runId"])
-            || !parent["projection"]["content"].as_str().is_some_and(|text| {
-                !text.trim().is_empty() || has_conversation_references(&parent["projection"]["convRefs"])
-                    || (&parent["projection"]["attachments"]).as_array().is_some_and(|entries| !entries.is_empty())
-                    || retained_images || retained_videos
-            })
+        if public["actor"] != "assistant"
+            || public["kind"] != "reply"
+            || parent["actor"] != "human"
+            || json_truthy(&public["runId"])
+            || json_truthy(&parent["runId"])
+            || !parent["projection"]["content"]
+                .as_str()
+                .is_some_and(|text| {
+                    !text.trim().is_empty()
+                        || has_conversation_references(&parent["projection"]["convRefs"])
+                        || (&parent["projection"]["attachments"])
+                            .as_array()
+                            .is_some_and(|entries| !entries.is_empty())
+                        || retained_images
+                        || retained_videos
+                })
             || json_truthy(&parent["projection"]["pdfTexts"])
             || (json_truthy(images) && (request.operation != "regenerate" || !retained_images))
             || (json_truthy(videos) && (request.operation != "regenerate" || !retained_videos))
             || (json_truthy(&parent["projection"]["attachments"])
                 && (request.operation != "regenerate"
-                    || !tofu_contracts::document_attachments::valid_retained_documents(&parent["projection"]["attachments"])))
+                    || !tofu_contracts::document_attachments::valid_retained_documents(
+                        &parent["projection"]["attachments"],
+                    )))
             || parent["projection"].get("convRefs").is_some_and(|refs| {
-                json_truthy(refs) && (request.operation != "regenerate" || !valid_conversation_references(refs))
+                json_truthy(refs)
+                    && (request.operation != "regenerate" || !valid_conversation_references(refs))
             })
-            || parent["projection"].get("replyQuotes").is_some_and(|quotes| {
-                json_truthy(quotes) && (request.operation != "regenerate" || !valid_reply_quotes(quotes))
-            })
+            || parent["projection"]
+                .get("replyQuotes")
+                .is_some_and(|quotes| {
+                    json_truthy(quotes)
+                        && (request.operation != "regenerate" || !valid_reply_quotes(quotes))
+                })
         {
             return Err(typed_conflict(TurnConflictKind::ParentInvalid));
         }
-        if let Some(echo) = request.input_update.as_ref().and_then(|update| update.get("attachments")) {
-            if !tofu_contracts::document_attachments::matches_document_echo(echo, &parent["projection"]["attachments"]) {
+        if let Some(echo) = request
+            .input_update
+            .as_ref()
+            .and_then(|update| update.get("attachments"))
+        {
+            if !tofu_contracts::document_attachments::matches_document_echo(
+                echo,
+                &parent["projection"]["attachments"],
+            ) {
                 return Err(typed_conflict(TurnConflictKind::ParentInvalid));
             }
         }
-        if request.input_update.is_some() && (parent["status"] != "completed"
-            || parent["laneId"] != public["laneId"]
-            || !parent["ordinal"].as_u64().and_then(|ordinal| ordinal.checked_add(1))
-                .is_some_and(|expected| public["ordinal"].as_u64() == Some(expected))
-            || json_truthy(&parent["projection"]["_branchLanes"]))
+        if request.input_update.is_some()
+            && (parent["status"] != "completed"
+                || parent["laneId"] != public["laneId"]
+                || !parent["ordinal"]
+                    .as_u64()
+                    .and_then(|ordinal| ordinal.checked_add(1))
+                    .is_some_and(|expected| public["ordinal"].as_u64() == Some(expected))
+                || json_truthy(&parent["projection"]["_branchLanes"]))
         {
             return Err(typed_conflict(TurnConflictKind::ParentInvalid));
         }
@@ -2738,10 +2908,14 @@ pub(crate) fn attempt_create(
     let current_revision = request.expected_projection_revision;
     let (current_attempt_id, current_attempt, source_config) =
         attempt_source(database, transaction, &public, current_revision)?;
-    if source_config.as_ref().is_some_and(|source| !source["externalRuntime"].is_null())
+    if source_config
+        .as_ref()
+        .is_some_and(|source| !source["externalRuntime"].is_null())
         || !request.config["externalRuntime"].is_null()
     {
-        return Err(conflict("External-runtime Turns need a new interactive dispatch"));
+        return Err(conflict(
+            "External-runtime Turns need a new interactive dispatch",
+        ));
     }
     if let Some(scope) = tofu_contracts::coordinator_report::successor_scope(
         source_config.as_ref(),
@@ -2750,14 +2924,21 @@ pub(crate) fn attempt_create(
         &request.conversation_id,
         public["laneId"].as_str().unwrap_or(""),
         request.attended_dispatch.is_some(),
-    ).map_err(conflict)? {
+    )
+    .map_err(conflict)?
+    {
         crate::coordinator_report_publication::require_scope(database, transaction, &scope)?;
     }
     let mut anchor =
         attempt_resume_anchor(&public, &request.operation, request.resume_anchor.as_ref())?;
     let checkpoint = if request.attended_dispatch.is_some() && request.operation != "regenerate" {
         Some(attended_recovery_checkpoint(
-            database, transaction, request, &public, &mut anchor, current_attempt.as_ref(),
+            database,
+            transaction,
+            request,
+            &public,
+            &mut anchor,
+            current_attempt.as_ref(),
         )?)
     } else {
         None
@@ -2770,7 +2951,12 @@ pub(crate) fn attempt_create(
     };
     if let Some(dispatch) = &request.attended_dispatch {
         if let Some(review) = attended_discard_review(
-            database, transaction, request, &public, &discarded_rows, dispatch,
+            database,
+            transaction,
+            request,
+            &public,
+            &discarded_rows,
+            dispatch,
         )? {
             return encode_response(&review);
         }
@@ -2886,8 +3072,12 @@ pub(crate) fn attempt_create(
             }
             if request.attended_dispatch.is_some() {
                 let mut next = apply_attended_input_edit(&parent, input_update)?;
-                for (field, kind) in tofu_contracts::turn_attachments::TurnAttachmentKind::EDITABLE_MEDIA {
-                    let Some(media) = input_update.get(field) else { continue };
+                for (field, kind) in
+                    tofu_contracts::turn_attachments::TurnAttachmentKind::EDITABLE_MEDIA
+                {
+                    let Some(media) = input_update.get(field) else {
+                        continue;
+                    };
                     let retained = crate::knowledge::retain_turn_attachments(
                         database,
                         transaction,
@@ -3063,14 +3253,19 @@ pub(crate) fn attempt_create(
     }
 
     if let Some(response) = late_answer {
-        let rounds = projection.get_mut("toolRounds").and_then(Value::as_array_mut)
+        let rounds = projection
+            .get_mut("toolRounds")
+            .and_then(Value::as_array_mut)
             .ok_or_else(|| conflict("The original human question changed"))?;
         let [question] = rounds.as_mut_slice() else {
             return Err(conflict("The original human question changed"));
         };
-        let question = question.as_object_mut()
-            .filter(|question| question.get("guidanceId") == anchor.get("guidanceId")
-                && question.get("toolCallId") == anchor.get("toolCallId"))
+        let question = question
+            .as_object_mut()
+            .filter(|question| {
+                question.get("guidanceId") == anchor.get("guidanceId")
+                    && question.get("toolCallId") == anchor.get("toolCallId")
+            })
             .ok_or_else(|| conflict("The original human question changed"))?;
         complete_guidance_round(question, response, &request.command_id);
         question.insert("guidanceAnswerAttemptId".into(), json!(request.attempt_id));
@@ -3345,7 +3540,8 @@ pub(crate) fn attempt_create(
     let (public_attempt, turn, revision) = if let Some(dispatch) = &request.attended_dispatch {
         let owner = transaction.owner_user_id();
         let dispatched = attempt_dispatch_worker(
-            database, transaction,
+            database,
+            transaction,
             &AttemptDispatchWorkerRequest {
                 attempt_id: request.attempt_id.clone(),
                 automation_agent: None,
@@ -3361,13 +3557,22 @@ pub(crate) fn attempt_create(
         )?;
         let mut dispatched: Value = serde_json::from_slice(&dispatched)
             .map_err(|_| invalid_data("Worker dispatch response cannot be decoded"))?;
-        let attempt = dispatched.get_mut("attempt").filter(|attempt| attempt.is_object())
-            .map(Value::take).ok_or_else(|| invalid_data("Regenerate attempt was not dispatched"))?;
-        let turn = get(database, transaction, &request.conversation_id, &request.turn_id)?
-            .ok_or_else(|| invalid_data("Dispatched regenerate Turn is missing"))?;
+        let attempt = dispatched
+            .get_mut("attempt")
+            .filter(|attempt| attempt.is_object())
+            .map(Value::take)
+            .ok_or_else(|| invalid_data("Regenerate attempt was not dispatched"))?;
+        let turn = get(
+            database,
+            transaction,
+            &request.conversation_id,
+            &request.turn_id,
+        )?
+        .ok_or_else(|| invalid_data("Dispatched regenerate Turn is missing"))?;
         let turn = serde_json::from_slice(&turn)
             .map_err(|_| invalid_data("Dispatched regenerate Turn cannot be decoded"))?;
-        let revision = crate::conversation_header::revision(database, transaction, &request.conversation_id)?;
+        let revision =
+            crate::conversation_header::revision(database, transaction, &request.conversation_id)?;
         (attempt, turn, revision)
     } else {
         (public_attempt, staged_turn.turn, revision)
@@ -3378,7 +3583,10 @@ pub(crate) fn attempt_create(
         ("conversationRevision".to_owned(), Value::from(revision)),
         ("streamCursor".to_owned(), Value::from(1)),
         ("idempotentReplay".to_owned(), Value::Bool(false)),
-        ("_needsStart".to_owned(), Value::Bool(request.attended_dispatch.is_none())),
+        (
+            "_needsStart".to_owned(),
+            Value::Bool(request.attended_dispatch.is_none()),
+        ),
     ]);
     if let Some(submitted) = submitted {
         response.insert("submittedTurn".to_owned(), submitted);
@@ -3720,28 +3928,46 @@ pub(crate) fn attempt_start_with_automation(
     }
     if worker_claim.is_some()
         && pending_stop_matches(
-            database, transaction, &loaded.conversation_id,
-            loaded.document.get("_config").and_then(|config| config.get("_dispatchRequestStartedAtMs")),
+            database,
+            transaction,
+            &loaded.conversation_id,
+            loaded
+                .document
+                .get("_config")
+                .and_then(|config| config.get("_dispatchRequestStartedAtMs")),
             now_ms,
         )?
     {
         let owner = transaction.owner_user_id();
         crate::worker_job::request_cancel(
-            database, transaction, task_id, owner, now_ms, "attempt_stopped_by_user",
+            database,
+            transaction,
+            task_id,
+            owner,
+            now_ms,
+            "attempt_stopped_by_user",
         )?
         .ok_or_else(|| invalid_data("pending Stop lost its worker job"))?;
         return encode_response(&json!({"entryRefused": "conversation_stop"}));
     }
     let mut attempt = loaded.document.clone();
-    let project_reservation = if attempt.get("_config")
+    let project_reservation = if attempt
+        .get("_config")
         .and_then(|config| config.get(project_birth::CONSULTATION))
         .is_some_and(Value::is_string)
     {
         if worker_claim.is_none() {
-            return Err(conflict("Project model entry requires its durable worker fence"));
+            return Err(conflict(
+                "Project model entry requires its durable worker fence",
+            ));
         }
         Some(project_birth::reserve_model(
-            database, transaction, &attempt, &loaded.conversation_id, task_id, now_ms,
+            database,
+            transaction,
+            &attempt,
+            &loaded.conversation_id,
+            task_id,
+            now_ms,
             project_segmented_grants,
         )?)
     } else {
@@ -3799,11 +4025,16 @@ pub(crate) fn attempt_start_with_automation(
             publish_conversation_sync: true,
         },
     )?;
-    let derived_context = if native_automation_event && worker_claim.is_some()
-        && loaded.document["operation"] == "generate" && project_reservation.is_none()
+    let derived_context = if native_automation_event
+        && worker_claim.is_some()
+        && loaded.document["operation"] == "generate"
+        && project_reservation.is_none()
     {
         crate::automation_events::owned_human_task_start(
-            database, transaction, task_id, &loaded.conversation_id,
+            database,
+            transaction,
+            task_id,
+            &loaded.conversation_id,
             turn.document.get("parentTurnId").and_then(Value::as_str),
         )?
     } else {

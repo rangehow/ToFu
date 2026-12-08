@@ -873,8 +873,7 @@ pub fn assemble_archived_rounds_and_tail(
             previous_batch_key = Some(batch_key.clone());
         }
         let occurrence = batch_key.occurrence;
-        let (round_segs, batch_emitted_prose) =
-            build_round_segments(r, idx, occurrence, new_batch);
+        let (round_segs, batch_emitted_prose) = build_round_segments(r, idx, occurrence, new_batch);
         segments_out.extend(round_segs);
         if new_batch {
             trailing_first_tool_index = Some(segments_out.len() - 1);

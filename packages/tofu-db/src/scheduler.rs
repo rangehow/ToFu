@@ -1218,7 +1218,8 @@ impl Request {
             }
             Self::RunHistory { task_id, limit } => {
                 if !valid_task_id(task_id)
-                    || !(1..=tofu_contracts::scheduler_run_history::MAX_HISTORY_LIMIT as usize).contains(limit)
+                    || !(1..=tofu_contracts::scheduler_run_history::MAX_HISTORY_LIMIT as usize)
+                        .contains(limit)
                 {
                     return Err(invalid_input("invalid scheduler run history query"));
                 }
@@ -1235,20 +1236,36 @@ impl Request {
                 }
                 Ok(task_id.len() + serde_json::to_vec(updates).map_or(0, |raw| raw.len()))
             }
-            Self::OwnerControl { task_id, control, updated_at_ms } => {
+            Self::OwnerControl {
+                task_id,
+                control,
+                updated_at_ms,
+            } => {
                 if !valid_task_id(task_id) || !control.valid() || *updated_at_ms == 0 {
                     return Err(invalid_input("invalid scheduled owner control"));
                 }
                 Ok(task_id.len() + control.updated_at.len())
             }
-            Self::ManualDelivery { task_id, delivery, updated_at_ms } => {
-                if !valid_task_id(task_id) || delivery.target.is_empty() || delivery.target.len() > 512
-                    || delivery.command.is_empty() || delivery.command.len() > 128
-                    || delivery.now.is_empty() || delivery.now.len() > 64 || *updated_at_ms == 0
+            Self::ManualDelivery {
+                task_id,
+                delivery,
+                updated_at_ms,
+            } => {
+                if !valid_task_id(task_id)
+                    || delivery.target.is_empty()
+                    || delivery.target.len() > 512
+                    || delivery.command.is_empty()
+                    || delivery.command.len() > 128
+                    || delivery.now.is_empty()
+                    || delivery.now.len() > 64
+                    || *updated_at_ms == 0
                 {
                     return Err(invalid_input("invalid scheduled agent delivery"));
                 }
-                Ok(task_id.len() + delivery.target.len() + delivery.command.len() + delivery.now.len()
+                Ok(task_id.len()
+                    + delivery.target.len()
+                    + delivery.command.len()
+                    + delivery.now.len()
                     + serde_json::to_vec(&delivery.config).map_or(0, |raw| raw.len())
                     + serde_json::to_vec(&delivery.tools).map_or(0, |raw| raw.len()))
             }
@@ -1464,7 +1481,9 @@ pub(crate) fn execute(
                 }
             }
             if *optimizer_builtin && legacy.len() > 1 {
-                return Err(invalid_input("multiple legacy optimizer schedules need reconciliation"));
+                return Err(invalid_input(
+                    "multiple legacy optimizer schedules need reconciliation",
+                ));
             }
             legacy.sort_by(|left, right| {
                 (left["created_at"].as_str(), left["id"].as_str())
@@ -1652,15 +1671,25 @@ pub(crate) fn execute(
                 .map_err(|_| invalid_data("global scheduler list cannot be encoded"))?;
             Ok(Some(response))
         }
-        Request::Update { task_id, updated_at_ms, .. }
-        | Request::OwnerControl { task_id, updated_at_ms, .. } => {
+        Request::Update {
+            task_id,
+            updated_at_ms,
+            ..
+        }
+        | Request::OwnerControl {
+            task_id,
+            updated_at_ms,
+            ..
+        } => {
             let Some(mut document) = read_document(database, transaction, task_id)? else {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             };
             delete_indexes(database, transaction, &document)?;
             match request {
                 Request::Update { updates, .. } => document.extend(updates.clone()),
-                Request::OwnerControl { control, .. } => document.extend(control.updates(&document)),
+                Request::OwnerControl { control, .. } => {
+                    document.extend(control.updates(&document))
+                }
                 _ => unreachable!("scheduler update request"),
             }
             validate_document(&document, transaction.owner_user_id(), task_id)?;
@@ -1675,9 +1704,16 @@ pub(crate) fn execute(
             write_indexes(database, transaction, &document)?;
             Ok(Some(br#"{"changed":true}"#.to_vec()))
         }
-        Request::ManualDelivery { task_id, delivery, updated_at_ms } => {
-            let result = manual_delivery::deliver(database, transaction, task_id, delivery, *updated_at_ms)?;
-            serde_json::to_vec(&result).map(Some).map_err(|_| invalid_data("scheduled delivery receipt cannot encode"))
+        Request::ManualDelivery {
+            task_id,
+            delivery,
+            updated_at_ms,
+        } => {
+            let result =
+                manual_delivery::deliver(database, transaction, task_id, delivery, *updated_at_ms)?;
+            serde_json::to_vec(&result)
+                .map(Some)
+                .map_err(|_| invalid_data("scheduled delivery receipt cannot encode"))
         }
         Request::ExecutionLookup { execution_id } => {
             let marker = owner_key(
@@ -1744,7 +1780,12 @@ pub(crate) fn execute(
         } => {
             ensure_execution_index(database, transaction)?;
             let changed = settle_current_execution(
-                database, transaction, execution_id, status, Some(now), *updated_at_ms,
+                database,
+                transaction,
+                execution_id,
+                status,
+                Some(now),
+                *updated_at_ms,
             )?;
             serde_json::to_vec(&json!({"changed":changed}))
                 .map(Some)
@@ -1763,10 +1804,17 @@ pub(crate) fn execute(
             };
             if *optimizer_builtin {
                 if document["system_key"] != tofu_contracts::optimizer_run::DAILY_OPTIMIZER_KEY {
-                    return Err(invalid_input("optimizer result belongs to a different schedule"));
+                    return Err(invalid_input(
+                        "optimizer result belongs to a different schedule",
+                    ));
                 }
-                if document["last_run"].as_str().is_some_and(|last| last >= now.as_str()) {
-                    return Ok(Some(br#"{"changed":false,"already_recorded":true}"#.to_vec()));
+                if document["last_run"]
+                    .as_str()
+                    .is_some_and(|last| last >= now.as_str())
+                {
+                    return Ok(Some(
+                        br#"{"changed":false,"already_recorded":true}"#.to_vec(),
+                    ));
                 }
             }
             let run_count = document["run_count"]

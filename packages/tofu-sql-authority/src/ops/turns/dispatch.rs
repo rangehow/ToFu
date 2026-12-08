@@ -300,13 +300,19 @@ fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
 pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
-    let project_assignment = payload.get("project_assignment").map(|_| required_text(payload, "project_assignment", 128)).transpose()?;
-    let project_scope_change_id = payload.get("project_scope_change_id").map(|_| required_text(payload, "project_scope_change_id", 128)).transpose()?;
+    let project_assignment =
+        payload.get("project_assignment").map(|_| required_text(payload, "project_assignment", 128)).transpose()?;
+    let project_scope_change_id = payload
+        .get("project_scope_change_id")
+        .map(|_| required_text(payload, "project_scope_change_id", 128))
+        .transpose()?;
     let automation_agent = payload
         .get(tofu_contracts::automation_agent::QUEUE_FIELD)
-        .map(|value| serde_json::from_value(value.clone()).map_err(|_| {
-            crate::error::StorageError::new("database_protocol_error", "Invalid automation worker claim")
-        }))
+        .map(|value| {
+            serde_json::from_value(value.clone()).map_err(|_| {
+                crate::error::StorageError::new("database_protocol_error", "Invalid automation worker claim")
+            })
+        })
         .transpose()?;
     let cancel_staged_project_assignment = match payload.get("cancel_staged_project_assignment") {
         None => false,
@@ -315,12 +321,15 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     };
     if usize::from(automation_agent.is_some())
         + usize::from(project_assignment.is_some())
-        + usize::from(project_scope_change_id.is_some()) > 1
+        + usize::from(project_scope_change_id.is_some())
+        > 1
     {
         return fail("database_protocol_error", "Conversation dispatch requires one admission witness");
     }
     let now = if automation_agent.is_some() || project_assignment.is_some() || project_scope_change_id.is_some() {
-        if payload.contains_key("now_ms") { return fail("database_protocol_error", "Fenced queue admission uses authority time"); }
+        if payload.contains_key("now_ms") {
+            return fail("database_protocol_error", "Fenced queue admission uses authority time");
+        }
         now_ms()
     } else {
         integer(payload, "now_ms", None, Some(0), Some(MAX_CLOCK_MS))?
@@ -348,16 +357,32 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
         if column_text(turn.get("current_attempt_id")) != attempt_id {
             return fail("database_conflict", "Project Attempt is no longer current");
         }
-        super::project_birth::check_queue_association(session, user_id, &attempt, &assignment, principal.tenant_id.as_deref(), cancel_staged_project_assignment)?;
+        super::project_birth::check_queue_association(
+            session,
+            user_id,
+            &attempt,
+            &assignment,
+            principal.tenant_id.as_deref(),
+            cancel_staged_project_assignment,
+        )?;
     }
     if let Some(change_id) = &project_scope_change_id {
-        super::project_birth::check_scope_cancellation(session, user_id, &attempt, principal.tenant_id.as_deref(), change_id)?;
+        super::project_birth::check_scope_cancellation(
+            session,
+            user_id,
+            &attempt,
+            principal.tenant_id.as_deref(),
+            change_id,
+        )?;
     }
     let config = load(attempt.get("config_json"))?;
     crate::ops::automations::agent::authorize_queue(
-        session, user_id, (&column_str(attempt.get("conversation_id")),
-            &column_str(attempt.get("turn_id")), &attempt_id), &config,
-        &principal.to_payload(), automation_agent.as_ref(),
+        session,
+        user_id,
+        (&column_str(attempt.get("conversation_id")), &column_str(attempt.get("turn_id")), &attempt_id),
+        &config,
+        &principal.to_payload(),
+        automation_agent.as_ref(),
     )?;
     let (job_kind, job_contract) = tofu_contracts::conversation_dispatch::attempt_job_kind(&turn.text("actor"));
     let job_payload = json!({
@@ -412,7 +437,8 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     };
     let events = public_attempt.shift_remove("_conversationSyncAttemptEvents").unwrap_or(json!([]));
     let job = if cancel_only {
-        let reason = if cancel_staged_project_assignment { "project_assignment_revoked" } else { "project_scope_change" };
+        let reason =
+            if cancel_staged_project_assignment { "project_assignment_revoked" } else { "project_scope_change" };
         let request = json!({"task_id":task_id,"user_id":user_id,"now_ms":now,"reason":reason});
         let receipt = crate::ops::worker_jobs::worker_job_request_cancel(session, request.as_object().unwrap())?;
         if receipt["accepted"] != true || receipt["job"]["taskId"] != task_id {

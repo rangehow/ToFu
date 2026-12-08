@@ -350,7 +350,12 @@ impl LifecycleManager {
         self.stop_locked(&mut s, source, false)
     }
 
-    pub(super) fn stop_locked(&self, s: &mut Inner, source: &str, keep_desired_running: bool) -> Object {
+    pub(super) fn stop_locked(
+        &self,
+        s: &mut Inner,
+        source: &str,
+        keep_desired_running: bool,
+    ) -> Object {
         let mut status = self.lock_status(s);
         let foreign_owner = if status.truthy("running") {
             String::new()

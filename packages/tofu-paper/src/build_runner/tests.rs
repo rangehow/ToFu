@@ -20,11 +20,21 @@ fn cancellation_waits_for_the_started_compiler_process_to_exit() {
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let argv = [
-                "/bin/sh", "-c", "printf '%s\\n' \"$$\" > compiler.pid; exec /bin/sleep 30",
-            ].map(str::to_owned);
+                "/bin/sh",
+                "-c",
+                "printf '%s\\n' \"$$\" > compiler.pid; exec /bin/sleep 30",
+            ]
+            .map(str::to_owned);
             process::run_command(
-                &argv, root, &[], &root.join("build.log"),
-                process::Bounds { timeout: Some(Duration::from_secs(15)), log_bytes: None, inspect_output: None },
+                &argv,
+                root,
+                &[],
+                &root.join("build.log"),
+                process::Bounds {
+                    timeout: Some(Duration::from_secs(15)),
+                    log_bytes: None,
+                    inspect_output: None,
+                },
                 &|| cancelled.load(Ordering::Acquire),
             )
         });

@@ -60,7 +60,11 @@ impl LiveProjection {
         self
     }
 
-    pub(super) fn with_recovery_history(self, usage: TurnUsageTotals, rolled_back: Vec<Value>) -> Self {
+    pub(super) fn with_recovery_history(
+        self,
+        usage: TurnUsageTotals,
+        rolled_back: Vec<Value>,
+    ) -> Self {
         {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
             state.usage = usage;
@@ -83,7 +87,9 @@ impl StorageProjection for LiveProjection {
             let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
             let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
             let delta_bytes = content_chunk.len().saturating_add(thinking_chunk.len());
-            if delta_bytes <= tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES {
+            if delta_bytes
+                <= tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES
+            {
                 if !content_chunk.is_empty() {
                     guard.content.push_str(content_chunk);
                 }
@@ -163,7 +169,11 @@ impl StorageProjection for LiveProjection {
                     waiting["status"] = json!("running");
                 }
             }
-            Some("human_guidance_request") if event["guidanceId"].as_str().is_some_and(|id| id.starts_with("hg_")) => {
+            Some("human_guidance_request")
+                if event["guidanceId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("hg_")) =>
+            {
                 guard.tool_rounds.push(json!({
                     "roundNum": event["roundNum"],
                     "toolCallId": event["toolCallId"],
@@ -179,17 +189,24 @@ impl StorageProjection for LiveProjection {
                 let effect = &event["executionEffect"];
                 let state = effect["state"].as_str().unwrap_or("");
                 let reference = &effect["reconciliation"];
-                let file_tool = event["toolName"].as_str()
+                let file_tool = event["toolName"]
+                    .as_str()
                     .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement);
                 let journaled = file_tool && reference["kind"] == "project_file_write";
                 if effect["recovery"] != "read_only" {
                     let operation = effect["operationId"].as_str().filter(|id| !id.is_empty());
-                    if !file_tool || operation.is_none()
-                        || guard.file_undo_operation.as_deref().is_some_and(|known| Some(known) != operation)
+                    if !file_tool
+                        || operation.is_none()
+                        || guard
+                            .file_undo_operation
+                            .as_deref()
+                            .is_some_and(|known| Some(known) != operation)
                     {
                         guard.file_undo_exclusive = false;
                     } else if let Some(operation) = operation {
-                        guard.file_undo_operation.get_or_insert_with(|| operation.to_owned());
+                        guard
+                            .file_undo_operation
+                            .get_or_insert_with(|| operation.to_owned());
                     }
                 }
                 if journaled && state == "entered" {
@@ -200,11 +217,19 @@ impl StorageProjection for LiveProjection {
                     }));
                 }
                 if journaled && state == "returned" && event["isError"] == false {
-                    if let (Some(path), Some(task)) = (reference["path"].as_str(), reference["taskId"].as_str()) {
-                        if guard.file_task.as_deref().is_none_or(|current| current == task) {
+                    if let (Some(path), Some(task)) =
+                        (reference["path"].as_str(), reference["taskId"].as_str())
+                    {
+                        if guard
+                            .file_task
+                            .as_deref()
+                            .is_none_or(|current| current == task)
+                        {
                             guard.file_task.get_or_insert_with(|| task.to_owned());
                             let creation = event["toolContent"].as_str().and_then(|result| {
-                                tofu_project::modifications_cmd_core::settled_creation_status(reference, result)
+                                tofu_project::modifications_cmd_core::settled_creation_status(
+                                    reference, result,
+                                )
                             });
                             if creation.is_some() {
                                 guard.file_undo_exclusive = false;
@@ -228,14 +253,25 @@ impl StorageProjection for LiveProjection {
                         "status": if event["isError"] == true { "error" } else { "done" },
                     });
                     if let Some(prompt) = guard.tool_rounds.iter_mut().rev().find(|round| {
-                        (journaled && round["executionEffect"]["operationId"] == effect["operationId"])
-                            || (round["toolCallId"] == event["toolCallId"] && (
-                            round["status"] == "awaiting_human"
-                            || (round["stdinId"].is_string() && matches!(round["status"].as_str(), Some("awaiting_stdin" | "running")))
-                        ))
+                        (journaled
+                            && round["executionEffect"]["operationId"] == effect["operationId"])
+                            || (round["toolCallId"] == event["toolCallId"]
+                                && (round["status"] == "awaiting_human"
+                                    || (round["stdinId"].is_string()
+                                        && matches!(
+                                            round["status"].as_str(),
+                                            Some("awaiting_stdin" | "running")
+                                        ))))
                     }) {
-                        prompt.as_object_mut().expect("guidance round is an object")
-                            .extend(finished.as_object().expect("finished round is an object").clone());
+                        prompt
+                            .as_object_mut()
+                            .expect("guidance round is an object")
+                            .extend(
+                                finished
+                                    .as_object()
+                                    .expect("finished round is an object")
+                                    .clone(),
+                            );
                     } else {
                         guard.tool_rounds.push(finished);
                     }
@@ -283,8 +319,14 @@ impl StorageProjection for LiveProjection {
                 Some("error") => "failed",
                 _ => "completed",
             };
-            if status == "completed" && guard.file_undo_exclusive && guard.file_changes.len() == 1
-                && guard.file_changes.values().next().and_then(|file| file["changeId"].as_str())
+            if status == "completed"
+                && guard.file_undo_exclusive
+                && guard.file_changes.len() == 1
+                && guard
+                    .file_changes
+                    .values()
+                    .next()
+                    .and_then(|file| file["changeId"].as_str())
                     == guard.file_undo_operation.as_deref()
             {
                 if let Some(file_changes) = projection.get_mut("fileChanges") {
@@ -301,7 +343,9 @@ impl StorageProjection for LiveProjection {
             let user_stopped = summary["status"] == "aborted" && finish_reason == "aborted";
             if self.planner && status == "completed" && finish_reason == "stop" {
                 if let Some(plan) = tofu_core_utils::turn_contracts::proposed_plan_document(
-                    None, true, projection.get("content"),
+                    None,
+                    true,
+                    projection.get("content"),
                 ) {
                     projection.insert("proposedPlan".into(), plan);
                 }
@@ -319,9 +363,11 @@ impl StorageProjection for LiveProjection {
             }
             let error = &event["error"];
             if error["kind"] == "budget_exceeded" {
-                if let Some(detail @ (attended_deadline::EXCEEDED
+                if let Some(
+                    detail @ (attended_deadline::EXCEEDED
                     | super::super::session::attended_tool_budget::EXHAUSTED
-                    | super::super::session::attended_tool_budget::UNAVAILABLE)) = error["detail"].as_str()
+                    | super::super::session::attended_tool_budget::UNAVAILABLE),
+                ) = error["detail"].as_str()
                 {
                     settlement_map.insert("cause".into(), json!(detail));
                     attempt_error = json!({"code":"budget_exceeded","detail":detail});
@@ -455,9 +501,9 @@ impl EventSink for ConversationWakeSink {
             },
         });
         let cmd_id = format!("conv-wake:{}:{seq}", self.attempt_id);
-        if let Err(err) = self
-            .client
-            .command("record.put", payload.as_object(), Some(&cmd_id), None)
+        if let Err(err) =
+            self.client
+                .command("record.put", payload.as_object(), Some(&cmd_id), None)
         {
             eprintln!(
                 "tofu-engine serve: failed publishing conversation wake ({ev_type}) for {}: {err}",
@@ -488,13 +534,16 @@ impl ArtifactOffloadPort for StorageArtifactOffloader {
         let idx = self.seq.fetch_add(1, Ordering::Relaxed);
         let content_digest = format!("{:x}", Sha256::digest(content.as_bytes()));
         let identity = json!([self.task_id, tool_name, tool_call_id, idx, content_digest]);
-        let artifact_key = format!("tool-{:x}", Sha256::digest(
-            serde_json::to_vec(&identity).expect("native tool archive identity")
-        ));
+        let artifact_key = format!(
+            "tool-{:x}",
+            Sha256::digest(serde_json::to_vec(&identity).expect("native tool archive identity"))
+        );
         let scoped = !self.conversation_id.is_empty();
         let mut payload = if scoped {
             let mut payload = tofu_contracts::tool_archive_records::request(
-                self.owner_user_id, &self.conversation_id, &artifact_key,
+                self.owner_user_id,
+                &self.conversation_id,
+                &artifact_key,
             );
             payload.insert("expected_version".into(), 0.into());
             payload
@@ -504,20 +553,24 @@ impl ArtifactOffloadPort for StorageArtifactOffloader {
                 ("key".into(), format!("global:{artifact_key}").into()),
             ])
         };
-        payload.insert("value".into(), json!({
-            "key": artifact_key,
-            "owner_user_id": self.owner_user_id,
-            "conversation_id": self.conversation_id,
-            "tool_name": tool_name,
-            "tool_call_id": tool_call_id,
-            "task_id": self.task_id,
-            "content_sha256": content_digest,
-            "content": content,
-            "tags": ["tool_offload", tool_name],
-            "updated_at_ms": now_unix_ms(),
-        }));
+        payload.insert(
+            "value".into(),
+            json!({
+                "key": artifact_key,
+                "owner_user_id": self.owner_user_id,
+                "conversation_id": self.conversation_id,
+                "tool_name": tool_name,
+                "tool_call_id": tool_call_id,
+                "task_id": self.task_id,
+                "content_sha256": content_digest,
+                "content": content,
+                "tags": ["tool_offload", tool_name],
+                "updated_at_ms": now_unix_ms(),
+            }),
+        );
         let cmd_id = format!("artifact-offload:{}:{artifact_key}", self.attempt_id);
-        let receipt = self.client
+        let receipt = self
+            .client
             .command("record.put", Some(&payload), Some(&cmd_id), None)
             .map_err(|err| err.message)?;
         if scoped && receipt["version"] != 1 {
@@ -653,9 +706,16 @@ impl DurableStore for ResidentDurableStore {
         compacted: bool,
         applied_scheduled_request: Option<&str>,
     ) {
-        if let Some(candidate) = self.working_view.as_ref()
-            .and_then(|view| view.candidate(messages, model, compacted, applied_scheduled_request, turn_id, content))
-        {
+        if let Some(candidate) = self.working_view.as_ref().and_then(|view| {
+            view.candidate(
+                messages,
+                model,
+                compacted,
+                applied_scheduled_request,
+                turn_id,
+                content,
+            )
+        }) {
             self.inner.stage_model_continuation(candidate);
         }
     }
@@ -689,7 +749,8 @@ impl DurableStore for ResidentDurableStore {
         command: &str,
         preview: &str,
     ) -> Result<Option<String>, StoreError> {
-        self.inner.read_router_report_steer(witness, command, preview)
+        self.inner
+            .read_router_report_steer(witness, command, preview)
     }
 
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
@@ -777,7 +838,10 @@ impl HeartbeatGuard {
                     break;
                 }
                 drop(guard);
-                if shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                if shutdown
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                {
                     cancel.cancel("server_shutdown");
                     break;
                 }
@@ -844,17 +908,37 @@ mod checkpoint_projection_tests {
     fn rewound_projection_keeps_the_draft_out_of_the_live_reply() {
         let source = json!([{"attemptId":"source","content":"Abandoned draft"}]);
         let projection = LiveProjection::new(5, 1, String::new(), String::new(), Vec::new())
-            .with_recovery_history(TurnUsageTotals { input_tokens: 90, ..Default::default() }, source.as_array().unwrap().clone());
+            .with_recovery_history(
+                TurnUsageTotals {
+                    input_tokens: 90,
+                    ..Default::default()
+                },
+                source.as_array().unwrap().clone(),
+            );
         let identity = StorageIdentity {
-            owner_user_id: 1, conversation_id: "conv".into(), task_id: "task".into(),
-            turn_id: "turn".into(), attempt_id: "successor".into(),
+            owner_user_id: 1,
+            conversation_id: "conv".into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            attempt_id: "successor".into(),
         };
-        let delta = projection.prepare(&identity, &json!({"type":"delta","content":"New answer"}), None).unwrap();
+        let delta = projection
+            .prepare(
+                &identity,
+                &json!({"type":"delta","content":"New answer"}),
+                None,
+            )
+            .unwrap();
         assert_eq!(delta.projection["content"], "New answer");
         assert_eq!(delta.projection["usage"]["inputTokens"], 90);
         assert_eq!(delta.projection["rolledBack"], source);
-        let completed = projection.prepare(&identity, &json!({"type":"done","finishReason":"stop"}),
-            Some(&json!({"status":"completed"}))).unwrap();
+        let completed = projection
+            .prepare(
+                &identity,
+                &json!({"type":"done","finishReason":"stop"}),
+                Some(&json!({"status":"completed"})),
+            )
+            .unwrap();
         assert_eq!(completed.projection["content"], "New answer");
         assert_eq!(completed.projection["rolledBack"], source);
     }
@@ -870,7 +954,11 @@ mod checkpoint_projection_tests {
             attempt_id: "att".into(),
         };
         let first = projection
-            .prepare(&identity, &json!({"type": "delta", "content": "Hello"}), None)
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": "Hello"}),
+                None,
+            )
             .unwrap();
         assert!(first.patch_operations.is_none());
         assert_eq!(first.projection["content"], "Hello");

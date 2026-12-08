@@ -200,20 +200,36 @@ pub struct TaskSnapshot {
 pub trait ExecutionHostPort: Send + Sync {
     fn capability(&self) -> HostCapability;
 
-    fn start(&self, request: StartRequest) -> Result<StartReceipt, crate::execution_host::HostError>;
+    fn start(
+        &self,
+        request: StartRequest,
+    ) -> Result<StartReceipt, crate::execution_host::HostError>;
 
-    fn steer(&self, request: SteerRequest) -> Result<SteerReceipt, crate::execution_host::HostError>;
+    fn steer(
+        &self,
+        request: SteerRequest,
+    ) -> Result<SteerReceipt, crate::execution_host::HostError>;
 
-    fn abort(&self, request: AbortRequest) -> Result<AbortReceipt, crate::execution_host::HostError>;
+    fn abort(
+        &self,
+        request: AbortRequest,
+    ) -> Result<AbortReceipt, crate::execution_host::HostError>;
 
     fn background_command(
         &self,
         request: BackgroundCommandRequest,
     ) -> Result<Value, crate::execution_host::HostError>;
 
-    fn submit_event(&self, request: EventRequest) -> Result<Value, crate::execution_host::HostError>;
+    fn submit_event(
+        &self,
+        request: EventRequest,
+    ) -> Result<Value, crate::execution_host::HostError>;
 
-    fn status(&self, owner_user_id: u64, task_id: &str) -> Result<TaskSnapshot, crate::execution_host::HostError>;
+    fn status(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+    ) -> Result<TaskSnapshot, crate::execution_host::HostError>;
 
     /// Cancel every active task with `reason` and join their threads. Returns
     /// the number of tasks that were still active. New starts are refused

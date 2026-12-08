@@ -65,12 +65,22 @@ fn check_download(sqlite: bool) {
         let data_dir = root.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let handler = ResidentControlHandler::new(ActiveTurnRegistry::new());
-        handler.bind_browser(tofu_browser::bridge::BrowserBridge::new(data_dir.join("config")));
-        let control = CommandControlServer::start("fixture-auth-source-browser", handler, None).unwrap();
+        handler.bind_browser(tofu_browser::bridge::BrowserBridge::new(
+            data_dir.join("config"),
+        ));
+        let control =
+            CommandControlServer::start("fixture-auth-source-browser", handler, None).unwrap();
         let endpoint = control.endpoint();
         let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-        let ticks = stat.rsplit_once(')').unwrap().1.split_whitespace()
-            .nth(19).unwrap().parse::<u64>().unwrap();
+        let ticks = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
         std::fs::write(data_dir.join("execution-service.json"), json!({
             "format":"tofu.execution-service/v1","state":"ready","serviceId":endpoint.service_id,
             "commandControl":endpoint.to_json(),"pid":std::process::id(),"processStartTime":ticks,
@@ -188,17 +198,28 @@ fn check_download(sqlite: bool) {
 
     let config = server.data_dir.join("config");
     std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(config.join("auth_sources.json"), json!({
-        "version":1,"sources":[{"domain":"fixture.invalid","fields":[
-            {"name":"sid","importance":"required"},
-            {"name":"missing","importance":"required"},
-            {"name":"recommendation","importance":"recommended"}
-        ]}]
-    }).to_string()).unwrap();
-    std::fs::write(config.join("browser_access.json"), json!({
-        "users":{"1":{"read_denied_domains":["blocked.fixture.invalid"],"write_grants":[]}}
-    }).to_string()).unwrap();
-    let live_path = "/api/v4/auth-sources/fixture.invalid/live-session?clientId=downloaded-extension&refresh=1";
+    std::fs::write(
+        config.join("auth_sources.json"),
+        json!({
+            "version":1,"sources":[{"domain":"fixture.invalid","fields":[
+                {"name":"sid","importance":"required"},
+                {"name":"missing","importance":"required"},
+                {"name":"recommendation","importance":"recommended"}
+            ]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("browser_access.json"),
+        json!({
+            "users":{"1":{"read_denied_domains":["blocked.fixture.invalid"],"write_grants":[]}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let live_path =
+        "/api/v4/auth-sources/fixture.invalid/live-session?clientId=downloaded-extension&refresh=1";
     thread::scope(|scope| {
         let pending = scope.spawn(|| request("GET", live_path, Some(USER_KEY)));
         let poll = bridge_poll(server.address, secret, json!([]));
@@ -206,9 +227,12 @@ fn check_download(sqlite: bool) {
         let envelope: Value = serde_json::from_slice(response_parts(&poll).1).unwrap();
         let command = &envelope["commands"][0];
         assert_eq!(command["type"], "cookie_presence");
-        assert_eq!(command["params"], json!({
-            "domain":"fixture.invalid","names":["sid","missing","recommendation"]
-        }));
+        assert_eq!(
+            command["params"],
+            json!({
+                "domain":"fixture.invalid","names":["sid","missing","recommendation"]
+            })
+        );
         let result = json!([{
             "id":command["id"],"error":null,"result":[
                 {"domain":"www.fixture.invalid","name":"sid"},
@@ -221,9 +245,12 @@ fn check_download(sqlite: bool) {
         let reply = pending.join().unwrap();
         assert_status(&reply, 200);
         let live: Value = serde_json::from_slice(response_parts(&reply).1).unwrap();
-        assert_eq!(live["data"], json!({
-            "extension":true,"live_session":true,"matched":["sid"],"missing_required":["missing"]
-        }));
+        assert_eq!(
+            live["data"],
+            json!({
+                "extension":true,"live_session":true,"matched":["sid"],"missing_required":["missing"]
+            })
+        );
         assert_status(&receipt.join().unwrap(), 200);
     });
 }

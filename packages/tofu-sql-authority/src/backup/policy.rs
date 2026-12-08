@@ -276,10 +276,7 @@ pub(crate) fn capacity_fastpath(backups: &Path, estimate: u64) -> OpResult<Value
 fn capacity_with_rotation(backups: &Path, estimate: u64, allow_rotation: bool) -> OpResult<Value> {
     let artifacts = inventory(backups)?;
     let retained: u64 = artifacts.iter().map(|a| a.bytes).sum();
-    let data = backups
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let data = backups.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let same_volume =
         fs::metadata(backups).and_then(|b| fs::metadata(data).map(|d| b.dev() == d.dev())).unwrap_or(true);
     let mut rollback = 0;
@@ -479,11 +476,8 @@ pub(crate) fn reclaim(backups: &Path) -> OpResult<u64> {
 }
 
 fn reclaim_legacy(backups: &Path, ttl: f64) -> OpResult<u64> {
-    let directory = backups
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join("db_snapshots");
+    let directory =
+        backups.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).join("db_snapshots");
     let Ok(entries) = fs::read_dir(&directory) else {
         return Ok(0);
     };

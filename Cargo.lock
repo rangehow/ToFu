@@ -3329,6 +3329,7 @@ dependencies = [
  "tofu-knowledge-studio",
  "tofu-media-studio",
  "tofu-memory",
+ "tofu-model-routing",
  "tofu-oauth",
  "tofu-orchestration",
  "tofu-paper",

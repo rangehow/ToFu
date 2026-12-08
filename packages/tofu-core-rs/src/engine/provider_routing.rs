@@ -864,6 +864,15 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         let connections = index_by_id(document.get("connections"), "connection_id");
         let offerings = index_by_id(document.get("offerings"), "offering_id");
         let models = collect_objects(document.get("models"));
+        let models_by_ref: HashMap<(&str, &str), &Map<String, Value>> = models
+            .iter()
+            .copied()
+            .filter_map(|m| {
+                let cid = m.get("creator_id")?.as_str()?;
+                let mid = m.get("model_id")?.as_str()?;
+                Some(((cid, mid), m))
+            })
+            .collect();
         let deployments = collect_objects(document.get("deployments"));
         let credentials = collect_objects(document.get("credentials"));
         let revocations = index_revocations(document.get("revocation_history"));
@@ -1378,12 +1387,18 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 }
             };
 
-            let inference_profile = candidate
-                .deployment
-                .get("inference_profile")
-                .or_else(|| candidate.connection.get("inference_profile"))
-                .or_else(|| candidate.offering.get("inference_profile"))
-                .cloned();
+            let model_obj = models_by_ref
+                .get(&(
+                    candidate.creator_id.as_str(),
+                    candidate.logical_model_id.as_str(),
+                ))
+                .copied();
+            let inference_profile = resolve_candidate_inference_profile(
+                model_obj,
+                candidate.offering,
+                candidate.connection,
+                candidate.deployment,
+            );
             let max_output_tokens = candidate
                 .deployment
                 .get("max_output_tokens")
@@ -1651,6 +1666,63 @@ fn merge_route_headers(
     apply(parse_header_map(deployment_headers)?);
     apply(secret_headers.to_vec());
     Ok(merged)
+}
+
+/// Merge `model -> offering -> connection -> deployment` inference profiles via
+/// the canonical `tofu_model_routing::inference::resolve_inference_profile`
+/// authority so offering-level `reasoning` and connection-level `features`
+/// compose instead of shadowing each other, and offerings with an empty `{}`
+/// profile properly inherit their model's declared profile.
+fn resolve_candidate_inference_profile(
+    model: Option<&Map<String, Value>>,
+    offering: &Map<String, Value>,
+    connection: &Map<String, Value>,
+    deployment: &Map<String, Value>,
+) -> Option<Value> {
+    let model_val = model.map(|m| Value::Object(m.clone()));
+    let offering_val = Value::Object(offering.clone());
+    let connection_val = Value::Object(connection.clone());
+    let deployment_val = Value::Object(deployment.clone());
+    match tofu_model_routing::inference::resolve_inference_profile(
+        model_val.as_ref(),
+        Some(&offering_val),
+        Some(&connection_val),
+        Some(&deployment_val),
+    ) {
+        Ok(merged) if !merged.is_empty() => Some(Value::Object(merged)),
+        Ok(_) => None,
+        Err(_) => {
+            let mut merged = Map::new();
+            for entity in [model, Some(offering), Some(connection), Some(deployment)]
+                .into_iter()
+                .flatten()
+            {
+                let Some(Value::Object(profile)) = entity.get("inference_profile") else {
+                    continue;
+                };
+                for (section, value) in profile {
+                    if matches!(
+                        section.as_str(),
+                        "reasoning" | "sampling" | "responses" | "features"
+                    ) {
+                        if let Value::Object(src) = value {
+                            let dst = merged
+                                .entry(section.clone())
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            if let Value::Object(dst_map) = dst {
+                                for (k, v) in src {
+                                    dst_map.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        merged.insert(section.clone(), value.clone());
+                    }
+                }
+            }
+            (!merged.is_empty()).then_some(Value::Object(merged))
+        }
+    }
 }
 
 fn plaintext_is_oauth_envelope(plaintext: &str) -> bool {
@@ -2576,5 +2648,85 @@ mod tests {
             .resolve(&RouteLookup::for_model(7, "gpt-4.1"))
             .unwrap_err();
         assert_eq!(err.kind, RouteResolveErrorKind::CredentialSecretInvalid);
+    }
+
+    #[test]
+    fn inference_profile_merges_model_offering_connection_and_deployment() {
+        let model = json!({
+            "creator_id": "deepseek",
+            "model_id": "deepseek-v4.1-flash-1017",
+            "inference_profile": {
+                "reasoning": {
+                    "support": "supported",
+                    "wire_format": "thinking_type",
+                    "can_disable": true,
+                    "default_effort": "high",
+                    "supported_efforts": ["low", "high", "max"]
+                },
+                "source": "official"
+            }
+        });
+        let model_map = model.as_object().unwrap();
+
+        // 1. Offering with empty `{}` must inherit model's reasoning profile rather than returning `{}`.
+        let empty_offering = json!({"inference_profile": {}});
+        let plain_conn = json!({"protocol": "openai"});
+        let plain_dep = json!({});
+        let inherited = resolve_candidate_inference_profile(
+            Some(model_map),
+            empty_offering.as_object().unwrap(),
+            plain_conn.as_object().unwrap(),
+            plain_dep.as_object().unwrap(),
+        )
+        .expect("model profile must be inherited");
+        assert_eq!(inherited["reasoning"]["support"], "supported");
+        assert_eq!(inherited["reasoning"]["wire_format"], "thinking_type");
+
+        // 2. Connection with only `features` must NOT wipe out offering's `reasoning`.
+        let opencode_offering = json!({
+            "inference_profile": {
+                "reasoning": {
+                    "support": "supported",
+                    "wire_format": "reasoning_effort",
+                    "can_disable": false,
+                    "default_effort": "high",
+                    "supported_efforts": ["low", "high", "max"]
+                },
+                "source": "configured"
+            }
+        });
+        let opencode_conn = json!({
+            "protocol": "openai",
+            "inference_profile": {
+                "features": {"cache_affinity_opencode_session": "supported"},
+                "source": "configured"
+            }
+        });
+        let merged = resolve_candidate_inference_profile(
+            Some(model_map),
+            opencode_offering.as_object().unwrap(),
+            opencode_conn.as_object().unwrap(),
+            plain_dep.as_object().unwrap(),
+        )
+        .expect("offering reasoning + connection features must merge");
+        assert_eq!(merged["reasoning"]["support"], "supported");
+        assert_eq!(merged["reasoning"]["wire_format"], "reasoning_effort");
+        assert_eq!(merged["reasoning"]["can_disable"], false);
+        assert_eq!(
+            merged["features"]["cache_affinity_opencode_session"],
+            "supported"
+        );
+
+        // 3. Empty profiles across all layers yield `None`.
+        let empty_model = json!({"inference_profile": {}});
+        assert_eq!(
+            resolve_candidate_inference_profile(
+                Some(empty_model.as_object().unwrap()),
+                empty_offering.as_object().unwrap(),
+                plain_conn.as_object().unwrap(),
+                plain_dep.as_object().unwrap(),
+            ),
+            None
+        );
     }
 }

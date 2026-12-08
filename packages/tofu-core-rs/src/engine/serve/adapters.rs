@@ -370,7 +370,44 @@ impl StorageProjection for LiveProjection {
                 ) = error["detail"].as_str()
                 {
                     settlement_map.insert("cause".into(), json!(detail));
-                    attempt_error = json!({"code":"budget_exceeded","detail":detail});
+                    attempt_error = json!({
+                        "code": "budget_exceeded",
+                        "kind": "budget_exceeded",
+                        "message": detail,
+                        "detail": detail,
+                    });
+                    settlement_map.insert("error".into(), attempt_error.clone());
+                }
+            }
+            if attempt_error.is_null() && error.is_object() {
+                if let Some(kind) = error
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let raw_detail = error
+                        .get("detail")
+                        .or_else(|| error.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let bounded_detail: String = raw_detail.chars().take(1200).collect();
+                    let message = if bounded_detail.is_empty() {
+                        kind.to_owned()
+                    } else {
+                        bounded_detail.clone()
+                    };
+                    let retryable =
+                        matches!(kind, "network" | "ratelimit" | "timeout" | "upstream_error");
+                    attempt_error = json!({
+                        "kind": kind,
+                        "code": kind,
+                        "message": message,
+                        "detail": bounded_detail,
+                        "retryable": retryable,
+                        "source": "tofu-engine",
+                    });
                     settlement_map.insert("error".into(), attempt_error.clone());
                 }
             }
@@ -1011,5 +1048,67 @@ mod checkpoint_projection_tests {
         assert!(completed.patch_operations.is_none());
         assert_eq!(completed.projection["content"], "Hello world");
         assert_eq!(completed.projection["thinking"], "step1");
+    }
+
+    #[test]
+    fn live_projection_persists_non_budget_terminal_error_details() {
+        let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv".into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            attempt_id: "att".into(),
+        };
+        let failed = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "done",
+                    "finishReason": "error",
+                    "error": {
+                        "kind": "internal",
+                        "detail": "ReasoningContractError: unsupported_reasoning"
+                    }
+                }),
+                Some(&json!({"status": "error", "finishReason": "error"})),
+            )
+            .unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.error["kind"], "internal");
+        assert_eq!(failed.error["code"], "internal");
+        assert_eq!(
+            failed.error["message"],
+            "ReasoningContractError: unsupported_reasoning"
+        );
+        assert_eq!(
+            failed.error["detail"],
+            "ReasoningContractError: unsupported_reasoning"
+        );
+        assert_eq!(failed.error["retryable"], false);
+        assert_eq!(failed.settlement.get("error"), Some(&failed.error));
+
+        let budget_proj = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let budget_failed = budget_proj
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "done",
+                    "finishReason": "error",
+                    "error": {
+                        "kind": "budget_exceeded",
+                        "detail": attended_deadline::EXCEEDED
+                    }
+                }),
+                Some(&json!({"status": "error", "finishReason": "error"})),
+            )
+            .unwrap();
+        assert_eq!(
+            budget_failed.settlement.get("cause"),
+            Some(&json!(attended_deadline::EXCEEDED))
+        );
+        assert_eq!(budget_failed.error["code"], "budget_exceeded");
+        assert_eq!(budget_failed.error["kind"], "budget_exceeded");
+        assert_eq!(budget_failed.error["detail"], attended_deadline::EXCEEDED);
     }
 }

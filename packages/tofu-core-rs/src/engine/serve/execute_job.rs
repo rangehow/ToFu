@@ -2496,13 +2496,46 @@ fn execute_conversation_attempt(
                 "succeeded"
             };
             let error_obj = if let Some(ref kind) = session_outcome.error_kind {
-                eprintln!(
-                    "tofu-engine serve: attempt {attempt_id} settled with error kind={kind} finish_reason={:?}",
-                    session_outcome.finish_reason
-                );
-                json!({"code": kind})
+                let bounded_detail: String = session_outcome
+                    .error_detail
+                    .as_deref()
+                    .map(|raw| {
+                        super::super::redaction::redact_tool_content(
+                            ctx.redactor.as_ref(),
+                            ctx.owner_user_id,
+                            raw,
+                        )
+                    })
+                    .unwrap_or_default()
+                    .trim()
+                    .chars()
+                    .take(600)
+                    .collect();
+                if bounded_detail.is_empty() {
+                    eprintln!(
+                        "tofu-engine serve: attempt {attempt_id} settled with error kind={kind} finish_reason={:?}",
+                        session_outcome.finish_reason
+                    );
+                    json!({"code": kind, "kind": kind})
+                } else {
+                    eprintln!(
+                        "tofu-engine serve: attempt {attempt_id} settled with error kind={kind} finish_reason={:?} detail={bounded_detail}",
+                        session_outcome.finish_reason
+                    );
+                    json!({
+                        "code": kind,
+                        "kind": kind,
+                        "message": bounded_detail,
+                        "detail": bounded_detail,
+                    })
+                }
             } else if let Some(ref err) = session_outcome.settlement_error {
-                json!({"code": err.code, "detail": err.message})
+                json!({
+                    "code": err.code,
+                    "kind": err.code,
+                    "message": err.message,
+                    "detail": err.message,
+                })
             } else {
                 json!({})
             };
@@ -2694,14 +2727,34 @@ fn settle_attempt_refusal(
             return (response["applied"] == true)
                 .then_some(("cancelled", pending_interruption_error("user_abort")));
         }
-        let error = json!({"code":code, "detail":detail});
+        let redacted_detail: String = super::super::redaction::redact_tool_content(
+            ctx.redactor.as_ref(),
+            ctx.owner_user_id,
+            detail,
+        )
+        .trim()
+        .chars()
+        .take(1200)
+        .collect();
+        let error_message = if redacted_detail.is_empty() {
+            code.to_owned()
+        } else {
+            redacted_detail.clone()
+        };
+        let error = json!({
+            "code": code,
+            "kind": code,
+            "message": error_message,
+            "detail": redacted_detail,
+        });
         let mut events =
             super::super::events::Emitter::new(&identity.task_id, &identity.attempt_id);
         let terminal_event = events
             .emit(
                 "done",
                 json!({
-                    "finishReason":finish_reason,"error":{"kind":code,"detail":detail},
+                    "finishReason": finish_reason,
+                    "error": {"kind": code, "detail": redacted_detail},
                 }),
             )
             .ok()?;

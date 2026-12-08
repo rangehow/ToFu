@@ -181,6 +181,7 @@ pub struct SessionOutcome {
     pub finish_reason: Option<String>,
     pub content: String,
     pub error_kind: Option<String>,
+    pub error_detail: Option<String>,
     pub requests: Vec<ProviderRequest>,
     pub tools: Vec<ToolRecord>,
     pub fallbacks: Vec<FallbackRecord>,
@@ -320,6 +321,7 @@ pub fn run_with_runtime(
             finish_reason: None,
             content,
             error_kind: None,
+            error_detail: None,
             requests: Vec::new(),
             tools: Vec::new(),
             fallbacks: Vec::new(),
@@ -2193,11 +2195,15 @@ impl Loop<'_> {
             self.emit("round_end", json!({"roundNum": round, "reason": "error"}));
         }
         self.checkpoint(None);
+        let redacted_detail =
+            redact_tool_content(self.ports.redactor, self.config.owner_user_id, detail);
         self.trace.error_kind = Some(kind.to_string());
+        self.trace.error_detail =
+            (!redacted_detail.trim().is_empty()).then(|| redacted_detail.clone());
         self.trace.finish_reason = Some(finish_reason.to_string());
         let mut envelope = Map::new();
         envelope.insert("kind".into(), Value::from(kind));
-        envelope.insert("detail".into(), Value::from(detail));
+        envelope.insert("detail".into(), Value::from(redacted_detail));
         let fields = json!({"finishReason": finish_reason, "error": Value::Object(envelope)});
         let done = serde_json::from_value(fields).expect("DoneEvent fields");
         let mut projection = self.projection("error");

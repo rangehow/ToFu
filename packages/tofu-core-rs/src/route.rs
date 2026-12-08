@@ -133,16 +133,11 @@ pub fn check_profile(profile: Option<&Value>) -> Result<()> {
                 let Value::Object(features) = value else {
                     return unsupported("non-object profile features");
                 };
-                if let Some(name) = features.keys().find(|name| {
-                    !PROTOCOL_FEATURES
-                        .iter()
-                        .chain(AFFINITY_HEADER_CARRIERS)
-                        .any(|(feature, _)| *feature == name.as_str())
-                }) {
-                    return unsupported(&format!("route feature {name}"));
+                if features.values().any(|v| !v.is_string()) {
+                    return unsupported("non-string profile feature value");
                 }
             }
-            "reasoning" | "sampling" if value.is_object() => {}
+            "reasoning" | "sampling" | "responses" if value.is_object() => {}
             "source" => {}
             other => return unsupported(&format!("inference profile field {other}")),
         }
@@ -702,5 +697,21 @@ mod tests {
         let off = json!({"features": {"chat_cache_breakpoints": "unsupported"}});
         assert!(!honors_cache_markers("glm-5.3", Some(&off), "openai"));
         assert!(honors_cache_markers("glm-5.3", Some(&off), "anthropic"));
+    }
+
+    #[test]
+    fn check_profile_accepts_responses_and_catalog_capability_features() {
+        let codex_profile = json!({
+            "features": {
+                "responses_reasoning_summary": "supported",
+                "tools": "supported",
+                "temperature": "unsupported"
+            },
+            "responses": {"feature_profile": "openai"},
+            "source": "configured"
+        });
+        assert!(check_profile(Some(&codex_profile)).is_ok());
+        assert!(check_profile(Some(&json!({"unknown_section": {}}))).is_err());
+        assert!(check_profile(Some(&json!({"features": {"tools": 123}}))).is_err());
     }
 }

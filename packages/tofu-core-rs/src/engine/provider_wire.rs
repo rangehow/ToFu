@@ -3093,7 +3093,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                     match self.prepare_for_target(request, target, metered_protocol, output_cap) {
                         Ok(p) => p,
                         Err(detail) => {
-                            return (ProviderOutcome::Internal { detail }, total_attempts)
+                            last_outcome = Some(ProviderOutcome::Internal { detail });
+                            continue;
                         }
                     };
                 let mut admitted_facts = false;

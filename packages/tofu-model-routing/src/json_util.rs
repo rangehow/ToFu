@@ -69,7 +69,8 @@ pub fn as_exact_i64(v: &Value) -> Option<i64> {
     v.as_number()?.as_i64()
 }
 
-/// True when `v` is an arbitrary-precision positive JSON integer (even > `i64::MAX`).
+/// True when `v` is a positive JSON integer (bounded `u64`/`i64`, or an
+/// integral finite `f64` for literals beyond `u64`).
 pub fn is_positive_exact_int(v: &Value) -> bool {
     let Some(num) = v.as_number() else {
         return false;

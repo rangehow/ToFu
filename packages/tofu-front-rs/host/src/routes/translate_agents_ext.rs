@@ -18,26 +18,1329 @@
 //! - `POST` `/api/v4/agents/paper/translate`
 
 use crate::auth::AuthContext;
+use crate::push::hub::PushHub;
+use crate::routes::http_client::{
+    request_bytes, resolve_owner_provider_target, validate_public_fetch_url_async,
+};
+use crate::routes::llm_live::task_journal::TaskJournal;
+use crate::routes::llm_live::{
+    build_upstream_chat_request, extract_completion_parts, generate_image_for_owner,
+};
+use crate::routes::paper_pipeline::{start_paper_report_task, start_paper_translate_task};
 use crate::routes::{
-    is_strict_int, json_bytes_response, parse_json_body, percent_decode_segment, require_owner_id,
-    v4_bad_request, v4_forbidden, v4_json_response, v4_native_route_unavailable, v4_not_found,
-    v4_storage_problem, v4_unauthorized, NativeRoutes,
+    is_strict_int, json_bytes_response, now_millis, parse_json_body, percent_decode_segment,
+    percent_encode_component, random_hex, require_owner_id, tenant_id_str, v4_bad_request,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
+    v4_status_problem, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tofu_search_native::formatting::SearchDiagnostics;
+use tofu_search_native::fusion::SearchCandidate;
+use tofu_search_native::host_search::{saved_fetch_skip_domains, strict_saved_skip_domains};
+use tofu_search_native::http_fetch::{RuntimeConfig, SearchRequest, SearchRuntime};
+use tofu_search_native::json_lite;
 
 const SYNC_TRANSLATE_MAX_CHARS: usize = 8000;
+const TRANSLATE_CHUNK_MAX_CHARS: usize = 6000;
+const MAX_TRANSLATE_TASKS: usize = 512;
+const MAX_BROWSER_FETCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BROWSER_FETCH_CHARS: usize = 100_000;
+const NIUTRANS_V1_DEFAULT_URL: &str = "https://api.niutrans.com/NiuTransServer/translation";
+const NIUTRANS_V2_DEFAULT_URL: &str = "https://api.niutrans.com/v2/text/translate";
+
+// ── Pure-Rust RFC 1321 MD5 (zero unsafe) ────────────────────────────────
+
+/// Compute lowercase 32-char RFC 1321 MD5 hex digest for NiuTrans v2 signing.
+fn md5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    #[rustfmt::skip]
+    const K: [u32; 64] = [
+        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
+        0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
+        0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
+        0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
+        0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
+        0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
+        0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
+        0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
+        0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
+        0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
+        0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
+        0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
+        0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
+        0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
+        0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
+        0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+    ];
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (idx, word) in m.iter_mut().enumerate() {
+            let off = idx * 4;
+            *word =
+                u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut digest = [0u8; 16];
+    digest[0..4].copy_from_slice(&a0.to_le_bytes());
+    digest[4..8].copy_from_slice(&b0.to_le_bytes());
+    digest[8..12].copy_from_slice(&c0.to_le_bytes());
+    digest[12..16].copy_from_slice(&d0.to_le_bytes());
+    hex::encode(digest)
+}
+
+// ── `<notranslate>` / `<nt>` placeholder extraction & restoration ───────
+
+fn find_ascii_ci(haystack: &str, needle_ascii: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_ascii.as_bytes();
+    if n.is_empty() {
+        return Some(0);
+    }
+    if n.len() > h.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn starts_with_ascii_ci(haystack: &str, prefix_ascii: &str) -> bool {
+    haystack.len() >= prefix_ascii.len()
+        && haystack.as_bytes()[..prefix_ascii.len()].eq_ignore_ascii_case(prefix_ascii.as_bytes())
+}
+
+/// Replace `<notranslate>...</notranslate>` and `<nt>...</nt>` segments with
+/// `__TOFU_NT_{i}__` placeholders. Returns `(masked, segments, has_translatable)`.
+fn extract_notranslate_segments(input: &str) -> (String, Vec<String>, bool) {
+    let mut masked = String::with_capacity(input.len());
+    let mut segments = Vec::new();
+    let mut has_translatable = false;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rem = &input[i..];
+            let open_close = if starts_with_ascii_ci(rem, "<notranslate>") {
+                Some(("<notranslate>".len(), "</notranslate>"))
+            } else if starts_with_ascii_ci(rem, "<nt>") {
+                Some(("<nt>".len(), "</nt>"))
+            } else {
+                None
+            };
+            if let Some((open_len, close_tag)) = open_close {
+                let after_open = i + open_len;
+                if let Some(rel_close) = find_ascii_ci(&input[after_open..], close_tag) {
+                    let inner = &input[after_open..after_open + rel_close];
+                    let idx = segments.len();
+                    segments.push(inner.to_owned());
+                    masked.push_str(&format!("__TOFU_NT_{idx}__"));
+                    i = after_open + rel_close + close_tag.len();
+                    continue;
+                }
+            }
+            if starts_with_ascii_ci(rem, "</notranslate>") {
+                i += "</notranslate>".len();
+                continue;
+            }
+            if starts_with_ascii_ci(rem, "</nt>") {
+                i += "</nt>".len();
+                continue;
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            has_translatable = true;
+        }
+        masked.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (masked, segments, has_translatable)
+}
+
+/// Restore `__TOFU_NT_{i}__` placeholders in a single UTF-8-safe pass.
+fn restore_notranslate_segments(text: &str, segments: &[String]) -> String {
+    if segments.is_empty() {
+        return text.to_owned();
+    }
+    const PREFIX: &str = "__tofu_nt_";
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'_' && starts_with_ascii_ci(&text[i..], PREFIX) {
+            let digits_start = i + PREFIX.len();
+            let mut digits_end = digits_start;
+            while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+                digits_end += 1;
+            }
+            if digits_end > digits_start
+                && digits_end + 2 <= bytes.len()
+                && &bytes[digits_end..digits_end + 2] == b"__"
+            {
+                if let Ok(idx) = text[digits_start..digits_end].parse::<usize>() {
+                    if let Some(seg) = segments.get(idx) {
+                        out.push_str(seg);
+                        i = digits_end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Split long text into chunks of at most `max_chars` characters along paragraph
+/// (`\n\n`), line (`\n`), and UTF-8 char boundaries, returning `(chunk, sep_before)`.
+fn chunk_text_for_translation(text: &str, max_chars: usize) -> Vec<(String, &'static str)> {
+    let limit = max_chars.max(1);
+    if text.chars().count() <= limit {
+        return vec![(text.to_owned(), "")];
+    }
+
+    let mut chunks: Vec<(String, &'static str)> = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+    let mut current_sep: &'static str = "";
+
+    let push_piece = |chunks: &mut Vec<(String, &'static str)>,
+                      current: &mut String,
+                      current_chars: &mut usize,
+                      current_sep: &mut &'static str,
+                      piece: &str,
+                      sep: &'static str| {
+        let piece_chars = piece.chars().count();
+        if piece_chars > limit {
+            if !current.is_empty() {
+                chunks.push((std::mem::take(current), *current_sep));
+                *current_chars = 0;
+                *current_sep = "";
+            }
+            let mut start_byte = 0usize;
+            let mut count = 0usize;
+            let mut first = true;
+            for (byte_idx, _) in piece.char_indices() {
+                if count == limit {
+                    let s = if first { sep } else { "" };
+                    chunks.push((piece[start_byte..byte_idx].to_owned(), s));
+                    start_byte = byte_idx;
+                    count = 0;
+                    first = false;
+                }
+                count += 1;
+            }
+            if start_byte < piece.len() {
+                let s = if first { sep } else { "" };
+                chunks.push((piece[start_byte..].to_owned(), s));
+            }
+            return;
+        }
+
+        if !current.is_empty() && *current_chars + sep.len() + piece_chars > limit {
+            chunks.push((std::mem::take(current), *current_sep));
+            *current = piece.to_owned();
+            *current_chars = piece_chars;
+            *current_sep = sep;
+        } else {
+            if current.is_empty() && current_sep.is_empty() {
+                *current_sep = sep;
+            } else {
+                current.push_str(sep);
+                *current_chars += sep.len();
+            }
+            current.push_str(piece);
+            *current_chars += piece_chars;
+        }
+    };
+
+    for (p_idx, para) in text.split("\n\n").enumerate() {
+        let para_sep = if p_idx == 0 { "" } else { "\n\n" };
+        if para.chars().count() > limit {
+            for (l_idx, line) in para.split('\n').enumerate() {
+                let line_sep = if l_idx == 0 { para_sep } else { "\n" };
+                push_piece(
+                    &mut chunks,
+                    &mut current,
+                    &mut current_chars,
+                    &mut current_sep,
+                    line,
+                    line_sep,
+                );
+            }
+        } else {
+            push_piece(
+                &mut chunks,
+                &mut current,
+                &mut current_chars,
+                &mut current_sep,
+                para,
+                para_sep,
+            );
+        }
+    }
+
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push((current, current_sep));
+    }
+
+    chunks
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => s[..byte_idx].to_owned(),
+        None => s.to_owned(),
+    }
+}
+
+// ── NiuTrans v1 / v2 MT client & config loader ──────────────────────────
+
+#[derive(Clone, Debug)]
+struct MtProviderConfig {
+    provider: String,
+    api_url: String,
+    api_key: String,
+    app_id: String,
+}
+
+async fn load_mt_provider_config(config_dir: &Path) -> Option<MtProviderConfig> {
+    let raw = tokio::fs::read(config_dir.join("server_config.json"))
+        .await
+        .ok()?;
+    let root: Value = serde_json::from_slice(&raw).ok()?;
+    let mt = root.get("mt_provider")?.as_object()?;
+    let enabled = mt.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let api_key = mt
+        .get("api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !enabled || api_key.is_empty() {
+        return None;
+    }
+    let provider = mt
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("niutrans")
+        .to_owned();
+    let api_url = mt
+        .get("api_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let app_id = mt
+        .get("app_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    Some(MtProviderConfig {
+        provider,
+        api_url,
+        api_key: api_key.to_owned(),
+        app_id,
+    })
+}
+
+fn normalize_niutrans_lang(lang: &str, default_code: &str) -> String {
+    let trimmed = lang.trim();
+    if trimmed.is_empty() {
+        return default_code.to_owned();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "en" | "english" | "en-us" | "en-gb" | "en_us" | "en_gb" => "en".to_owned(),
+        "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "chinese" | "simplified chinese" => "zh".to_owned(),
+        "zh-tw" | "zh_tw" | "zh-hk" | "zh-hant" | "cht" | "traditional chinese" => "cht".to_owned(),
+        "ja" | "jp" | "japanese" => "ja".to_owned(),
+        "ko" | "kr" | "korean" => "ko".to_owned(),
+        "fr" | "french" => "fr".to_owned(),
+        "de" | "german" => "de".to_owned(),
+        "es" | "spanish" => "es".to_owned(),
+        "ru" | "russian" => "ru".to_owned(),
+        "pt" | "portuguese" => "pt".to_owned(),
+        "it" | "italian" => "it".to_owned(),
+        "ar" | "arabic" => "ar".to_owned(),
+        "vi" | "vietnamese" => "vi".to_owned(),
+        "th" | "thai" => "th".to_owned(),
+        "auto" => "auto".to_owned(),
+        _ => match trimmed {
+            "英语" | "英文" => "en".to_owned(),
+            "中文" | "简体中文" | "汉语" => "zh".to_owned(),
+            "繁体中文" | "繁體中文" => "cht".to_owned(),
+            "日语" | "日文" => "ja".to_owned(),
+            "韩语" | "韩文" => "ko".to_owned(),
+            "法语" => "fr".to_owned(),
+            "德语" => "de".to_owned(),
+            "西班牙语" => "es".to_owned(),
+            "俄语" => "ru".to_owned(),
+            "葡萄牙语" => "pt".to_owned(),
+            "意大利语" => "it".to_owned(),
+            "阿拉伯语" => "ar".to_owned(),
+            "越南语" => "vi".to_owned(),
+            "泰语" => "th".to_owned(),
+            "自动" => "auto".to_owned(),
+            other => other.to_ascii_lowercase(),
+        },
+    }
+}
+
+fn niutrans_v2_sign(
+    app_id: &str,
+    api_key: &str,
+    from: &str,
+    to: &str,
+    src_text: &str,
+    timestamp: &str,
+) -> String {
+    let mut params = BTreeMap::new();
+    params.insert("appId", app_id);
+    params.insert("apikey", api_key);
+    params.insert("from", from);
+    params.insert("srcText", src_text);
+    params.insert("timestamp", timestamp);
+    params.insert("to", to);
+    let canonical: String = params
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    md5_hex(canonical.as_bytes())
+}
+
+/// Shared NiuTrans v1 / v2 translation client used by `/api/v4/translate`,
+/// `/api/v4/translate/start`, and `/api/v4/translate/mt-test`.
+/// Returns `Ok(translated)` or `Err((timed_out, detail))`.
+async fn niutrans_translate(
+    api_url: &str,
+    api_key: &str,
+    app_id: &str,
+    text: &str,
+    source_lang: &str,
+    target_lang: &str,
+) -> Result<String, (bool, String)> {
+    let custom_url = api_url.trim();
+    if !custom_url.is_empty() {
+        validate_public_fetch_url_async(custom_url, None)
+            .await
+            .map_err(|e| (false, e))?;
+    }
+
+    let from = normalize_niutrans_lang(source_lang, "auto");
+    let to = normalize_niutrans_lang(target_lang, "zh");
+    let key = api_key.trim();
+    let app = app_id.trim();
+
+    let (endpoint, headers, body) = if !app.is_empty() {
+        let url = if custom_url.is_empty() {
+            NIUTRANS_V2_DEFAULT_URL
+        } else {
+            custom_url
+        };
+        let timestamp = (now_millis() / 1000).to_string();
+        let auth_str = niutrans_v2_sign(app, key, &from, &to, text, &timestamp);
+        let payload = json!({
+            "from": from,
+            "to": to,
+            "appId": app,
+            "timestamp": timestamp,
+            "srcText": text,
+            "authStr": auth_str,
+        });
+        let hdrs = vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ];
+        let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        (url, hdrs, bytes)
+    } else {
+        let url = if custom_url.is_empty() {
+            NIUTRANS_V1_DEFAULT_URL
+        } else {
+            custom_url
+        };
+        let form = format!(
+            "from={}&to={}&apikey={}&src_text={}",
+            percent_encode_component(&from),
+            percent_encode_component(&to),
+            percent_encode_component(key),
+            percent_encode_component(text),
+        );
+        let hdrs = vec![
+            (
+                "Content-Type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned(),
+            ),
+            ("Accept".to_owned(), "application/json".to_owned()),
+        ];
+        (url, hdrs, form.into_bytes())
+    };
+
+    let resp = request_bytes(
+        "POST",
+        endpoint,
+        &headers,
+        Some(body),
+        30,
+        false,
+        4 * 1024 * 1024,
+    )
+    .await
+    .map_err(|e| (e.timed_out, e.detail))?;
+
+    let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+    if let Some(tgt) = parsed
+        .get("tgt_text")
+        .or_else(|| parsed.get("tgtText"))
+        .and_then(Value::as_str)
+    {
+        return Ok(tgt.to_owned());
+    }
+
+    let err_msg = parsed
+        .get("error_msg")
+        .or_else(|| parsed.get("errorMsg"))
+        .or_else(|| parsed.get("msg"))
+        .or_else(|| parsed.get("message"))
+        .or_else(|| parsed.get("error"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let err_code = parsed
+        .get("error_code")
+        .or_else(|| parsed.get("errorCode"))
+        .or_else(|| parsed.get("code"))
+        .and_then(|v| match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+
+    let detail = match (err_msg, err_code) {
+        (Some(msg), Some(code)) => format!("{msg} (code {code})"),
+        (Some(msg), None) => msg.to_owned(),
+        (None, Some(code)) => format!("NiuTrans error code {code}"),
+        (None, None) if !(200..300).contains(&resp.status) => {
+            format!("MT provider HTTP {}", resp.status)
+        }
+        (None, None) => "MT provider returned no translation".to_owned(),
+    };
+    Err((false, detail))
+}
+
+// ── Unified translation helper (MT or LLM provider) ─────────────────────
+
+enum TranslateError {
+    NoSlot(String),
+    Timeout(String),
+    Upstream(String),
+}
+
+impl TranslateError {
+    fn message(&self) -> &str {
+        match self {
+            Self::NoSlot(s) | Self::Timeout(s) | Self::Upstream(s) => s,
+        }
+    }
+}
+
+fn translation_system_prompt(source_lang: &str, target_lang: &str) -> String {
+    let src = source_lang.trim();
+    if src.is_empty() || src.eq_ignore_ascii_case("auto") {
+        format!(
+            "You are a precise professional translator. Translate the user's text into {target_lang}. \
+             Preserve all Markdown formatting, code blocks, inline code, URLs, LaTeX math, and any \
+             __TOFU_NT_*__ placeholders verbatim. Output ONLY the translated text with no commentary."
+        )
+    } else {
+        format!(
+            "You are a precise professional translator. Translate the user's text from {src} into {target_lang}. \
+             Preserve all Markdown formatting, code blocks, inline code, URLs, LaTeX math, and any \
+             __TOFU_NT_*__ placeholders verbatim. Output ONLY the translated text with no commentary."
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn translate_chunk(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+    chunk: &str,
+    target_lang: &str,
+    source_lang: &str,
+    mt_cfg: Option<&MtProviderConfig>,
+) -> Result<(String, String), TranslateError> {
+    if let Some(mt) = mt_cfg {
+        return match niutrans_translate(
+            &mt.api_url,
+            &mt.api_key,
+            &mt.app_id,
+            chunk,
+            source_lang,
+            target_lang,
+        )
+        .await
+        {
+            Ok(translated) => Ok((translated, format!("mt:{}", mt.provider))),
+            Err((true, msg)) => Err(TranslateError::Timeout(msg)),
+            Err((false, msg)) => Err(TranslateError::Upstream(msg)),
+        };
+    }
+
+    let target = resolve_owner_provider_target(routes, owner_id, tenant, None, None, "chat")
+        .await
+        .map_err(TranslateError::NoSlot)?;
+    let sys_prompt = translation_system_prompt(source_lang, target_lang);
+    let messages = vec![json!({ "role": "user", "content": chunk })];
+    let (url, hdrs, req_body) = build_upstream_chat_request(
+        &target,
+        &messages,
+        Some(&sys_prompt),
+        false,
+        Some(0.1),
+        Some(4096),
+        None,
+    );
+    let resp = request_bytes(
+        "POST",
+        &url,
+        &hdrs,
+        Some(req_body),
+        120,
+        false,
+        8 * 1024 * 1024,
+    )
+    .await
+    .map_err(|e| {
+        if e.timed_out {
+            TranslateError::Timeout(e.detail)
+        } else {
+            TranslateError::Upstream(e.detail)
+        }
+    })?;
+    if !(200..300).contains(&resp.status) {
+        return Err(TranslateError::Upstream(format!(
+            "Translation provider HTTP {}",
+            resp.status
+        )));
+    }
+    let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
+    let (content, _, _) = extract_completion_parts(&target.protocol, &parsed);
+    Ok((content.trim().to_owned(), target.model_id))
+}
+
+// ── Bounded owner-scoped TranslateTaskRegistry ──────────────────────────
+
+struct TranslateTaskRecord {
+    task_id: String,
+    owner_user_id: i64,
+    tenant_id: String,
+    status: String,
+    translated: String,
+    partial: String,
+    model: String,
+    status_message: String,
+    error: Option<String>,
+    abort_tx: tokio::sync::watch::Sender<bool>,
+    seq: u64,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+impl TranslateTaskRecord {
+    fn is_owned_by(&self, owner_user_id: i64, tenant_id: &str) -> bool {
+        self.owner_user_id == owner_user_id && self.tenant_id == tenant_id
+    }
+
+    fn to_poll_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("taskId".to_owned(), Value::String(self.task_id.clone()));
+        obj.insert("task_id".to_owned(), Value::String(self.task_id.clone()));
+        obj.insert("status".to_owned(), Value::String(self.status.clone()));
+        if !self.translated.is_empty() || self.status == "done" {
+            obj.insert(
+                "translated".to_owned(),
+                Value::String(self.translated.clone()),
+            );
+        }
+        if !self.partial.is_empty() || self.status == "running" {
+            obj.insert("partial".to_owned(), Value::String(self.partial.clone()));
+        }
+        if !self.model.is_empty() {
+            obj.insert("model".to_owned(), Value::String(self.model.clone()));
+        }
+        if !self.status_message.is_empty() {
+            obj.insert(
+                "statusMessage".to_owned(),
+                Value::String(self.status_message.clone()),
+            );
+        }
+        if let Some(err) = &self.error {
+            obj.insert("error".to_owned(), Value::String(err.clone()));
+        }
+        Value::Object(obj)
+    }
+}
+
+fn translate_task_registry() -> &'static Mutex<HashMap<String, TranslateTaskRecord>> {
+    static REG: OnceLock<Mutex<HashMap<String, TranslateTaskRecord>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_translate_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn register_translate_task(
+    owner_user_id: i64,
+    tenant_id: String,
+    task_id: String,
+) -> tokio::sync::watch::Receiver<bool> {
+    let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+    let now = now_millis();
+    let rec = TranslateTaskRecord {
+        task_id: task_id.clone(),
+        owner_user_id,
+        tenant_id,
+        status: "running".to_owned(),
+        translated: String::new(),
+        partial: String::new(),
+        model: String::new(),
+        status_message: "Translating…".to_owned(),
+        error: None,
+        abort_tx,
+        seq: next_translate_seq(),
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    let mut guard = translate_task_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while guard.len() >= MAX_TRANSLATE_TASKS {
+        let oldest_key = guard
+            .iter()
+            .min_by(|(ka, a), (kb, b)| {
+                let a_running = a.status == "running";
+                let b_running = b.status == "running";
+                a_running
+                    .cmp(&b_running)
+                    .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                    .then_with(|| a.seq.cmp(&b.seq))
+                    .then_with(|| ka.cmp(kb))
+            })
+            .map(|(k, _)| k.clone());
+        let Some(key) = oldest_key else {
+            break;
+        };
+        guard.remove(&key);
+    }
+    guard.insert(task_id, rec);
+    abort_rx
+}
+
+fn get_translate_task(owner_user_id: i64, tenant_id: &str, task_id: &str) -> Option<Value> {
+    let guard = translate_task_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(task_id)
+        .filter(|rec| rec.is_owned_by(owner_user_id, tenant_id))
+        .map(TranslateTaskRecord::to_poll_json)
+}
+
+fn poll_translate_batch(owner_user_id: i64, tenant_id: &str, task_ids: &[Value]) -> Vec<Value> {
+    let guard = translate_task_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    task_ids
+        .iter()
+        .map(|tid| {
+            if let Some(id_str) = tid.as_str() {
+                if let Some(rec) = guard
+                    .get(id_str)
+                    .filter(|r| r.is_owned_by(owner_user_id, tenant_id))
+                {
+                    return rec.to_poll_json();
+                }
+            }
+            json!({ "taskId": tid, "status": "not_found" })
+        })
+        .collect()
+}
+
+fn abort_translate_task(owner_user_id: i64, tenant_id: &str, task_id: &str) -> bool {
+    let mut guard = translate_task_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(rec) = guard
+        .get_mut(task_id)
+        .filter(|r| r.is_owned_by(owner_user_id, tenant_id))
+    else {
+        return false;
+    };
+    let _ = rec.abort_tx.send(true);
+    if rec.status == "running" {
+        rec.status = "aborted".to_owned();
+        rec.status_message = "Aborted".to_owned();
+        rec.updated_at_ms = now_millis();
+    }
+    true
+}
+
+fn update_translate_task_partial(
+    task_id: &str,
+    partial: String,
+    model: String,
+    status_message: String,
+) {
+    let mut guard = translate_task_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(rec) = guard.get_mut(task_id) {
+        if rec.status != "running" {
+            return;
+        }
+        rec.partial = partial;
+        if !model.is_empty() {
+            rec.model = model;
+        }
+        rec.status_message = status_message;
+        rec.updated_at_ms = now_millis();
+    }
+}
+
+enum TranslateTaskOutcome {
+    Done { translated: String, model: String },
+    Error(String),
+    Aborted,
+}
+
+fn finish_translate_task(task_id: &str, outcome: TranslateTaskOutcome) {
+    let mut guard = translate_task_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(rec) = guard.get_mut(task_id) else {
+        return;
+    };
+    if rec.status == "aborted" {
+        return;
+    }
+    rec.updated_at_ms = now_millis();
+    match outcome {
+        TranslateTaskOutcome::Done { translated, model } => {
+            rec.status = "done".to_owned();
+            rec.translated = translated.clone();
+            rec.partial = translated;
+            rec.model = model;
+            rec.status_message.clear();
+            rec.error = None;
+        }
+        TranslateTaskOutcome::Error(msg) => {
+            rec.status = "error".to_owned();
+            rec.error = Some(msg);
+            rec.status_message.clear();
+        }
+        TranslateTaskOutcome::Aborted => {
+            rec.status = "aborted".to_owned();
+            rec.status_message = "Aborted".to_owned();
+        }
+    }
+}
+
+fn push_channel_event(
+    hub: Option<&Arc<PushHub>>,
+    owner_id: i64,
+    channel: &str,
+    task_id: &str,
+    payload: Value,
+) {
+    let Some(hub) = hub else {
+        return;
+    };
+    let mut obj = payload.as_object().cloned().unwrap_or_default();
+    obj.entry("channel".to_owned())
+        .or_insert_with(|| Value::String(channel.to_owned()));
+    obj.entry("taskId".to_owned())
+        .or_insert_with(|| Value::String(task_id.to_owned()));
+    if let Ok(text) = serde_json::to_string(&Value::Object(obj)) {
+        hub.deliver(
+            channel,
+            task_id,
+            &owner_id.to_string(),
+            None,
+            Arc::from(text),
+        );
+    }
+}
+
+struct ConvTranslateBinding {
+    conv_id: String,
+    turn_id: String,
+    field: String,
+    msg_id: Option<String>,
+    expected_projection_revision: i64,
+    initial_projection: Map<String, Value>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_turn_translation(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    task_id: &str,
+    binding: &ConvTranslateBinding,
+    translated: &str,
+    target_lang: &str,
+    model: &str,
+) {
+    let mut expected_rev = binding.expected_projection_revision;
+    let mut current_proj = binding.initial_projection.clone();
+
+    for attempt in 0..5 {
+        if attempt > 0 {
+            let mut tq = Map::new();
+            tq.insert(
+                "conversation_id".to_owned(),
+                Value::String(binding.conv_id.clone()),
+            );
+            tq.insert("turn_id".to_owned(), Value::String(binding.turn_id.clone()));
+            tq.insert("user_id".to_owned(), Value::from(owner_id));
+            match routes.query("turn.get", tq).await {
+                Ok(Value::Object(turn_obj)) => {
+                    expected_rev = turn_obj
+                        .get("projectionRevision")
+                        .or_else(|| turn_obj.get("projection_revision"))
+                        .and_then(is_strict_int)
+                        .unwrap_or(expected_rev);
+                    current_proj = turn_obj
+                        .get("projection")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                _ => break,
+            }
+        }
+
+        let mut patched = current_proj.clone();
+        patched.insert(binding.field.clone(), Value::String(translated.to_owned()));
+        patched.insert(
+            "translation".to_owned(),
+            json!({
+                "status": "done",
+                "targetLanguage": target_lang,
+                "model": model,
+            }),
+        );
+
+        let mut upd = Map::new();
+        upd.insert(
+            "conversation_id".to_owned(),
+            Value::String(binding.conv_id.clone()),
+        );
+        upd.insert("user_id".to_owned(), Value::from(owner_id));
+        upd.insert("turn_id".to_owned(), Value::String(binding.turn_id.clone()));
+        upd.insert("projection".to_owned(), Value::Object(patched));
+        upd.insert(
+            "expected_projection_revision".to_owned(),
+            Value::from(expected_rev),
+        );
+        upd.insert("preserve_activity".to_owned(), Value::Bool(false));
+        let cmd_id = format!("translate:{task_id}:{expected_rev}");
+        match routes
+            .command("turn.projection.update", upd, Some(cmd_id))
+            .await
+        {
+            Ok(_) => break,
+            Err(err) if err.code == "database_conflict" || err.code == "turn_projection_stale" => {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn push_translate_frame(
+    hub: Option<&Arc<PushHub>>,
+    owner_id: i64,
+    task_id: &str,
+    binding: Option<&ConvTranslateBinding>,
+    mut frame: Value,
+) {
+    if let Some(cb) = binding {
+        if let Some(obj) = frame.as_object_mut() {
+            obj.insert("convId".to_owned(), Value::String(cb.conv_id.clone()));
+            obj.insert("turnId".to_owned(), Value::String(cb.turn_id.clone()));
+            obj.insert("field".to_owned(), Value::String(cb.field.clone()));
+            if let Some(mid) = &cb.msg_id {
+                obj.insert("msgId".to_owned(), Value::String(mid.clone()));
+            }
+        }
+    }
+    push_channel_event(hub, owner_id, "translate", task_id, frame);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_translate_background_task(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: String,
+    source_text: String,
+    target_lang: String,
+    source_lang: String,
+    conv_binding: Option<ConvTranslateBinding>,
+) -> String {
+    let task_id = format!(
+        "tr_{}",
+        random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()))
+    );
+    let mut abort_rx = register_translate_task(owner_id, tenant.clone(), task_id.clone());
+    let store = routes.store_arc();
+    let data_dir = routes.data_dir();
+    let hub = routes.push_hub().cloned();
+    let tid = task_id.clone();
+
+    tokio::spawn(async move {
+        let bg_routes = NativeRoutes::with_store(store).with_data_dir(data_dir);
+        let (masked_full, segments, has_translatable) = extract_notranslate_segments(&source_text);
+
+        if !has_translatable {
+            let final_text = restore_notranslate_segments(&masked_full, &segments);
+            let model = "passthrough".to_owned();
+            if let Some(ref binding) = conv_binding {
+                persist_turn_translation(
+                    &bg_routes,
+                    owner_id,
+                    &tid,
+                    binding,
+                    &final_text,
+                    &target_lang,
+                    &model,
+                )
+                .await;
+            }
+            finish_translate_task(
+                &tid,
+                TranslateTaskOutcome::Done {
+                    translated: final_text,
+                    model: model.clone(),
+                },
+            );
+            push_translate_frame(
+                hub.as_ref(),
+                owner_id,
+                &tid,
+                conv_binding.as_ref(),
+                json!({
+                    "type": "done",
+                    "status": "done",
+                    "model": model,
+                }),
+            );
+            return;
+        }
+
+        let mt_cfg = load_mt_provider_config(&bg_routes.config_dir()).await;
+        let chunks = chunk_text_for_translation(&masked_full, TRANSLATE_CHUNK_MAX_CHARS);
+        let total_chunks = chunks.len();
+        let mut accumulated_masked = String::new();
+        let mut used_model = String::new();
+
+        for (idx, (chunk, sep_before)) in chunks.into_iter().enumerate() {
+            if *abort_rx.borrow() {
+                finish_translate_task(&tid, TranslateTaskOutcome::Aborted);
+                push_translate_frame(
+                    hub.as_ref(),
+                    owner_id,
+                    &tid,
+                    conv_binding.as_ref(),
+                    json!({ "type": "aborted", "status": "aborted" }),
+                );
+                return;
+            }
+
+            let step = tokio::select! {
+                biased;
+                _ = abort_rx.wait_for(|v| *v) => None,
+                res = translate_chunk(
+                    &bg_routes,
+                    owner_id,
+                    &tenant,
+                    &chunk,
+                    &target_lang,
+                    &source_lang,
+                    mt_cfg.as_ref(),
+                ) => Some(res),
+            };
+
+            let Some(res) = step else {
+                finish_translate_task(&tid, TranslateTaskOutcome::Aborted);
+                push_translate_frame(
+                    hub.as_ref(),
+                    owner_id,
+                    &tid,
+                    conv_binding.as_ref(),
+                    json!({ "type": "aborted", "status": "aborted" }),
+                );
+                return;
+            };
+
+            match res {
+                Ok((translated_chunk, model)) => {
+                    accumulated_masked.push_str(sep_before);
+                    accumulated_masked.push_str(&translated_chunk);
+                    used_model = model;
+                    let partial_restored =
+                        restore_notranslate_segments(&accumulated_masked, &segments);
+                    let status_msg = if total_chunks > 1 {
+                        format!("Translating ({}/{total_chunks})…", idx + 1)
+                    } else {
+                        "Translating…".to_owned()
+                    };
+                    update_translate_task_partial(
+                        &tid,
+                        partial_restored.clone(),
+                        used_model.clone(),
+                        status_msg.clone(),
+                    );
+                    if idx + 1 < total_chunks {
+                        push_translate_frame(
+                            hub.as_ref(),
+                            owner_id,
+                            &tid,
+                            conv_binding.as_ref(),
+                            json!({
+                                "type": "running",
+                                "status": "running",
+                                "partial": partial_restored,
+                                "statusMessage": status_msg,
+                            }),
+                        );
+                    }
+                }
+                Err(err) => {
+                    let msg = err.message().to_owned();
+                    finish_translate_task(&tid, TranslateTaskOutcome::Error(msg.clone()));
+                    push_translate_frame(
+                        hub.as_ref(),
+                        owner_id,
+                        &tid,
+                        conv_binding.as_ref(),
+                        json!({
+                            "type": "error",
+                            "status": "error",
+                            "error": msg,
+                        }),
+                    );
+                    return;
+                }
+            }
+        }
+
+        if *abort_rx.borrow() {
+            finish_translate_task(&tid, TranslateTaskOutcome::Aborted);
+            push_translate_frame(
+                hub.as_ref(),
+                owner_id,
+                &tid,
+                conv_binding.as_ref(),
+                json!({ "type": "aborted", "status": "aborted" }),
+            );
+            return;
+        }
+
+        let final_text = restore_notranslate_segments(&accumulated_masked, &segments);
+        if let Some(ref binding) = conv_binding {
+            persist_turn_translation(
+                &bg_routes,
+                owner_id,
+                &tid,
+                binding,
+                &final_text,
+                &target_lang,
+                &used_model,
+            )
+            .await;
+        }
+        finish_translate_task(
+            &tid,
+            TranslateTaskOutcome::Done {
+                translated: final_text,
+                model: used_model.clone(),
+            },
+        );
+        push_translate_frame(
+            hub.as_ref(),
+            owner_id,
+            &tid,
+            conv_binding.as_ref(),
+            json!({
+                "type": "done",
+                "status": "done",
+                "model": used_model,
+            }),
+        );
+    });
+
+    task_id
+}
+
+// ── Native search helpers (`tofu_search_native`) ────────────────────────
+
+async fn load_search_runtime_config(
+    routes: &NativeRoutes,
+    max_chars_per_page: Option<usize>,
+) -> Result<RuntimeConfig, String> {
+    let mut cfg = RuntimeConfig::from_env();
+    // Always enforce SSRF / private-address blocking for agent search routes.
+    cfg.safety.block_private_addresses = true;
+    if let Some(mc) = max_chars_per_page {
+        cfg.max_chars = mc;
+    }
+
+    let cfg_path = routes.config_dir().join("server_config.json");
+    match tokio::fs::read_to_string(&cfg_path).await {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let parsed =
+                json_lite::parse(&raw).map_err(|e| format!("Invalid server_config.json: {e}"))?;
+            cfg.safety.skip_domains = strict_saved_skip_domains(&parsed)?;
+            cfg.safety.fetch_skip_domains = saved_fetch_skip_domains(parsed.get("search"));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("Failed to read server_config.json: {err}"));
+        }
+    }
+
+    Ok(cfg)
+}
+
+fn search_candidate_to_json(c: &SearchCandidate) -> Value {
+    let mut obj = Map::new();
+    obj.insert("title".to_owned(), Value::String(c.title.clone()));
+    obj.insert("url".to_owned(), Value::String(c.url.clone()));
+    obj.insert("snippet".to_owned(), Value::String(c.snippet.clone()));
+    obj.insert("source".to_owned(), Value::String(c.source.clone()));
+    if !c.sources.is_empty() {
+        obj.insert("sources".to_owned(), json!(c.sources));
+    }
+    if !c.full_content.is_empty() {
+        obj.insert("content".to_owned(), Value::String(c.full_content.clone()));
+        obj.insert(
+            "full_content".to_owned(),
+            Value::String(c.full_content.clone()),
+        );
+    }
+    if !c.published_date.is_empty() {
+        obj.insert(
+            "published_date".to_owned(),
+            Value::String(c.published_date.clone()),
+        );
+    } else if !c.publish_date.is_empty() {
+        obj.insert(
+            "published_date".to_owned(),
+            Value::String(c.publish_date.clone()),
+        );
+    }
+    if !c.fetch_status.is_empty() {
+        obj.insert(
+            "fetch_status".to_owned(),
+            Value::String(c.fetch_status.clone()),
+        );
+    }
+    if !c.relevance.is_empty() {
+        obj.insert("relevance".to_owned(), Value::String(c.relevance.clone()));
+    }
+    obj.insert("engine_count".to_owned(), Value::from(c.engine_count));
+    obj.insert("rrf_score".to_owned(), Value::from(c.rrf_score));
+    Value::Object(obj)
+}
+
+fn search_diagnostics_to_json(d: &SearchDiagnostics) -> Value {
+    json!({
+        "reason": d.reason,
+        "reason_detail": d.reason_detail,
+        "engine_ok": d.engine_ok,
+        "engine_empty": d.engine_empty,
+        "engine_errors": d.engine_errors,
+        "engine_unavailable": d.engine_unavailable,
+        "engine_warnings": d.engine_warnings,
+        "constraint_rejected": d.constraint_rejected,
+        "weak_match_count": d.weak_match_count,
+        "fallback_attempts": d.fallback_attempts,
+        "unverified_count": d.unverified_count,
+        "deadline_hit": d.deadline_hit,
+    })
+}
+
+// ── Route matching & HTTP handlers ──────────────────────────────────────
 
 enum TranslateAgentsRoute {
     TranslateSync,
     TranslateStart,
-    TranslatePoll,
+    TranslatePoll(String),
     TranslatePollBatch,
-    TranslateAbort,
+    TranslateAbort(String),
     TranslateMtTest,
     AgentsTranslateStart,
-    AgentsTranslatePoll,
+    AgentsTranslatePoll(String),
     AgentsTranslatePollBatch,
     AgentsBrowserFetch,
     AgentsImageGen,
@@ -78,14 +1381,14 @@ fn match_route(method: &Method, path: &str) -> Option<TranslateAgentsRoute> {
         (&Method::GET | &Method::HEAD, _) => {
             if let Some(raw_id) = path.strip_prefix("/api/v4/translate/poll/") {
                 if !raw_id.is_empty() && !raw_id.contains('/') {
-                    let _ = percent_decode_segment(raw_id)?;
-                    return Some(TranslateAgentsRoute::TranslatePoll);
+                    let task_id = percent_decode_segment(raw_id)?;
+                    return Some(TranslateAgentsRoute::TranslatePoll(task_id));
                 }
             }
             if let Some(raw_id) = path.strip_prefix("/api/v4/agents/translate/poll/") {
                 if !raw_id.is_empty() && !raw_id.contains('/') {
-                    let _ = percent_decode_segment(raw_id)?;
-                    return Some(TranslateAgentsRoute::AgentsTranslatePoll);
+                    let task_id = percent_decode_segment(raw_id)?;
+                    return Some(TranslateAgentsRoute::AgentsTranslatePoll(task_id));
                 }
             }
             None
@@ -93,8 +1396,8 @@ fn match_route(method: &Method, path: &str) -> Option<TranslateAgentsRoute> {
         (&Method::POST, _) => {
             if let Some(raw_id) = path.strip_prefix("/api/v4/translate/abort/") {
                 if !raw_id.is_empty() && !raw_id.contains('/') {
-                    let _ = percent_decode_segment(raw_id)?;
-                    return Some(TranslateAgentsRoute::TranslateAbort);
+                    let task_id = percent_decode_segment(raw_id)?;
+                    return Some(TranslateAgentsRoute::TranslateAbort(task_id));
                 }
             }
             None
@@ -141,8 +1444,10 @@ fn raw_json_status(
     json_bytes_response(method, status, bytes, Some("no-store"), &[])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_poll_batch_inner(
-    _routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -165,10 +1470,7 @@ fn handle_poll_batch_inner(
             ));
         }
     };
-    let items: Vec<Value> = task_ids
-        .into_iter()
-        .map(|tid| json!({ "taskId": tid, "status": "not_found" }))
-        .collect();
+    let items = poll_translate_batch(owner, tenant, &task_ids);
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -189,62 +1491,102 @@ pub(crate) async fn handle(
 ) -> Option<Response<BoxBody>> {
     let route = match_route(method, path)?;
     match route {
-        TranslateAgentsRoute::TranslatePoll => {
-            if let Err(r) = require_scope_opt(method, path, principal, None, request_id) {
-                return Some(r);
+        TranslateAgentsRoute::TranslatePoll(task_id) => {
+            let owner = match require_scope_opt(method, path, principal, None, request_id) {
+                Ok(o) => o,
+                Err(r) => return Some(r),
+            };
+            let tenant = tenant_id_str(principal);
+            match get_translate_task(owner, &tenant, &task_id) {
+                Some(payload) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &payload,
+                    request_id,
+                )),
+                None => Some(raw_json_status(
+                    method,
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": "Task not found", "status": "not_found" }),
+                    request_id,
+                )),
             }
-            Some(raw_json_status(
-                method,
-                StatusCode::NOT_FOUND,
-                &json!({ "error": "Task not found", "status": "not_found" }),
-                request_id,
-            ))
         }
-        TranslateAgentsRoute::AgentsTranslatePoll => {
-            if let Err(r) = require_scope_opt(
+        TranslateAgentsRoute::AgentsTranslatePoll(task_id) => {
+            let owner = match require_scope_opt(
                 method,
                 path,
                 principal,
                 Some("agents:translate"),
                 request_id,
             ) {
-                return Some(r);
+                Ok(o) => o,
+                Err(r) => return Some(r),
+            };
+            let tenant = tenant_id_str(principal);
+            match get_translate_task(owner, &tenant, &task_id) {
+                Some(payload) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &payload,
+                    request_id,
+                )),
+                None => Some(raw_json_status(
+                    method,
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": "Task not found", "status": "not_found" }),
+                    request_id,
+                )),
             }
-            Some(raw_json_status(
-                method,
-                StatusCode::NOT_FOUND,
-                &json!({ "error": "Task not found", "status": "not_found" }),
-                request_id,
-            ))
         }
         TranslateAgentsRoute::TranslatePollBatch => {
-            if let Err(r) = require_scope_opt(method, path, principal, None, request_id) {
-                return Some(r);
-            }
-            handle_poll_batch_inner(routes, method, path, headers, body, request_id)
+            let owner = match require_scope_opt(method, path, principal, None, request_id) {
+                Ok(o) => o,
+                Err(r) => return Some(r),
+            };
+            let tenant = tenant_id_str(principal);
+            handle_poll_batch_inner(owner, &tenant, method, path, headers, body, request_id)
         }
         TranslateAgentsRoute::AgentsTranslatePollBatch => {
-            if let Err(r) = require_scope_opt(
+            let owner = match require_scope_opt(
                 method,
                 path,
                 principal,
                 Some("agents:translate"),
                 request_id,
             ) {
-                return Some(r);
-            }
-            handle_poll_batch_inner(routes, method, path, headers, body, request_id)
+                Ok(o) => o,
+                Err(r) => return Some(r),
+            };
+            let tenant = tenant_id_str(principal);
+            handle_poll_batch_inner(owner, &tenant, method, path, headers, body, request_id)
         }
-        TranslateAgentsRoute::TranslateAbort => {
-            if let Err(r) = require_scope_opt(method, path, principal, None, request_id) {
-                return Some(r);
+        TranslateAgentsRoute::TranslateAbort(task_id) => {
+            let owner = match require_scope_opt(method, path, principal, None, request_id) {
+                Ok(o) => o,
+                Err(r) => return Some(r),
+            };
+            let tenant = tenant_id_str(principal);
+            if abort_translate_task(owner, &tenant, &task_id) {
+                Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "aborted": true,
+                        "taskId": task_id,
+                        "status": "aborted",
+                    }),
+                    request_id,
+                ))
+            } else {
+                Some(v4_not_found(method, "Task not found", path, request_id))
             }
-            Some(v4_not_found(method, "Task not found", path, request_id))
         }
         TranslateAgentsRoute::TranslateSync => {
-            if let Err(r) = require_scope_opt(method, path, principal, None, request_id) {
-                return Some(r);
-            }
+            let owner = match require_scope_opt(method, path, principal, None, request_id) {
+                Ok(o) => o,
+                Err(r) => return Some(r),
+            };
             let parsed = match parse_json_body(body, headers, false, false, None) {
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
@@ -269,12 +1611,76 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            Some(v4_native_route_unavailable(
-                method,
-                "Synchronous translation is not implemented in the native host.",
-                path,
-                request_id,
-            ))
+            let target_lang = parsed
+                .get("targetLang")
+                .or_else(|| parsed.get("target_lang"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("English");
+            let source_lang = parsed
+                .get("sourceLang")
+                .or_else(|| parsed.get("source_lang"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+
+            let (masked, segments, has_translatable) = extract_notranslate_segments(text);
+            if !has_translatable {
+                let restored = restore_notranslate_segments(&masked, &segments);
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({ "translated": restored, "model": "passthrough" }),
+                    request_id,
+                ));
+            }
+
+            let tenant = tenant_id_str(principal);
+            let mt_cfg = load_mt_provider_config(&routes.config_dir()).await;
+            match translate_chunk(
+                routes,
+                owner,
+                &tenant,
+                &masked,
+                target_lang,
+                source_lang,
+                mt_cfg.as_ref(),
+            )
+            .await
+            {
+                Ok((translated_masked, model_name)) => {
+                    let out = restore_notranslate_segments(&translated_masked, &segments);
+                    Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({ "translated": out, "model": model_name }),
+                        request_id,
+                    ))
+                }
+                Err(TranslateError::NoSlot(msg)) => Some(v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "no_slot",
+                    &msg,
+                    path,
+                    request_id,
+                )),
+                Err(TranslateError::Timeout(msg)) => Some(v4_status_problem(
+                    method,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    &msg,
+                    path,
+                    request_id,
+                )),
+                Err(TranslateError::Upstream(msg)) => Some(v4_status_problem(
+                    method,
+                    StatusCode::BAD_GATEWAY,
+                    &msg,
+                    path,
+                    request_id,
+                )),
+            }
         }
         TranslateAgentsRoute::TranslateStart => {
             let owner = match require_scope_opt(method, path, principal, None, request_id) {
@@ -315,7 +1721,34 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if !conv_id.is_empty() {
+            let target_lang = parsed
+                .get("targetLang")
+                .or_else(|| parsed.get("target_lang"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("English")
+                .to_owned();
+            let source_lang = parsed
+                .get("sourceLang")
+                .or_else(|| parsed.get("source_lang"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let msg_id = parsed
+                .get("msgId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let provided_text = parsed
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+
+            let (source_text, conv_binding) = if !conv_id.is_empty() {
                 let mut tq = Map::new();
                 tq.insert(
                     "conversation_id".to_owned(),
@@ -323,35 +1756,73 @@ pub(crate) async fn handle(
                 );
                 tq.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
                 tq.insert("user_id".to_owned(), Value::from(owner));
-                match routes.query("turn.get", tq).await {
+                let turn_val = match routes.query("turn.get", tq).await {
                     Ok(Value::Null) => {
                         return Some(v4_not_found(method, "Turn not found", path, request_id));
                     }
-                    Ok(_) => {
-                        return Some(v4_native_route_unavailable(
-                            method,
-                            "Async translation start is not implemented in the native host.",
-                            path,
-                            request_id,
-                        ));
-                    }
+                    Ok(v) => v,
                     Err(err) => {
                         return Some(v4_storage_problem(method, &err, path, request_id, false));
                     }
+                };
+                let turn_obj = turn_val.as_object();
+                let projection = turn_obj
+                    .and_then(|o| o.get("projection"))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let expected_rev = turn_obj
+                    .and_then(|o| {
+                        o.get("projectionRevision")
+                            .or_else(|| o.get("projection_revision"))
+                    })
+                    .and_then(is_strict_int)
+                    .unwrap_or(0);
+                let resolved_text = if !provided_text.is_empty() {
+                    provided_text.to_owned()
+                } else {
+                    projection
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                if resolved_text.is_empty() {
+                    return Some(v4_bad_request(method, "No text", path, request_id));
                 }
-            }
-            let text = parsed
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if text.is_empty() {
-                return Some(v4_bad_request(method, "No text", path, request_id));
-            }
-            Some(v4_native_route_unavailable(
+                (
+                    resolved_text,
+                    Some(ConvTranslateBinding {
+                        conv_id: conv_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        field: field.to_owned(),
+                        msg_id,
+                        expected_projection_revision: expected_rev,
+                        initial_projection: projection,
+                    }),
+                )
+            } else {
+                if provided_text.is_empty() {
+                    return Some(v4_bad_request(method, "No text", path, request_id));
+                }
+                (provided_text.to_owned(), None)
+            };
+
+            let tenant = tenant_id_str(principal);
+            let task_id = spawn_translate_background_task(
+                routes,
+                owner,
+                tenant,
+                source_text,
+                target_lang,
+                source_lang,
+                conv_binding,
+            );
+            Some(v4_json_response(
                 method,
-                "Async translation start is not implemented in the native host.",
-                path,
+                StatusCode::OK,
+                &json!({ "taskId": task_id, "status": "running" }),
                 request_id,
             ))
         }
@@ -381,7 +1852,11 @@ pub(crate) async fn handle(
                     ));
                 }
             };
-            let api_key = mt_cfg.get("api_key").and_then(Value::as_str).unwrap_or("");
+            let api_key = mt_cfg
+                .get("api_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
             if api_key.is_empty() {
                 return Some(raw_json_status(
                     method,
@@ -390,23 +1865,61 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            Some(v4_native_route_unavailable(
-                method,
-                "Machine translation test is not implemented in the native host.",
-                path,
-                request_id,
-            ))
+            let app_id = mt_cfg
+                .get("app_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let api_url = mt_cfg
+                .get("api_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let source = parsed
+                .get("source")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("en");
+            let target = parsed
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("zh");
+            let text = parsed
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Hello, world!");
+
+            match niutrans_translate(api_url, api_key, app_id, text, source, target).await {
+                Ok(translated) => Some(raw_json_status(
+                    method,
+                    StatusCode::OK,
+                    &json!({ "ok": true, "translated": translated }),
+                    request_id,
+                )),
+                Err((_, msg)) => Some(raw_json_status(
+                    method,
+                    StatusCode::OK,
+                    &json!({ "ok": false, "error": msg }),
+                    request_id,
+                )),
+            }
         }
         TranslateAgentsRoute::AgentsTranslateStart => {
-            if let Err(r) = require_scope_opt(
+            let owner = match require_scope_opt(
                 method,
                 path,
                 principal,
                 Some("agents:translate"),
                 request_id,
             ) {
-                return Some(r);
-            }
+                Ok(o) => o,
+                Err(r) => return Some(r),
+            };
             let parsed = match parse_json_body(
                 body,
                 headers,
@@ -433,10 +1946,37 @@ pub(crate) async fn handle(
             if text.is_empty() {
                 return Some(v4_bad_request(method, "text is required", path, request_id));
             }
-            Some(v4_native_route_unavailable(
+            let source_lang = parsed
+                .get("source_lang")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let target_lang = parsed
+                .get("target_lang")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("English")
+                .to_owned();
+            let tenant = tenant_id_str(principal);
+            let task_id = spawn_translate_background_task(
+                routes,
+                owner,
+                tenant,
+                text.to_owned(),
+                target_lang,
+                source_lang,
+                None,
+            );
+            Some(v4_json_response(
                 method,
-                "Agent translation start is not implemented in the native host.",
-                path,
+                StatusCode::OK,
+                &json!({
+                    "task_id": task_id,
+                    "taskId": task_id,
+                    "status": "running",
+                }),
                 request_id,
             ))
         }
@@ -458,19 +1998,97 @@ pub(crate) async fn handle(
             if url.is_empty() || url.chars().count() > 2000 {
                 return Some(v4_bad_request(method, "url is required", path, request_id));
             }
-            Some(v4_native_route_unavailable(
+            if let Err(err) = validate_public_fetch_url_async(url, None).await {
+                return Some(v4_bad_request(method, &err, path, request_id));
+            }
+            let fetch_headers = vec![
+                (
+                    "User-Agent".to_owned(),
+                    "Mozilla/5.0 (compatible; TofuAgent/1.0)".to_owned(),
+                ),
+                (
+                    "Accept".to_owned(),
+                    "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5"
+                        .to_owned(),
+                ),
+            ];
+            let resp = match request_bytes(
+                "GET",
+                url,
+                &fetch_headers,
+                None,
+                30,
+                true,
+                MAX_BROWSER_FETCH_BYTES,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let status = if e.timed_out {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
+                    return Some(v4_status_problem(
+                        method, status, &e.detail, path, request_id,
+                    ));
+                }
+            };
+            if !(200..300).contains(&resp.status) {
+                return Some(v4_status_problem(
+                    method,
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Upstream fetch returned HTTP {}", resp.status),
+                    path,
+                    request_id,
+                ));
+            }
+            let content_type = resp
+                .headers
+                .get("content-type")
+                .map(|s| {
+                    s.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                })
+                .unwrap_or_default();
+            let raw_str = String::from_utf8_lossy(&resp.body);
+            let extracted = if content_type == "text/plain"
+                || content_type == "application/json"
+                || content_type.ends_with("+json")
+            {
+                raw_str.into_owned()
+            } else {
+                let parsed_html = tofu_browser::content::parse_html(&raw_str);
+                tofu_browser::content::clean_text(&parsed_html.parts)
+            };
+            let text = truncate_chars(&extracted, MAX_BROWSER_FETCH_CHARS);
+            let length = text.chars().count();
+            Some(v4_json_response(
                 method,
-                "Agent browser fetch is not implemented in the native host.",
-                path,
+                StatusCode::OK,
+                &json!({
+                    "url": url,
+                    "text": text,
+                    "length": length,
+                }),
                 request_id,
             ))
         }
         TranslateAgentsRoute::AgentsImageGen => {
-            if let Err(r) =
-                require_scope_opt(method, path, principal, Some("agents:image"), request_id)
-            {
-                return Some(r);
-            }
+            let owner = match require_scope_opt(
+                method,
+                path,
+                principal,
+                Some("agents:image"),
+                request_id,
+            ) {
+                Ok(o) => o,
+                Err(r) => return Some(r),
+            };
             let parsed = match parse_json_body(
                 body,
                 headers,
@@ -501,19 +2119,20 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            Some(v4_native_route_unavailable(
-                method,
-                "Agent image generation is not implemented in the native host.",
-                path,
-                request_id,
-            ))
+            let tenant = tenant_id_str(principal);
+            Some(
+                generate_image_for_owner(routes, owner, &tenant, &parsed, method, path, request_id)
+                    .await,
+            )
         }
         TranslateAgentsRoute::AgentsSearch | TranslateAgentsRoute::AgentsSearchAsync => {
-            if let Err(r) =
-                require_scope_opt(method, path, principal, Some("agents:search"), request_id)
-            {
-                return Some(r);
-            }
+            let is_async = matches!(route, TranslateAgentsRoute::AgentsSearchAsync);
+            let owner =
+                match require_scope_opt(method, path, principal, Some("agents:search"), request_id)
+                {
+                    Ok(o) => o,
+                    Err(r) => return Some(r),
+                };
             let parsed = match parse_json_body(
                 body,
                 headers,
@@ -547,39 +2166,246 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if let Some(mr) = parsed.get("max_results").filter(|v| !v.is_null()) {
-                if is_strict_int(mr).is_none_or(|v| !(1..=50).contains(&v)) {
+            let max_results = match parsed.get("max_results").filter(|v| !v.is_null()) {
+                None => 6usize,
+                Some(mr) => match is_strict_int(mr).filter(|v| (1..=50).contains(v)) {
+                    Some(v) => v as usize,
+                    None => {
+                        return Some(v4_bad_request(
+                            method,
+                            "max_results must be between 1 and 50",
+                            path,
+                            request_id,
+                        ));
+                    }
+                },
+            };
+            let max_chars_per_page = match parsed.get("max_chars_per_page").filter(|v| !v.is_null())
+            {
+                None => None,
+                Some(mc) => match is_strict_int(mc).filter(|v| (1000..=200_000).contains(v)) {
+                    Some(v) => Some(v as usize),
+                    None => {
+                        return Some(v4_bad_request(
+                            method,
+                            "max_chars_per_page must be between 1000 and 200000",
+                            path,
+                            request_id,
+                        ));
+                    }
+                },
+            };
+            let freshness = parsed
+                .get("freshness")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            let fetch_pages = parsed
+                .get("fetch_pages")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let engines = match parsed.get("engines").filter(|v| !v.is_null()) {
+                None => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Some(v4_bad_request(
+                                method,
+                                "engines must be an array of strings",
+                                path,
+                                request_id,
+                            ));
+                        };
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_owned());
+                        }
+                    }
+                    out
+                }
+                _ => {
                     return Some(v4_bad_request(
                         method,
-                        "max_results must be between 1 and 50",
+                        "engines must be an array of strings",
                         path,
                         request_id,
                     ));
                 }
+            };
+
+            let cfg = match load_search_runtime_config(routes, max_chars_per_page).await {
+                Ok(c) => c,
+                Err(msg) => return Some(v4_internal_error(method, &msg, path, request_id)),
+            };
+            let runtime = match SearchRuntime::new(cfg) {
+                Ok(rt) => rt,
+                Err(msg) => return Some(v4_internal_error(method, &msg, path, request_id)),
+            };
+            let search_req = SearchRequest {
+                query: q.to_owned(),
+                max_results,
+                freshness,
+                fetch_pages,
+                content_budget_chars: Some(max_chars_per_page.unwrap_or(18_000)),
+                fetch_tool_name: "fetch_page".to_owned(),
+                engines,
+            };
+
+            if !is_async {
+                let resp = runtime.web_search(&search_req).await;
+                let results: Vec<Value> =
+                    resp.results.iter().map(search_candidate_to_json).collect();
+                let count = results.len();
+                let diagnostics = search_diagnostics_to_json(&resp.diagnostics);
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "query": q,
+                        "results": results,
+                        "count": count,
+                        "diagnostics": diagnostics,
+                        "formatted": resp.formatted,
+                    }),
+                    request_id,
+                ));
             }
-            if let Some(mc) = parsed.get("max_chars_per_page").filter(|v| !v.is_null()) {
-                if is_strict_int(mc).is_none_or(|v| !(1000..=200_000).contains(&v)) {
-                    return Some(v4_bad_request(
-                        method,
-                        "max_chars_per_page must be between 1000 and 200000",
-                        path,
-                        request_id,
-                    ));
+
+            let task_id = format!(
+                "search_{}",
+                random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()))
+            );
+            let mut journal = TaskJournal::new(
+                routes.store_arc(),
+                owner,
+                &task_id,
+                None,
+                "tofu-search-native",
+                &[json!({ "role": "user", "content": q })],
+            );
+            journal.set_metadata("kind", json!("search"));
+            journal.set_metadata("query", json!(q));
+            let journal_active = journal
+                .checkpoint("running", json!({ "kind": "search", "query": q }))
+                .await
+                .is_ok();
+            let hub = routes.push_hub().cloned();
+            let tid = task_id.clone();
+            let query_owned = q.to_owned();
+
+            tokio::spawn(async move {
+                push_channel_event(
+                    hub.as_ref(),
+                    owner,
+                    "search",
+                    &tid,
+                    json!({
+                        "type": "progress",
+                        "status": "running",
+                        "query": query_owned,
+                    }),
+                );
+                let resp = runtime.web_search(&search_req).await;
+                let results: Vec<Value> =
+                    resp.results.iter().map(search_candidate_to_json).collect();
+                let count = results.len();
+                let diagnostics = search_diagnostics_to_json(&resp.diagnostics);
+                let all_engines_failed = results.is_empty()
+                    && resp.diagnostics.engine_ok.is_empty()
+                    && !resp.diagnostics.engine_errors.is_empty();
+                if all_engines_failed {
+                    let err_detail = if !resp.diagnostics.reason_detail.is_empty() {
+                        resp.diagnostics.reason_detail.clone()
+                    } else if !resp.diagnostics.reason.is_empty() {
+                        resp.diagnostics.reason.clone()
+                    } else {
+                        "All search engines failed".to_owned()
+                    };
+                    if journal_active {
+                        let _ = journal
+                            .checkpoint(
+                                "error",
+                                json!({
+                                    "error": err_detail,
+                                    "query": query_owned,
+                                    "diagnostics": diagnostics,
+                                }),
+                            )
+                            .await;
+                    }
+                    push_channel_event(
+                        hub.as_ref(),
+                        owner,
+                        "search",
+                        &tid,
+                        json!({
+                            "type": "error",
+                            "status": "error",
+                            "error": err_detail,
+                            "query": query_owned,
+                            "diagnostics": diagnostics,
+                        }),
+                    );
+                } else {
+                    let payload = json!({
+                        "query": query_owned,
+                        "results": results,
+                        "count": count,
+                        "diagnostics": diagnostics,
+                        "formatted": resp.formatted,
+                    });
+                    if journal_active {
+                        let content_str = serde_json::to_string(&payload).unwrap_or_default();
+                        let _ = journal
+                            .checkpoint(
+                                "done",
+                                json!({
+                                    "content": content_str,
+                                    "query": query_owned,
+                                    "count": count,
+                                    "diagnostics": diagnostics,
+                                }),
+                            )
+                            .await;
+                    }
+                    push_channel_event(
+                        hub.as_ref(),
+                        owner,
+                        "search",
+                        &tid,
+                        json!({
+                            "type": "done",
+                            "status": "done",
+                            "query": query_owned,
+                            "results": results,
+                            "count": count,
+                            "diagnostics": diagnostics,
+                        }),
+                    );
                 }
-            }
-            Some(v4_native_route_unavailable(
+            });
+
+            Some(v4_json_response(
                 method,
-                "Agent search is not implemented in the native host.",
-                path,
+                StatusCode::ACCEPTED,
+                &json!({ "task_id": task_id, "status": "running" }),
                 request_id,
             ))
         }
         TranslateAgentsRoute::AgentsPaperReport | TranslateAgentsRoute::AgentsPaperTranslate => {
-            if let Err(r) =
-                require_scope_opt(method, path, principal, Some("agents:paper"), request_id)
-            {
-                return Some(r);
-            }
+            let is_report = matches!(route, TranslateAgentsRoute::AgentsPaperReport);
+            let owner = match require_scope_opt(
+                method,
+                path,
+                principal,
+                Some("agents:paper"),
+                request_id,
+            ) {
+                Ok(o) => o,
+                Err(r) => return Some(r),
+            };
             let parsed = match parse_json_body(body, headers, false, false, None) {
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
@@ -592,12 +2418,351 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            Some(v4_native_route_unavailable(
-                method,
-                "Agent paper workflow start is not implemented in the native host.",
-                path,
-                request_id,
-            ))
+            let tenant = tenant_id_str(principal);
+            if is_report {
+                Some(
+                    start_paper_report_task(
+                        routes, owner, tenant, &parsed, method, path, request_id,
+                    )
+                    .await,
+                )
+            } else {
+                Some(
+                    start_paper_translate_task(
+                        routes, owner, tenant, &parsed, method, path, request_id,
+                    )
+                    .await,
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http::header::CONTENT_TYPE;
+    use http_body_util::BodyExt;
+
+    struct DummyStore;
+
+    impl ApiStoragePort for DummyStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    fn test_principal(owner: i64, tenant: &str, scopes: &[&str]) -> AuthContext {
+        AuthContext {
+            key_id: format!("test-key-{owner}"),
+            name: "test".to_owned(),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner),
+            account_user_id: owner.to_string(),
+            tenant_id: Some(tenant.to_owned()),
+        }
+    }
+
+    #[test]
+    fn md5_matches_rfc1321_test_vectors() {
+        let vectors: &[(&[u8], &str)] = &[
+            (b"", "d41d8cd98f00b204e9800998ecf8427e"),
+            (b"a", "0cc175b9c0f1b6a831c399e269772661"),
+            (b"abc", "900150983cd24fb0d6963f7d28e17f72"),
+            (b"message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            (
+                b"abcdefghijklmnopqrstuvwxyz",
+                "c3fcd3d76192e4007dfb496cca67e13b",
+            ),
+            (
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+                "d174ab98d277d9f5a5611c2c9f419d9f",
+            ),
+            (
+                b"12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+                "57edf4a22be3c955ac49da2e2107b67a",
+            ),
+        ];
+        for (input, expected) in vectors {
+            assert_eq!(md5_hex(input), *expected);
+        }
+        // Verify NiuTrans v2 sorted-key signing determinism.
+        let sig = niutrans_v2_sign(
+            "app123",
+            "secret456",
+            "en",
+            "zh",
+            "Hello 世界",
+            "1700000000",
+        );
+        let expected = md5_hex(
+            "apikey=secret456&appId=app123&from=en&srcText=Hello 世界&timestamp=1700000000&to=zh"
+                .as_bytes(),
+        );
+        assert_eq!(sig, expected);
+        assert_eq!(sig.len(), 32);
+    }
+
+    #[test]
+    fn notranslate_placeholder_roundtrip_handles_chinese_and_passthrough() {
+        let src = "Please translate this: <notranslate>保留这段中文测试</notranslate> and <nt>API_KEY_42</nt> plus <NoTranslate>混合UTF-8文本</NoTranslate>.";
+        let (masked, segments, has_translatable) = extract_notranslate_segments(src);
+        assert!(has_translatable);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0], "保留这段中文测试");
+        assert_eq!(segments[1], "API_KEY_42");
+        assert_eq!(segments[2], "混合UTF-8文本");
+        assert!(masked.contains("__TOFU_NT_0__"));
+        assert!(masked.contains("__TOFU_NT_1__"));
+        assert!(masked.contains("__TOFU_NT_2__"));
+        assert!(!masked.contains("保留这段中文测试"));
+
+        // Simulated translation with mixed-case placeholder normalization.
+        let simulated = "请翻译这个：__TOFU_NT_0__ 和 __tofu_nt_1__ 以及 __TOFU_NT_2__。";
+        let restored = restore_notranslate_segments(simulated, &segments);
+        assert_eq!(
+            restored,
+            "请翻译这个：保留这段中文测试 和 API_KEY_42 以及 混合UTF-8文本。"
+        );
+
+        // Passthrough when nothing outside <notranslate>/<nt> remains.
+        let only_nt = "  <notranslate>无需翻译的中文</notranslate>\n<nt>12345</nt>  ";
+        let (m2, segs2, has_t2) = extract_notranslate_segments(only_nt);
+        assert!(!has_t2);
+        assert_eq!(
+            restore_notranslate_segments(&m2, &segs2),
+            "  无需翻译的中文\n12345  "
+        );
+
+        // Multibyte Chinese paragraph chunking is lossless.
+        let long_zh = "第一段中文内容\n\n第二段中文内容\n\n第三段很长的中文内容测试切分";
+        let chunks = chunk_text_for_translation(long_zh, 8);
+        assert!(chunks.len() >= 3);
+        let mut rebuilt = String::new();
+        for (chunk, sep) in chunks {
+            rebuilt.push_str(sep);
+            rebuilt.push_str(&chunk);
+        }
+        assert_eq!(rebuilt, long_zh);
+    }
+
+    #[tokio::test]
+    async fn translate_registry_start_poll_batch_and_abort_lifecycle() {
+        let owner_a = 9101;
+        let owner_b = 9102;
+        let tenant = "tenant-reg-test";
+        let task_id = format!("tr_unit_lifecycle_{}", now_millis());
+        let abort_rx = register_translate_task(owner_a, tenant.to_owned(), task_id.clone());
+        assert!(!*abort_rx.borrow());
+
+        // Owner + tenant isolation on single poll.
+        let polled = get_translate_task(owner_a, tenant, &task_id).expect("owner can poll");
+        assert_eq!(polled["status"], json!("running"));
+        assert_eq!(polled["taskId"], json!(task_id));
+        assert!(get_translate_task(owner_b, tenant, &task_id).is_none());
+        assert!(get_translate_task(owner_a, "other-tenant", &task_id).is_none());
+
+        // Partial update surfaces on poll and poll-batch.
+        update_translate_task_partial(
+            &task_id,
+            "阶段译文".to_owned(),
+            "test-model".to_owned(),
+            "Translating (1/2)…".to_owned(),
+        );
+        let batch = poll_translate_batch(
+            owner_a,
+            tenant,
+            &[json!(task_id.clone()), json!("tr_missing_task")],
+        );
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0]["status"], json!("running"));
+        assert_eq!(batch[0]["partial"], json!("阶段译文"));
+        assert_eq!(batch[0]["model"], json!("test-model"));
+        assert_eq!(batch[1]["taskId"], json!("tr_missing_task"));
+        assert_eq!(batch[1]["status"], json!("not_found"));
+
+        // Foreign owner cannot abort; owning user aborts cleanly and signals watch channel.
+        assert!(!abort_translate_task(owner_b, tenant, &task_id));
+        assert!(!*abort_rx.borrow());
+        assert!(abort_translate_task(owner_a, tenant, &task_id));
+        assert!(*abort_rx.borrow());
+
+        let after_abort = get_translate_task(owner_a, tenant, &task_id).expect("record retained");
+        assert_eq!(after_abort["status"], json!("aborted"));
+
+        // Terminal abort cannot be overwritten by late completion.
+        finish_translate_task(
+            &task_id,
+            TranslateTaskOutcome::Done {
+                translated: "should not overwrite".to_owned(),
+                model: "test-model".to_owned(),
+            },
+        );
+        let still_aborted =
+            get_translate_task(owner_a, tenant, &task_id).expect("record still aborted");
+        assert_eq!(still_aborted["status"], json!("aborted"));
+
+        // Verify HTTP route surface for poll/poll-batch/abort.
+        let routes = NativeRoutes::with_store(Arc::new(DummyStore));
+        let principal_a = test_principal(owner_a, tenant, &["agents:translate"]);
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+        let poll_resp = handle(
+            &routes,
+            &Method::GET,
+            &format!("/api/v4/translate/poll/{task_id}"),
+            &headers,
+            b"",
+            Some(&principal_a),
+            "req-poll",
+        )
+        .await
+        .unwrap();
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let poll_bytes = poll_resp.into_body().collect().await.unwrap().to_bytes();
+        let poll_json: Value = serde_json::from_slice(&poll_bytes).unwrap();
+        assert_eq!(poll_json["data"]["status"], json!("aborted"));
+
+        let missing_resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/translate/poll/nonexistent-id",
+            &headers,
+            b"",
+            Some(&principal_a),
+            "req-miss",
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        let miss_bytes = missing_resp.into_body().collect().await.unwrap().to_bytes();
+        let miss_json: Value = serde_json::from_slice(&miss_bytes).unwrap();
+        assert_eq!(miss_json["status"], json!("not_found"));
+
+        // Verify HTTP poll-batch and HTTP abort endpoints.
+        let task_id_2 = format!("tr_unit_http_abort_{}", now_millis());
+        let abort_rx_2 = register_translate_task(owner_a, tenant.to_owned(), task_id_2.clone());
+        let batch_body = serde_json::to_vec(&json!({
+            "taskIds": [task_id_2, "nonexistent-batch-id"],
+        }))
+        .unwrap();
+        let batch_resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/translate/poll-batch",
+            &headers,
+            &batch_body,
+            Some(&principal_a),
+            "req-batch",
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+        let batch_bytes = batch_resp.into_body().collect().await.unwrap().to_bytes();
+        let batch_json: Value = serde_json::from_slice(&batch_bytes).unwrap();
+        assert_eq!(batch_json["data"]["items"][0]["status"], json!("running"));
+        assert_eq!(batch_json["data"]["items"][1]["status"], json!("not_found"));
+
+        let abort_resp = handle(
+            &routes,
+            &Method::POST,
+            &format!("/api/v4/translate/abort/{task_id_2}"),
+            &headers,
+            b"",
+            Some(&principal_a),
+            "req-abort",
+        )
+        .await
+        .unwrap();
+        assert_eq!(abort_resp.status(), StatusCode::OK);
+        assert!(*abort_rx_2.borrow());
+        let abort_missing = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/translate/abort/nonexistent-abort-id",
+            &headers,
+            b"",
+            Some(&principal_a),
+            "req-abort-miss",
+        )
+        .await
+        .unwrap();
+        assert_eq!(abort_missing.status(), StatusCode::NOT_FOUND);
+
+        // Verify sync translate passthrough for <notranslate>-only text needs no provider.
+        let sync_body = serde_json::to_vec(&json!({
+            "text": "<notranslate>纯不翻译中文内容</notranslate>",
+            "targetLang": "English",
+        }))
+        .unwrap();
+        let sync_resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/translate",
+            &headers,
+            &sync_body,
+            Some(&principal_a),
+            "req-sync-nt",
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync_resp.status(), StatusCode::OK);
+        let sync_bytes = sync_resp.into_body().collect().await.unwrap().to_bytes();
+        let sync_json: Value = serde_json::from_slice(&sync_bytes).unwrap();
+        assert_eq!(sync_json["data"]["translated"], json!("纯不翻译中文内容"));
+        assert_eq!(sync_json["data"]["model"], json!("passthrough"));
+    }
+
+    #[tokio::test]
+    async fn agents_browser_fetch_refuses_ssrf_private_and_loopback_urls() {
+        let routes = NativeRoutes::with_store(Arc::new(DummyStore));
+        let principal = test_principal(77, "tenant-ssrf", &["agents:browser"]);
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+        for blocked_url in [
+            "http://127.0.0.1:8080/secret",
+            "http://localhost/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://[::1]/private",
+            "file:///etc/passwd",
+        ] {
+            let body = serde_json::to_vec(&json!({ "url": blocked_url })).unwrap();
+            let resp = handle(
+                &routes,
+                &Method::POST,
+                "/api/v4/agents/browser/fetch",
+                &headers,
+                &body,
+                Some(&principal),
+                "req-ssrf",
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 SSRF refusal for {blocked_url}"
+            );
         }
     }
 }

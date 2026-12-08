@@ -1,6 +1,10 @@
 //! Admit an owner's exact retained plan through atomic Turn birth.
-use super::turn_submit::{attended_tenant, meaningful, ordinary_config, protected, AdmissionError};
+use super::turn_submit::{
+    attended_tenant, meaningful, ordinary_config, ordinary_project_chat, protected,
+    without_project_roots, AdmissionError,
+};
 use super::*;
+use crate::routes::projects::{coordinator_turn_scope, project_error_response};
 use crate::routes::{require_principal, sha256_hex};
 use tofu_conversation_sync::command_policy::{
     plan_execute_plan_turn_args, prepare_execute_plan_config, validate_execute_plan_request,
@@ -122,12 +126,37 @@ pub(super) async fn execute(
         .into_iter()
         .chain(settings.as_ref())
         .any(|settings| {
-            protected(conversation, settings)
+            protected(conversation, &without_project_roots(settings))
                 || settings.get("externalRuntime").is_some_and(meaningful)
         })
-        || metadata.is_some_and(|metadata| protected(conversation, metadata))
+        || metadata.is_some_and(|metadata| {
+            protected(conversation, &without_project_roots(metadata))
+                || metadata.get("externalRuntime").is_some_and(meaningful)
+        })
     {
         return unsupported();
+    }
+    let project_ordinary =
+        ordinary_project_chat(conversation, &[Some(&config), settings.as_ref(), metadata]);
+    if project_ordinary && principal.has_scope("conversations") {
+        let project = settings
+            .as_ref()
+            .and_then(|settings| settings.get("projectPath"))
+            .and_then(Value::as_str)
+            .filter(|project| !project.is_empty())
+            .or_else(|| {
+                config
+                    .get("projectPath")
+                    .and_then(Value::as_str)
+                    .filter(|project| !project.is_empty())
+            });
+        if let Some(project) = project {
+            match coordinator_turn_scope(routes, owner, project, conversation).await {
+                Ok(Some(_)) => return unsupported(),
+                Ok(None) => {}
+                Err(error) => return project_error_response(method, path, request_id, error),
+            }
+        }
     }
     let mut config = match ordinary_config(
         routes,
@@ -234,5 +263,248 @@ pub(super) async fn execute(
             )
         }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+    use tofu_core_utils::turn_contracts::proposed_plan_id;
+
+    struct Store {
+        settings: Value,
+        plan_text: String,
+        tenant: u64,
+        coordinator_binding: Option<Value>,
+        writes: Mutex<Vec<(String, Map<String, Value>)>>,
+    }
+
+    impl crate::routes::ApiStoragePort for Store {
+        fn bound_tenant_id(&self) -> Option<u64> {
+            Some(self.tenant)
+        }
+
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            match operation {
+                "conversation.get" => {
+                    assert_eq!(payload["user_id"], 7);
+                    Ok(json!({"metadata": {"rev": 12, "settings": self.settings}}))
+                }
+                "turn.get" => {
+                    let plan_id = proposed_plan_id(&self.plan_text);
+                    Ok(json!({
+                        "turnId": payload["turn_id"],
+                        "laneId": "main",
+                        "actor": "planner",
+                        "status": "completed",
+                        "projectionRevision": 3,
+                        "projection": {
+                            "proposedPlan": {
+                                "planId": plan_id,
+                                "text": self.plan_text,
+                            }
+                        }
+                    }))
+                }
+                "record.get" => Ok(self.coordinator_binding.clone().unwrap_or(Value::Null)),
+                other => panic!("unexpected query {other}"),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            assert_eq!(operation, "turn.create_pair");
+            self.writes
+                .lock()
+                .unwrap()
+                .push((command_id.unwrap().to_owned(), payload.clone()));
+            Ok(json!({
+                "ok": true,
+                "_needsStart": false,
+                "conversationRevision": 13,
+                "submittedTurn": {"projection": payload["input_projection"].clone()},
+                "attempt": {"attemptId": "att-plan", "taskId": "conversation-attempt:att-plan"},
+            }))
+        }
+    }
+
+    async fn post_execute_plan(
+        routes: &NativeRoutes,
+        conv_id: &str,
+        turn_id: &str,
+        scopes: &[&str],
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let principal = AuthContext {
+            key_id: "test".into(),
+            name: "test".into(),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "account-seven".into(),
+            tenant_id: Some("37".into()),
+        };
+        let headers = [(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        let response = routes
+            .handle_with_peer(
+                &Method::POST,
+                &format!("/api/v4/conversations/{conv_id}/turns/{turn_id}/plan/execute"),
+                None,
+                &headers,
+                Bytes::from(body.to_string()),
+                None,
+                Some(&principal),
+                "test",
+            )
+            .await
+            .expect("plan execute route must be claimed");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn ordinary_project_chat_executes_proposed_plan_with_workspace() {
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = project_dir.path().canonicalize().unwrap();
+        let project_value = json!(project.to_string_lossy().into_owned());
+        let data_dir = tempfile::tempdir().unwrap();
+        let plan_text = "1. Refactor module\n2. Run tests";
+        let plan_id = proposed_plan_id(plan_text);
+
+        let store = Arc::new(Store {
+            settings: json!({
+                "projectPath": project_value.clone(),
+                "projectPaths": [project_value.clone()],
+                "readOnlyPaths": [],
+                "planMode": true,
+            }),
+            plan_text: plan_text.to_owned(),
+            tenant: 37,
+            coordinator_binding: None,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir.path());
+
+        let body = json!({
+            "commandId": "exec-plan-1",
+            "expectedProjectionRevision": 3,
+            "planId": plan_id,
+            "contextMode": "current",
+            "config": {
+                "model": "mock-model",
+                "projectPath": project_value.clone(),
+                "projectPaths": [project_value.clone()],
+                "readOnlyPaths": [],
+            },
+        });
+        let (status, resp) = post_execute_plan(
+            &routes,
+            "project-chat",
+            "turn-plan-1",
+            &["chat", "conversations"],
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["data"]["conversationId"], "project-chat");
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        let cfg = &writes[0].1["config"];
+        assert_eq!(cfg["projectPath"], project_value);
+        assert_eq!(cfg["workspace"], project_value);
+        assert_eq!(cfg["planMode"], false);
+    }
+
+    #[tokio::test]
+    async fn plan_execute_refuses_coordinator_specialized_roles_and_external_runtime() {
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = project_dir.path().canonicalize().unwrap();
+        let project_value = json!(project.to_string_lossy().into_owned());
+        let data_dir = tempfile::tempdir().unwrap();
+        let plan_text = "1. Ship fix";
+        let plan_id = proposed_plan_id(plan_text);
+
+        // Specialized role in settings -> 501
+        let store_role = Arc::new(Store {
+            settings: json!({
+                "projectPath": project_value.clone(),
+                "workerBinding": {"id": "worker-1"},
+            }),
+            plan_text: plan_text.to_owned(),
+            tenant: 37,
+            coordinator_binding: None,
+            writes: Mutex::default(),
+        });
+        let routes_role =
+            NativeRoutes::with_store(store_role.clone()).with_data_dir(data_dir.path());
+        let body = json!({
+            "commandId": "exec-deny-1",
+            "expectedProjectionRevision": 3,
+            "planId": plan_id.clone(),
+            "contextMode": "current",
+            "config": {"model": "mock-model", "projectPath": project_value.clone()},
+        });
+        let (status, _) = post_execute_plan(
+            &routes_role,
+            "project-chat",
+            "turn-plan-1",
+            &["chat"],
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+
+        // Coordinator prefix and externalRuntime -> 501
+        let store_plain = Arc::new(Store {
+            settings: json!({"projectPath": project_value.clone()}),
+            plan_text: plan_text.to_owned(),
+            tenant: 37,
+            coordinator_binding: None,
+            writes: Mutex::default(),
+        });
+        let routes_plain =
+            NativeRoutes::with_store(store_plain.clone()).with_data_dir(data_dir.path());
+        let (status, _) = post_execute_plan(
+            &routes_plain,
+            "coordinator-1",
+            "turn-plan-1",
+            &["chat", "conversations"],
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+
+        let mut ext_body = body;
+        ext_body["config"]["externalRuntime"] =
+            json!({"runtime": "acp", "subscription": "antigravity"});
+        let (status, _) = post_execute_plan(
+            &routes_plain,
+            "project-chat",
+            "turn-plan-1",
+            &["chat"],
+            ext_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert!(store_plain.writes.lock().unwrap().is_empty());
     }
 }

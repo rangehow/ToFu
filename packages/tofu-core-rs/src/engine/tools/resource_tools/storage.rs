@@ -99,7 +99,10 @@ fn find_owner_item(
         "after_key": "",
         "limit": 500,
     });
-    let rows = match ctx.client.query("record.list", request.as_object(), None, None) {
+    let rows = match ctx
+        .client
+        .query("record.list", request.as_object(), None, None)
+    {
         Ok(val) => val,
         Err(error) => return Err(storage_err_run(NAME, error)),
     };
@@ -205,7 +208,9 @@ pub(in crate::engine::tools) fn execute(
     if let Some(cfg) = config_dir.and_then(|p| fs::canonicalize(p).ok()) {
         if canonical_root.starts_with(&cfg) || cfg.starts_with(&canonical_root) {
             return ToolRun::RefusedBeforeEntry {
-                reason: "Mounted storage resources cannot access Tofu server configuration directories.".into(),
+                reason:
+                    "Mounted storage resources cannot access Tofu server configuration directories."
+                        .into(),
             };
         }
     }
@@ -382,14 +387,19 @@ pub(in crate::engine::tools) fn execute(
             };
             if content.len() > MAX_WRITE_BYTES {
                 return ToolRun::Finished {
-                    output: format!("Content exceeds {MAX_WRITE_BYTES}-byte limit for resource_storage write."),
+                    output: format!(
+                        "Content exceeds {MAX_WRITE_BYTES}-byte limit for resource_storage write."
+                    ),
                     is_error: true,
                 };
             }
             if let Some(parent) = target.parent() {
                 if let Err(err) = fs::create_dir_all(parent) {
                     return ToolRun::Finished {
-                        output: format!("Failed to create parent directory in '{}': {err}", item.name),
+                        output: format!(
+                            "Failed to create parent directory in '{}': {err}",
+                            item.name
+                        ),
                         is_error: true,
                     };
                 }

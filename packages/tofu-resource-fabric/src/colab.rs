@@ -124,7 +124,9 @@ impl OAuthClientConfig {
         let redirect_uri = explicit_redirect
             .or(section_redirect)
             .or(from_google_uris)
-            .or(fallback_redirect_uri.map(str::trim).filter(|s| !s.is_empty()))
+            .or(fallback_redirect_uri
+                .map(str::trim)
+                .filter(|s| !s.is_empty()))
             .ok_or("Missing redirect_uri ending with /api/v4/resources/colab/oauth/callback.")?
             .to_owned();
 
@@ -595,16 +597,26 @@ mod tests {
             }).to_string()
         });
         let cfg = OAuthClientConfig::from_input_value(&google_console, Some(&fallback)).unwrap();
-        assert_eq!(cfg.client_id, "1234567890-abcdefg.apps.googleusercontent.com");
+        assert_eq!(
+            cfg.client_id,
+            "1234567890-abcdefg.apps.googleusercontent.com"
+        );
         assert_eq!(cfg.redirect_uri, fallback);
 
         let manual = json!({
             "client_id": "manual-id",
             "client_secret": "manual-secret"
         });
-        let cfg2 = OAuthClientConfig::from_input_value(&manual, Some("http://localhost:8000/api/v4/resources/colab/oauth/callback")).unwrap();
+        let cfg2 = OAuthClientConfig::from_input_value(
+            &manual,
+            Some("http://localhost:8000/api/v4/resources/colab/oauth/callback"),
+        )
+        .unwrap();
         assert_eq!(cfg2.client_id, "manual-id");
-        assert_eq!(cfg2.redirect_uri, "http://localhost:8000/api/v4/resources/colab/oauth/callback");
+        assert_eq!(
+            cfg2.redirect_uri,
+            "http://localhost:8000/api/v4/resources/colab/oauth/callback"
+        );
 
         let client = OAuthClient::from_json(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert!(client.client_id_preview().contains("…"));

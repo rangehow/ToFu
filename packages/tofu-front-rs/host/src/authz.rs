@@ -308,17 +308,22 @@ mod tests {
         let mut scoped_routes = OPERATIONS
             .iter()
             .filter(|operation| {
-                operation.required_scopes.is_some_and(|scopes| scopes.contains(&"agents:bridge"))
+                operation
+                    .required_scopes
+                    .is_some_and(|scopes| scopes.contains(&"agents:bridge"))
             })
             .map(|operation| (operation.method, operation.rule, operation.bridge))
             .collect::<Vec<_>>();
         scoped_routes.sort_unstable();
-        assert_eq!(scoped_routes, [
-            ("GET", "/api/desktop/workspace-stream/<transfer_id>", true),
-            ("POST", "/api/desktop/public-page", true),
-            ("POST", "/api/desktop/tcp-forward", true),
-            ("PUT", "/api/desktop/workspace-stream/<transfer_id>", true),
-        ]);
+        assert_eq!(
+            scoped_routes,
+            [
+                ("GET", "/api/desktop/workspace-stream/<transfer_id>", true),
+                ("POST", "/api/desktop/public-page", true),
+                ("POST", "/api/desktop/tcp-forward", true),
+                ("PUT", "/api/desktop/workspace-stream/<transfer_id>", true),
+            ]
+        );
     }
 
     #[test]

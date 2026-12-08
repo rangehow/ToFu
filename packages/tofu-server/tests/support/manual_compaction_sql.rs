@@ -34,7 +34,10 @@ impl Sidecar {
     }
 
     pub(super) fn start_losing_command_reply(directory: &Path, operation: &'static str) -> Self {
-        Self::start_relay(Config::for_data_dir(directory.join("sql")), Some((operation, None)))
+        Self::start_relay(
+            Config::for_data_dir(directory.join("sql")),
+            Some((operation, None)),
+        )
     }
 
     pub(super) fn start_losing_managed_file_ack(directory: &Path) -> Self {
@@ -44,7 +47,10 @@ impl Sidecar {
         )
     }
 
-    fn start_relay(config: Config, lose_once: Option<(&'static str, Option<&'static str>)>) -> Self {
+    fn start_relay(
+        config: Config,
+        lose_once: Option<(&'static str, Option<&'static str>)>,
+    ) -> Self {
         let backend = Arc::new(Backend::start(config).unwrap());
         let server = Server::new(backend.clone(), TOKEN.to_owned(), false);
         let listener = Server::bind().unwrap();
@@ -124,10 +130,14 @@ impl Sidecar {
                                 break;
                             }
                             let drop_response = lose_once.is_some_and(|(candidate, file_kind)| {
-                                candidate == operation && file_kind.is_none_or(|kind| {
-                                    payload["task_event"]["event"]["executionEffect"]["state"] == "entered"
-                                        && payload["task_event"]["event"]["executionEffect"]["reconciliation"]["kind"] == kind
-                                })
+                                candidate == operation
+                                    && file_kind.is_none_or(|kind| {
+                                        payload["task_event"]["event"]["executionEffect"]["state"]
+                                            == "entered"
+                                            && payload["task_event"]["event"]["executionEffect"]
+                                                ["reconciliation"]["kind"]
+                                                == kind
+                                    })
                             });
                             if requests.send(drop_response).is_err()
                                 || authority.write_all(&request).is_err()
@@ -174,7 +184,14 @@ impl Sidecar {
                 TRADING_PUT,
                 &format!("{:x}", Sha256::digest(payload.to_string())),
                 Some(key),
-                &|session| seed(session, TRADING_PUT, payload.as_object().unwrap(), Value::Null),
+                &|session| {
+                    seed(
+                        session,
+                        TRADING_PUT,
+                        payload.as_object().unwrap(),
+                        Value::Null,
+                    )
+                },
                 Instant::now() + Duration::from_secs(10),
                 true,
                 None,
@@ -220,16 +237,15 @@ impl Sidecar {
         command: &str,
     ) -> Result<Value, StorageError> {
         let spec = &tofu_sql_authority::ops::registry()[operation];
-        self.backend
-            .command(
-                operation,
-                &format!("{:x}", Sha256::digest(payload.to_string())),
-                Some(command),
-                &|session| (spec.handler)(session, payload.as_object().unwrap()),
-                Instant::now() + Duration::from_secs(10),
-                spec.receipt_required,
-                spec.transaction_timeout_s,
-            )
+        self.backend.command(
+            operation,
+            &format!("{:x}", Sha256::digest(payload.to_string())),
+            Some(command),
+            &|session| (spec.handler)(session, payload.as_object().unwrap()),
+            Instant::now() + Duration::from_secs(10),
+            spec.receipt_required,
+            spec.transaction_timeout_s,
+        )
     }
 }
 

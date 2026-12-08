@@ -163,7 +163,8 @@ const EXACT_FIELDS: &[&str] = &[
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     (*method == Method::PUT && path == ACCESS_PATH)
-        || (*method == Method::POST && matches!(path, "/api/v4/browser/open-extensions" | POLL_PATH))
+        || (*method == Method::POST
+            && matches!(path, "/api/v4/browser/open-extensions" | POLL_PATH))
 }
 
 fn store_path(routes: &NativeRoutes) -> PathBuf {
@@ -296,7 +297,8 @@ pub(crate) async fn bridge_status(routes: &NativeRoutes, owner: i64) -> Result<V
     };
     let owner = u64::try_from(owner).map_err(|_| PollError::Unavailable)?;
     tokio::task::spawn_blocking(move || bridge.status(owner))
-        .await.unwrap_or(Err(PollError::Unavailable))
+        .await
+        .unwrap_or(Err(PollError::Unavailable))
 }
 
 /// Read-only bridge status: a missing resident bridge is an empty client set,
@@ -315,15 +317,29 @@ async fn bridge_status_for_read(routes: &NativeRoutes, owner: i64) -> Result<Val
 
 fn bridge_error(method: &Method, error: PollError, request_id: &str) -> Response<BoxBody> {
     let (status, detail) = match error {
-        PollError::Upgrade => (StatusCode::UPGRADE_REQUIRED, "Upgrade the browser extension."),
+        PollError::Upgrade => (
+            StatusCode::UPGRADE_REQUIRED,
+            "Upgrade the browser extension.",
+        ),
         PollError::Invalid => (StatusCode::BAD_REQUEST, "Invalid browser extension poll."),
-        PollError::Oversized => (StatusCode::PAYLOAD_TOO_LARGE, "Browser poll exceeds the private frame limit."),
-        PollError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "The browser bridge owner is unavailable."),
+        PollError::Oversized => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Browser poll exceeds the private frame limit.",
+        ),
+        PollError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The browser bridge owner is unavailable.",
+        ),
     };
-    raw_json_response(method, status, &json!({
-        "ok":false, "error":error.code(), "detail":detail, "request_id":request_id,
-        "requiredProtocolVersion":PROTOCOL_VERSION
-    }), request_id)
+    raw_json_response(
+        method,
+        status,
+        &json!({
+            "ok":false, "error":error.code(), "detail":detail, "request_id":request_id,
+            "requiredProtocolVersion":PROTOCOL_VERSION
+        }),
+        request_id,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,12 +356,20 @@ pub(crate) async fn handle(
 ) -> Option<Response<BoxBody>> {
     if *method == Method::POST && path == POLL_PATH {
         let Some(owner) = require_owner_id(principal).and_then(|id| u64::try_from(id).ok()) else {
-            return Some(raw_json_response(method, StatusCode::UNAUTHORIZED,
-                &json!({"ok":false,"error":"bridge_auth_required"}), request_id));
+            return Some(raw_json_response(
+                method,
+                StatusCode::UNAUTHORIZED,
+                &json!({"ok":false,"error":"bridge_auth_required"}),
+                request_id,
+            ));
         };
         if !principal.is_some_and(|principal| principal.scopes.contains("agents:bridge")) {
-            return Some(raw_json_response(method, StatusCode::UNAUTHORIZED,
-                &json!({"ok":false,"error":"bridge_auth_required"}), request_id));
+            return Some(raw_json_response(
+                method,
+                StatusCode::UNAUTHORIZED,
+                &json!({"ok":false,"error":"bridge_auth_required"}),
+                request_id,
+            ));
         }
         let Some(bridge) = routes.browser_bridge.clone() else {
             return Some(bridge_error(method, PollError::Unavailable, request_id));
@@ -353,8 +377,10 @@ pub(crate) async fn handle(
         let Ok(body) = parse_json_body(body, headers, true, false, None) else {
             return Some(bridge_error(method, PollError::Invalid, request_id));
         };
-        let response = tokio::task::spawn_blocking(move || bridge.poll(owner, &Value::Object(body)))
-            .await.unwrap_or(Err(PollError::Unavailable));
+        let response =
+            tokio::task::spawn_blocking(move || bridge.poll(owner, &Value::Object(body)))
+                .await
+                .unwrap_or(Err(PollError::Unavailable));
         return Some(match response {
             Ok(value) => raw_json_response(method, StatusCode::OK, &value, request_id),
             Err(error) => bridge_error(method, error, request_id),
@@ -431,8 +457,14 @@ pub(crate) async fn handle(
             Err(error) => return Some(bridge_error(method, error, request_id)),
         };
         let clients = live["clients"].as_array().cloned().unwrap_or_default();
-        let freshest = clients.iter().max_by(|left, right|
-            left["lastPoll"].as_f64().unwrap_or(0.0).total_cmp(&right["lastPoll"].as_f64().unwrap_or(0.0)))
+        let freshest = clients
+            .iter()
+            .max_by(|left, right| {
+                left["lastPoll"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .total_cmp(&right["lastPoll"].as_f64().unwrap_or(0.0))
+            })
             .unwrap_or(&Value::Null);
         let repo_root = site_packs::repo_root_dir(routes);
         let is_loopback = peer_ip.is_none_or(|ip| ip.is_loopback());
@@ -521,7 +553,9 @@ pub(crate) async fn handle(
         ));
     }
     if matches!(path, "/api/v4/browser/test" | "/api/v4/browser/clients") {
-        if !matches!(method, &Method::GET | &Method::HEAD) { return None; }
+        if !matches!(method, &Method::GET | &Method::HEAD) {
+            return None;
+        }
         let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
@@ -530,22 +564,44 @@ pub(crate) async fn handle(
             Err(error) => return Some(bridge_error(method, error, request_id)),
         };
         if path.ends_with("/clients") {
-            return Some(v4_conditional_read_response(method, headers,
-                &json!({"clients": live["clients"]}), request_id));
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({"clients": live["clients"]}),
+                request_id,
+            ));
         }
-        let clients = live["clients"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let clients = live["clients"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let requested = query_param(query, "clientId").filter(|id| !id.is_empty());
-        let selected = clients.iter().find(|client| requested.as_ref().is_none_or(|id| client["client_id"] == *id));
+        let selected = clients.iter().find(|client| {
+            requested
+                .as_ref()
+                .is_none_or(|id| client["client_id"] == *id)
+        });
         if requested.is_some() && selected.is_none() {
-            return Some(v4_bad_request(method, "clientId is not connected for this user", path, request_id));
+            return Some(v4_bad_request(
+                method,
+                "clientId is not connected for this user",
+                path,
+                request_id,
+            ));
         }
         let status = json!({"connected":selected.is_some(), "lastPoll":selected.map(|client| &client["lastPoll"]),
             "clients":clients, "pendingCommands":live["pendingCommands"], "commandIds":[]});
         let (code, body) = match selected {
-            Some(client) => (StatusCode::OK, json!({"ok":true,"status":status,
-                "client_id":client["client_id"],"profile":client["profile"]})),
-            None => (StatusCode::SERVICE_UNAVAILABLE, json!({"ok":false,"status":status,
-                "error":"Extension not connected","request_id":request_id})),
+            Some(client) => (
+                StatusCode::OK,
+                json!({"ok":true,"status":status,
+                "client_id":client["client_id"],"profile":client["profile"]}),
+            ),
+            None => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok":false,"status":status,
+                "error":"Extension not connected","request_id":request_id}),
+            ),
         };
         return Some(raw_json_response(method, code, &body, request_id));
     }
@@ -667,14 +723,27 @@ pub(crate) async fn handle(
     let grant = match parsed.get("grant") {
         None | Some(Value::Null) => None,
         Some(Value::Object(row)) => Some(row.clone()),
-        _ => return Some(v4_bad_request(method, "grant must be an object", path, request_id)),
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "grant must be an object",
+                path,
+                request_id,
+            ))
+        }
     };
-    let live_clients = if grant.is_some() || incoming_grants.as_ref().is_some_and(|rows| !rows.is_empty()) {
+    let live_clients = if grant.is_some()
+        || incoming_grants
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty())
+    {
         match bridge_status(routes, owner_id).await {
             Ok(value) => value["clients"].as_array().cloned().unwrap_or_default(),
             Err(error) => return Some(bridge_error(method, error, request_id)),
         }
-    } else { Vec::new() };
+    } else {
+        Vec::new()
+    };
 
     let granted_by = principal
         .map(|ctx| {
@@ -713,18 +782,32 @@ pub(crate) async fn handle(
                 let row = row_val.as_object_mut().expect("row is object");
 
                 let mut mutated = false;
-                let is_connected = |cid: &str, profile: &str| live_clients.iter().any(|client|
-                    client["client_id"] == cid && client["profile"] == profile);
+                let is_connected = |cid: &str, profile: &str| {
+                    live_clients
+                        .iter()
+                        .any(|client| client["client_id"] == cid && client["profile"] == profile)
+                };
                 if let Some(ref grant) = grant {
-                    let domain = normalize_domain(&value_to_string(grant.get("domain").or_else(|| grant.get("host"))));
-                    let cid = value_to_string(grant.get("client_id").or_else(|| grant.get("clientId")));
+                    let domain = normalize_domain(&value_to_string(
+                        grant.get("domain").or_else(|| grant.get("host")),
+                    ));
+                    let cid =
+                        value_to_string(grant.get("client_id").or_else(|| grant.get("clientId")));
                     let profile = value_to_string(grant.get("profile"));
                     if domain.is_empty() || !is_connected(&cid, &profile) {
-                        return Err("Grant requires a domain and a connected browser device and profile.".into());
+                        return Err(
+                            "Grant requires a domain and a connected browser device and profile."
+                                .into(),
+                        );
                     }
-                    let rows = row.entry("write_grants").or_insert_with(|| json!([])).as_array_mut()
+                    let rows = row
+                        .entry("write_grants")
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
                         .ok_or_else(|| "Browser grants could not be verified.".to_owned())?;
-                    rows.retain(|prior| !tofu_browser::access::grant_matches(prior, &domain, &cid, &profile));
+                    rows.retain(|prior| {
+                        !tofu_browser::access::grant_matches(prior, &domain, &cid, &profile)
+                    });
                     rows.push(json!({"domain":domain,"client_id":cid,"profile":profile,
                         "granted_by":granted_by,"granted_at":now_seconds(),"last_used_at":0.0}));
                     mutated = true;
@@ -748,10 +831,20 @@ pub(crate) async fn handle(
                             return Err("each write grant requires domain and client_id".to_owned());
                         }
                         let profile = value_to_string(grant.get("profile"));
-                        let existing = row.get("write_grants").and_then(Value::as_array).is_some_and(|prior|
-                            prior.iter().any(|item| tofu_browser::access::grant_matches(item, &domain, &cid, &profile)));
+                        let existing = row
+                            .get("write_grants")
+                            .and_then(Value::as_array)
+                            .is_some_and(|prior| {
+                                prior.iter().any(|item| {
+                                    tofu_browser::access::grant_matches(
+                                        item, &domain, &cid, &profile,
+                                    )
+                                })
+                            });
                         if !existing && !is_connected(&cid, &profile) {
-                            return Err("Grant requires a connected browser device and profile.".into());
+                            return Err(
+                                "Grant requires a connected browser device and profile.".into()
+                            );
                         }
                         let g_by_raw = value_to_string(grant.get("granted_by"));
                         let g_by = if !g_by_raw.is_empty() {

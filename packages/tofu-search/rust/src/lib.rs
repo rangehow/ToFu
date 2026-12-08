@@ -21,12 +21,11 @@ pub mod engine_ops;
 pub mod evidence;
 pub mod fetch_ops;
 pub mod formatting;
+#[cfg(feature = "http-runtime")]
+mod free_references;
 pub mod fusion;
 pub mod host_search;
 pub mod html;
-#[cfg(feature = "http-runtime")]
-mod free_references;
-pub mod public_job_boards;
 #[cfg(feature = "http-runtime")]
 pub mod http_fetch;
 pub mod json_lite;
@@ -35,6 +34,7 @@ pub mod lexical;
 pub mod mcp_server;
 pub mod passages;
 pub mod providers_api;
+pub mod public_job_boards;
 #[rustfmt::skip]
 pub mod py_tables;
 pub mod pyre;
@@ -52,4 +52,3 @@ pub mod travel;
 pub mod unicode_tables;
 pub mod urlkey;
 pub mod vertical_parsers;
-

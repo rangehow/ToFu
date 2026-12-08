@@ -1,5 +1,5 @@
 //! Append an immutable project message using the existing ticket and locator protocol.
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
 

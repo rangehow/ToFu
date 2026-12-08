@@ -342,7 +342,11 @@ fn tofudb_flow_trace_reads_an_active_worker_checkpoint() {
 
 fn verify_active_flow_trace(sqlite: bool) {
     const TASK: &str = "active-flow-checkpoint";
-    let root = scratch(if sqlite { "sqlite-flow-trace" } else { "tofudb-flow-trace" });
+    let root = scratch(if sqlite {
+        "sqlite-flow-trace"
+    } else {
+        "tofudb-flow-trace"
+    });
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
     let port = if let Some(sql) = &sql {
@@ -363,15 +367,28 @@ fn verify_active_flow_trace(sqlite: bool) {
         .unwrap()
         .as_millis() as u64;
     let seed = |operation: &str, payload: Value, command: &str| {
-        storage.command(operation, payload.as_object(), Some(command), None).unwrap()
+        storage
+            .command(operation, payload.as_object(), Some(command), None)
+            .unwrap()
     };
-    assert_eq!(seed("worker_job.enqueue", json!({
-        "task_id":TASK,"task_kind":"conversation-attempt","user_id":1,
-        "idempotency_key":TASK,"now_ms":now,"payload":{},
-    }), "queue-active-flow")["created"], true);
-    let claim = seed("worker_job.claim_next", json!({
-        "user_id":1,"worker_id":"flow-trace-fixture","now_ms":now,"task_kinds":["conversation-attempt"],
-    }), "claim-active-flow");
+    assert_eq!(
+        seed(
+            "worker_job.enqueue",
+            json!({
+                "task_id":TASK,"task_kind":"conversation-attempt","user_id":1,
+                "idempotency_key":TASK,"now_ms":now,"payload":{},
+            }),
+            "queue-active-flow"
+        )["created"],
+        true
+    );
+    let claim = seed(
+        "worker_job.claim_next",
+        json!({
+            "user_id":1,"worker_id":"flow-trace-fixture","now_ms":now,"task_kinds":["conversation-attempt"],
+        }),
+        "claim-active-flow",
+    );
     assert_eq!(claim["taskId"], TASK);
     let trace = json!([{"step":"review","brief":"Review the evidence","elapsedMs":42}]);
     let checkpoint = json!({
@@ -380,15 +397,32 @@ fn verify_active_flow_trace(sqlite: bool) {
                  "metadata":{"flowLabel":"Fixture Flow","flowTrace":trace}},
     });
     let saved = match &sql {
-        Some(sql) => sql.seed("task_results.checkpoint", checkpoint, "write-flow-checkpoint"),
-        None => seed("task_results.checkpoint", checkpoint, "write-flow-checkpoint"),
+        Some(sql) => sql.seed(
+            "task_results.checkpoint",
+            checkpoint,
+            "write-flow-checkpoint",
+        ),
+        None => seed(
+            "task_results.checkpoint",
+            checkpoint,
+            "write-flow-checkpoint",
+        ),
     };
     assert_eq!(saved["version"], 1);
 
     let server = start_server_at_connection(root, connection, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
     });
-    let reply = json_response(&get(server.address, &format!("/api/v4/chat/flow-trace/{TASK}")), 200);
-    assert_eq!(reply["data"], json!({"taskId":TASK,"flowLabel":"Fixture Flow","trace":trace}));
-    json_response(&get(server.address, "/api/v4/chat/flow-trace/unknown-checkpoint"), 404);
+    let reply = json_response(
+        &get(server.address, &format!("/api/v4/chat/flow-trace/{TASK}")),
+        200,
+    );
+    assert_eq!(
+        reply["data"],
+        json!({"taskId":TASK,"flowLabel":"Fixture Flow","trace":trace})
+    );
+    json_response(
+        &get(server.address, "/api/v4/chat/flow-trace/unknown-checkpoint"),
+        404,
+    );
 }

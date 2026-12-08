@@ -1,9 +1,4 @@
-use serde_json::json;
-use serde_json::Map;
-use serde_json::Value;
-use sha2::Digest;
-use sha2::Sha256;
-use uuid::Uuid;
+use super::{map_storage_error, SemanticExecutionError};
 use crate::entity::EntityKey;
 use crate::generated_storage_operations::STORAGE_REGISTRY_VERSION;
 use crate::generated_storage_operations::STORAGE_SCHEMA_VERSION;
@@ -11,15 +6,18 @@ use crate::generated_tofudb_ir::DESKTOP_PREFERENCE_NAMESPACE;
 use crate::generated_tofudb_ir::MAX_DESKTOP_AGENT_ID_CHARACTERS;
 use crate::semantic::AdmittedRequest;
 use crate::transaction_ir::TransactionIrCommandEffects;
-use super::{SemanticExecutionError, map_storage_error};
+use serde_json::json;
+use serde_json::Map;
+use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
+use uuid::Uuid;
 
 const DESKTOP_PREFERENCE_KEY: &[u8] = b"preference";
-
 
 pub(super) fn canonical_json(value: &Value) -> Result<Vec<u8>, SemanticExecutionError> {
     serde_json::to_vec(value).map_err(|_| SemanticExecutionError::InvalidPayload)
 }
-
 
 /// Consume the parsed root for every generic compiler. The same Value parser
 /// retains numeric, Unicode, depth and duplicate-key admission semantics;
@@ -40,7 +38,6 @@ pub(super) fn payload_object(payload: &[u8]) -> Result<Map<String, Value>, Seman
     }
 }
 
-
 pub(super) fn python_truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
@@ -52,7 +49,6 @@ pub(super) fn python_truthy(value: Option<&Value>) -> bool {
     }
 }
 
-
 pub(super) fn owner_user_id(payload: &Map<String, Value>) -> Result<u64, SemanticExecutionError> {
     payload
         .get("owner_user_id")
@@ -60,7 +56,6 @@ pub(super) fn owner_user_id(payload: &Map<String, Value>) -> Result<u64, Semanti
         .filter(|owner| *owner > 0)
         .ok_or(SemanticExecutionError::InvalidPayload)
 }
-
 
 pub(super) fn positive_identity(
     payload: &Map<String, Value>,
@@ -73,7 +68,6 @@ pub(super) fn positive_identity(
         .ok_or(SemanticExecutionError::InvalidPayload)
 }
 
-
 pub(super) fn optional_nonnegative_integer(
     payload: &Map<String, Value>,
     field: &str,
@@ -84,7 +78,6 @@ pub(super) fn optional_nonnegative_integer(
         Some(value) => value.as_u64().ok_or(SemanticExecutionError::InvalidPayload),
     }
 }
-
 
 pub(super) fn lossy_nonnegative_integer(value: &Value) -> Option<u64> {
     match value {
@@ -116,7 +109,6 @@ pub(super) fn lossy_nonnegative_integer(value: &Value) -> Option<u64> {
     }
 }
 
-
 pub(super) fn is_python_falsy_json(value: &Value) -> bool {
     match value {
         Value::Null => true,
@@ -128,7 +120,6 @@ pub(super) fn is_python_falsy_json(value: &Value) -> bool {
     }
 }
 
-
 pub(super) fn agent_id(payload: &Map<String, Value>) -> Result<&str, SemanticExecutionError> {
     payload
         .get("agent_id")
@@ -137,13 +128,11 @@ pub(super) fn agent_id(payload: &Map<String, Value>) -> Result<&str, SemanticExe
         .ok_or(SemanticExecutionError::InvalidPayload)
 }
 
-
 pub(super) struct CanonicalRequest {
     pub(super) bytes: Vec<u8>,
     pub(super) digest: [u8; 32],
     pub(super) ownerless_digest: Option<[u8; 32]>,
 }
-
 
 // Encode each borrowed value once. The outbox and both receipt digests consume
 // the same canonical bytes; removing user_id is a byte-range omission, not a
@@ -188,11 +177,9 @@ pub(super) fn canonical_request(
     }
 }
 
-
 pub(super) fn request_digest(operation: &str, payload: &Map<String, Value>) -> [u8; 32] {
     canonical_request(operation, payload, 0).digest
 }
-
 
 fn correlation_request_id(correlation_id: &[u8; 16]) -> String {
     let mut encoded = String::with_capacity(32);
@@ -202,7 +189,6 @@ fn correlation_request_id(correlation_id: &[u8; 16]) -> String {
     }
     encoded
 }
-
 
 pub(super) fn command_effects(
     admitted: AdmittedRequest<'_>,
@@ -220,7 +206,6 @@ pub(super) fn command_effects(
     );
     command_effects_from_canonical(admitted, payload, now_unix_ms, canonical, None)
 }
-
 
 pub(super) fn command_effects_with_outbox(
     admitted: AdmittedRequest<'_>,
@@ -245,7 +230,6 @@ pub(super) fn command_effects_with_outbox(
         Some(outbox_payload),
     )
 }
-
 
 pub(super) fn command_effects_from_canonical(
     admitted: AdmittedRequest<'_>,
@@ -285,18 +269,18 @@ pub(super) fn command_effects_from_canonical(
     })
 }
 
-
 pub(super) fn missing_preference() -> Value {
     json!({"present": false, "agent_id": "", "updated_at_ms": 0})
 }
-
 
 pub(super) fn present_preference(agent_id: &str, now_unix_ms: u64) -> Value {
     json!({"present": true, "agent_id": agent_id, "updated_at_ms": now_unix_ms})
 }
 
-
-pub(super) fn preference_key(tenant_id: u64, owner_user_id: u64) -> Result<EntityKey, SemanticExecutionError> {
+pub(super) fn preference_key(
+    tenant_id: u64,
+    owner_user_id: u64,
+) -> Result<EntityKey, SemanticExecutionError> {
     EntityKey::new(
         tenant_id,
         owner_user_id,
@@ -305,7 +289,6 @@ pub(super) fn preference_key(tenant_id: u64, owner_user_id: u64) -> Result<Entit
     )
     .map_err(map_storage_error)
 }
-
 
 pub(super) fn required_text<'a>(
     payload: &'a Map<String, Value>,
@@ -318,7 +301,6 @@ pub(super) fn required_text<'a>(
         .filter(|value| !value.is_empty() && value.chars().count() <= maximum_characters)
         .ok_or(SemanticExecutionError::InvalidPayload)
 }
-
 
 pub(super) fn legacy_text_field(
     payload: &Map<String, Value>,
@@ -340,7 +322,6 @@ pub(super) fn legacy_text_field(
     };
     Ok(value.chars().take(maximum_characters).collect())
 }
-
 
 pub(super) fn deterministic_branch_lane_id(
     admitted: AdmittedRequest<'_>,
@@ -376,7 +357,6 @@ pub(super) fn deterministic_branch_lane_id(
     Ok(format!("lane_{}", Uuid::from_bytes(bytes)))
 }
 
-
 pub(super) fn deterministic_attempt_id(
     admitted: AdmittedRequest<'_>,
     conversation_id: &str,
@@ -406,7 +386,6 @@ pub(super) fn deterministic_attempt_id(
     Ok(Uuid::from_bytes(bytes).to_string())
 }
 
-
 pub(super) fn conversation_clone_identity_seed(
     admitted: &AdmittedRequest<'_>,
     source_conversation_id: &str,
@@ -434,7 +413,6 @@ pub(super) fn conversation_clone_identity_seed(
     hasher.update(command_id.as_bytes());
     Ok(hasher.finalize().into())
 }
-
 
 pub(super) fn normalized_turn_projection(mut projection: Map<String, Value>) -> Map<String, Value> {
     for key in [
@@ -479,7 +457,6 @@ pub(super) fn normalized_turn_projection(mut projection: Map<String, Value>) -> 
     }
     projection
 }
-
 
 /// The exact same normalization as [`normalized_turn_projection`], but over
 /// top-level raw JSON fields: large projection values (e.g. a 256 KiB
@@ -534,7 +511,6 @@ pub(super) fn normalized_turn_projection_raw(
     projection
 }
 
-
 /// The append_settled admission carries two megabyte-class JSON documents
 /// (`projection`, `settlement`) as nested objects. Splitting the payload
 /// into a raw top-level map avoids unescaping/cloning/re-escaping them (see
@@ -546,7 +522,6 @@ pub(super) struct AppendSettledRawFields {
     pub(super) fields: Map<String, Value>,
     pub(super) raw: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>,
 }
-
 
 pub(super) fn split_append_settled_payload(
     payload: &[u8],
@@ -566,7 +541,6 @@ pub(super) fn split_append_settled_payload(
     }
     Ok(AppendSettledRawFields { fields, raw })
 }
-
 
 /// The exact byte shape of [`canonical_request`], but over the raw top-level
 /// map: values are written as their verbatim slices instead of a

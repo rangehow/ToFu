@@ -112,7 +112,12 @@ fn resource_change_registers_an_advertised_workspace_by_name_and_replays_its_rev
             {"alias":"files","node_id":"home","resource_id":"reports","mode":"read_only","primary":true}
         ]}]
     });
-    put(registered::CONFIG_NAMESPACE, &OWNER_ID.to_string(), 0, config.clone());
+    put(
+        registered::CONFIG_NAMESPACE,
+        &OWNER_ID.to_string(),
+        0,
+        config.clone(),
+    );
     let move_call = ToolCall {
         id: "move-call".into(),
         name: "resource_change".into(),
@@ -122,34 +127,80 @@ fn resource_change_registers_an_advertised_workspace_by_name_and_replays_its_rev
         }).to_string(),
     };
     observe("old-pair", "/archive/replacement", 3);
-    assert!(matches!(port.run(&move_call, &CancelToken::new()), ToolRun::Finished { is_error: true, .. }));
+    assert!(matches!(
+        port.run(&move_call, &CancelToken::new()),
+        ToolRun::Finished { is_error: true, .. }
+    ));
     observe("new-pair", "/archive/replacement", 4);
     let move_review = review(port.run(&move_call, &CancelToken::new()));
-    assert_eq!(move_review["workspace_move_review"]["register_destination"], true);
-    assert_eq!(move_review["workspace_move_review"]["destination"]["path"], "/archive/replacement");
-    assert_eq!(move_review["workspace_move_review"]["address"], "tofu://workspace/reports/files/");
+    assert_eq!(
+        move_review["workspace_move_review"]["register_destination"],
+        true
+    );
+    assert_eq!(
+        move_review["workspace_move_review"]["destination"]["path"],
+        "/archive/replacement"
+    );
+    assert_eq!(
+        move_review["workspace_move_review"]["address"],
+        "tofu://workspace/reports/files/"
+    );
     observe("new-pair", "/archive/later", 5);
-    assert_eq!(review(port.run(&move_call, &CancelToken::new())), move_review);
-    assert_eq!(client.query("record.get", config_query.as_object(), None, None).unwrap()["value"], config);
+    assert_eq!(
+        review(port.run(&move_call, &CancelToken::new())),
+        move_review
+    );
+    assert_eq!(
+        client
+            .query("record.get", config_query.as_object(), None, None)
+            .unwrap()["value"],
+        config
+    );
 
     let permission = ToolCall {
-        id: "execution-call".into(), name: "resource_change".into(),
-        arguments: json!({"operation":"enable_workspace_execution","workspace":"Reports"}).to_string(),
+        id: "execution-call".into(),
+        name: "resource_change".into(),
+        arguments: json!({"operation":"enable_workspace_execution","workspace":"Reports"})
+            .to_string(),
     };
     let request_execution = || port.run(&permission, &CancelToken::new());
-    assert!(matches!(request_execution(), ToolRun::Finished { is_error: true, .. }));
+    assert!(matches!(
+        request_execution(),
+        ToolRun::Finished { is_error: true, .. }
+    ));
     let mut writable = config;
     writable["workspaces"][0]["bindings"][0]["mode"] = json!("read_write");
-    writable["grants"][0]["capabilities"] = json!(["workspace.read","workspace.write"]);
-    put(registered::CONFIG_NAMESPACE, &OWNER_ID.to_string(), 1, writable.clone());
+    writable["grants"][0]["capabilities"] = json!(["workspace.read", "workspace.write"]);
+    put(
+        registered::CONFIG_NAMESPACE,
+        &OWNER_ID.to_string(),
+        1,
+        writable.clone(),
+    );
     let execution_review = review(request_execution());
-    assert_eq!(execution_review["preview"]["address"], "tofu://workspace/reports/files/");
-    assert_eq!(execution_review["workspace_execution_review"]["path"], "/project/reports");
+    assert_eq!(
+        execution_review["preview"]["address"],
+        "tofu://workspace/reports/files/"
+    );
+    assert_eq!(
+        execution_review["workspace_execution_review"]["path"],
+        "/project/reports"
+    );
     let mut changed = writable.clone();
     changed["home_roots"][0]["path"] = json!("/project/later");
-    put(registered::CONFIG_NAMESPACE, &OWNER_ID.to_string(), 2, changed.clone());
+    put(
+        registered::CONFIG_NAMESPACE,
+        &OWNER_ID.to_string(),
+        2,
+        changed.clone(),
+    );
     assert_eq!(review(request_execution()), execution_review);
-    assert_eq!(client.query("record.get", config_query.as_object(), None, None).unwrap()["value"], changed);
+    assert_eq!(
+        client
+            .query("record.get", config_query.as_object(), None, None)
+            .unwrap()["value"],
+        changed
+    );
 
     drop(port);
     drop(client);

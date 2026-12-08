@@ -48,8 +48,8 @@ use tofu_core_rs::engine::storage_v2::{
 };
 use tofu_core_rs::engine::tools::storage_tools::{tool_spawn_agents, StorageToolContext};
 use tofu_core_rs::engine::tools::{
-    http_fetch, is_forbidden_ip, ProductionToolPort, SearchProviderKind,
-    WebToolConfig, ARTIFACT_NAMESPACE, MEMORY_NAMESPACE, WEB_SEARCH_MAX_QUERY_CHARS,
+    http_fetch, is_forbidden_ip, ProductionToolPort, SearchProviderKind, WebToolConfig,
+    ARTIFACT_NAMESPACE, MEMORY_NAMESPACE, WEB_SEARCH_MAX_QUERY_CHARS,
 };
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
 use tofu_core_rs::wire::Protocol;
@@ -1285,8 +1285,8 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
         tls_config: Some(client_tls),
         ..WebToolConfig::default()
     };
-    let port = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-fetch", None, None)
-        .with_web(web_cfg);
+    let port =
+        ProductionToolPort::new(ws.clone(), OWNER_ID, "t-fetch", None, None).with_web(web_cfg);
 
     // Single fetch through 302 redirect + gzip + HTML extraction.
     let single = port.run(
@@ -1454,8 +1454,8 @@ fn web_search_supports_native_pipeline_batch_and_limits() {
     }
 
     // 2. Concurrent batch `web_search(queries=[...])` via native pipeline.
-    let port_batch = ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-2", None, None)
-        .with_web(web_cfg);
+    let port_batch =
+        ProductionToolPort::new(ws.clone(), OWNER_ID, "t-search-2", None, None).with_web(web_cfg);
     let batch_res = port_batch.run(
         &ToolCall {
             id: "ws2".into(),
@@ -1760,17 +1760,27 @@ fn timer_manage_runs_through_the_native_owner_storage_port() {
     let client = db.client();
     let now = "2026-12-04T09:00:00";
     for (operation, id, payload) in [
-        ("timer.create", "timer-manage-desktop", json!({
-            "timer_id":"managed-timer", "user_id":OWNER_ID, "conv_id":"conv-timer",
-            "check_instruction":"Check the owned fixture", "continuation_message":"Run the timer",
-            "created_at":now, "updated_at":now,
-        })),
-        ("timer.poll.commit", "managed-timer-poll", json!({
-            "timer_id":"managed-timer", "user_id":OWNER_ID, "poll_id":"managed-timer.p1",
-            "poll_time":now, "decision":"wait", "reason":"Owned timer evidence",
-        })),
+        (
+            "timer.create",
+            "timer-manage-desktop",
+            json!({
+                "timer_id":"managed-timer", "user_id":OWNER_ID, "conv_id":"conv-timer",
+                "check_instruction":"Check the owned fixture", "continuation_message":"Run the timer",
+                "created_at":now, "updated_at":now,
+            }),
+        ),
+        (
+            "timer.poll.commit",
+            "managed-timer-poll",
+            json!({
+                "timer_id":"managed-timer", "user_id":OWNER_ID, "poll_id":"managed-timer.p1",
+                "poll_time":now, "decision":"wait", "reason":"Owned timer evidence",
+            }),
+        ),
     ] {
-        client.command(operation, payload.as_object(), Some(id), None).unwrap();
+        client
+            .command(operation, payload.as_object(), Some(id), None)
+            .unwrap();
     }
     let owner_config = json!({"schedulerEnabled": true});
     let specification = tofu_contracts::timer_management::specification();
@@ -1791,10 +1801,15 @@ fn timer_manage_runs_through_the_native_owner_storage_port() {
             .with_storage(Arc::clone(&client), "conv-timer")
             .with_timer_management(denied_config.as_object());
         let attempt = denied.run(&cancel_call, &cancel);
-        assert!(matches!(attempt, ToolRun::RefusedBeforeEntry { .. }), "{attempt:?}");
+        assert!(
+            matches!(attempt, ToolRun::RefusedBeforeEntry { .. }),
+            "{attempt:?}"
+        );
         let mut specs = vec![specification.clone()];
-        ProductionToolPort::project_timer_management(&mut specs,
-            ProductionToolPort::permits_timer_management(denied_config.as_object()));
+        ProductionToolPort::project_timer_management(
+            &mut specs,
+            ProductionToolPort::permits_timer_management(denied_config.as_object()),
+        );
         assert!(specs.is_empty(), "{denied_config}");
     }
     let mut specs = vec![specification.clone(), specification.clone()];
@@ -1804,11 +1819,15 @@ fn timer_manage_runs_through_the_native_owner_storage_port() {
         .with_storage(Arc::clone(&client), "conv-timer")
         .with_timer_management(owner_config.as_object());
     let run = |command: &str, action: &str| {
-        tools.run(&ToolCall {
-            id: command.into(),
-            name: "timer_manage".into(),
-            arguments: json!({"action":action,"timer_id":"managed-timer","limit":1}).to_string(),
-        }, &cancel)
+        tools.run(
+            &ToolCall {
+                id: command.into(),
+                name: "timer_manage".into(),
+                arguments: json!({"action":action,"timer_id":"managed-timer","limit":1})
+                    .to_string(),
+            },
+            &cancel,
+        )
     };
     for (action, expected) in [
         ("list", "managed-timer"),
@@ -1823,23 +1842,51 @@ fn timer_manage_runs_through_the_native_owner_storage_port() {
         assert!(output.contains(expected), "{output}");
     }
     let replay = run("cancel", "cancel");
-    assert!(matches!(replay, ToolRun::Finished { is_error:false, .. }), "{replay:?}");
+    assert!(
+        matches!(
+            replay,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ),
+        "{replay:?}"
+    );
     let duplicate = run("cancel-again", "cancel");
-    assert!(matches!(duplicate, ToolRun::Finished { is_error:true, .. }), "{duplicate:?}");
-    let row = client.query("timer.get", json!({
-        "timer_id":"managed-timer","user_id":OWNER_ID,
-    }).as_object(), None, None).unwrap();
+    assert!(
+        matches!(duplicate, ToolRun::Finished { is_error: true, .. }),
+        "{duplicate:?}"
+    );
+    let row = client
+        .query(
+            "timer.get",
+            json!({
+                "timer_id":"managed-timer","user_id":OWNER_ID,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
     assert_eq!(row["status"], "cancelled");
-    assert!(row["cancelled_at"].as_str().is_some_and(|time| time.ends_with('Z')));
+    assert!(row["cancelled_at"]
+        .as_str()
+        .is_some_and(|time| time.ends_with('Z')));
     let other_owner = ProductionToolPort::new(dir.clone(), 999, "t-foreign", None, None)
         .with_storage(Arc::clone(&client), "conv-timer")
         .with_timer_management(owner_config.as_object());
-    let attempt = other_owner.run(&ToolCall {
-        id: "foreign".into(),
-        name: "timer_manage".into(),
-        arguments: json!({"action":"status","timer_id":"managed-timer"}).to_string(),
-    }, &cancel);
-    assert!(matches!(attempt, ToolRun::RefusedBeforeEntry { .. }), "{attempt:?}");
+    let attempt = other_owner.run(
+        &ToolCall {
+            id: "foreign".into(),
+            name: "timer_manage".into(),
+            arguments: json!({"action":"status","timer_id":"managed-timer"}).to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(attempt, ToolRun::RefusedBeforeEntry { .. }),
+        "{attempt:?}"
+    );
 }
 
 #[test]
@@ -1988,7 +2035,10 @@ fn retained_swarm_and_artifact_tools_work_against_real_tofudb() {
     assert!(matches!(launch, ToolRun::RefusedBeforeEntry { reason }
         if reason.contains("requires an admitted zero-price local model")));
     let lookup = json!({"swarm_key":format!("swarm:{OWNER_ID}:conv-swarm")});
-    assert!(client.query("swarm.session.get", lookup.as_object(), None, None).unwrap().is_null());
+    assert!(client
+        .query("swarm.session.get", lookup.as_object(), None, None)
+        .unwrap()
+        .is_null());
 
     // Seed the retained storage-only representation, then exercise its actual
     // management and artifact tools through the current port.
@@ -2568,8 +2618,8 @@ done
 #[test]
 fn web_fetch_uses_a_paired_page_after_connect_failure_and_keeps_http_denials() {
     use std::os::unix::net::UnixListener;
-    use tofu_resource_fabric::network::relay_socket::socket_address;
     use tofu_core_rs::engine::tools::web::HomeResourceEndpoint;
+    use tofu_resource_fabric::network::relay_socket::socket_address;
 
     let root = unique_test_dir("web-fetch-shared-page");
     let socket = socket_address(&root).unwrap();
@@ -2579,7 +2629,9 @@ fn web_fetch_uses_a_paired_page_after_connect_failure_and_keeps_http_denials() {
     let page = "http://pages.example/article";
     let worker = thread::spawn(move || {
         let (mut connection, _) = relay_request.accept().unwrap();
-        connection.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut header = [0; 10];
         connection.read_exact(&mut header).unwrap();
         assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 9);
@@ -2592,7 +2644,10 @@ fn web_fetch_uses_a_paired_page_after_connect_failure_and_keeps_http_denials() {
     let offline_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let offline = offline_proxy.local_addr().unwrap();
     drop(offline_proxy);
-    let owner = HomeResourceEndpoint { data_dir: root.clone(), owner: 9 };
+    let owner = HomeResourceEndpoint {
+        data_dir: root.clone(),
+        owner: 9,
+    };
     let mut config = WebToolConfig {
         proxy_url: Some(format!("http://{offline}")),
         home_resources: Some(owner),
@@ -2609,13 +2664,18 @@ fn web_fetch_uses_a_paired_page_after_connect_failure_and_keeps_http_denials() {
     let denying_route = thread::spawn(move || {
         let (mut stream, _) = policy_proxy.accept().unwrap();
         let _ = read_http_request(&mut stream);
-        stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
     });
     config.proxy_url = Some(format!("http://{proxy}"));
     let response = http_fetch(&config, "GET", page, &[], None, false, &cancel).unwrap();
     assert_eq!(response.status, 403);
     denying_route.join().unwrap();
     relay.set_nonblocking(true).unwrap();
-    assert_eq!(relay.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(
+        relay.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     let _ = fs::remove_dir_all(root);
 }

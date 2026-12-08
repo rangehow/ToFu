@@ -196,10 +196,10 @@ fn require_wallet_owner_with_status(
     owner: i64,
     status: Option<&str>,
 ) -> OpResult<()> {
-    if tenant_user_by_id(session, wallet)?
-        .is_some_and(|row| row.opt_int("owner_user_id") == Some(owner)
-            && status.is_none_or(|status| row.get("status").as_str() == Some(status)))
-    {
+    if tenant_user_by_id(session, wallet)?.is_some_and(|row| {
+        row.opt_int("owner_user_id") == Some(owner)
+            && status.is_none_or(|status| row.get("status").as_str() == Some(status))
+    }) {
         return Ok(());
     }
     fail("database_forbidden", "Wallet is outside the configured SQL owner scope")
@@ -306,7 +306,8 @@ fn tenant_user_patch(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     if !request.valid() {
         return protocol("Invalid administrator account patch");
     }
-    if matches!(&request.actor, tofu_contracts::account_patch::AccountPatchActor::Credential { tenant_id, .. } if !tenant_id.is_empty()) {
+    if matches!(&request.actor, tofu_contracts::account_patch::AccountPatchActor::Credential { tenant_id, .. } if !tenant_id.is_empty())
+    {
         return fail("database_forbidden", "Account patch is outside the supported tenant");
     }
     if !active_administrator(session, &request.actor)? {
@@ -423,15 +424,13 @@ pub(crate) fn tenant_user_key_mint(session: &Session<'_>, payload: &Payload) -> 
     if u64::try_from(target.int("owner_user_id")?).ok() != Some(request.target_owner_user_id) {
         return fail("database_forbidden", "User key target owner changed");
     }
-    let Value::Object(mut key) = serde_json::to_value(request.credential)
-        .map_err(|_| StorageError::protocol("Invalid user key"))? else {
+    let Value::Object(mut key) =
+        serde_json::to_value(request.credential).map_err(|_| StorageError::protocol("Invalid user key"))?
+    else {
         unreachable!("a user key serializes as an object");
     };
     key.insert("owner_user_id".into(), json!(request.target_owner_user_id));
-    key.insert(
-        "metadata".into(),
-        json!({"origin":"admin_mint","email":target.text("email")}),
-    );
+    key.insert("metadata".into(), json!({"origin":"admin_mint","email":target.text("email")}));
     credential_create(session, &key)
 }
 

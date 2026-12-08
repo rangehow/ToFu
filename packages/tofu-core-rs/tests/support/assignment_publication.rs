@@ -440,12 +440,21 @@ fn owner_revokes_unstarted_file_grant(sqlite: bool) {
         ],
     });
     client
-        .command("project.dispatch.commit", seed.as_object(), Some("seed-file-grant"), None)
+        .command(
+            "project.dispatch.commit",
+            seed.as_object(),
+            Some("seed-file-grant"),
+            None,
+        )
         .unwrap();
     let key = json!({
         "user_id": OWNER_ID, "project_path": project, "collection": "assignments", "id": id,
     });
-    let read = || client.query("project.dispatch.get", key.as_object(), None, None).unwrap();
+    let read = || {
+        client
+            .query("project.dispatch.get", key.as_object(), None, None)
+            .unwrap()
+    };
     assert_eq!(read()["version"], 1);
 
     let app = ComposedHttp::start(&root, &storage);
@@ -463,9 +472,8 @@ fn owner_revokes_unstarted_file_grant(sqlite: bool) {
         assert!(response["data"]["execution"].is_null());
     };
     thread::scope(|scope| {
-        let concurrent = scope.spawn(|| {
-            app.request("POST", REVOKE, OWNER_TOKEN, Some(request.clone()), 200)
-        });
+        let concurrent =
+            scope.spawn(|| app.request("POST", REVOKE, OWNER_TOKEN, Some(request.clone()), 200));
         confirm_revoked(app.request("POST", REVOKE, OWNER_TOKEN, Some(request.clone()), 200));
         confirm_revoked(concurrent.join().unwrap());
     });

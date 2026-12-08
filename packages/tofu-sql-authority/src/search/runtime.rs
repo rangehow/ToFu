@@ -202,8 +202,7 @@ impl Runtime {
         };
         status.insert("coverage".into(), Value::String(coverage.into()));
         status.insert("coverage_reasons".into(), coverage_reasons(&metrics));
-        let alive = lock_unpoisoned(&self.thread).is_some()
-            && *lock_unpoisoned(&self.shared.alive);
+        let alive = lock_unpoisoned(&self.thread).is_some() && *lock_unpoisoned(&self.shared.alive);
         status.insert("worker_alive".into(), Value::Bool(alive));
         status.insert("metrics".into(), metrics.to_json());
         status.insert("last_worker_error".into(), Value::String(observed.last_error.clone()));
@@ -231,8 +230,7 @@ impl Runtime {
         }
         if *alive {
             drop(alive);
-            lock_unpoisoned(&self.shared.observed).last_error =
-                "shutdown_waiting_for_authority_io".into();
+            lock_unpoisoned(&self.shared.observed).last_error = "shutdown_waiting_for_authority_io".into();
             eprintln!(
                 "[turn-search] projection shutdown left one bounded worker waiting for authority I/O; \
                  target close is deferred"

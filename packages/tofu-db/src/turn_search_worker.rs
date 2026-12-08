@@ -214,20 +214,17 @@ fn process_conversation_index(
         metrics.removed_conversations = metrics.removed_conversations.saturating_add(1);
         return Ok(ConversationIndexOutcome::Completed);
     };
-    let incremental_diff = match crate::search_dirty::read_incremental_hints(
-        replica,
-        &mut source,
-        conversation,
-    )? {
-        Some(dirty_turns) => projection_lock(projection)?.try_incremental_diff_scope(
-            scope.tenant_id,
-            scope.owner_user_id,
-            conversation,
-            &title,
-            &dirty_turns,
-        )?,
-        None => None,
-    };
+    let incremental_diff =
+        match crate::search_dirty::read_incremental_hints(replica, &mut source, conversation)? {
+            Some(dirty_turns) => projection_lock(projection)?.try_incremental_diff_scope(
+                scope.tenant_id,
+                scope.owner_user_id,
+                conversation,
+                &title,
+                &dirty_turns,
+            )?,
+            None => None,
+        };
     let diff = match incremental_diff {
         Some(diff) => diff,
         None => {

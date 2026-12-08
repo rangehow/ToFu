@@ -40,7 +40,9 @@ pub(in crate::engine) const COMMAND_POLL_MS: u64 = 10;
 const AUTO_BACKGROUND_AFTER: Duration = Duration::from_secs(120);
 
 fn automatic_handoff_due(spawned_at: Option<Instant>, now: Instant) -> bool {
-    spawned_at.is_some_and(|spawned_at| now.saturating_duration_since(spawned_at) >= AUTO_BACKGROUND_AFTER)
+    spawned_at.is_some_and(|spawned_at| {
+        now.saturating_duration_since(spawned_at) >= AUTO_BACKGROUND_AFTER
+    })
 }
 
 /// Exact sensitive variable names withheld from child processes
@@ -199,12 +201,21 @@ impl CommandHandoff {
         if state.closed || Instant::now() >= deadline {
             return None;
         }
-        state.requested_until = Some(state.requested_until.map_or(deadline, |old| old.max(deadline)));
+        state.requested_until = Some(
+            state
+                .requested_until
+                .map_or(deadline, |old| old.max(deadline)),
+        );
         loop {
             if state.completed.is_some() || state.closed || Instant::now() >= deadline {
-                return state.completed.as_ref().filter(|(at, _)| *at <= deadline).map(|(_, id)| id.clone());
+                return state
+                    .completed
+                    .as_ref()
+                    .filter(|(at, _)| *at <= deadline)
+                    .map(|(_, id)| id.clone());
             }
-            (state, _) = self.changed
+            (state, _) = self
+                .changed
                 .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|e| e.into_inner());
         }
@@ -238,7 +249,8 @@ pub(super) struct CommandInputEvents<'a> {
 }
 
 fn spawn_pipe_drainer<R: Read + Send + 'static>(
-    mut reader: R, preview: Option<Arc<Mutex<String>>>,
+    mut reader: R,
+    preview: Option<Arc<Mutex<String>>>,
 ) -> JoinHandle<String> {
     thread::spawn(move || {
         let mut captured = Vec::new();
@@ -352,21 +364,42 @@ fn execute_shell(
     background: Option<super::command_background::Prepared>,
 ) -> CommandOutcome {
     let mut command = Command::new("/bin/sh");
-    command.arg("-c").arg(background.as_ref().map_or(spec.command.as_str(), |start| start.shell()));
-    execute_prepared_command_with_background(&mut command, spec, cancel, false, services, background)
+    command.arg("-c").arg(
+        background
+            .as_ref()
+            .map_or(spec.command.as_str(), |start| start.shell()),
+    );
+    execute_prepared_command_with_background(
+        &mut command,
+        spec,
+        cancel,
+        false,
+        services,
+        background,
+    )
 }
 
 /// Run one configured Git project gate with literal arguments.
 pub fn execute_project_gate(
-    configured: &str, checkout: &Path, base: &str, target: &str, cancel: &CancelToken,
+    configured: &str,
+    checkout: &Path,
+    base: &str,
+    target: &str,
+    cancel: &CancelToken,
 ) -> Result<(), &'static str> {
     const PROJECT_GATE_DEADLINE: Duration = Duration::from_secs(600);
     let workspace = checkout.to_str().ok_or("Verification path is not UTF-8")?;
     let words = tofu_project::shlex_compat::shlex_split(configured)
         .map_err(|_| "Invalid integration gate syntax")?;
-    let mut args = words.into_iter().map(|word| word.replace("{base}", base)
-        .replace("{target}", target).replace("{workspace}", workspace));
-    let program = args.next().filter(|program| !program.is_empty()).ok_or("Integration gate is empty")?;
+    let mut args = words.into_iter().map(|word| {
+        word.replace("{base}", base)
+            .replace("{target}", target)
+            .replace("{workspace}", workspace)
+    });
+    let program = args
+        .next()
+        .filter(|program| !program.is_empty())
+        .ok_or("Integration gate is empty")?;
     let path = Path::new(&program);
     let mut command = if path.is_relative() && path.components().count() > 1 {
         Command::new(checkout.join(path))
@@ -382,7 +415,10 @@ pub fn execute_project_gate(
             ("TOFU_INTEGRATION_GATE_BASE_SHA".into(), base.into()),
             ("TOFU_INTEGRATION_GATE_TARGET_SHA".into(), target.into()),
         ]),
-        owner_user_id: 0, task_id: String::new(), tool_call_id: String::new(), registry: None,
+        owner_user_id: 0,
+        task_id: String::new(),
+        tool_call_id: String::new(),
+        registry: None,
     };
     let outcome = execute_prepared_command(&mut command, &spec, cancel, true, None);
     if outcome.is_error() {
@@ -398,19 +434,33 @@ pub fn execute_registered_checker(project: &Path, definition: &Value) -> Value {
 }
 
 pub(super) fn execute_registered_checker_with_cancel(
-    project: &Path, definition: &Value, cancel: &CancelToken,
+    project: &Path,
+    definition: &Value,
+    cancel: &CancelToken,
 ) -> Value {
     let start = Instant::now();
     let outcome = (|| -> Result<CommandOutcome, &'static str> {
-        let root = project.canonicalize().map_err(|_| "Project directory is unavailable")?;
+        let root = project
+            .canonicalize()
+            .map_err(|_| "Project directory is unavailable")?;
         let cwd = definition["cwd"].as_str().unwrap_or(".");
-        let cwd = root.join(cwd).canonicalize().map_err(|_| "Checker working directory does not exist")?;
+        let cwd = root
+            .join(cwd)
+            .canonicalize()
+            .map_err(|_| "Checker working directory does not exist")?;
         if !cwd.starts_with(&root) || !cwd.is_dir() {
             return Err("Checker working directory must stay inside the project");
         }
-        let args = definition["argv"].as_array().ok_or("Checker arguments are missing")?;
+        let args = definition["argv"]
+            .as_array()
+            .ok_or("Checker arguments are missing")?;
         let (program, arguments) = args.split_first().ok_or("Checker program is missing")?;
-        let program = Path::new(program.as_str().filter(|name| !name.is_empty()).ok_or("Checker program is invalid")?);
+        let program = Path::new(
+            program
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or("Checker program is invalid")?,
+        );
         let mut command = if program.is_relative() && program.components().count() > 1 {
             Command::new(cwd.join(program))
         } else {
@@ -419,19 +469,37 @@ pub(super) fn execute_registered_checker_with_cancel(
         for argument in arguments {
             command.arg(argument.as_str().ok_or("Checker argument is invalid")?);
         }
-        let timeout = definition["timeoutMs"].as_u64().filter(|ms| (100..=3_600_000).contains(ms))
+        let timeout = definition["timeoutMs"]
+            .as_u64()
+            .filter(|ms| (100..=3_600_000).contains(ms))
             .ok_or("Checker timeout is invalid")?;
         let spec = CommandSpec {
-            command: String::new(), cwd, timeout: Some(Duration::from_millis(timeout)),
-            extra_env: BTreeMap::new(), owner_user_id: 0, task_id: String::new(),
-            tool_call_id: String::new(), registry: None,
+            command: String::new(),
+            cwd,
+            timeout: Some(Duration::from_millis(timeout)),
+            extra_env: BTreeMap::new(),
+            owner_user_id: 0,
+            task_id: String::new(),
+            tool_call_id: String::new(),
+            registry: None,
         };
-        Ok(execute_prepared_command(&mut command, &spec, cancel, true, None))
+        Ok(execute_prepared_command(
+            &mut command,
+            &spec,
+            cancel,
+            true,
+            None,
+        ))
     })();
     let elapsed = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
     match outcome {
         Ok(outcome) => {
-            let output: String = outcome.stdout.chars().chain(outcome.stderr.chars()).take(4000).collect();
+            let output: String = outcome
+                .stdout
+                .chars()
+                .chain(outcome.stderr.chars())
+                .take(4000)
+                .collect();
             let error = if outcome.timed_out {
                 "checker timed out"
             } else if outcome.error_kind.is_some() {
@@ -442,7 +510,9 @@ pub(super) fn execute_registered_checker_with_cancel(
             json!({"exit_code":outcome.exit_code,"timed_out":outcome.timed_out,"error":error,
                 "output":output,"duration_ms":elapsed})
         }
-        Err(error) => json!({"exit_code":null,"timed_out":false,"error":error,"output":"","duration_ms":elapsed}),
+        Err(error) => {
+            json!({"exit_code":null,"timed_out":false,"error":error,"output":"","duration_ms":elapsed})
+        }
     }
 }
 
@@ -467,20 +537,36 @@ pub fn verify_project_integration_gate(
     }
     transaction.check_changes_from(base, target)?;
     if command.is_none() && !gcp_semantic_gate_paths(paths).is_empty() {
-        return Err(ProjectError::value("This revision requires a configured integration test command"));
+        return Err(ProjectError::value(
+            "This revision requires a configured integration test command",
+        ));
     }
-    let builtin_files = retained_paths.iter().filter(|path| {
-        [".json", ".js", ".mjs", ".cjs"].iter().any(|suffix| path.ends_with(suffix))
-    }).collect::<Vec<_>>();
-    if command.is_some() || registered.is_some_and(|checkers| !checkers.is_empty()) || !builtin_files.is_empty() {
+    let builtin_files = retained_paths
+        .iter()
+        .filter(|path| {
+            [".json", ".js", ".mjs", ".cjs"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))
+        })
+        .collect::<Vec<_>>();
+    if command.is_some()
+        || registered.is_some_and(|checkers| !checkers.is_empty())
+        || !builtin_files.is_empty()
+    {
         transaction.check_checkout(target, |checkout| {
             for name in builtin_files {
-                let path = checkout.join(name).canonicalize().map_err(|_| ProjectError::value("A changed source file is inaccessible"))?;
+                let path = checkout
+                    .join(name)
+                    .canonicalize()
+                    .map_err(|_| ProjectError::value("A changed source file is inaccessible"))?;
                 if !path.starts_with(checkout) || !path.is_file() {
-                    return Err(ProjectError::value("A changed source file is outside the verification checkout"));
+                    return Err(ProjectError::value(
+                        "A changed source file is outside the verification checkout",
+                    ));
                 }
                 if name.ends_with(".json") {
-                    let file = std::fs::File::open(path).map_err(|_| ProjectError::value("Cannot open a changed JSON file"))?;
+                    let file = std::fs::File::open(path)
+                        .map_err(|_| ProjectError::value("Cannot open a changed JSON file"))?;
                     serde_json::from_reader::<_, serde_json::Value>(file)
                         .map_err(|error| ProjectError::value(format!("{name}: {error}")))?;
                 } else {
@@ -488,11 +574,14 @@ pub fn verify_project_integration_gate(
                 }
             }
             if let Some(command) = command {
-                execute_project_gate(command, checkout, base, target, cancel).map_err(ProjectError::value)?;
+                execute_project_gate(command, checkout, base, target, cancel)
+                    .map_err(ProjectError::value)?;
                 transaction.require_unchanged_checkout(checkout, target)?;
             }
             if let Some(checkers) = registered {
-                checkers.run(checkout, target, cancel, || transaction.require_unchanged_checkout(checkout, target))?;
+                checkers.run(checkout, target, cancel, || {
+                    transaction.require_unchanged_checkout(checkout, target)
+                })?;
             }
             Ok(())
         })?;
@@ -504,23 +593,36 @@ pub fn verify_project_integration_gate(
 }
 
 fn check_javascript_syntax(
-    checkout: &Path, source: &Path, name: &str, cancel: &CancelToken,
+    checkout: &Path,
+    source: &Path,
+    name: &str,
+    cancel: &CancelToken,
 ) -> tofu_project::error::ProjectResult<()> {
     use tofu_project::error::ProjectError;
     const JAVASCRIPT_SYNTAX_DEADLINE: Duration = Duration::from_secs(30);
     let extension = if name.ends_with(".cjs") { "cjs" } else { "mjs" };
-    let input = checkout.join(".git").join(format!("tofu-syntax.{extension}"));
-    std::fs::copy(source, &input).map_err(|_| ProjectError::value("Cannot stage JavaScript syntax input"))?;
+    let input = checkout
+        .join(".git")
+        .join(format!("tofu-syntax.{extension}"));
+    std::fs::copy(source, &input)
+        .map_err(|_| ProjectError::value("Cannot stage JavaScript syntax input"))?;
     let mut command = Command::new("node");
     command.arg("--check").arg(&input);
     let spec = CommandSpec {
-        command: String::new(), cwd: checkout.to_owned(), timeout: Some(JAVASCRIPT_SYNTAX_DEADLINE),
-        extra_env: BTreeMap::new(), owner_user_id: 0, task_id: String::new(),
-        tool_call_id: String::new(), registry: None,
+        command: String::new(),
+        cwd: checkout.to_owned(),
+        timeout: Some(JAVASCRIPT_SYNTAX_DEADLINE),
+        extra_env: BTreeMap::new(),
+        owner_user_id: 0,
+        task_id: String::new(),
+        tool_call_id: String::new(),
+        registry: None,
     };
     let outcome = execute_prepared_command(&mut command, &spec, cancel, true, None);
     if outcome.is_error() && outcome.error_kind.as_deref() != Some("spawn_failed") {
-        return Err(ProjectError::value(format!("JavaScript syntax check failed for {name}")));
+        return Err(ProjectError::value(format!(
+            "JavaScript syntax check failed for {name}"
+        )));
     }
     Ok(())
 }
@@ -569,7 +671,9 @@ pub fn execute_native_program(
     #[cfg(unix)]
     let status = {
         use std::os::unix::process::ExitStatusExt;
-        let raw = outcome.signal.unwrap_or_else(|| outcome.exit_code.unwrap_or(1) << 8);
+        let raw = outcome
+            .signal
+            .unwrap_or_else(|| outcome.exit_code.unwrap_or(1) << 8);
         std::process::ExitStatus::from_raw(raw)
     };
     #[cfg(windows)]
@@ -591,7 +695,14 @@ fn execute_prepared_command(
     clean_git_environment: bool,
     services: Option<super::command_services::CommandServiceLease>,
 ) -> CommandOutcome {
-    execute_prepared_command_with_background(cmd, spec, cancel, clean_git_environment, services, None)
+    execute_prepared_command_with_background(
+        cmd,
+        spec,
+        cancel,
+        clean_git_environment,
+        services,
+        None,
+    )
 }
 
 fn execute_prepared_command_with_background(
@@ -642,24 +753,46 @@ fn execute_prepared_command_with_background(
         env.insert(k.clone(), v.clone());
     }
 
-    let events = spec.registry.as_ref().and_then(|registry| {
-        registry.command_events(spec.owner_user_id, &spec.task_id, &spec.tool_call_id)
-    }).filter(|_| background.is_none() && cfg!(target_os = "linux"));
+    let events = spec
+        .registry
+        .as_ref()
+        .and_then(|registry| {
+            registry.command_events(spec.owner_user_id, &spec.task_id, &spec.tool_call_id)
+        })
+        .filter(|_| background.is_none() && cfg!(target_os = "linux"));
     let stdout_prompt = events.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
-    let stderr_prompt = stdout_prompt.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
-    let disk_capture = background.as_ref().is_some_and(|start| start.uses_launch_gate());
+    let stderr_prompt = stdout_prompt
+        .as_ref()
+        .map(|_| Arc::new(Mutex::new(String::new())));
+    let disk_capture = background
+        .as_ref()
+        .is_some_and(|start| start.uses_launch_gate());
     cmd.current_dir(&spec.cwd)
         .env_clear()
         .envs(&env)
-        .stdin(if events.is_some() || disk_capture { Stdio::piped() } else { Stdio::null() })
-        .stdout(if disk_capture { Stdio::null() } else { Stdio::piped() })
-        .stderr(if disk_capture { Stdio::null() } else { Stdio::piped() });
+        .stdin(if events.is_some() || disk_capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(if disk_capture {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(if disk_capture {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        });
 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         #[cfg(target_os = "linux")]
-        let workspace_lease = services.as_ref().and_then(|lease| lease.workspace.as_ref())
+        let workspace_lease = services
+            .as_ref()
+            .and_then(|lease| lease.workspace.as_ref())
             .map(|workspace| workspace.lease_raw_fd());
         // SAFETY: `apply_child_work_process_isolation` performs only
         // async-signal-safe syscalls, as does setting the selected flock fd's
@@ -702,13 +835,22 @@ fn execute_prepared_command_with_background(
     let pid = child.id();
     let stdout_preview = stdout_prompt.clone();
     let stderr_preview = stderr_prompt.clone();
-    let stdout_handle = child.stdout.take().map(|pipe| spawn_pipe_drainer(pipe, stdout_preview));
-    let stderr_handle = child.stderr.take().map(|pipe| spawn_pipe_drainer(pipe, stderr_preview));
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_pipe_drainer(pipe, stdout_preview));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_pipe_drainer(pipe, stderr_preview));
     if let Some(delivery) = background {
         return delivery.track(spec, cancel, child, stdout_handle, stderr_handle, services);
     }
     #[cfg(target_os = "linux")]
-    let mut input = child.stdin.take().and_then(|pipe| super::command_stdin::CommandInput::start(pipe, pid).ok());
+    let mut input = child
+        .stdin
+        .take()
+        .and_then(|pipe| super::command_stdin::CommandInput::start(pipe, pid).ok());
 
     let interrupt = CancelToken::new();
     let handoff = spec.registry.as_ref().map(|registry| {
@@ -742,8 +884,14 @@ fn execute_prepared_command_with_background(
 
     let deadline = spec.timeout.map(|duration| spawned_at + duration);
     #[cfg(target_os = "linux")]
-    let mut auto_handoff_from = spec.registry.as_ref()
-        .filter(|registry| registry.active_handoff_delivery(spec.owner_user_id, &spec.task_id).is_some())
+    let mut auto_handoff_from = spec
+        .registry
+        .as_ref()
+        .filter(|registry| {
+            registry
+                .active_handoff_delivery(spec.owner_user_id, &spec.task_id)
+                .is_some()
+        })
         .map(|_| spawned_at);
     #[cfg(not(target_os = "linux"))]
     let mut auto_handoff_from = None;
@@ -770,7 +918,9 @@ fn execute_prepared_command_with_background(
             Err(err) => {
                 #[cfg(target_os = "linux")]
                 drop(input.take());
-                if let Some(handoff) = &handoff { handoff.close(); }
+                if let Some(handoff) = &handoff {
+                    handoff.close();
+                }
                 if let Some(ref reg) = spec.registry {
                     reg.clear_foreground_command(&spec.task_id, pid);
                 }
@@ -832,15 +982,24 @@ fn execute_prepared_command_with_background(
         {
             let send_event = |kind, mut fields: Value| {
                 if kind == "stdin_request" {
-                    let stdout = stdout_prompt.as_ref().expect("stdout preview")
-                        .lock().unwrap_or_else(|e| e.into_inner());
-                    let stderr = stderr_prompt.as_ref().expect("stderr preview")
-                        .lock().unwrap_or_else(|e| e.into_inner());
+                    let stdout = stdout_prompt
+                        .as_ref()
+                        .expect("stdout preview")
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let stderr = stderr_prompt
+                        .as_ref()
+                        .expect("stderr preview")
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let preview = format!("{stdout}{stderr}");
                     let mut lines: Vec<_> = preview.trim_end().lines().rev().take(5).collect();
                     lines.reverse();
                     fields["prompt"] = json!(lines.join("\n"));
-                    fields["command"] = json!(crate::pyjson::py_prefix(&spec.command, crate::engine::session::ARGUMENT_PREVIEW_CHARS));
+                    fields["command"] = json!(crate::pyjson::py_prefix(
+                        &spec.command,
+                        crate::engine::session::ARGUMENT_PREVIEW_CHARS
+                    ));
                 }
                 publish(kind, fields)
             };
@@ -871,11 +1030,14 @@ fn execute_prepared_command_with_background(
                 // The foreground process and abort hook remain active during staging.
                 drop(state);
                 #[cfg(target_os = "linux")]
-                let prepared = registry.active_handoff_delivery(spec.owner_user_id, &spec.task_id)
+                let prepared = registry
+                    .active_handoff_delivery(spec.owner_user_id, &spec.task_id)
                     .map(|delivery| delivery.prepare_handoff(&spec.command, pid, deadline))
                     .transpose();
                 #[cfg(not(target_os = "linux"))]
-                let prepared: std::io::Result<Option<super::command_background::Completion>> = Ok(None);
+                let prepared: std::io::Result<
+                    Option<super::command_background::Completion>,
+                > = Ok(None);
                 let mut state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
                 let mut completion = match prepared {
                     Ok(completion) => completion,
@@ -901,11 +1063,18 @@ fn execute_prepared_command_with_background(
                     let requested_until = state.requested_until.expect("pending handoff deadline");
                     Some(deadline.map_or(requested_until, |limit| limit.min(requested_until)))
                 };
-                if let Some((claimed_at, conversation_id, stop_scope)) = registry.claim_background_command(
-                    spec.owner_user_id, &spec.task_id, pid, transfer_deadline,
-                ) {
+                if let Some((claimed_at, conversation_id, stop_scope)) = registry
+                    .claim_background_command(
+                        spec.owner_user_id,
+                        &spec.task_id,
+                        pid,
+                        transfer_deadline,
+                    )
+                {
                     #[cfg(unix)]
-                    { *foreground = false; }
+                    {
+                        *foreground = false;
+                    }
                     let bg_id = if let Some(completion) = completion.as_mut() {
                         completion.accept_handoff();
                         completion.command_id().to_owned()
@@ -914,27 +1083,36 @@ fn execute_prepared_command_with_background(
                     };
                     #[cfg(target_os = "linux")]
                     drop(input.take());
-                    registry.register_background_command(BackgroundCommandHandle::spawn_tracker_with_completion(
-                        spec.owner_user_id,
-                        spec.task_id.clone(),
-                        conversation_id,
-                        bg_id.clone(),
-                        spec.command.clone(),
-                        pid,
-                        child,
-                        stdout_handle,
-                        stderr_handle,
-                        services.take(),
-                        completion,
-                        stop_scope,
-                    ));
+                    registry.register_background_command(
+                        BackgroundCommandHandle::spawn_tracker_with_completion(
+                            spec.owner_user_id,
+                            spec.task_id.clone(),
+                            conversation_id,
+                            bg_id.clone(),
+                            spec.command.clone(),
+                            pid,
+                            child,
+                            stdout_handle,
+                            stderr_handle,
+                            services.take(),
+                            completion,
+                            stop_scope,
+                        ),
+                    );
                     state.completed = Some((claimed_at, bg_id.clone()));
                     state.closed = true;
                     handoff.changed.notify_all();
                     return CommandOutcome {
-                        exit_code: None, signal: None, timed_out: false, cancelled: false,
-                        backgrounded: true, background_command_id: Some(bg_id), error_kind: None,
-                        stdout: String::new(), stderr: String::new(), pid: Some(pid),
+                        exit_code: None,
+                        signal: None,
+                        timed_out: false,
+                        cancelled: false,
+                        backgrounded: true,
+                        background_command_id: Some(bg_id),
+                        error_kind: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        pid: Some(pid),
                     };
                 }
             }
@@ -945,7 +1123,9 @@ fn execute_prepared_command_with_background(
 
     #[cfg(target_os = "linux")]
     drop(input.take());
-    if let Some(handoff) = &handoff { handoff.close(); }
+    if let Some(handoff) = &handoff {
+        handoff.close();
+    }
     if let Some(ref reg) = spec.registry {
         reg.clear_foreground_command(&spec.task_id, pid);
     }
@@ -994,22 +1174,24 @@ fn execute_prepared_command_with_background(
 }
 
 pub(super) fn requested_command(args: &Value) -> Option<&str> {
-    args
-        .get("command")
+    args.get("command")
         .or_else(|| args.get("CommandLine"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
 }
 
-pub(super) fn requested_timeout(args: &Value, default_timeout: Option<Duration>) -> Option<Duration> {
-    args
-        .get("timeout_ms")
+pub(super) fn requested_timeout(
+    args: &Value,
+    default_timeout: Option<Duration>,
+) -> Option<Duration> {
+    args.get("timeout_ms")
         .or_else(|| args.get("timeoutMs"))
         .and_then(Value::as_u64)
         .filter(|&ms| ms > 0)
         .map(Duration::from_millis)
         .or_else(|| {
-            args.get("timeout_seconds").or_else(|| args.get("timeout_secs"))
+            args.get("timeout_seconds")
+                .or_else(|| args.get("timeout_secs"))
                 .or_else(|| args.get("timeout"))
                 .and_then(Value::as_f64)
                 .filter(|&s| s.is_finite() && s > 0.0)
@@ -1043,8 +1225,19 @@ pub fn tool_run_command(
     cancel: &CancelToken,
 ) -> ToolRun {
     tool_run_command_with_background(
-        CommandDirectory::Project(workspace), owner_user_id, task_id, tool_call_id, registry, default_timeout, scratch_env,
-        home_resources, resource_timeout, args, cancel, None, false,
+        CommandDirectory::Project(workspace),
+        owner_user_id,
+        task_id,
+        tool_call_id,
+        registry,
+        default_timeout,
+        scratch_env,
+        home_resources,
+        resource_timeout,
+        args,
+        cancel,
+        None,
+        false,
     )
 }
 
@@ -1067,8 +1260,7 @@ pub(super) fn tool_run_command_with_background(
     if args["background"] == true && background.is_none() {
         return super::command_background::missing_destination();
     }
-    let Some(command) = requested_command(args)
-    else {
+    let Some(command) = requested_command(args) else {
         return ToolRun::Finished {
             output: "Error: run_command requires command".into(),
             is_error: true,
@@ -1121,14 +1313,24 @@ pub(super) fn tool_run_command_with_background(
     }
 
     #[cfg(target_os = "linux")]
-    let check_toolchains = |directory: &CommandDirectory<'_>, environment: &BTreeMap<String, String>| {
+    let check_toolchains = |directory: &CommandDirectory<'_>,
+                            environment: &BTreeMap<String, String>| {
         match directory {
             CommandDirectory::Project(_) => Ok(()),
-            CommandDirectory::Approved { directory, runtimes } => {
+            CommandDirectory::Approved {
+                directory,
+                runtimes,
+            } => {
                 let inherited = &directory.inherited_requirements().runtimes;
-                let required = if inherited.is_empty() { runtimes } else { inherited };
+                let required = if inherited.is_empty() {
+                    runtimes
+                } else {
+                    inherited
+                };
                 tofu_resource_fabric::toolchain_discovery::check_home(
-                    required, &cwd, environment.get("PATH").map(String::as_str),
+                    required,
+                    &cwd,
+                    environment.get("PATH").map(String::as_str),
                 )
             }
         }
@@ -1137,15 +1339,23 @@ pub(super) fn tool_run_command_with_background(
     let requested_services = args.get("services");
     #[cfg(target_os = "linux")]
     let inherited_services = match &directory {
-        CommandDirectory::Approved { directory, .. } if !directory.inherited_requirements().services.is_empty() => {
-            Some(serde_json::json!(directory.inherited_requirements().services))
+        CommandDirectory::Approved { directory, .. }
+            if !directory.inherited_requirements().services.is_empty() =>
+        {
+            Some(serde_json::json!(
+                directory.inherited_requirements().services
+            ))
         }
         _ => None,
     };
     #[cfg(target_os = "linux")]
     let requested_services = requested_services.or(inherited_services.as_ref());
     let services = match super::command_services::bind(
-        requested_services, &mut extra_env, home_resources, resource_timeout, cancel,
+        requested_services,
+        &mut extra_env,
+        home_resources,
+        resource_timeout,
+        cancel,
     ) {
         Ok(services) => services,
         Err(_) if cancel.is_cancelled() => return ToolRun::Cancelled { entered: false },
@@ -1189,11 +1399,16 @@ pub(super) fn tool_run_command_with_background(
         registry,
     };
 
-    let background = match background.map(|delivery| delivery.prepare(command)).transpose() {
+    let background = match background
+        .map(|delivery| delivery.prepare(command))
+        .transpose()
+    {
         Ok(start) => start,
-        Err(error) => return ToolRun::RefusedBeforeEntry {
-            reason: format!("Cannot prepare durable background command: {error}"),
-        },
+        Err(error) => {
+            return ToolRun::RefusedBeforeEntry {
+                reason: format!("Cannot prepare durable background command: {error}"),
+            }
+        }
     };
     let directly_backgrounded = background.is_some();
     let outcome = execute_shell(&spec, cancel, services, background);
@@ -1221,7 +1436,14 @@ mod tests {
     #[test]
     fn explicit_background_without_saved_turn_is_refused_before_entry() {
         let run = tool_run_command(
-            Path::new("/"), 7, "request", "call", None, None, None, None,
+            Path::new("/"),
+            7,
+            "request",
+            "call",
+            None,
+            None,
+            None,
+            None,
             Duration::from_secs(1),
             &json!({"command":"exit 7","background":true}),
             &CancelToken::new(),
@@ -1238,9 +1460,18 @@ mod tests {
     fn automatic_handoff_counts_120_seconds_from_the_actual_spawn() {
         let spawned_at = Instant::now();
         assert!(!automatic_handoff_due(Some(spawned_at), spawned_at));
-        assert!(!automatic_handoff_due(None, spawned_at + Duration::from_secs(121)));
-        assert!(!automatic_handoff_due(Some(spawned_at), spawned_at + Duration::from_millis(119_999)));
-        assert!(automatic_handoff_due(Some(spawned_at), spawned_at + Duration::from_secs(120)));
+        assert!(!automatic_handoff_due(
+            None,
+            spawned_at + Duration::from_secs(121)
+        ));
+        assert!(!automatic_handoff_due(
+            Some(spawned_at),
+            spawned_at + Duration::from_millis(119_999)
+        ));
+        assert!(automatic_handoff_due(
+            Some(spawned_at),
+            spawned_at + Duration::from_secs(120)
+        ));
     }
 
     #[test]
@@ -1263,11 +1494,18 @@ mod stdin_tests {
     fn real_command_takes_owned_input_then_eof() {
         let registry = ActiveTurnRegistry::new();
         let cancel = CancelToken::new();
-        let _turn = registry.register(ActiveTurnRegistration {
-            owner_user_id: 7, task_id: "t".into(), conversation_id: "c".into(),
-            turn_id: "turn".into(), attempt_id: "attempt".into(), status: "running".into(),
-            cancel: cancel.clone(), pid: None,
-        }).unwrap();
+        let _turn = registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "t".into(),
+                conversation_id: "c".into(),
+                turn_id: "turn".into(),
+                attempt_id: "attempt".into(),
+                status: "running".into(),
+                cancel: cancel.clone(),
+                pid: None,
+            })
+            .unwrap();
         let (prompt, prompts) = mpsc::channel();
         let spec = CommandSpec {
             command: "printf 'first prompt: '; IFS= read -r reply; printf 'accepted=<%s>\n' \"$reply\"; printf 'second prompt: '; if ! IFS= read -r more; then printf 'EOF received\n'; fi".into(),
@@ -1276,12 +1514,22 @@ mod stdin_tests {
             tool_call_id: "call".into(), registry: Some(Arc::clone(&registry)),
         };
         let child = thread::spawn(move || {
-            let _events = spec.registry.as_ref().unwrap().attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
-                prompt.send((kind, fields)).ok()?;
-                let (confirmed, ack) = mpsc::sync_channel(1);
-                confirmed.send(true).ok()?;
-                Some(ack)
-            })).unwrap();
+            let _events = spec
+                .registry
+                .as_ref()
+                .unwrap()
+                .attach_command_events(
+                    "t",
+                    "call",
+                    "op",
+                    Arc::new(move |kind, fields| {
+                        prompt.send((kind, fields)).ok()?;
+                        let (confirmed, ack) = mpsc::sync_channel(1);
+                        confirmed.send(true).ok()?;
+                        Some(ack)
+                    }),
+                )
+                .unwrap();
             execute_command(&spec, &cancel)
         });
         let (kind, first) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1310,28 +1558,50 @@ mod stdin_tests {
     fn cancelling_a_live_stdin_request_revokes_the_id() {
         let registry = ActiveTurnRegistry::new();
         let cancel = CancelToken::new();
-        let _turn = registry.register(ActiveTurnRegistration {
-            owner_user_id: 7, task_id: "t".into(), conversation_id: "c".into(),
-            turn_id: "turn".into(), attempt_id: "attempt".into(), status: "running".into(),
-            cancel: cancel.clone(), pid: None,
-        }).unwrap();
+        let _turn = registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "t".into(),
+                conversation_id: "c".into(),
+                turn_id: "turn".into(),
+                attempt_id: "attempt".into(),
+                status: "running".into(),
+                cancel: cancel.clone(),
+                pid: None,
+            })
+            .unwrap();
         let (prompt, prompts) = mpsc::channel();
         let spec = CommandSpec {
-            command: "IFS= read -r reply".into(), cwd: std::env::temp_dir(),
-            timeout: Some(Duration::from_secs(10)), extra_env: Default::default(),
-            owner_user_id: 7, task_id: "t".into(), tool_call_id: "call".into(),
+            command: "IFS= read -r reply".into(),
+            cwd: std::env::temp_dir(),
+            timeout: Some(Duration::from_secs(10)),
+            extra_env: Default::default(),
+            owner_user_id: 7,
+            task_id: "t".into(),
+            tool_call_id: "call".into(),
             registry: Some(Arc::clone(&registry)),
         };
         let child_cancel = cancel.clone();
         let child = thread::spawn(move || {
-            let _events = spec.registry.as_ref().unwrap().attach_command_events("t", "call", "op", Arc::new(move |kind, fields| {
-                let (confirmed, ack) = mpsc::sync_channel(1);
-                prompt.send((kind, fields, confirmed)).ok()?;
-                Some(ack)
-            })).unwrap();
+            let _events = spec
+                .registry
+                .as_ref()
+                .unwrap()
+                .attach_command_events(
+                    "t",
+                    "call",
+                    "op",
+                    Arc::new(move |kind, fields| {
+                        let (confirmed, ack) = mpsc::sync_channel(1);
+                        prompt.send((kind, fields, confirmed)).ok()?;
+                        Some(ack)
+                    }),
+                )
+                .unwrap();
             execute_command(&spec, &child_cancel)
         });
-        let (kind, request, _pending_publication) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (kind, request, _pending_publication) =
+            prompts.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(kind, "stdin_request");
         cancel.cancel("user_abort");
         let id = request["stdinId"].as_str().unwrap();

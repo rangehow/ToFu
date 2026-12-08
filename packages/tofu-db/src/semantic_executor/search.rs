@@ -1,13 +1,16 @@
-use std::time::Duration;
-use std::time::Instant;
-use serde_json::json;
-use serde_json::Map;
-use serde_json::Value;
+use super::{
+    canonical_json, map_storage_error, optional_nonnegative_integer, payload_object,
+    positive_identity, SemanticExecutionError,
+};
 use crate::authority::AuthorityDatabase;
 use crate::semantic::AdmittedRequest;
 use crate::turn_search_projection::ConversationSearchRequest;
 use crate::turn_search_projection::TurnSearchProjection;
-use super::{SemanticExecutionError, canonical_json, map_storage_error, optional_nonnegative_integer, payload_object, positive_identity};
+use serde_json::json;
+use serde_json::Map;
+use serde_json::Value;
+use std::time::Duration;
+use std::time::Instant;
 
 struct ParsedSearchParams {
     tenant_id: u64,
@@ -17,7 +20,6 @@ struct ParsedSearchParams {
     deadline_budget: Duration,
     page_mode: bool,
 }
-
 
 fn parse_search_admitted_params(
     admitted: &AdmittedRequest<'_>,
@@ -75,7 +77,6 @@ fn parse_search_admitted_params(
     ))
 }
 
-
 fn encode_search_page_result(
     result: crate::turn_search_projection::ConversationSearchPageWithCoverage,
     pending_invalidations: bool,
@@ -107,7 +108,6 @@ fn encode_search_page_result(
     .map_err(|_| SemanticExecutionError::InvalidPayload)?;
     canonical_json(&encoded)
 }
-
 
 pub(crate) fn execute_search_admitted_on_database(
     database: &AuthorityDatabase,
@@ -144,7 +144,6 @@ pub(crate) fn execute_search_admitted_on_database(
     .map_err(map_storage_error)?;
     encode_search_page_result(result, pending_invalidations, params.page_mode)
 }
-
 
 pub fn execute_search_admitted_request(
     projection: &TurnSearchProjection,

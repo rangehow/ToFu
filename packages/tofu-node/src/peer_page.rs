@@ -10,7 +10,8 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{
-    copy_page_body, PeerPageRequest, PublicPage, PublicPageHead, PublicPageReply, PAGE_REQUEST_TIMEOUT,
+    copy_page_body, PeerPageRequest, PublicPage, PublicPageHead, PublicPageReply,
+    PAGE_REQUEST_TIMEOUT,
 };
 
 const USAGE: &str = "usage: tofu node fetch <URL> [--home <attachment ID or name>] [--json]";
@@ -84,8 +85,16 @@ fn fetch(page: &PublicPage, home: Option<&str>, as_json: bool) -> Result<u16, St
 }
 
 fn borrow(url: &str, home: Option<&str>, as_json: bool, service: bool) -> Result<u16, String> {
-    let PairedHome { base, secret, node_id } = paired_home(home)?;
-    let request = PeerPageRequest { node_id, url: url.into(), shared_export: false };
+    let PairedHome {
+        base,
+        secret,
+        node_id,
+    } = paired_home(home)?;
+    let request = PeerPageRequest {
+        node_id,
+        url: url.into(),
+        shared_export: false,
+    };
     match http::borrow_public_page(&base, &secret, &request, service || !as_json)
         .map_err(|failure| failure.message())?
     {
@@ -123,9 +132,13 @@ pub(crate) fn paired_home(home: Option<&str>) -> Result<PairedHome, String> {
         .filter(|value| !value.is_empty())
         .ok_or("The saved Home pairing has no credential.")?;
     let identity = config::node_identity()?;
-    let node_id = tofu_resource_fabric::NodeId::parse(identity.node_id)
-        .map_err(|error| error.message)?;
-    Ok(PairedHome { base, secret: secret.to_owned(), node_id })
+    let node_id =
+        tofu_resource_fabric::NodeId::parse(identity.node_id).map_err(|error| error.message)?;
+    Ok(PairedHome {
+        base,
+        secret: secret.to_owned(),
+        node_id,
+    })
 }
 
 fn select_home<'a>(

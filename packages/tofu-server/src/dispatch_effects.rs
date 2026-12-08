@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Map, Value};
 use crate::execution_host::{
     ExecutionHostPort, Message, NativeExecutionHost, Role, StartRequest, TaskIdentity,
 };
+use serde_json::{json, Map, Value};
 use tofu_front_host::project_dispatch_service::{
     DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe,
 };
@@ -179,7 +179,9 @@ impl WorkerConversationPort for StorageWorkerConversations {
             .pointer("/projection/checkpointSha")
             .or_else(|| turn.pointer("/metadata/checkpointSha"))
             .and_then(Value::as_str)
-            .filter(|sha| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|sha| {
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            })
             .map(str::to_owned);
         match turn["status"].as_str() {
             Some("completed") => Ok(WorkerProbe::Settled {
@@ -710,8 +712,9 @@ impl DispatchEffectPort for NativeDispatchEffects {
             return Ok(());
         }
         if !command.write_scopes.is_empty() {
-            let base = tofu_project::git_lanes_engine::lanes_head_commit(std::path::Path::new(&workspace))
-                .map_err(|error| error.to_string())?;
+            let base =
+                tofu_project::git_lanes_engine::lanes_head_commit(std::path::Path::new(&workspace))
+                    .map_err(|error| error.to_string())?;
             context["dagWorktreeBase"] = json!(base);
         }
         let fallback_model = conversations.fallback_model(owner_user_id, &conversation_id);
@@ -743,8 +746,8 @@ impl DispatchEffectPort for NativeDispatchEffects {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::execution_host::{NullEventSink, SessionLauncher, SessionReport, TaskControl};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tofu_project::write_lease_arbiter::WriteIsolationMode;
 
     struct CountingBlockingLauncher {
@@ -915,8 +918,11 @@ pub(crate) fn scoped_checkpoint(task: &StartRequest) -> Result<String, String> {
     let scopes = task.context["writeScopes"]
         .as_array()
         .ok_or("Missing worker write scopes")?;
-    let scopes: Vec<&str> = scopes.iter().map(Value::as_str)
-        .collect::<Option<_>>().ok_or("Invalid worker write scopes")?;
+    let scopes: Vec<&str> = scopes
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()
+        .ok_or("Invalid worker write scopes")?;
     tofu_project::git_lanes_engine::lanes_scoped_checkpoint(checkout, base, &scopes)
         .map_err(|error| error.to_string())
 }

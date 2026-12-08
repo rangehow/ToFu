@@ -265,7 +265,10 @@ impl ResolvedProviderRoute {
             && self.extra_headers.is_empty()
             && self.vendor.default_headers().is_empty()
             && self.inference_profile.is_none()
-            && endpoint.host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
+            && endpoint
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
             && output_tokens > 0
             && output_tokens <= max_output
             && output_tokens < window)
@@ -2194,8 +2197,8 @@ mod tests {
     #[test]
     fn preserves_each_authorized_offerings_own_context_capacity() {
         let key = test_fernet_key();
-        let credential = seal_secret("fixture-key", 7, "sec-openai-1", &key, [1u8; 16], 100)
-            .unwrap();
+        let credential =
+            seal_secret("fixture-key", 7, "sec-openai-1", &key, [1u8; 16], 100).unwrap();
         let mut authority = sample_authority_for_dialects(json!([]), true);
         let document = authority["document"].as_object_mut().unwrap();
         let exact_offering = document["offerings"][0].clone();
@@ -2204,18 +2207,30 @@ mod tests {
             let mut offering = exact_offering.clone();
             offering["offering_id"] = json!(name);
             offering["context_window"] = json!(capacity);
-            document.get_mut("offerings").unwrap().as_array_mut().unwrap().push(offering);
+            document
+                .get_mut("offerings")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .push(offering);
             let mut deployment = exact_deployment.clone();
             deployment["deployment_id"] = json!(name);
             deployment["offering_id"] = json!(name);
             deployment["wire_model_id"] = json!(format!("gpt-4.1-{name}"));
-            document.get_mut("deployments").unwrap().as_array_mut().unwrap().push(deployment);
+            document
+                .get_mut("deployments")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .push(deployment);
         }
         let resolver = StorageProviderResolver::new(
             MockModelRoutingStore::new(7, Some(authority), vec![("sec-openai-1", credential)]),
             SecretKeySource::Explicit(key),
         );
-        let routes = resolver.resolve_all(&RouteLookup::for_model(7, "gpt-4.1")).unwrap();
+        let routes = resolver
+            .resolve_all(&RouteLookup::for_model(7, "gpt-4.1"))
+            .unwrap();
         let capacity = |id| {
             let route = routes.iter().find(|route| route.offering_id == id).unwrap();
             assert_eq!(route.revision, 3);
@@ -2258,7 +2273,9 @@ mod tests {
                 MockModelRoutingStore::new(7, Some(authority), vec![]),
                 SecretKeySource::Explicit(test_fernet_key()),
             );
-            resolver.resolve(&RouteLookup::for_model(7, "reply")).unwrap()
+            resolver
+                .resolve(&RouteLookup::for_model(7, "reply"))
+                .unwrap()
         };
         let local = "http://127.0.0.1:1234/v1";
         let resolved = resolve(local, price.clone(), json!(16384));
@@ -2280,10 +2297,16 @@ mod tests {
         );
         let mut paid = price.clone();
         paid["cache_write"] = json!(0.01);
-        assert_eq!(resolve(local, paid, json!(16384)).local_zero_price_context(2048), None);
+        assert_eq!(
+            resolve(local, paid, json!(16384)).local_zero_price_context(2048),
+            None
+        );
         let mut incomplete = price;
         incomplete.as_object_mut().unwrap().remove("cache_write");
-        assert_eq!(resolve(local, incomplete, json!(16384)).local_zero_price_context(2048), None);
+        assert_eq!(
+            resolve(local, incomplete, json!(16384)).local_zero_price_context(2048),
+            None
+        );
     }
 
     #[test]

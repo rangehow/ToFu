@@ -32,13 +32,17 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         .await
         .map_err(ServerError::Bind)?;
     let _integration = crate::integration_service::IntegrationService::from_environment(
-        &composition, Arc::clone(&logger),
+        &composition,
+        Arc::clone(&logger),
     )?;
     #[cfg(target_os = "linux")]
     let _resource_egress = match composition.bind_resource_egress() {
         Ok(listener) => listener,
         Err(error) => {
-            logger.warn("server.resource_egress.unavailable", &[("detail", error.to_string())]);
+            logger.warn(
+                "server.resource_egress.unavailable",
+                &[("detail", error.to_string())],
+            );
             None
         }
     };
@@ -139,9 +143,7 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         let composition = Arc::clone(&composition);
         let logger = Arc::clone(&logger);
         let stopping = Arc::clone(&stop_timer_recovery);
-        tokio::spawn(async move {
-            composition.run_timer_schedule(&logger, stopping).await
-        })
+        tokio::spawn(async move { composition.run_timer_schedule(&logger, stopping).await })
     };
     let optimizer_schedule = {
         let composition = Arc::clone(&composition);
@@ -149,16 +151,24 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         let stopping = Arc::clone(&stop_optimizer);
         tokio::spawn(async move { composition.run_optimizer_schedule(&logger, stopping).await })
     };
-    let dispatch_sweeper = composition.storage_owner_id.and_then(|owner| i64::try_from(owner).ok())
-        .map(|owner| tofu_front_host::project_dispatch_service::spawn_sweeper(
-            Arc::clone(&composition.native_routes), owner,
-        ));
+    let dispatch_sweeper = composition
+        .storage_owner_id
+        .and_then(|owner| i64::try_from(owner).ok())
+        .map(|owner| {
+            tofu_front_host::project_dispatch_service::spawn_sweeper(
+                Arc::clone(&composition.native_routes),
+                owner,
+            )
+        });
     #[cfg(unix)]
-    let knowledge_worker = composition.knowledge_enrichment.clone().map(|(worker, execution)| {
-        let stopping = Arc::clone(&stop_knowledge);
-        let logger = Arc::clone(&logger);
-        tokio::spawn(worker.run(stopping, logger, move || execution.compaction_transport()))
-    });
+    let knowledge_worker = composition
+        .knowledge_enrichment
+        .clone()
+        .map(|(worker, execution)| {
+            let stopping = Arc::clone(&stop_knowledge);
+            let logger = Arc::clone(&logger);
+            tokio::spawn(worker.run(stopping, logger, move || execution.compaction_transport()))
+        });
     let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
     stop_timer_recovery.cancel();
     stop_optimizer.cancel();

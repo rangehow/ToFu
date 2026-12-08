@@ -1106,7 +1106,14 @@ impl VectorIndex {
         let mut scratch = KeyScratch::new(&self.scope);
 
         if meta.count <= EXACT_SCAN_THRESHOLD {
-            return self.exact_scan_unfiltered(kv, &mut scratch, dim_usize, meta.metric, &qv, limit);
+            return self.exact_scan_unfiltered(
+                kv,
+                &mut scratch,
+                dim_usize,
+                meta.metric,
+                &qv,
+                limit,
+            );
         }
 
         let Some(entry_point) = meta.entry_point else {
@@ -2232,8 +2239,7 @@ pub(crate) fn sq8_distance(
         }
         DistanceMetric::DotProduct => -approx_dot,
         DistanceMetric::L2 => {
-            let d2 = (f64::from(query.norm_sq)
-                + f64::from(params.norm) * f64::from(params.norm)
+            let d2 = (f64::from(query.norm_sq) + f64::from(params.norm) * f64::from(params.norm)
                 - 2.0 * f64::from(approx_dot))
             .max(0.0);
             d2 as f32
@@ -2274,10 +2280,8 @@ fn sq8_pair_distance(
     let mb = f64::from(pb.min_val);
     let sb = f64::from(pb.scale);
     let raw_dot = dot_u8_u8(codes_a, codes_b) as f64;
-    let approx_dot = d * ma * mb
-        + ma * sb * f64::from(sum_b)
-        + mb * sa * f64::from(sum_a)
-        + sa * sb * raw_dot;
+    let approx_dot =
+        d * ma * mb + ma * sb * f64::from(sum_b) + mb * sa * f64::from(sum_a) + sa * sb * raw_dot;
 
     match metric {
         DistanceMetric::Cosine => {
@@ -2402,7 +2406,11 @@ fn stored_pair_distance(metric: DistanceMetric, a: &StoredVector, b: &StoredVect
 }
 
 #[inline]
-pub(crate) fn to_vector_hit(doc_id: String, metric: DistanceMetric, internal_dist: f32) -> VectorHit {
+pub(crate) fn to_vector_hit(
+    doc_id: String,
+    metric: DistanceMetric,
+    internal_dist: f32,
+) -> VectorHit {
     match metric {
         DistanceMetric::Cosine => {
             let distance = internal_dist.max(0.0);
@@ -2461,7 +2469,9 @@ fn decode_sq8_params(bytes: &[u8]) -> Result<Sq8Params, IndexError> {
     let scale = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     let norm = f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     if !min_val.is_finite() {
-        return Err(IndexError::Codec("corrupted non-finite SQ8 min_val".to_string()));
+        return Err(IndexError::Codec(
+            "corrupted non-finite SQ8 min_val".to_string(),
+        ));
     }
     if !scale.is_finite() || scale < 0.0 {
         return Err(IndexError::Codec("corrupted SQ8 scale".to_string()));

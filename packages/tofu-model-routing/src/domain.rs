@@ -12,6 +12,7 @@ use crate::creator_identity::{
     creator_family, merge_keys, strip_creator_namespace, strip_region_display_tag,
     strip_routing_decoration,
 };
+use crate::error::RoutingError;
 use crate::headers::{is_credential_header, sanitise_extra_headers};
 use crate::inference::{
     validate_inference_profile, validate_media_pricing, validate_media_profile,
@@ -23,7 +24,6 @@ use crate::json_util::{
 use crate::model_defaults::{apply_model_defaults, ModelDefaultsTable};
 use crate::offering::apply_inherited_model_fields_val;
 use crate::registration::validate_registration_metadata;
-use crate::error::RoutingError;
 use crate::subscriptions::{normalize_accounts, normalize_subscription_tiers};
 
 pub const CONTRACT_VERSION: &str = "tofu.model-routing/v2";

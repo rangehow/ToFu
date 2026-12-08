@@ -17,13 +17,13 @@ use tofu_core_rs::engine::ports::{
     ToolPort,
 };
 use tofu_core_rs::engine::redaction::SettlementRedactor;
-use tofu_core_rs::engine::session::{
-    run_with_runtime, LedgerBinding, Ports, RuntimeOptions, SessionConfig, SessionOutcome,
-};
 use tofu_core_rs::engine::resident::ActiveTurnRegistration;
 pub use tofu_core_rs::engine::resident::{
     ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
     EXECUTION_SERVICE_STATE_NAME,
+};
+use tofu_core_rs::engine::session::{
+    run_with_runtime, LedgerBinding, Ports, RuntimeOptions, SessionConfig, SessionOutcome,
 };
 use tofu_core_rs::engine::settlement::TerminalKind;
 
@@ -170,7 +170,8 @@ impl SessionLauncher for CoreSessionLauncher {
         let require_action_on_open_work = matches!(
             task.context.get("sessionRole").and_then(Value::as_str),
             Some("project_coordinator_l1" | "global_router")
-        ) || task.context.get("dagCoordinatorWake") == Some(&Value::Bool(true));
+        ) || task.context.get("dagCoordinatorWake")
+            == Some(&Value::Bool(true));
         let runtime = RuntimeOptions {
             context_budget: None,
             scheduled_summary: None,

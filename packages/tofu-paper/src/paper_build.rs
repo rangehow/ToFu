@@ -344,9 +344,13 @@ pub fn run_overleaf_paper_build(
         generation,
         &receipt,
         &artifacts.files,
-    ).and_then(|result| {
+    )
+    .and_then(|result| {
         if result["viewer_cancelled"] == true {
-            return Err(PaperError::build_error("paper_build_cancelled", "The paper viewer subscription ended"));
+            return Err(PaperError::build_error(
+                "paper_build_cancelled",
+                "The paper viewer subscription ended",
+            ));
         }
         Ok(result)
     });

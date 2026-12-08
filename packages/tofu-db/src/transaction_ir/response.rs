@@ -225,7 +225,10 @@ impl std::ops::IndexMut<usize> for IrSlots {
 /// Final extraction transfers the selected immutable allocation after every IR
 /// step has finished. The certificate follows those exact bytes, and the slot
 /// is invalidated before its allocation leaves the execution frame.
-pub(super) fn result_bytes(result: &TransactionIrResult, slots: &mut IrSlots) -> io::Result<IrResponse> {
+pub(super) fn result_bytes(
+    result: &TransactionIrResult,
+    slots: &mut IrSlots,
+) -> io::Result<IrResponse> {
     let _extract =
         crate::fsync_stats::StageTimer::diagnostic(crate::fsync_stats::STAGE_IR_RESULT_EXTRACT);
     match result {
@@ -308,4 +311,3 @@ pub(super) fn result_bytes(result: &TransactionIrResult, slots: &mut IrSlots) ->
         }
     }
 }
-

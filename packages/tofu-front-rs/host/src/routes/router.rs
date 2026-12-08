@@ -664,19 +664,16 @@ async fn owner_catalog_has_model(
 ) -> Result<bool, RouteStorageError> {
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
-    payload.insert(
-        "tenant_id".to_owned(),
-        Value::String(tenant_id.to_owned()),
-    );
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
     let row = routes.query("model_routing.get", payload).await?;
     Ok(row
         .get("document")
         .and_then(|document| document.get("models"))
         .and_then(Value::as_array)
         .is_some_and(|models| {
-            models.iter().any(|model| {
-                model.get("model_id").and_then(Value::as_str) == Some(model_id)
-            })
+            models
+                .iter()
+                .any(|model| model.get("model_id").and_then(Value::as_str) == Some(model_id))
         }))
 }
 
@@ -1729,21 +1726,32 @@ fn standing_delegation_grant(owner_id: i64) -> Map<String, Value> {
 }
 
 pub(crate) async fn allows_project_follow_up(
-    routes: &NativeRoutes, owner: i64, conversation: &str, tenant: Option<&str>,
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation: &str,
+    tenant: Option<&str>,
 ) -> bool {
     let location = router_home_location(routes, owner);
-    let Ok(binding) = read_coordination_binding(routes, owner, &location).await else { return false };
+    let Ok(binding) = read_coordination_binding(routes, owner, &location).await else {
+        return false;
+    };
     if binding.availability != "available" || binding.conversation_id != conversation {
         return false;
     }
-    let Ok(grant) = read_approvals_doc(routes).and_then(|doc| project_delegation_grant(&doc, owner)) else { return false };
+    let Ok(grant) =
+        read_approvals_doc(routes).and_then(|doc| project_delegation_grant(&doc, owner))
+    else {
+        return false;
+    };
     grant.get("state").and_then(Value::as_str) == Some("granted")
         && grant.get("grantee").is_some_and(|grantee| {
             grantee["conversationId"] == conversation
                 && grantee["bindingRevision"] == binding.revision
                 && grantee["tenant"] == json!(tenant)
         })
-        && grant.get("scopes").and_then(Value::as_array)
+        && grant
+            .get("scopes")
+            .and_then(Value::as_array)
             .is_some_and(|scopes| scopes.iter().any(|scope| scope == "project_lifecycle"))
 }
 
@@ -1857,10 +1865,7 @@ fn observed_delegated_action(routes: &NativeRoutes, record: &Map<String, Value>)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .unwrap_or(Value::Null);
-    let mut outcome = state
-        .get("lastRestart")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let mut outcome = state.get("lastRestart").cloned().unwrap_or(Value::Null);
     if let (Some(obj), Some(ready)) = (outcome.as_object_mut(), state.get("workerReadyLoggedAt")) {
         obj.insert("workerReadyLoggedAt".to_owned(), ready.clone());
     }
@@ -1883,7 +1888,10 @@ fn observed_delegated_action(routes: &NativeRoutes, record: &Map<String, Value>)
 }
 
 /// Apply an observed restart settlement to a stored action record.
-fn settle_observed_action(routes: &NativeRoutes, record: &Map<String, Value>) -> Map<String, Value> {
+fn settle_observed_action(
+    routes: &NativeRoutes,
+    record: &Map<String, Value>,
+) -> Map<String, Value> {
     let mut out = record.clone();
     if !action_needs_boot_identity(record) {
         return out;
@@ -3234,10 +3242,14 @@ async fn project_execution_health(
         let status =
             serde_json::from_value::<ConversationSyncV3TurnStatus>(turn["status"].clone()).ok()?;
         let cause =
-            serde_json::from_value::<TypedErrorEnvelopeKind>(turn["settlement"]["cause"].clone()).ok();
+            serde_json::from_value::<TypedErrorEnvelopeKind>(turn["settlement"]["cause"].clone())
+                .ok();
         let authority_withdrawn = matches!(
             cause,
-            Some(TypedErrorEnvelopeKind::DispatchAuthorityLost | TypedErrorEnvelopeKind::DispatchGrantRevoked)
+            Some(
+                TypedErrorEnvelopeKind::DispatchAuthorityLost
+                    | TypedErrorEnvelopeKind::DispatchGrantRevoked
+            )
         );
         return Some(json!({
             "state":"observed","turnId":turn_id,"status":status,"authorityWithdrawn":authority_withdrawn,
@@ -3260,9 +3272,15 @@ async fn coordination_binding_page(
         ("user_id".into(), json!(owner)),
     ]);
     let records = routes.query("record.list", query).await?;
-    let invalid_page = || RouteStorageError::new(
-        "database_integrity", "Invalid coordination binding page", false, None, None,
-    );
+    let invalid_page = || {
+        RouteStorageError::new(
+            "database_integrity",
+            "Invalid coordination binding page",
+            false,
+            None,
+            None,
+        )
+    };
     let Value::Array(rows) = records else {
         return Err(invalid_page());
     };
@@ -3333,15 +3351,23 @@ async fn handle_router_projects(
     let visible = &rows[..rows.len().min(PAGE_ROWS)];
     let mut projects = Vec::new();
     for row in visible {
-        let proj_path = row["value"]["projectPath"].as_str().expect("validated binding path");
+        let proj_path = row["value"]["projectPath"]
+            .as_str()
+            .expect("validated binding path");
         let norm = normalize_project_path(proj_path);
         if norm != home && norm != watchdog {
             let binding = match read_coordination_binding(routes, owner_id, &norm).await {
                 Ok(binding) => binding,
-                Err(BindingError::Storage(error)) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
-                Err(BindingError::BadRequest(error)) => return Some(v4_bad_request(method, &error, path, request_id)),
+                Err(BindingError::Storage(error)) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false))
+                }
+                Err(BindingError::BadRequest(error)) => {
+                    return Some(v4_bad_request(method, &error, path, request_id))
+                }
             };
-            let follow_up = crate::project_dispatch_service::office_project_follow_up(routes, owner_id, &norm).await;
+            let follow_up =
+                crate::project_dispatch_service::office_project_follow_up(routes, owner_id, &norm)
+                    .await;
             let mut project = json!({
                 "projectPath": binding.project_path,
                 "coordinatorConversationId": binding.conversation_id,
@@ -3353,24 +3379,37 @@ async fn handle_router_projects(
                     project_execution_health(routes, owner_id, &binding.conversation_id)
                         .await
                         .unwrap_or_else(|| json!({"state":"unknown"}));
-                match super::projects::coordinator_report_summary(routes, owner_id, &binding).await {
-                    Ok(report) => project["lastReport"] = report,
-                    Err(_) => project["activityError"] = json!("The Coordinator report could not be read"),
-                }
-                match super::projects::coordinator_progress_summary(routes, owner_id, &binding).await {
-                    Ok(Some(summary)) => project.as_object_mut().expect("project object").extend(summary),
-                    Ok(None) => {}
-                    Err(_) => project["activityError"] = json!("The Coordinator progress could not be read"),
-                }
-                match super::project_workspace::read_router_worker_summary(
-                    routes,
-                    auth,
-                    &binding,
-                )
-                .await
+                match super::projects::coordinator_report_summary(routes, owner_id, &binding).await
                 {
-                    Ok(summary) => project.as_object_mut().expect("project object").extend(summary),
-                    Err(_) => project["activityError"] = json!("The Coordinator Worker history could not be read"),
+                    Ok(report) => project["lastReport"] = report,
+                    Err(_) => {
+                        project["activityError"] = json!("The Coordinator report could not be read")
+                    }
+                }
+                match super::projects::coordinator_progress_summary(routes, owner_id, &binding)
+                    .await
+                {
+                    Ok(Some(summary)) => project
+                        .as_object_mut()
+                        .expect("project object")
+                        .extend(summary),
+                    Ok(None) => {}
+                    Err(_) => {
+                        project["activityError"] =
+                            json!("The Coordinator progress could not be read")
+                    }
+                }
+                match super::project_workspace::read_router_worker_summary(routes, auth, &binding)
+                    .await
+                {
+                    Ok(summary) => project
+                        .as_object_mut()
+                        .expect("project object")
+                        .extend(summary),
+                    Err(_) => {
+                        project["activityError"] =
+                            json!("The Coordinator Worker history could not be read")
+                    }
                 }
             }
             match follow_up {
@@ -3888,7 +3927,9 @@ async fn handle_router_office(
         Ok(snapshot) => snapshot,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    Some(v4_conditional_read_response(method, headers, &snapshot, request_id))
+    Some(v4_conditional_read_response(
+        method, headers, &snapshot, request_id,
+    ))
 }
 
 struct OfficeFactGroup {
@@ -3902,7 +3943,10 @@ impl OfficeFactGroup {
             .ok()
             .and_then(|wire| wire.get("fact").cloned());
         if let Some((key, fact)) = fact.and_then(|fact| {
-            fact["key"].as_str().map(str::to_owned).map(|key| (key, fact))
+            fact["key"]
+                .as_str()
+                .map(str::to_owned)
+                .map(|key| (key, fact))
         }) {
             self.facts.insert(key.clone(), fact);
             Some(key)
@@ -3925,15 +3969,23 @@ async fn read_office_facts(
     owner_id: i64,
 ) -> Result<OfficeProjection, RouteStorageError> {
     let watchdog = watchdog_location(routes, owner_id);
-    let mut reports = OfficeFactGroup { facts: BTreeMap::new(), coverage: "unsupported" };
-    let mut boards = OfficeFactGroup { facts: BTreeMap::new(), coverage: "complete" };
+    let mut reports = OfficeFactGroup {
+        facts: BTreeMap::new(),
+        coverage: "unsupported",
+    };
+    let mut boards = OfficeFactGroup {
+        facts: BTreeMap::new(),
+        coverage: "complete",
+    };
     let mut board_bindings = BTreeMap::new();
     let mut coordinator_convs = std::collections::BTreeSet::new();
     let mut after_key = String::new();
     loop {
         let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
         for row in rows.iter().take(PAGE_ROWS) {
-            let project = row["value"]["projectPath"].as_str().expect("validated binding path");
+            let project = row["value"]["projectPath"]
+                .as_str()
+                .expect("validated binding path");
             let project = normalize_project_path(project);
             if project == watchdog {
                 if let Some(conv_id) = row["value"]["conversationId"]
@@ -3946,20 +3998,21 @@ async fn read_office_facts(
             }
             // Reuse the binding row already returned by `coordination_binding_page`
             // instead of issuing a redundant `record.get` per project.
-            let binding = match resolve_coordination_binding_row(routes, owner_id, project, row).await {
-                Ok(binding) if binding.availability == "available" => binding,
-                Ok(binding) => {
-                    if !binding.conversation_id.is_empty() {
-                        coordinator_convs.insert(binding.conversation_id);
+            let binding =
+                match resolve_coordination_binding_row(routes, owner_id, project, row).await {
+                    Ok(binding) if binding.availability == "available" => binding,
+                    Ok(binding) => {
+                        if !binding.conversation_id.is_empty() {
+                            coordinator_convs.insert(binding.conversation_id);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Err(_) => {
-                    reports.coverage = "unavailable";
-                    boards.coverage = "unavailable";
-                    continue;
-                }
-            };
+                    Err(_) => {
+                        reports.coverage = "unavailable";
+                        boards.coverage = "unavailable";
+                        continue;
+                    }
+                };
             coordinator_convs.insert(binding.conversation_id.clone());
             let lead = json!({"conversationId":binding.conversation_id,"projectPath":binding.project_path});
             let (head_res, report_res) = tokio::join!(
@@ -3974,7 +4027,9 @@ async fn read_office_facts(
             );
             match head_res {
                 Ok(Some(head)) => {
-                    let revision = head.get("board").and_then(|board| board["revision"].as_u64());
+                    let revision = head
+                        .get("board")
+                        .and_then(|board| board["revision"].as_u64());
                     if let Some(revision) = revision.filter(|revision| *revision > 0) {
                         let wire = json!({"lead":lead,"revision":revision});
                         if let Some(key) = boards.record("office_facts.board_fact", &wire) {
@@ -3991,7 +4046,10 @@ async fn read_office_facts(
                 Ok(report) if !report["latest"].is_null() => {
                     let mut pointer = report["latest"].clone();
                     pointer["unread"] = report["unread"].clone();
-                    reports.record("office_facts.report_fact", &json!({"lead":lead,"pointer":pointer}));
+                    reports.record(
+                        "office_facts.report_fact",
+                        &json!({"lead":lead,"pointer":pointer}),
+                    );
                 }
                 Ok(_) => {}
                 Err(_) => reports.coverage = "unavailable",
@@ -4005,7 +4063,12 @@ async fn read_office_facts(
             .expect("validated binding key")
             .to_owned();
     }
-    Ok(OfficeProjection { reports, boards, board_bindings, coordinator_convs })
+    Ok(OfficeProjection {
+        reports,
+        boards,
+        board_bindings,
+        coordinator_convs,
+    })
 }
 
 #[cfg(test)]

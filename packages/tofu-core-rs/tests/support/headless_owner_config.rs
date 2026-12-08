@@ -145,28 +145,54 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
         other_tenant["credential_id"] = json!("headless-callback-foreign-tenant");
         other_tenant["tenant_id"] = json!("another-tenant");
         other_tenant["secret_hash"] = json!(format!("{:x}", sha2::Sha256::digest(TENANT_TOKEN)));
-        sqlite_fixture_command(&sidecar.backend, "credential.create", "headless-callback-owner", credential);
-        sqlite_fixture_command(&sidecar.backend, "credential.create", "headless-callback-foreign-tenant", other_tenant);
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "credential.create",
+            "headless-callback-owner",
+            credential,
+        );
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "credential.create",
+            "headless-callback-foreign-tenant",
+            other_tenant,
+        );
     } else {
-        client.command("credential.create", credential.as_object(), Some("headless-callback-owner"), None).unwrap();
+        client
+            .command(
+                "credential.create",
+                credential.as_object(),
+                Some("headless-callback-owner"),
+                None,
+            )
+            .unwrap();
     }
     let calls = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&calls);
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         assert_eq!(request["model"], "gpt-4.1-wire-routed");
-        assert_eq!(request["tools"][0]["function"]["name"], "custom__record_handoff");
+        assert_eq!(
+            request["tools"][0]["function"]["name"],
+            "custom__record_handoff"
+        );
         assert!(request["tools"][0]["execution"].is_null());
         observed.fetch_add(1, Ordering::SeqCst);
-        let result = request["messages"].as_array().unwrap().iter()
+        let result = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
             .find(|message| message["role"] == "tool");
         let frames = if let Some(result) = result {
             assert_eq!(result["tool_call_id"], "handoff-tool");
             assert_eq!(result["content"], CALLBACK);
             sse_text(OUTPUT) + &sse_finish("stop")
         } else {
-            sse_tool_call("handoff-tool", "custom__record_handoff", r#"{"ticket":"fixture-1"}"#)
-                + &sse_finish("tool_calls")
+            sse_tool_call(
+                "handoff-tool",
+                "custom__record_handoff",
+                r#"{"ticket":"fixture-1"}"#,
+            ) + &sse_finish("tool_calls")
         };
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         sse_chunk(&mut socket, &(frames + "data: [DONE]\n\n")).unwrap();
@@ -183,9 +209,21 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
         "document": catalog.clone(), "updated_at": 11.0,
     });
     if let Some(sidecar) = &sidecar {
-        sqlite_fixture_command(&sidecar.backend, "model_routing.commit", "headless-callback-catalog", routing);
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "model_routing.commit",
+            "headless-callback-catalog",
+            routing,
+        );
     } else {
-        client.command("model_routing.commit", routing.as_object(), Some("headless-callback-catalog"), None).unwrap();
+        client
+            .command(
+                "model_routing.commit",
+                routing.as_object(),
+                Some("headless-callback-catalog"),
+                None,
+            )
+            .unwrap();
     }
     let app = ComposedHttp::start(&root, &storage);
     let run_request = json!({
@@ -202,36 +240,62 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
         }],
     });
     if sqlite {
-        app.request("POST", "/api/v4/agent/run", TENANT_TOKEN, Some(run_request.clone()), 422);
+        app.request(
+            "POST",
+            "/api/v4/agent/run",
+            TENANT_TOKEN,
+            Some(run_request.clone()),
+            422,
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
-    let response = app.request("POST", "/api/v4/agent/run", TOKEN, Some(run_request.clone()), 202);
+    let response = app.request(
+        "POST",
+        "/api/v4/agent/run",
+        TOKEN,
+        Some(run_request.clone()),
+        202,
+    );
     let task_id = response["data"]["task_id"].as_str().unwrap();
     let events = format!("/api/v4/tasks/{task_id}/events");
     let call = wait_until("owned headless client tool request", || {
-        app.request("GET", &events, TOKEN, None, 200)["data"]["events"].as_array()?
-            .iter().find(|event| event["type"] == "custom_tool_call").cloned()
+        app.request("GET", &events, TOKEN, None, 200)["data"]["events"]
+            .as_array()?
+            .iter()
+            .find(|event| event["type"] == "custom_tool_call")
+            .cloned()
     });
     assert_eq!(call["toolCallId"], "handoff-tool");
     assert_eq!(call["arguments"], json!({"ticket": "fixture-1"}));
     let result = json!({"call_id": call["callId"], "content": CALLBACK, "is_error": false});
     app.request(
-        "POST", "/api/v4/tasks/agent_000000000000000000000000/tool_result",
-        TOKEN, Some(result.clone()), 404,
+        "POST",
+        "/api/v4/tasks/agent_000000000000000000000000/tool_result",
+        TOKEN,
+        Some(result.clone()),
+        404,
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let callback = format!("/api/v4/tasks/{task_id}/tool_result");
     if sqlite {
         app.request("GET", &events, TENANT_TOKEN, None, 404);
-        app.request("GET", &format!("/api/v4/tasks/{task_id}/proof"), TENANT_TOKEN, None, 404);
+        app.request(
+            "GET",
+            &format!("/api/v4/tasks/{task_id}/proof"),
+            TENANT_TOKEN,
+            None,
+            404,
+        );
         app.request("POST", &callback, TENANT_TOKEN, Some(result.clone()), 404);
-        let batch = |owner, tenant| json!({
-            (tofu_contracts::headless_client_sqlite::EVENT_BATCH_SCOPE): true,
-            "tenant_id": tenant, "user_id": OWNER_ID,
-            "events": [{"task_id":task_id,"user_id":owner,"sequence":999,"event":{
-                "taskId":task_id,"seq":999,"type":"custom_tool_call",
-            }}],
-        });
+        let batch = |owner, tenant| {
+            json!({
+                (tofu_contracts::headless_client_sqlite::EVENT_BATCH_SCOPE): true,
+                "tenant_id": tenant, "user_id": OWNER_ID,
+                "events": [{"task_id":task_id,"user_id":owner,"sequence":999,"event":{
+                    "taskId":task_id,"seq":999,"type":"custom_tool_call",
+                }}],
+            })
+        };
         for (owner, tenant, expected) in [
             (OWNER_ID, "another-tenant", "database_forbidden"),
             (OWNER_ID + 1, "", "database_forbidden"),
@@ -239,8 +303,18 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
         ] {
             let payload = batch(owner, tenant);
             let command = format!("headless-callback-invalid-batch:{owner}:{tenant}");
-            assert_eq!(client.command("event.append_batch", payload.as_object(), Some(&command), None)
-                .unwrap_err().code, expected);
+            assert_eq!(
+                client
+                    .command(
+                        "event.append_batch",
+                        payload.as_object(),
+                        Some(&command),
+                        None
+                    )
+                    .unwrap_err()
+                    .code,
+                expected
+            );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -258,12 +332,24 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
     drop(app);
 
     let reopened = ComposedHttp::start(&root, &storage);
-    assert_eq!(reopened.request("GET", &events, TOKEN, None, 200)["data"]["events"], live);
+    assert_eq!(
+        reopened.request("GET", &events, TOKEN, None, 200)["data"]["events"],
+        live
+    );
     let cursor = call["seq"].as_u64().unwrap() + 1;
-    let expected: Vec<_> = live.as_array().unwrap().iter()
-        .filter(|event| event["seq"].as_u64().is_some_and(|seq| seq >= cursor)).cloned().collect();
+    let expected: Vec<_> = live
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["seq"].as_u64().is_some_and(|seq| seq >= cursor))
+        .cloned()
+        .collect();
     let resumed = reopened.request(
-        "GET", &format!("{events}?cursor={cursor}"), TOKEN, None, 200,
+        "GET",
+        &format!("{events}?cursor={cursor}"),
+        TOKEN,
+        None,
+        200,
     );
     assert_eq!(resumed["data"]["events"], json!(expected));
     let task = reopened.request("GET", &format!("/api/v4/tasks/{task_id}"), TOKEN, None, 200);
@@ -274,10 +360,15 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
     if let Some(sidecar) = &sidecar {
         catalog["revision"] = json!(2);
         catalog["offerings"][0]["actual_pricing"]["input"] = json!(1);
-        sqlite_fixture_command(&sidecar.backend, "model_routing.commit", "headless-callback-paid-catalog", json!({
-            "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": 1,
-            "document": catalog, "updated_at": 12.0,
-        }));
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "model_routing.commit",
+            "headless-callback-paid-catalog",
+            json!({
+                "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": 1,
+                "document": catalog, "updated_at": 12.0,
+            }),
+        );
         reopened.request("POST", "/api/v4/agent/run", TOKEN, Some(run_request), 503);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }

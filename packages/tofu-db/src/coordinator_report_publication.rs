@@ -88,7 +88,8 @@ pub(crate) fn scope_is_current(
     if scope.owner != owner {
         return Ok(false);
     }
-    let Some((_, settings)) = crate::conversation_header::sync_header(database, tx, conversation)? else {
+    let Some((_, settings)) = crate::conversation_header::sync_header(database, tx, conversation)?
+    else {
         return Ok(false);
     };
     if !scope.matches_conversation_settings(&Value::Object(settings)) {
@@ -107,7 +108,10 @@ pub(crate) fn scope_is_current(
         &binding_entity,
         COORDINATION_BINDING_NAMESPACE,
         &binding_key,
-    )? else { return Ok(false); };
+    )?
+    else {
+        return Ok(false);
+    };
     let binding: Value =
         serde_json::from_slice(&binding).map_err(|_| integrity("Invalid Coordinator binding"))?;
     Ok(scope.matches_binding(&binding, binding_version))
@@ -141,7 +145,9 @@ pub(crate) fn publish(
         &report.attempt_id,
         &report.task_id,
         Some("conversation_executor"),
-    )?.filter(|config| report.authorized_attempt(config)).ok_or_else(|| conflict_fence(DENIED))?;
+    )?
+    .filter(|config| report.authorized_attempt(config))
+    .ok_or_else(|| conflict_fence(DENIED))?;
     require_scope(database, tx, scope)?;
     if !report.valid_files(
         |bytes| format!("{:x}", Sha256::digest(bytes)),
@@ -279,8 +285,13 @@ pub(crate) fn note_read_acknowledgement(
         return Ok(());
     }
     let Some((retained, version)) = crate::versioned_document::get_value_with_version(
-        database, transaction, key, coordinator_report::head_namespace(), logical_key,
-    )? else {
+        database,
+        transaction,
+        key,
+        coordinator_report::head_namespace(),
+        logical_key,
+    )?
+    else {
         return Ok(());
     };
     let retained = serde_json::from_slice::<Value>(&retained)

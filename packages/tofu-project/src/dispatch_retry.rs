@@ -129,13 +129,19 @@ impl AdmissionDraft {
         let request = &self.assignment["request"];
         if (!tool_free_consultation_profile(&request["profile"])
             && tofu_contracts::project_file_grant::FileGrantLimits::from_request(request).is_none())
-            || ["delegation", "coordinatorWake"].iter().any(|field| !request[*field].is_null())
+            || ["delegation", "coordinatorWake"]
+                .iter()
+                .any(|field| !request[*field].is_null())
             || ["attachments", "acceptance"].iter().any(|field| {
-                request.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+                request
+                    .get(*field)
+                    .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
             })
             || tofu_contracts::project_dispatch::dependency_references(
-                request, self.assignment["id"].as_str()?,
-            ).is_none()
+                request,
+                self.assignment["id"].as_str()?,
+            )
+            .is_none()
         {
             return None;
         }
@@ -349,7 +355,9 @@ pub fn plan_assignment_retry(
             .ok_or(RetryRefusal::InvalidRecord)?
             .as_slice(),
     };
-    let born = row.get("execution").is_some_and(|execution| !execution.is_null());
+    let born = row
+        .get("execution")
+        .is_some_and(|execution| !execution.is_null());
     let mut prerequisites = HashSet::new();
     let mut ready = true;
     for reference in dependencies {
@@ -541,11 +549,14 @@ mod tests {
             panic!("ready grant should return an admission draft");
         };
         assert_eq!(admission.command_id(), "project-dispatch:job");
-        assert_eq!(admission.native_birth_payload(), Some(json!({
-            "user_id":4,"conversation_id":"worker","command_id":"project-dispatch:job",
-            "dispatch_mode":"project_dispatch_birth_v1","expected_conversation_revision":12,
-            "project_birth":{"project_path":PROJECT,"tenant":"tenant-1","assignment_id":"job","assignment_version":23}
-        })));
+        assert_eq!(
+            admission.native_birth_payload(),
+            Some(json!({
+                "user_id":4,"conversation_id":"worker","command_id":"project-dispatch:job",
+                "dispatch_mode":"project_dispatch_birth_v1","expected_conversation_revision":12,
+                "project_birth":{"project_path":PROJECT,"tenant":"tenant-1","assignment_id":"job","assignment_version":23}
+            }))
+        );
         assert_eq!(admission.assignment_record_version(), 23);
         assert_eq!(admission.recipient_revision(), 12);
         assert_eq!(admission.admission()["revision"], 2);
@@ -643,7 +654,8 @@ mod tests {
             plan_assignment_retry(owner(), PROJECT, &target),
             Ok(RetryPlan::Deferred)
         );
-        fixture.assignment["execution"] = json!({"turnId":"settled-turn","attemptId":"old-attempt"});
+        fixture.assignment["execution"] =
+            json!({"turnId":"settled-turn","attemptId":"old-attempt"});
         let mut target = fixture.candidate();
         target.evidence.dependencies = &stale;
         assert_eq!(

@@ -347,7 +347,9 @@ fn paper_document_finish(session: &Session<'_>, payload: &Payload) -> OpResult<V
             return fail("database_protocol_error", "Invalid paper viewer task");
         };
         let lease = crate::ops::core::records::record_get_value(
-            session, paper_build_viewer::TASK_NAMESPACE, &paper_build_viewer::task_key(owner as u64, task_id),
+            session,
+            paper_build_viewer::TASK_NAMESPACE,
+            &paper_build_viewer::task_key(owner as u64, task_id),
         )?;
         if !paper_build_viewer::is_attached(&lease["value"], owner as u64, task_id, now_ms() as u64) {
             return Ok(paper_build_viewer::revoked_result());

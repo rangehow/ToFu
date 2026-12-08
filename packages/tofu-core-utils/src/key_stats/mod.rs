@@ -80,8 +80,7 @@ mod tests {
         assert!(enabled);
         assert!(promoted);
 
-        let (enabled, _) =
-            eval_is_key_enabled("p::cred_a", "", false, &siblings, stats, &empty);
+        let (enabled, _) = eval_is_key_enabled("p::cred_a", "", false, &siblings, stats, &empty);
         assert!(!enabled);
     }
 }

@@ -44,9 +44,11 @@ pub struct LiteralTimerCreation {
 impl LiteralTimerCreation {
     pub fn valid(&self) -> bool {
         self.arguments.valid()
-            && !self.timer_id.is_empty() && self.timer_id.chars().count() <= 128
+            && !self.timer_id.is_empty()
+            && self.timer_id.chars().count() <= 128
             && [&self.conversation_id, &self.turn_id, &self.attempt_id]
-                .iter().all(|id| !id.is_empty() && id.chars().count() <= 256)
+                .iter()
+                .all(|id| !id.is_empty() && id.chars().count() <= 256)
     }
 
     pub fn task_id(&self) -> String {
@@ -77,36 +79,52 @@ impl LiteralTimerCreation {
         let binding = &config["_conversationWorkspace"];
         let path = binding["path"].as_str().filter(|path| !path.is_empty())?;
         (config["chatMode"] == "chat"
-            && identity["version"] == 1 && identity["attended"] == true
-            && principal["kind"] == "user" && principal["owner_user_id"] == owner
-            && principal["subject_id"].as_str().is_some_and(|subject| !subject.is_empty())
+            && identity["version"] == 1
+            && identity["attended"] == true
+            && principal["kind"] == "user"
+            && principal["owner_user_id"] == owner
+            && principal["subject_id"]
+                .as_str()
+                .is_some_and(|subject| !subject.is_empty())
             && principal["tenant_id"] == json!(tenant)
             && config["_turnPrincipalTenantId"] == tenant.unwrap_or("")
-            && binding["version"] == 1 && binding["kind"] == "managed"
-            && binding["ownerUserId"] == owner && binding["conversationId"] == self.conversation_id
-            && config["projectPath"] == path && config["projectPaths"] == json!([path])
-            && config["readOnlyPaths"].as_array().is_some_and(Vec::is_empty))
-        .then(|| json!({
-            "version":1,"owner_user_id":owner,"conversation_id":self.conversation_id,
-            "turn_id":self.turn_id,"attempt_id":self.attempt_id,
-        }))
+            && binding["version"] == 1
+            && binding["kind"] == "managed"
+            && binding["ownerUserId"] == owner
+            && binding["conversationId"] == self.conversation_id
+            && config["projectPath"] == path
+            && config["projectPaths"] == json!([path])
+            && config["readOnlyPaths"]
+                .as_array()
+                .is_some_and(Vec::is_empty))
+        .then(|| {
+            json!({
+                "version":1,"owner_user_id":owner,"conversation_id":self.conversation_id,
+                "turn_id":self.turn_id,"attempt_id":self.attempt_id,
+            })
+        })
     }
 }
 
 pub fn permits_timer_creator_evidence(conversation: &str, settings: &Value) -> bool {
     settings["schedulerEnabled"] == true
         && permits_literal_conversation(conversation, settings)
-        && ["projectPath", "projectPaths", "readOnlyPaths"].iter().all(|key| {
-            settings[*key].is_null() || settings[*key] == ""
-                || settings[*key].as_array().is_some_and(Vec::is_empty)
-        })
+        && ["projectPath", "projectPaths", "readOnlyPaths"]
+            .iter()
+            .all(|key| {
+                settings[*key].is_null()
+                    || settings[*key] == ""
+                    || settings[*key].as_array().is_some_and(Vec::is_empty)
+            })
 }
 
 pub fn matches_timer_creator_evidence(timer: &Map<String, Value>, evidence: &Value) -> bool {
     evidence["version"] == 1
         && timer.get("user_id") == evidence.get("owner_user_id")
         && timer.get("conv_id") == evidence.get("conversation_id")
-        && evidence["turn_id"].as_str().is_some_and(|id| !id.is_empty())
+        && evidence["turn_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
         && evidence["attempt_id"].as_str().is_some_and(|attempt| {
             !attempt.is_empty()
                 && timer.get("source_task_id").and_then(Value::as_str)
@@ -118,10 +136,12 @@ pub fn permits_literal_creation(config: &Value) -> bool {
     config["schedulerEnabled"] == true
         && config["plan_mode"] != true
         && config["planMode"] != true
-        && ["dagNodeId", "dag_node_id"].iter().all(|key| {
-            config[*key].as_str().is_none_or(|id| id.trim().is_empty())
-        })
-        && config.get("sessionRole").or_else(|| config.get("session_role"))
+        && ["dagNodeId", "dag_node_id"]
+            .iter()
+            .all(|key| config[*key].as_str().is_none_or(|id| id.trim().is_empty()))
+        && config
+            .get("sessionRole")
+            .or_else(|| config.get("session_role"))
             .and_then(Value::as_str)
             .is_none_or(|role| role.trim().is_empty() || role.eq_ignore_ascii_case("unspecified"))
         && config["_projectDispatchAdmission"].is_null()
@@ -132,8 +152,16 @@ pub fn permits_literal_conversation(conversation: &str, settings: &Value) -> boo
     settings.is_object()
         && !conversation.starts_with("worker-")
         && !conversation.starts_with("coordinator-")
-        && ["projectRole", "conversationRole", "workerBinding", "workerId", "coordinatorId", "project_remote"]
-            .iter().all(|key| settings[*key].is_null())
+        && [
+            "projectRole",
+            "conversationRole",
+            "workerBinding",
+            "workerId",
+            "coordinatorId",
+            "project_remote",
+        ]
+        .iter()
+        .all(|key| settings[*key].is_null())
 }
 
 pub fn create_specification() -> Value {
@@ -196,12 +224,15 @@ impl WorkspaceFileCheck {
 
 pub fn workspace_file_path(command: &str) -> Option<&str> {
     let path = command.strip_prefix("test -f ")?;
-    path.split('/').all(|component| {
-        !component.is_empty() && !matches!(component, "." | "..")
-            && component.chars().all(|character| {
-                character.is_alphanumeric() || matches!(character, '_' | '-' | '.')
-            })
-    }).then_some(path)
+    path.split('/')
+        .all(|component| {
+            !component.is_empty()
+                && !matches!(component, "." | "..")
+                && component.chars().all(|character| {
+                    character.is_alphanumeric() || matches!(character, '_' | '-' | '.')
+                })
+        })
+        .then_some(path)
 }
 
 pub fn workspace_file_condition(timer: &Value) -> Option<&str> {
@@ -249,14 +280,18 @@ pub fn literal_due_at(timer: &Value) -> Option<u64> {
     }
     literal_condition(timer)?;
     let interval = timer_interval_ms(timer)?;
-    let anchor = timer["last_poll_at"].as_str()
+    let anchor = timer["last_poll_at"]
+        .as_str()
         .filter(|value| !value.is_empty())
         .or_else(|| timer["created_at"].as_str())?;
     crate::utc::parse_timestamp_millis(anchor)?.checked_add(interval)
 }
 
 pub fn timer_interval_ms(timer: &Value) -> Option<u64> {
-    timer["poll_interval"].as_u64().filter(|value| *value >= 10)?.checked_mul(1000)
+    timer["poll_interval"]
+        .as_u64()
+        .filter(|value| *value >= 10)?
+        .checked_mul(1000)
 }
 
 pub fn recovery_projection(timer: &Value) -> Value {
@@ -306,17 +341,27 @@ pub struct PaidTimerRecovery {
 
 impl PaidTimerRecovery {
     pub fn valid(&self) -> bool {
-        (0..i64::MAX).contains(&self.poll_count) && !self.wallet.is_empty()
-            && self.wallet.trim() == self.wallet && self.wallet.chars().count() <= 200
+        (0..i64::MAX).contains(&self.poll_count)
+            && !self.wallet.is_empty()
+            && self.wallet.trim() == self.wallet
+            && self.wallet.chars().count() <= 200
     }
 
     pub fn observation_key(&self, owner: u64, timer: &str) -> String {
-        format!("observation:{}", model_check_request_id(owner, self.poll_count, timer))
+        format!(
+            "observation:{}",
+            model_check_request_id(owner, self.poll_count, timer)
+        )
     }
 
     /// Derive the original Worker and price from the immutable observation.
     /// The HTTP caller contributes only its authenticated wallet and frontier.
-    pub fn publication(&self, owner: u64, timer: &str, receipt: &Value) -> Option<ModelTransportRequest> {
+    pub fn publication(
+        &self,
+        owner: u64,
+        timer: &str,
+        receipt: &Value,
+    ) -> Option<ModelTransportRequest> {
         let payer: ModelCheckPayer = serde_json::from_value(receipt["payer"].clone()).ok()?;
         if payer.wallet != self.wallet {
             return None;
@@ -333,7 +378,8 @@ impl PaidTimerRecovery {
             },
             observation: None,
         };
-        (request.valid(owner, timer) && request.observation_matches(&payer, receipt)).then_some(request)
+        (request.valid(owner, timer) && request.observation_matches(&payer, receipt))
+            .then_some(request)
     }
 }
 
@@ -374,14 +420,21 @@ impl TimerModelObservation {
         }
         fn details(value: &Value, field: &str, maximum: i64) -> bool {
             value.as_object().is_some_and(|values| {
-                values.len() == 1
-                    && counter(&value[field]).is_some_and(|count| count <= maximum)
+                values.len() == 1 && counter(&value[field]).is_some_and(|count| count <= maximum)
             })
         }
-        let Some(usage) = self.usage.as_object() else { return false };
-        let Some(input) = counter(&self.usage["prompt_tokens"]) else { return false };
-        let Some(output) = counter(&self.usage["completion_tokens"]) else { return false };
-        let Some(total) = input.checked_add(output) else { return false };
+        let Some(usage) = self.usage.as_object() else {
+            return false;
+        };
+        let Some(input) = counter(&self.usage["prompt_tokens"]) else {
+            return false;
+        };
+        let Some(output) = counter(&self.usage["completion_tokens"]) else {
+            return false;
+        };
+        let Some(total) = input.checked_add(output) else {
+            return false;
+        };
         self.finish_reason == "stop"
             && self.text.len() <= 5000
             && usage.iter().all(|(key, value)| match key.as_str() {
@@ -416,7 +469,10 @@ impl ModelTransportRequest {
                 payer.price.is_some() && payer.matches(owner, timer, self.evaluation.poll_count)
             })
             && match self.action {
-                ModelTransportAction::Observe => self.observation.as_ref().is_some_and(TimerModelObservation::valid),
+                ModelTransportAction::Observe => self
+                    .observation
+                    .as_ref()
+                    .is_some_and(TimerModelObservation::valid),
                 _ => self.observation.is_none(),
             }
     }
@@ -472,9 +528,13 @@ impl ModelCheckPayer {
             })
         };
         let claim = format!("{}:{}", claim.worker_id, claim.fencing_token);
-        let mut admission: Value = serde_json::from_str(
-            &crate::direct_model_pricing::single_request_note(&price.model, &price.provider, &claim),
-        ).ok()?;
+        let mut admission: Value =
+            serde_json::from_str(&crate::direct_model_pricing::single_request_note(
+                &price.model,
+                &price.provider,
+                &claim,
+            ))
+            .ok()?;
         admission["timer_transport_gate"] = json!(1);
         admission["timer_price"] = json!({"witness":price,"terms":terms});
         Some([
@@ -483,19 +543,32 @@ impl ModelCheckPayer {
         ])
     }
 
-    pub fn transport_hold(&self, claim: &EvaluationClaim, reserve: &Value, admission: &Value) -> Option<ModelTransportHold> {
+    pub fn transport_hold(
+        &self,
+        claim: &EvaluationClaim,
+        reserve: &Value,
+        admission: &Value,
+    ) -> Option<ModelTransportHold> {
         let price = self.price.as_ref()?;
-        let amount = reserve["amount_micro"].as_i64()?.checked_neg().filter(|amount| *amount > 0)?;
+        let amount = reserve["amount_micro"]
+            .as_i64()?
+            .checked_neg()
+            .filter(|amount| *amount > 0)?;
         let note: Value = serde_json::from_str(admission["note"].as_str()?).ok()?;
-        if reserve["kind"] != "reserve" || admission["kind"] != "request_admission"
-            || admission["amount_micro"] != 0 || note["format"] != crate::direct_model_pricing::SINGLE_REQUEST_FORMAT
-            || note["model"] != price.model || note["provider"] != price.provider
+        if reserve["kind"] != "reserve"
+            || admission["kind"] != "request_admission"
+            || admission["amount_micro"] != 0
+            || note["format"] != crate::direct_model_pricing::SINGLE_REQUEST_FORMAT
+            || note["model"] != price.model
+            || note["provider"] != price.provider
             || note["claim"] != format!("{}:{}", claim.worker_id, claim.fencing_token)
         {
             return None;
         }
         if ![reserve, admission].into_iter().all(|row| {
-            row["user_id"] == self.wallet && row["ref_type"] == "reserve" && row["ref_id"] == self.request_id
+            row["user_id"] == self.wallet
+                && row["ref_type"] == "reserve"
+                && row["ref_id"] == self.request_id
         }) {
             return None;
         }
@@ -505,7 +578,10 @@ impl ModelCheckPayer {
             if snapshot["witness"] != json!(price)
                 || terms.held_micro != amount
                 || crate::direct_model_pricing::hold_micro(
-                    terms.rates, terms.context_tokens, price.output_tokens, price.margin,
+                    terms.rates,
+                    terms.context_tokens,
+                    price.output_tokens,
+                    price.margin,
                 ) != Some(amount)
             {
                 return None;
@@ -514,7 +590,11 @@ impl ModelCheckPayer {
         } else {
             None
         };
-        Some(ModelTransportHold { held_micro: amount, gated: note["timer_transport_gate"] == 1, terms })
+        Some(ModelTransportHold {
+            held_micro: amount,
+            gated: note["timer_transport_gate"] == 1,
+            terms,
+        })
     }
 
     pub fn invoice(&self, owner: u64, held: i64, quote: Option<Value>) -> Option<Value> {
@@ -532,7 +612,8 @@ impl ModelCheckPayer {
     pub fn observed_quote(&self, hold: &ModelTransportHold, observation: &Value) -> Option<Value> {
         let price = self.price.as_ref()?;
         let terms = hold.terms.as_ref().filter(|_| hold.gated)?;
-        let observation: TimerModelObservation = serde_json::from_value(observation.clone()).ok()?;
+        let observation: TimerModelObservation =
+            serde_json::from_value(observation.clone()).ok()?;
         if !observation.valid() {
             return None;
         }
@@ -541,7 +622,9 @@ impl ModelCheckPayer {
         if input as u64 > terms.context_tokens || output as u64 > price.output_tokens {
             return None;
         }
-        let cache = observation.usage["prompt_tokens_details"]["cached_tokens"].as_i64().unwrap_or(0);
+        let cache = observation.usage["prompt_tokens_details"]["cached_tokens"]
+            .as_i64()
+            .unwrap_or(0);
         let quote = crate::direct_model_pricing::direct_request_quote(
             terms.rates,
             &price.model,
@@ -581,7 +664,8 @@ pub fn paid_model_poll(
         return None;
     }
     let model = &admission.payer.as_ref()?.price.as_ref()?.model;
-    let tokens = observation.usage["prompt_tokens"].as_i64()?
+    let tokens = observation.usage["prompt_tokens"]
+        .as_i64()?
         .checked_add(observation.usage["completion_tokens"].as_i64()?)?;
     Some(json!({
         "timer_id":timer,"poll_id":evaluation_poll_id(timer, admission.poll_count)?,"poll_time":now,
@@ -591,25 +675,34 @@ pub fn paid_model_poll(
 }
 
 pub fn model_check_request_owner(request: &str) -> Option<u64> {
-    let mut fields = request.strip_prefix(MODEL_CHECK_REQUEST_PREFIX)?.splitn(3, ':');
+    let mut fields = request
+        .strip_prefix(MODEL_CHECK_REQUEST_PREFIX)?
+        .splitn(3, ':');
     let raw_owner = fields.next()?;
     let owner: u64 = raw_owner.parse().ok()?;
     let raw_count = fields.next()?;
     let count: i64 = raw_count.parse().ok()?;
     let timer = fields.next()?;
-    (owner > 0 && owner.to_string() == raw_owner && count >= 0 && count.to_string() == raw_count
-        && !timer.is_empty() && timer.chars().count() <= 128).then_some(owner)
+    (owner > 0
+        && owner.to_string() == raw_owner
+        && count >= 0
+        && count.to_string() == raw_count
+        && !timer.is_empty()
+        && timer.chars().count() <= 128)
+        .then_some(owner)
 }
 
 pub fn model_check_instruction(timer: &Value) -> Option<&str> {
     if timer["condition_kind"] != "llm"
-        || ["condition_command", "condition_regex", "check_command"].iter().any(|key| {
-            !timer[*key].is_null() && timer[*key] != ""
-        })
+        || ["condition_command", "condition_regex", "check_command"]
+            .iter()
+            .any(|key| !timer[*key].is_null() && timer[*key] != "")
     {
         return None;
     }
-    timer["check_instruction"].as_str().filter(|text| !text.trim().is_empty())
+    timer["check_instruction"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -625,7 +718,11 @@ impl EvaluationAdmission {
             && !self.worker_claim.worker_id.is_empty()
             && self.worker_claim.worker_id.chars().count() <= 256
             && (1..=i64::MAX as u64).contains(&self.worker_claim.fencing_token)
-            && self.payer.as_ref().and_then(|payer| payer.price.as_ref()).is_none_or(|price| price.valid())
+            && self
+                .payer
+                .as_ref()
+                .and_then(|payer| payer.price.as_ref())
+                .is_none_or(|price| price.valid())
     }
 }
 
@@ -649,7 +746,11 @@ pub fn evaluation_poll_id(timer: &str, committed_polls: i64) -> Option<String> {
     let next_poll = committed_polls.checked_add(1)?;
     let suffix = format!("p{next_poll}");
     let full = format!("{timer}.{suffix}");
-    Some(if full.chars().count() <= 80 { full } else { suffix })
+    Some(if full.chars().count() <= 80 {
+        full
+    } else {
+        suffix
+    })
 }
 
 /// A ready verdict retains its existing obligation even at the limit.

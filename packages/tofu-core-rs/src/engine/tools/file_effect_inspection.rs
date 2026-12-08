@@ -90,7 +90,9 @@ pub(super) fn run(
     if matching.next().is_some() {
         return result(("unknown", "evidence_conflict"));
     }
-    if !row["toolName"].as_str().is_some_and(supports_managed_replacement)
+    if !row["toolName"]
+        .as_str()
+        .is_some_and(supports_managed_replacement)
         || effect["scope"] != "attempt"
         || effect["recovery"] != "reconcile"
         || reference["kind"] != "project_file_write"

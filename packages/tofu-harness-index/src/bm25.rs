@@ -354,7 +354,9 @@ impl Bm25Index {
 
         let mut stats = self.corpus_stats(kv)?;
         stats.doc_count = stats.doc_count.saturating_sub(1);
-        stats.total_tokens = stats.total_tokens.saturating_sub(u64::from(old_doc.token_len));
+        stats.total_tokens = stats
+            .total_tokens
+            .saturating_sub(u64::from(old_doc.token_len));
         if stats.doc_count == 0 {
             kv.delete(&self.meta_key())?;
         } else {
@@ -535,12 +537,13 @@ impl Bm25Index {
                 })?;
                 let (tf, doc_len_opt) = decode_posting(&val)?;
                 if tf > 0 {
-                    let entry = candidates
-                        .entry(doc_id.to_string())
-                        .or_insert_with(|| CandidateAccum {
-                            doc_len: doc_len_opt,
-                            postings: Vec::new(),
-                        });
+                    let entry =
+                        candidates
+                            .entry(doc_id.to_string())
+                            .or_insert_with(|| CandidateAccum {
+                                doc_len: doc_len_opt,
+                                postings: Vec::new(),
+                            });
                     if entry.doc_len.is_none() {
                         entry.doc_len = doc_len_opt;
                     }
@@ -613,9 +616,9 @@ impl Bm25Index {
             Some(bytes) => decode_u64_le(&bytes, "df")?,
         };
         let next = if delta >= 0 {
-            current.checked_add(delta as u64).ok_or_else(|| {
-                IndexError::Codec(format!("df overflow for term '{term}'"))
-            })?
+            current
+                .checked_add(delta as u64)
+                .ok_or_else(|| IndexError::Codec(format!("df overflow for term '{term}'")))?
         } else {
             current.saturating_sub(delta.unsigned_abs())
         };
@@ -743,7 +746,9 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].doc_id, "doc_code_exact");
         assert!(hits[0].score > hits[1].score);
-        assert!(hits[0].matched_terms.contains(&"parsehttpresponse".to_string()));
+        assert!(hits[0]
+            .matched_terms
+            .contains(&"parsehttpresponse".to_string()));
 
         // CJK compound query ranks rich match above partial overlap.
         let cjk_hits = idx
@@ -775,7 +780,13 @@ mod tests {
         idx.upsert_document(&mut kv, "d2", "beta delta", json!({}), 20)
             .unwrap();
 
-        assert_eq!(idx.corpus_stats(&kv).unwrap(), CorpusStats { doc_count: 2, total_tokens: 5 });
+        assert_eq!(
+            idx.corpus_stats(&kv).unwrap(),
+            CorpusStats {
+                doc_count: 2,
+                total_tokens: 5
+            }
+        );
         assert_eq!(idx.document_frequency(&kv, "alpha").unwrap(), 1);
         assert_eq!(idx.document_frequency(&kv, "beta").unwrap(), 2);
         assert_eq!(idx.document_frequency(&kv, "gamma").unwrap(), 1);
@@ -785,7 +796,13 @@ mod tests {
         idx.upsert_document(&mut kv, "d1", "beta beta epsilon", json!({"v": 2}), 30)
             .unwrap();
 
-        assert_eq!(idx.corpus_stats(&kv).unwrap(), CorpusStats { doc_count: 2, total_tokens: 5 });
+        assert_eq!(
+            idx.corpus_stats(&kv).unwrap(),
+            CorpusStats {
+                doc_count: 2,
+                total_tokens: 5
+            }
+        );
         assert_eq!(idx.document_frequency(&kv, "alpha").unwrap(), 0);
         assert_eq!(idx.document_frequency(&kv, "gamma").unwrap(), 0);
         assert_eq!(idx.document_frequency(&kv, "beta").unwrap(), 2);
@@ -801,7 +818,11 @@ mod tests {
         assert!(idx.delete_document(&mut kv, "d2").unwrap());
 
         assert_eq!(idx.corpus_stats(&kv).unwrap(), CorpusStats::default());
-        assert!(kv.is_empty(), "expected zero lingering KV keys after deleting all docs, got {}", kv.len());
+        assert!(
+            kv.is_empty(),
+            "expected zero lingering KV keys after deleting all docs, got {}",
+            kv.len()
+        );
     }
 
     #[test]
@@ -834,7 +855,9 @@ mod tests {
         };
         filter.metadata_eq.insert("pinned".to_string(), json!(true));
 
-        let hits = idx.search_bm25(&kv, "database checkpoint", &filter, 10).unwrap();
+        let hits = idx
+            .search_bm25(&kv, "database checkpoint", &filter, 10)
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].doc_id, "a");
     }

@@ -9,8 +9,8 @@ use tofu_project::git_lanes_engine::{
 };
 use tofu_project::workspace_meta::da_project_acceptance;
 
-pub(super) mod writer;
 pub(super) mod repository;
+pub(super) mod writer;
 
 fn integration_owner(
     principal: Option<&AuthContext>,
@@ -69,7 +69,9 @@ pub(super) async fn status(
     match tokio::task::spawn_blocking(move || {
         let autorun = execution.is_some_and(|port| port.integration_worker_available(owner));
         project_status(&git, &state, owner, autorun)
-    }).await {
+    })
+    .await
+    {
         Ok(Some(status)) => v4_json_response(method, StatusCode::OK, &status, request_id),
         Ok(None) => v4_problem_with_code(
             method,

@@ -3160,19 +3160,25 @@ mod tests {
         put_overlay_records(database, [index]);
     }
 
-    fn put_overlay_records(database: &mut AuthorityDatabase, indices: impl IntoIterator<Item = u32>) {
+    fn put_overlay_records(
+        database: &mut AuthorityDatabase,
+        indices: impl IntoIterator<Item = u32>,
+    ) {
         let mut transaction = database.begin(7, 11).unwrap();
         let mut room = database.entity_overlay_delta_room(&transaction);
         for index in indices {
             let bytes = index.to_be_bytes();
             let key = EntityKey::new(7, 11, "records", &bytes).unwrap();
-            let write_bytes = crate::entity::overlay_write_bytes(key.encoded().len(), Some(bytes.len()));
+            let write_bytes =
+                crate::entity::overlay_write_bytes(key.encoded().len(), Some(bytes.len()));
             if write_bytes > room {
                 database.commit(transaction).unwrap();
                 transaction = database.begin(7, 11).unwrap();
                 room = database.entity_overlay_delta_room(&transaction);
             }
-            database.entity_put(&mut transaction, key, bytes.to_vec()).unwrap();
+            database
+                .entity_put(&mut transaction, key, bytes.to_vec())
+                .unwrap();
             room -= write_bytes;
         }
         database.commit(transaction).unwrap();
@@ -3586,7 +3592,10 @@ mod tests {
                 chunks = metrics.overlay_background_chunks;
                 deadline = Instant::now() + watchdog;
             }
-            assert!(Instant::now() < deadline, "overlay drain stalled: {metrics:?}");
+            assert!(
+                Instant::now() < deadline,
+                "overlay drain stalled: {metrics:?}"
+            );
             thread::sleep(Duration::from_millis(2));
         };
         assert_eq!(

@@ -77,10 +77,20 @@ mod owned_image_wire_tests {
         let reference = ImageReference::from_projection(&json!({
             "kind":"image", "attachmentId":"owned-image",
             "imageDigest":"431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460",
-        })).unwrap();
+        }))
+        .unwrap();
         let mut message = Message::text(Role::User, "Look at this image");
-        message.images.push(MessageImage::verified(reference, "image/png", STANDARD.decode(PNG).unwrap()));
-        ProviderRequest { allow_tools: true, model: "fixture-model".into(), messages: vec![message], round: 1 }
+        message.images.push(MessageImage::verified(
+            reference,
+            "image/png",
+            STANDARD.decode(PNG).unwrap(),
+        ));
+        ProviderRequest {
+            allow_tools: true,
+            model: "fixture-model".into(),
+            messages: vec![message],
+            round: 1,
+        }
     }
 
     #[test]
@@ -88,29 +98,50 @@ mod owned_image_wire_tests {
         let request = image_request();
         let uri = format!("data:image/png;base64,{PNG}");
         let expected = [
-            (Protocol::OpenAi, "/messages/0/content", json!([
-                {"type":"text","text":"Look at this image"},
-                {"type":"image_url","image_url":{"url":uri}},
-            ])),
-            (Protocol::Anthropic, "/messages/0/content", json!([
-                {"type":"text","text":"Look at this image"},
-                {"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}},
-            ])),
-            (Protocol::Responses, "/input/0/content", json!([
-                {"type":"input_text","text":"Look at this image"},
-                {"type":"input_image","image_url":uri},
-            ])),
-            (Protocol::Gemini, "/contents/0/parts", json!([
-                {"text":"Look at this image"},
-                {"inlineData":{"mimeType":"image/png","data":PNG}},
-            ])),
+            (
+                Protocol::OpenAi,
+                "/messages/0/content",
+                json!([
+                    {"type":"text","text":"Look at this image"},
+                    {"type":"image_url","image_url":{"url":uri}},
+                ]),
+            ),
+            (
+                Protocol::Anthropic,
+                "/messages/0/content",
+                json!([
+                    {"type":"text","text":"Look at this image"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}},
+                ]),
+            ),
+            (
+                Protocol::Responses,
+                "/input/0/content",
+                json!([
+                    {"type":"input_text","text":"Look at this image"},
+                    {"type":"input_image","image_url":uri},
+                ]),
+            ),
+            (
+                Protocol::Gemini,
+                "/contents/0/parts",
+                json!([
+                    {"text":"Look at this image"},
+                    {"inlineData":{"mimeType":"image/png","data":PNG}},
+                ]),
+            ),
         ];
         for (protocol, pointer, expected) in expected {
             let options = RequestOptions {
-                protocol, route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
-                max_tokens: 64, temperature: None, tools: None, reasoning: None,
+                protocol,
+                route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
+                max_tokens: 64,
+                temperature: None,
+                tools: None,
+                reasoning: None,
             };
-            let prepared = prepare(&request, &options).unwrap_or_else(|error| panic!("{protocol:?}: {error:?}"));
+            let prepared = prepare(&request, &options)
+                .unwrap_or_else(|error| panic!("{protocol:?}: {error:?}"));
             let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
             assert_eq!(payload.pointer(pointer), Some(&expected), "{protocol:?}");
         }
@@ -128,13 +159,22 @@ mod owned_image_wire_tests {
             (Protocol::Gemini, "gemini"),
         ] {
             let options = RequestOptions {
-                protocol, route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
-                max_tokens: 64, temperature: None, tools: None, reasoning: None,
+                protocol,
+                route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
+                max_tokens: 64,
+                temperature: None,
+                tools: None,
+                reasoning: None,
             };
             let Err(error) = prepare(&request, &options) else {
                 panic!("{protocol:?} accepted an unresolved image");
             };
-            assert!(error.to_string().contains("not resolved under the current owner"), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("not resolved under the current owner"),
+                "{error}"
+            );
             let raw = json!({
                 "protocol": name, "model": "fixture-model",
                 "messages": [{"role":"user","content":[
@@ -160,27 +200,48 @@ mod owned_video_wire_tests {
         let reference = VideoReference::from_projection(&json!({
             "kind":"video", "attachmentId":"owned-video",
             "videoDigest":"431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460",
-        })).unwrap();
+        }))
+        .unwrap();
         let video = b"\0\0\0\x18ftypisom";
         let mut message = Message::text(Role::User, "Describe this video");
-        message.videos.push(MessageVideo::verified(reference.clone(), "video/mp4".into(), video.to_vec()));
+        message.videos.push(MessageVideo::verified(
+            reference.clone(),
+            "video/mp4".into(),
+            video.to_vec(),
+        ));
         let archive = crate::engine::checkpoint::message_json(&message);
-        assert_eq!(archive["_ownedVideoRefs"], json!([reference.checkpoint_entry()]));
+        assert_eq!(
+            archive["_ownedVideoRefs"],
+            json!([reference.checkpoint_entry()])
+        );
         assert!(!archive.to_string().contains(&STANDARD.encode(video)));
-        let restored = crate::engine::recovery::parse_checkpoint_messages(&json!([archive])).unwrap();
+        let restored =
+            crate::engine::recovery::parse_checkpoint_messages(&json!([archive])).unwrap();
         assert_eq!(restored[0].videos, vec![MessageVideo::Reference(reference)]);
 
-        let mut request = ProviderRequest { allow_tools: true, model: "fixture-model".into(), messages: vec![message], round: 1 };
+        let mut request = ProviderRequest {
+            allow_tools: true,
+            model: "fixture-model".into(),
+            messages: vec![message],
+            round: 1,
+        };
         let mut options = RequestOptions {
-            protocol: Protocol::Gemini, route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
-            max_tokens: 64, temperature: None, tools: None, reasoning: None,
+            protocol: Protocol::Gemini,
+            route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
+            max_tokens: 64,
+            temperature: None,
+            tools: None,
+            reasoning: None,
         };
         let prepared = prepare(&request, &options).unwrap();
         let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
-        assert_eq!(payload["contents"][0]["parts"], json!([
-            {"text":"Describe this video"},
-            {"inlineData":{"mimeType":"video/mp4","data":STANDARD.encode(video)}},
-        ]));
+        assert_eq!(
+            payload["contents"][0]["parts"],
+            json!([
+                {"text":"Describe this video"},
+                {"inlineData":{"mimeType":"video/mp4","data":STANDARD.encode(video)}},
+            ])
+        );
         options.protocol = Protocol::OpenAi;
         assert!(prepare(&request, &options).is_err());
         request.messages = restored;
@@ -196,13 +257,20 @@ pub fn prepare(
     let max_tokens = i64::try_from(options.max_tokens).map_err(|_| {
         canonical::Error::Unsupported("max_tokens exceeds stream parser i64 range".into())
     })?;
-    let has_videos = request.messages.iter().any(|message| !message.videos.is_empty());
+    let has_videos = request
+        .messages
+        .iter()
+        .any(|message| !message.videos.is_empty());
     if has_videos && options.protocol != Protocol::Gemini {
         return Err(canonical::Error::Unsupported(
             "Owned video inputs require a Gemini native video route".into(),
         ));
     }
-    let has_media = has_videos || request.messages.iter().any(|message| !message.images.is_empty());
+    let has_media = has_videos
+        || request
+            .messages
+            .iter()
+            .any(|message| !message.images.is_empty());
     let compiler_breakpoints = request
         .messages
         .iter()
@@ -212,12 +280,12 @@ pub fn prepare(
         options.route.inference_profile,
         options.protocol.name(),
     );
-    let stable_marker = if options.route.extended_cache_ttl && crate::route::is_claude(&request.model)
-    {
-        json!({"type": "ephemeral", "ttl": "1h"})
-    } else {
-        json!({"type": "ephemeral"})
-    };
+    let stable_marker =
+        if options.route.extended_cache_ttl && crate::route::is_claude(&request.model) {
+            json!({"type": "ephemeral", "ttl": "1h"})
+        } else {
+            json!({"type": "ephemeral"})
+        };
     let tail_marker = json!({"type": "ephemeral"});
     let last_breakpoint_index = request
         .messages
@@ -303,7 +371,11 @@ pub fn prepare(
         model: &request.model,
         max_tokens: options.max_tokens,
         temperature: options.temperature,
-        tools: if request.allow_tools { options.tools } else { None },
+        tools: if request.allow_tools {
+            options.tools
+        } else {
+            None
+        },
         inference_profile: options.route.inference_profile,
         reasoning: options.reasoning,
     };
@@ -2415,9 +2487,12 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             messages: request.messages.clone(),
             round: request.round,
         };
-        let extended_cache_ttl = std::env::var("CACHE_EXTENDED_TTL")
-            .ok()
-            .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        let extended_cache_ttl = std::env::var("CACHE_EXTENDED_TTL").ok().is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
         let route = RouteSpec {
             base_url: &target.base_url,
             api_key: &target.api_key,
@@ -2449,10 +2524,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             return Err("The metered request protocol does not match the admitted route".into());
         }
         if metered_protocol == Some(Protocol::OpenAi) {
-            let mut body: Value =
-                serde_json::from_slice(&prepared.sealed.payload).map_err(|error| error.to_string())?;
+            let mut body: Value = serde_json::from_slice(&prepared.sealed.payload)
+                .map_err(|error| error.to_string())?;
             body["stream_options"] = json!({"include_usage":true});
-            prepared.sealed.payload = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
+            prepared.sealed.payload =
+                serde_json::to_vec(&body).map_err(|error| error.to_string())?;
         }
         Ok(prepared)
     }
@@ -2476,7 +2552,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> ProviderOutcome {
-        self.stream_with_policy(request, on_item, cancel, None, None, None, facts, true).0
+        self.stream_with_policy(request, on_item, cancel, None, None, None, facts, true)
+            .0
     }
 
     /// A durable physical intent permits exactly one metered chat request.
@@ -2494,14 +2571,35 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         request: &ProviderRequest,
         cancel: &CancelToken,
     ) -> (ProviderOutcome, u32) {
-        self.stream_with_policy(request, &mut |_| {}, cancel, Some(Protocol::OpenAi), None, None, None, false)
+        self.stream_with_policy(
+            request,
+            &mut |_| {},
+            cancel,
+            Some(Protocol::OpenAi),
+            None,
+            None,
+            None,
+            false,
+        )
     }
 
     pub(super) fn stream_metered_chat_with_cap(
-        &self, request: &ProviderRequest, on_item: &mut dyn FnMut(StreamItem),
-        cancel: &CancelToken, output_cap: u64,
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+        output_cap: u64,
     ) -> (ProviderOutcome, u32) {
-        self.stream_with_policy(request, on_item, cancel, Some(Protocol::OpenAi), Some(output_cap), None, None, false)
+        self.stream_with_policy(
+            request,
+            on_item,
+            cancel,
+            Some(Protocol::OpenAi),
+            Some(output_cap),
+            None,
+            None,
+            false,
+        )
     }
 
     /// Execute exactly one OpenAI Chat exchange and retain its billing evidence.
@@ -2526,7 +2624,14 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         output_cap: u64,
         authorize: &mut dyn FnMut() -> Result<(), String>,
     ) -> (ProviderOutcome, MeteredChatEvidence) {
-        self.metered_exchange(Protocol::OpenAi, request, on_item, cancel, output_cap, Some(authorize))
+        self.metered_exchange(
+            Protocol::OpenAi,
+            request,
+            on_item,
+            cancel,
+            output_cap,
+            Some(authorize),
+        )
     }
 
     fn metered_exchange(
@@ -2541,7 +2646,9 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         let mut evidence = MeteredChatEvidence::default();
         if output_cap == 0 {
             return (
-                ProviderOutcome::Internal { detail: "Metered chat requires a positive output budget".into() },
+                ProviderOutcome::Internal {
+                    detail: "Metered chat requires a positive output budget".into(),
+                },
                 evidence,
             );
         }
@@ -2551,7 +2658,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             cancel,
             Some(protocol),
             Some(output_cap),
-            Some(MeteredChatDispatch { evidence: &mut evidence, authorize }),
+            Some(MeteredChatDispatch {
+                evidence: &mut evidence,
+                authorize,
+            }),
             None,
             false,
         );
@@ -2583,7 +2693,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         let (max_total, max_passes) = if metered_protocol.is_some() {
             (1, 0)
         } else {
-            (self.retry.max_total_attempts.max(1), self.retry.max_retries_per_endpoint)
+            (
+                self.retry.max_total_attempts.max(1),
+                self.retry.max_retries_per_endpoint,
+            )
         };
         let mut total_attempts: u32 = 0;
         let mut last_outcome: Option<ProviderOutcome> = None;
@@ -2610,19 +2723,30 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 }
                 total_attempts += 1;
 
-                let mut prepared = match self.prepare_for_target(request, target, metered_protocol, output_cap) {
-                    Ok(p) => p,
-                    Err(detail) => return (ProviderOutcome::Internal { detail }, total_attempts),
-                };
+                let mut prepared =
+                    match self.prepare_for_target(request, target, metered_protocol, output_cap) {
+                        Ok(p) => p,
+                        Err(detail) => {
+                            return (ProviderOutcome::Internal { detail }, total_attempts)
+                        }
+                    };
                 let mut admitted_facts = false;
                 if let Some(input) = fact_input.as_mut() {
-                    admitted_facts = contains_system_section(&prepared.sealed.payload, input.content)
-                        && (input.admit)();
+                    admitted_facts =
+                        contains_system_section(&prepared.sealed.payload, input.content)
+                            && (input.admit)();
                     if !admitted_facts {
                         let base = input.without_section(request);
-                        prepared = match self.prepare_for_target(&base, target, metered_protocol, output_cap) {
+                        prepared = match self.prepare_for_target(
+                            &base,
+                            target,
+                            metered_protocol,
+                            output_cap,
+                        ) {
                             Ok(p) => p,
-                            Err(detail) => return (ProviderOutcome::Internal { detail }, total_attempts),
+                            Err(detail) => {
+                                return (ProviderOutcome::Internal { detail }, total_attempts)
+                            }
                         };
                     }
                 }
@@ -2684,28 +2808,41 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         );
                         if let Some(dispatch) = dispatch.as_mut() {
                             dispatch.evidence.usage = match metered_protocol {
-                                Some(Protocol::OpenAi) => report.verified_openai_chat_usage(prepared.protocol),
-                                Some(Protocol::Anthropic) => report.verified_anthropic_messages_usage(&prepared.model),
+                                Some(Protocol::OpenAi) => {
+                                    report.verified_openai_chat_usage(prepared.protocol)
+                                }
+                                Some(Protocol::Anthropic) => {
+                                    report.verified_anthropic_messages_usage(&prepared.model)
+                                }
                                 _ => None,
                             };
                         }
-                        if retry_complete_empty_stop && prepared.protocol == Protocol::OpenAi
+                        if retry_complete_empty_stop
+                            && prepared.protocol == Protocol::OpenAi
                             && matches!(report.outcome, ProviderOutcome::Dropped { .. })
                             && report.response.failure.is_none()
                         {
                             if let Some(Ok(StreamOutcome::Finished(done))) = &report.parsed {
                                 // Only a clean Chat stream with an explicit END and no
                                 // authoring content enters the Session's empty-stop counter.
-                                if done.state == "empty_response" && done.saw_done && done.saw_finish_reason
-                                    && done.message.keys().all(|key| matches!(key.as_str(), "role" | "content"))
+                                if done.state == "empty_response"
+                                    && done.saw_done
+                                    && done.saw_finish_reason
+                                    && done
+                                        .message
+                                        .keys()
+                                        .all(|key| matches!(key.as_str(), "role" | "content"))
                                 {
-                                    return (ProviderOutcome::Completed {
-                                        text: String::new(),
-                                        tool_calls: Vec::new(),
-                                        finish_reason: "stop".to_owned(),
-                                        reasoning_blocks: Vec::new(),
-                                        usage: Value::Object(done.usage.clone()),
-                                    }, total_attempts);
+                                    return (
+                                        ProviderOutcome::Completed {
+                                            text: String::new(),
+                                            tool_calls: Vec::new(),
+                                            finish_reason: "stop".to_owned(),
+                                            reasoning_blocks: Vec::new(),
+                                            usage: Value::Object(done.usage.clone()),
+                                        },
+                                        total_attempts,
+                                    );
                                 }
                             }
                         }
@@ -2768,13 +2905,23 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
 }
 
 fn contains_system_section(payload: &[u8], section: &str) -> bool {
-    let Ok(body) = serde_json::from_slice::<Value>(payload) else { return false; };
+    let Ok(body) = serde_json::from_slice::<Value>(payload) else {
+        return false;
+    };
     let contains = |text: &Value| text.as_str().is_some_and(|text| text.contains(section));
     let contains_parts = |value: &Value| {
-        contains(value) || value.as_array().into_iter().flatten().any(|part| contains(&part["text"]))
+        contains(value)
+            || value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| contains(&part["text"]))
     };
-    ["system", "instructions"].into_iter().any(|key| contains_parts(&body[key]))
-        || ["systemInstruction", "system_instruction"].into_iter()
+    ["system", "instructions"]
+        .into_iter()
+        .any(|key| contains_parts(&body[key]))
+        || ["systemInstruction", "system_instruction"]
+            .into_iter()
             .any(|key| contains_parts(&body[key]["parts"]))
         || ["messages", "input"].into_iter().any(|key| {
             body[key].as_array().into_iter().flatten().any(|message| {
@@ -2801,7 +2948,17 @@ impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> ProviderOutcome {
-        self.stream_with_policy(request, on_item, cancel, None, None, None, Some(input), false).0
+        self.stream_with_policy(
+            request,
+            on_item,
+            cancel,
+            None,
+            None,
+            None,
+            Some(input),
+            false,
+        )
+        .0
     }
 
     fn stream_authorized_metered_chat(
@@ -2823,6 +2980,13 @@ impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
         output_cap: u64,
         authorize: &mut dyn FnMut() -> Result<(), String>,
     ) -> (ProviderOutcome, MeteredChatEvidence) {
-        self.metered_exchange(Protocol::Anthropic, request, on_item, cancel, output_cap, Some(authorize))
+        self.metered_exchange(
+            Protocol::Anthropic,
+            request,
+            on_item,
+            cancel,
+            output_cap,
+            Some(authorize),
+        )
     }
 }

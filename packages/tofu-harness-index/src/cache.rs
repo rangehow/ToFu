@@ -111,10 +111,7 @@ impl HybridReadCache {
 
     /// Returns the number of currently cached `(IndexScope, root_fingerprint)` snapshots.
     pub fn len(&self) -> usize {
-        self.entries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.entries.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Returns `true` if no snapshots are currently cached.
@@ -548,7 +545,11 @@ impl HybridReadCache {
             let (namespace, metadata, created_at_ms) = match acc.bm25_doc_idx {
                 Some(doc_idx) => {
                     let doc = &bm25_snap.docs[doc_idx as usize];
-                    (doc.namespace.clone(), doc.metadata.clone(), doc.created_at_ms)
+                    (
+                        doc.namespace.clone(),
+                        doc.metadata.clone(),
+                        doc.created_at_ms,
+                    )
                 }
                 None => (String::new(), Value::Null, 0),
             };
@@ -632,12 +633,7 @@ impl LoadedBranchIndex {
         index: &Bm25Index,
         kv: &K,
     ) -> Result<Arc<LoadedBm25>, IndexError> {
-        if let Some(existing) = self
-            .bm25
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+        if let Some(existing) = self.bm25.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(Arc::clone(existing));
         }
         let loaded = Arc::new(LoadedBm25::load(index, kv)?);
@@ -1036,8 +1032,7 @@ impl LoadedBm25 {
                         if pos != u32::MAX {
                             let acc = &mut accums[pos as usize];
                             let tf_f = f64::from(p.tf);
-                            acc.score +=
-                                idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + acc.length_norm);
+                            acc.score += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + acc.length_norm);
                             acc.term_mask |= bit;
                         } else {
                             if has_filter {
@@ -1071,8 +1066,7 @@ impl LoadedBm25 {
                         if let Some(&pos) = doc_to_pos.get(&p.doc_idx) {
                             let acc = &mut accums[pos as usize];
                             let tf_f = f64::from(p.tf);
-                            acc.score +=
-                                idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + acc.length_norm);
+                            acc.score += idf * (tf_f * (BM25_K1 + 1.0)) / (tf_f + acc.length_norm);
                             acc.term_mask |= bit;
                         } else {
                             let doc_i = p.doc_idx as usize;
@@ -1407,7 +1401,9 @@ impl LoadedVector {
                     }
                     let layer = &mut upper[upper_idx];
                     let off = u32::try_from(layer.neighbors.len()).map_err(|_| {
-                        IndexError::Codec("HNSW upper-layer edge count exceeds u32::MAX".to_string())
+                        IndexError::Codec(
+                            "HNSW upper-layer edge count exceeds u32::MAX".to_string(),
+                        )
                     })?;
                     for &nb_id in &raw_nb {
                         if let Some(nb_slot) = resolve_slot(&internal_ids, nb_id) {
@@ -1529,7 +1525,11 @@ impl LoadedVector {
         }
     }
 
-    fn validate_query(&self, expected_metric: DistanceMetric, query: &[f32]) -> Result<Option<VectorIndexMeta>, IndexError> {
+    fn validate_query(
+        &self,
+        expected_metric: DistanceMetric,
+        query: &[f32],
+    ) -> Result<Option<VectorIndexMeta>, IndexError> {
         let Some(meta) = self.meta else {
             return Ok(None);
         };
@@ -1584,7 +1584,10 @@ impl LoadedVector {
         let (curr_ep, curr_dist) = if meta.max_level > 0 {
             self.greedy_descend(meta.metric, &qv, entry_slot, meta.max_level, 1)
         } else {
-            (entry_slot, self.distance_to_slot(meta.metric, &qv, entry_slot))
+            (
+                entry_slot,
+                self.distance_to_slot(meta.metric, &qv, entry_slot),
+            )
         };
 
         let ef = effective_ef_search(meta.count, limit);
@@ -1638,7 +1641,10 @@ impl LoadedVector {
         let (curr_ep, curr_dist) = if meta.max_level > 0 {
             self.greedy_descend(meta.metric, &qv, entry_slot, meta.max_level, 1)
         } else {
-            (entry_slot, self.distance_to_slot(meta.metric, &qv, entry_slot))
+            (
+                entry_slot,
+                self.distance_to_slot(meta.metric, &qv, entry_slot),
+            )
         };
 
         let ef = effective_ef_search(meta.count, limit);
@@ -1706,7 +1712,8 @@ impl LoadedVector {
         level: u8,
     ) -> Vec<(f32, u32)> {
         let mut visited = VisitedBitset::new(self.num_nodes());
-        let mut candidates: BinaryHeap<MinSlotCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
+        let mut candidates: BinaryHeap<MinSlotCand> =
+            BinaryHeap::with_capacity(ef.saturating_mul(2));
         let mut results: BinaryHeap<MaxSlotCand> = BinaryHeap::with_capacity(ef + 1);
 
         if let Some(ep_dist) = entry_dist {
@@ -1771,7 +1778,8 @@ impl LoadedVector {
         F: FnMut(u32) -> bool,
     {
         let mut visited = VisitedBitset::new(self.num_nodes());
-        let mut candidates: BinaryHeap<MinSlotCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
+        let mut candidates: BinaryHeap<MinSlotCand> =
+            BinaryHeap::with_capacity(ef.saturating_mul(2));
         let mut matched: BinaryHeap<MaxSlotCand> = BinaryHeap::with_capacity(ef + 1);
 
         if let Some(ep_dist) = entry_dist {

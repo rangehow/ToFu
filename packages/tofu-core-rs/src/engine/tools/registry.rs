@@ -47,7 +47,9 @@ pub enum ToolRoute {
     },
     /// Legacy tool whose backing runtime (`tofu-pyhost`) has been retired;
     /// always refused before entry with an honest native diagnostic.
-    Retired { reason: &'static str },
+    Retired {
+        reason: &'static str,
+    },
 }
 
 /// Canonical tool metadata entry.
@@ -548,11 +550,14 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     );
     let poll = super::command_background::poll_specification();
     map.insert("poll".into(), poll["function"]["parameters"].clone());
-    map.insert("check_background_command".into(), json!({
-        "type": "object",
-        "properties": {"command_id":{"type":"string"}, "wait_s":{"type":"number","minimum":0}},
-        "required": ["command_id"],
-    }));
+    map.insert(
+        "check_background_command".into(),
+        json!({
+            "type": "object",
+            "properties": {"command_id":{"type":"string"}, "wait_s":{"type":"number","minimum":0}},
+            "required": ["command_id"],
+        }),
+    );
     let stop = super::command_background::kill_specification();
     for name in ["kill", "kill_background_command"] {
         map.insert(name.into(), stop["function"]["parameters"].clone());
@@ -660,10 +665,7 @@ mod tests {
         assert_eq!(effect_class_for_tool("apply_patch"), EffectClass::Mutating);
         assert_eq!(effect_class_for_tool("unknown_tool"), EffectClass::Mutating);
 
-        assert_eq!(
-            route_for_tool("browser_navigate"),
-            Some(ToolRoute::Browser)
-        );
+        assert_eq!(route_for_tool("browser_navigate"), Some(ToolRoute::Browser));
         assert!(matches!(
             route_for_tool("pdf_to_markdown"),
             Some(ToolRoute::Retired { .. })

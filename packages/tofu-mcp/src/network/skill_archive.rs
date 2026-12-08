@@ -2,7 +2,7 @@
 use super::NetworkClient;
 use crate::callback::BindingCalls;
 use crate::errors::CallError;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -297,7 +297,7 @@ fn write_archive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt, symlink};
+    use std::os::unix::fs::{symlink, DirBuilderExt};
 
     #[test]
     fn metadata_admission_preserves_the_shared_preferred_route() {

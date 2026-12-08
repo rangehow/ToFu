@@ -2458,8 +2458,8 @@ pub fn has_pdf_cross_reference(bytes: &[u8]) -> bool {
             .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
             .and_then(|text| text.parse::<usize>().ok())
     };
-    let Some(offset) = decimal(body[startxref + marker.len()..].trim_ascii())
-        .filter(|offset| *offset < startxref)
+    let Some(offset) =
+        decimal(body[startxref + marker.len()..].trim_ascii()).filter(|offset| *offset < startxref)
     else {
         return false;
     };
@@ -2468,18 +2468,25 @@ pub fn has_pdf_cross_reference(bytes: &[u8]) -> bool {
     if !(contains(b"/Root") || contains(b"/Prev")) {
         return false;
     }
-    let mut words = xref.split(|byte| byte.is_ascii_whitespace()).filter(|word| !word.is_empty());
+    let mut words = xref
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|word| !word.is_empty());
     match words.next() {
         Some(b"xref") => {
             words.next().and_then(decimal).is_some()
-                && words.next().and_then(decimal).is_some_and(|count| count > 0)
+                && words
+                    .next()
+                    .and_then(decimal)
+                    .is_some_and(|count| count > 0)
                 && contains(b"trailer")
         }
         Some(object_number) if decimal(object_number).is_some() => {
             words.next().and_then(decimal).is_some()
                 && words.next() == Some(b"obj")
-                && contains(b"/Type") && contains(b"/XRef")
-                && contains(b"stream") && contains(b"endstream")
+                && contains(b"/Type")
+                && contains(b"/XRef")
+                && contains(b"stream")
+                && contains(b"endstream")
         }
         _ => false,
     }

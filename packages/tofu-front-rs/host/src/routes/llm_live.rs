@@ -14,9 +14,10 @@ use crate::routes::http_client::{
 };
 use crate::routes::tasks::{clear_task_abort_requested, is_task_abort_requested};
 use crate::routes::{
-    now_millis, now_seconds, parse_json_body, random_hex, require_owner_id, sha256_hex, tenant_id_str,
-    v4_bad_request, v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
-    v4_service_unavailable, v4_storage_problem, v4_status_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    now_millis, now_seconds, parse_json_body, random_hex, require_owner_id, sha256_hex,
+    tenant_id_str, v4_bad_request, v4_forbidden, v4_internal_error, v4_json_response,
+    v4_problem_with_code, v4_service_unavailable, v4_status_problem, v4_storage_problem,
+    v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use bytes::Bytes;
@@ -29,7 +30,7 @@ use tokio::sync::mpsc;
 mod client_task;
 mod direct_chat_billing;
 pub(crate) mod task_journal;
-use task_journal::{TaskJournalMode, TaskJournal};
+use task_journal::{TaskJournal, TaskJournalMode};
 
 const X_TOFU_TASK_ID: HeaderName = HeaderName::from_static("x-tofu-task-id");
 const MAX_UPSTREAM_JSON_BYTES: usize = super::execution::MAX_AUXILIARY_RESPONSE_BYTES;
@@ -169,7 +170,10 @@ pub(crate) fn build_upstream_chat_request(
         if !target.api_key.is_empty() {
             hdrs.push(("x-api-key".to_owned(), target.api_key.clone()));
         }
-        if !hdrs.iter().any(|(name, _)| name.eq_ignore_ascii_case("anthropic-version")) {
+        if !hdrs
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("anthropic-version"))
+        {
             hdrs.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
         }
         let mut sys_parts: Vec<String> = Vec::new();
@@ -265,13 +269,18 @@ pub(crate) fn build_upstream_chat_request(
     (url, hdrs, bytes)
 }
 
-pub(super) fn parse_blocking_completion(protocol: &str, body: &[u8]) -> Result<Value, &'static str> {
+pub(super) fn parse_blocking_completion(
+    protocol: &str,
+    body: &[u8],
+) -> Result<Value, &'static str> {
     let raw = serde_json::from_slice::<Value>(body)
         .ok()
         .filter(Value::is_object)
         .ok_or("Provider returned invalid JSON.")?;
     let has_finish_reason = |value: &Value| {
-        value.as_str().is_some_and(|reason| !reason.trim().is_empty())
+        value
+            .as_str()
+            .is_some_and(|reason| !reason.trim().is_empty())
     };
     let terminal = if protocol == "anthropic" {
         raw["content"].is_array() && has_finish_reason(&raw["stop_reason"])
@@ -284,10 +293,7 @@ pub(super) fn parse_blocking_completion(protocol: &str, body: &[u8]) -> Result<V
         .ok_or("Provider did not return a terminal completion.")
 }
 
-pub(crate) fn extract_completion_parts(
-    protocol: &str,
-    raw: &Value,
-) -> (String, Value, String) {
+pub(crate) fn extract_completion_parts(protocol: &str, raw: &Value) -> (String, Value, String) {
     if protocol == "anthropic" {
         let mut text = String::new();
         if let Some(blocks) = raw.get("content").and_then(Value::as_array) {
@@ -385,7 +391,14 @@ async fn persist_task_upsert(
     provider_id: Option<&str>,
     journal_mode: Option<TaskJournalMode>,
 ) -> Result<TaskJournal, RouteStorageError> {
-    let mut journal = TaskJournal::new(Arc::clone(store), owner_id, task_id, conv_id, model, messages);
+    let mut journal = TaskJournal::new(
+        Arc::clone(store),
+        owner_id,
+        task_id,
+        conv_id,
+        model,
+        messages,
+    );
     if let Some(mode) = journal_mode {
         journal.configure_headless(mode);
     }
@@ -411,7 +424,8 @@ fn stream_headless_task(
 ) -> Response<BoxBody> {
     let (sender, receiver) = mpsc::channel::<Bytes>(64);
     let headers = HeaderValue::from_str(&task_id)
-        .map(|header| vec![(X_TOFU_TASK_ID, header)]).unwrap_or_default();
+        .map(|header| vec![(X_TOFU_TASK_ID, header)])
+        .unwrap_or_default();
     tokio::spawn(async move {
         let (url, headers, body) = request;
         let (line_tx, mut lines) = mpsc::channel(64);
@@ -427,8 +441,14 @@ fn stream_headless_task(
                 break;
             }
             let Some(chunk) = translate_sse_line_to_openai_chunk(
-                &target.protocol, &line, &completion_id, &target.model_id, chunk_kind,
-            ) else { continue };
+                &target.protocol,
+                &line,
+                &completion_id,
+                &target.model_id,
+                chunk_kind,
+            ) else {
+                continue;
+            };
             if let Some(delta) = &chunk.delta {
                 if let Err(error) = journal.append_delta(delta).await {
                     if matches!(journal.adopt_durable_stop().await, Ok(true)) {
@@ -463,7 +483,10 @@ fn stream_headless_task(
         let (mut status, mut error) = if aborted {
             ("aborted", Some("Aborted by user".to_owned()))
         } else {
-            let failure = provider_stream_failure(result, target.protocol == "anthropic" || terminal_chunk.is_some());
+            let failure = provider_stream_failure(
+                result,
+                target.protocol == "anthropic" || terminal_chunk.is_some(),
+            );
             (if failure.is_some() { "error" } else { "done" }, failure)
         };
         let mut details = json!({"content": content, "error": error});
@@ -477,7 +500,9 @@ fn stream_headless_task(
             aborted = true;
             status = "aborted";
             error = None;
-            settled = journal.checkpoint(status, json!({"content":content,"error":"Aborted by user"})).await;
+            settled = journal
+                .checkpoint(status, json!({"content":content,"error":"Aborted by user"}))
+                .await;
         }
         clear_task_abort_requested(owner, &task_id);
         match settled {
@@ -490,14 +515,19 @@ fn stream_headless_task(
                 }
                 let _ = sender.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
             }
-            Err(error) => { let _ = sender.send(sse_task_error(&error.message)).await; }
+            Err(error) => {
+                let _ = sender.send(sse_task_error(&error.message)).await;
+            }
         }
     });
     sse_channel_response(receiver, request_id, &headers)
 }
 
 fn sse_task_error(message: &str) -> Bytes {
-    Bytes::from(format!("data: {}\n\n", json!({"error": {"message": message}})))
+    Bytes::from(format!(
+        "data: {}\n\n",
+        json!({"error": {"message": message}})
+    ))
 }
 
 pub(super) fn provider_stream_failure(
@@ -505,8 +535,9 @@ pub(super) fn provider_stream_failure(
     completed: bool,
 ) -> Option<String> {
     match result {
-        Ok(Ok(code)) if (200..300).contains(&code) => (!completed)
-            .then(|| "Provider stream closed before its completion frame.".to_owned()),
+        Ok(Ok(code)) if (200..300).contains(&code) => {
+            (!completed).then(|| "Provider stream closed before its completion frame.".to_owned())
+        }
         Ok(Ok(code)) => Some(format!("Upstream provider returned HTTP {code}")),
         Ok(Err(error)) => Some(error.detail),
         Err(_) => Some("Provider stream closed before completion.".to_owned()),
@@ -572,17 +603,25 @@ fn translate_sse_line_to_openai_chunk(
         return None;
     }
     // OpenAI-compatible SSE chunk
-    let choice = parsed.get("choices").and_then(Value::as_array).and_then(|choices| choices.first());
+    let choice = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first());
     let delta = choice
         .and_then(|c| c.get("delta"))
         .and_then(|d| d.get("content"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let finish_reason = choice.and_then(|choice| choice.get("finish_reason"))
+    let finish_reason = choice
+        .and_then(|choice| choice.get("finish_reason"))
         .and_then(Value::as_str)
         .filter(|reason| !reason.is_empty())
         .map(str::to_owned);
-    Some(OpenAiRelayChunk { delta, frame: format!("data: {data_str}\n\n"), finish_reason })
+    Some(OpenAiRelayChunk {
+        delta,
+        frame: format!("data: {data_str}\n\n"),
+        finish_reason,
+    })
 }
 
 /// Run one JSON completion through the shared provider request and response codecs.
@@ -602,43 +641,78 @@ pub(super) async fn auxiliary_chat_text(
             ("Accept".into(), "application/json".into()),
         ]);
         let input = crate::llm_wire::responses_outbound::responses_out_messages_to_input(
-            messages, &mut Map::new(), &Map::new(), false, false, &Default::default(), false, "auto",
-        ).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            messages,
+            &mut Map::new(),
+            &Map::new(),
+            false,
+            false,
+            &Default::default(),
+            false,
+            "auto",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let mut envelope = crate::llm_wire::responses_outbound::build_responses_envelope(&json!({
             "body": {"model":target.wire_model,"max_tokens":max_tokens},
             "prof": {},
             "stream": false,
-        })).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         envelope["out"]["input"] = input["items"].clone();
-        let body = serde_json::to_vec(&envelope["out"]).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let body =
+            serde_json::to_vec(&envelope["out"]).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         (headers, body)
     } else {
         let (_, headers, body) = build_upstream_chat_request(
-            target, messages, None, false, Some(0.0), Some(max_tokens), None,
+            target,
+            messages,
+            None,
+            false,
+            Some(0.0),
+            Some(max_tokens),
+            None,
         );
         (headers, body)
     };
-    let response = request_bytes("POST", endpoint, &headers, Some(body), DEFAULT_LLM_TIMEOUT_SECS,
-        false, MAX_UPSTREAM_JSON_BYTES).await.map_err(|error| {
-            if error.timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY }
-        })?;
+    let response = request_bytes(
+        "POST",
+        endpoint,
+        &headers,
+        Some(body),
+        DEFAULT_LLM_TIMEOUT_SECS,
+        false,
+        MAX_UPSTREAM_JSON_BYTES,
+    )
+    .await
+    .map_err(|error| {
+        if error.timed_out {
+            StatusCode::GATEWAY_TIMEOUT
+        } else {
+            StatusCode::BAD_GATEWAY
+        }
+    })?;
     match response.status {
         200..=299 => {}
         402 => return Err(StatusCode::PAYMENT_REQUIRED),
         429 => return Err(StatusCode::TOO_MANY_REQUESTS),
         _ => return Err(StatusCode::BAD_GATEWAY),
     }
-    let body: Value = serde_json::from_slice(&response.body).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let body: Value =
+        serde_json::from_slice(&response.body).map_err(|_| StatusCode::BAD_GATEWAY)?;
     if target.protocol == "openai_responses" {
         if body["status"] != "completed" {
             return Err(StatusCode::BAD_GATEWAY);
         }
         let converted = crate::llm_wire::responses_inbound::responses_response_to_openai(
-            &body, &Default::default(), false, &Default::default(),
+            &body,
+            &Default::default(),
+            false,
+            &Default::default(),
         );
         return converted["choices"][0]["message"]["content"]
-            .as_str().filter(|text| !text.trim().is_empty())
-            .map(str::to_owned).ok_or(StatusCode::BAD_GATEWAY);
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or(StatusCode::BAD_GATEWAY);
     }
     Ok(extract_completion_parts(&target.protocol, &body).0)
 }
@@ -649,11 +723,19 @@ fn structured_chat_selection(
     if obj.get("model").is_none_or(Value::is_string) {
         return Ok(None);
     }
-    if obj.get("routing").and_then(Value::as_object).is_some_and(|routing| {
-        ["required_context", "price_budget", "cache_affinity_connection_id"]
+    if obj
+        .get("routing")
+        .and_then(Value::as_object)
+        .is_some_and(|routing| {
+            [
+                "required_context",
+                "price_budget",
+                "cache_affinity_connection_id",
+            ]
             .iter()
             .any(|key| routing.get(*key).is_some_and(|value| !value.is_null()))
-    }) {
+        })
+    {
         return Err("This chat route supports only preferred_provider_id in routing.");
     }
     let selection = ["model", "routing", "provider"]
@@ -735,20 +817,40 @@ async fn handle_chat_completions(
         None
     };
     let mut journal = match persist_task_upsert(
-        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), &target.model_id, &messages,
+        &routes.store_arc(),
+        owner_id,
+        &task_id,
+        conv_id.as_deref(),
+        &target.model_id,
+        &messages,
         Some(&target.provider_id),
         journal_mode,
-    ).await {
+    )
+    .await
+    {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
     let request = build_upstream_chat_request(
-        &target, &messages, system_prompt, stream, temperature, max_tokens, tools,
+        &target,
+        &messages,
+        system_prompt,
+        stream,
+        temperature,
+        max_tokens,
+        tools,
     );
     if stream {
         return stream_headless_task(
-            journal, owner_id, task_id, completion_id, target, request, "chat.completion.chunk", request_id,
+            journal,
+            owner_id,
+            task_id,
+            completion_id,
+            target,
+            request,
+            "chat.completion.chunk",
+            request_id,
         );
     }
     let (upstream_url, upstream_headers, upstream_body) = request;
@@ -767,7 +869,10 @@ async fn handle_chat_completions(
     {
         Ok(r) => r,
         Err(e) => {
-            if let Err(error) = journal.checkpoint("error", json!({"error": e.detail})).await {
+            if let Err(error) = journal
+                .checkpoint("error", json!({"error": e.detail}))
+                .await
+            {
                 return v4_storage_problem(method, &error, path, request_id, false);
             }
             let status = if e.timed_out {
@@ -800,7 +905,13 @@ async fn handle_chat_completions(
         }
     };
     let (content, usage, finish_reason) = extract_completion_parts(&target.protocol, &raw_json);
-    if let Err(error) = journal.checkpoint("done", json!({"content": content, "usage": usage, "finishReason": finish_reason})).await {
+    if let Err(error) = journal
+        .checkpoint(
+            "done",
+            json!({"content": content, "usage": usage, "finishReason": finish_reason}),
+        )
+        .await
+    {
         return v4_storage_problem(method, &error, path, request_id, false);
     }
 
@@ -880,9 +991,17 @@ async fn handle_chat_stream_direct(
             routes, ctx, owner_id, &tenant, &target, offer, output, headers, request_id,
         ) {
             Ok(prepared) => Some(prepared),
-            Err(failure) => return super::v4_problem(
-                method, failure.status, &failure.code, &failure.title, &failure.detail, path, request_id,
-            ),
+            Err(failure) => {
+                return super::v4_problem(
+                    method,
+                    failure.status,
+                    &failure.code,
+                    &failure.title,
+                    &failure.detail,
+                    path,
+                    request_id,
+                )
+            }
         }
     } else {
         None
@@ -968,13 +1087,15 @@ async fn handle_chat_stream_direct(
             }
         }
         drop(line_rx);
-        let failure = provider_stream_failure(fut.await, anthropic_stopped || terminal_chunk.is_some());
+        let failure =
+            provider_stream_failure(fut.await, anthropic_stopped || terminal_chunk.is_some());
         if let Some(failure) = failure.as_ref() {
             let _ = tx.send(sse_task_error(failure)).await;
         }
         let paid_ok = if let Some(settlement) = settlement {
             let usage = terminal_chunk
-                .as_ref().filter(|_| failure.is_none())
+                .as_ref()
+                .filter(|_| failure.is_none())
                 .and_then(|chunk| chunk.finish_reason.as_deref())
                 .and_then(|reason| paid_usage.finish(reason));
             if let Err(error) = direct_chat_billing::settle_stream_usage(settlement, usage).await {
@@ -993,9 +1114,18 @@ async fn handle_chat_stream_direct(
     });
 
     if let Some(receipt) = admission_receipt {
-        if let Err(failure) = receipt.await.unwrap_or_else(|_| Err(direct_chat_billing::unavailable())) {
+        if let Err(failure) = receipt
+            .await
+            .unwrap_or_else(|_| Err(direct_chat_billing::unavailable()))
+        {
             return super::v4_problem(
-                method, failure.status, &failure.code, &failure.title, &failure.detail, path, request_id,
+                method,
+                failure.status,
+                &failure.code,
+                &failure.title,
+                &failure.detail,
+                path,
+                request_id,
             );
         }
     }
@@ -1074,41 +1204,73 @@ async fn handle_agent_run(
     let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let client_tools = obj.get("tools").filter(|tools| {
-        tools.as_array().is_some_and(|rows| rows.iter().any(Value::is_object))
+        tools
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(Value::is_object))
     });
     if client_tools.is_some() {
         if !is_async && !stream {
-            return v4_bad_request(method, "Client tools require stream=true or async=true.", path, request_id);
+            return v4_bad_request(
+                method,
+                "Client tools require stream=true or async=true.",
+                path,
+                request_id,
+            );
         }
     }
-    let preferred_provider = obj.get("routing").and_then(|routing| routing["preferred_provider_id"].as_str())
+    let preferred_provider = obj
+        .get("routing")
+        .and_then(|routing| routing["preferred_provider_id"].as_str())
         .or(preferred_provider);
     let tenant = tenant_id_str(Some(ctx));
     let store = routes.route_store();
     let conversation_bound = ["conversation_id", "conv_id"].iter().any(|field| {
-        obj.get(*field).is_some_and(|value| !value.is_null() && value != "")
+        obj.get(*field)
+            .is_some_and(|value| !value.is_null() && value != "")
     });
     let standalone_text = obj.get("model").is_some_and(Value::is_object)
-        && trajectory == "none" && !conversation_bound
-        && obj.get("tools").is_none_or(|tools| tools.is_null() || tools.as_array().is_some_and(Vec::is_empty))
-        && obj.keys().all(|key| matches!(
-            key.as_str(),
-            "model" | "routing" | "messages" | "temperature" | "max_tokens" | "system" | "system_prompt"
-                | "async" | "stream" | "trajectory" | "conversation_id" | "conv_id" | "tools"
-        ))
+        && trajectory == "none"
+        && !conversation_bound
+        && obj
+            .get("tools")
+            .is_none_or(|tools| tools.is_null() || tools.as_array().is_some_and(Vec::is_empty))
+        && obj.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "model"
+                    | "routing"
+                    | "messages"
+                    | "temperature"
+                    | "max_tokens"
+                    | "system"
+                    | "system_prompt"
+                    | "async"
+                    | "stream"
+                    | "trajectory"
+                    | "conversation_id"
+                    | "conv_id"
+                    | "tools"
+            )
+        })
         && messages.iter().all(|message| {
-            matches!(message["role"].as_str(), Some("system" | "user" | "assistant"))
-                && message["content"].is_string()
+            matches!(
+                message["role"].as_str(),
+                Some("system" | "user" | "assistant")
+            ) && message["content"].is_string()
         });
-    let async_text = standalone_text && is_async
+    let async_text = standalone_text
+        && is_async
         && obj.get("stream").is_none_or(|value| value == false)
         && obj.get("async").is_none_or(Value::is_boolean);
-    let wallet_enabled = (client_tools.is_some() || async_text) && direct_chat_billing::has_wallet(ctx)
+    let wallet_enabled = (client_tools.is_some() || async_text)
+        && direct_chat_billing::has_wallet(ctx)
         && super::billing::billing_enabled(&routes.data_dir());
     let bound_sqlite = store.bound_sqlite_owner().is_some();
-    let wallet_tenant = wallet_enabled.then(|| store.bound_tofudb_tenant()).flatten();
-    let wallet_async_text = wallet_enabled && async_text
-        && (bound_sqlite || wallet_tenant.is_some());
+    let wallet_tenant = wallet_enabled
+        .then(|| store.bound_tofudb_tenant())
+        .flatten();
+    let wallet_async_text =
+        wallet_enabled && async_text && (bound_sqlite || wallet_tenant.is_some());
     let empty_tools = Value::Array(Vec::new());
     let session_tools = client_tools.or(wallet_async_text.then_some(&empty_tools));
     let sqlite_session = session_tools.is_some() && bound_sqlite;
@@ -1119,7 +1281,10 @@ async fn handle_agent_run(
     } else {
         "agent_"
     };
-    let mut task_id = format!("{prefix}{}", random_hex(12).unwrap_or_else(|_| format!("{}", now_millis())));
+    let mut task_id = format!(
+        "{prefix}{}",
+        random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
+    );
     if let Some(tools) = session_tools {
         let target = if scoped_session {
             if !tenant.is_empty() || conversation_bound {
@@ -1131,31 +1296,62 @@ async fn handle_agent_run(
                     "Wallet-backed client tools require a standalone request under the configured owner."
                 };
                 return super::v4_problem_with_code(
-                    method, StatusCode::UNPROCESSABLE_ENTITY, "database_unsupported",
-                    detail, path, request_id,
+                    method,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "database_unsupported",
+                    detail,
+                    path,
+                    request_id,
                 );
             }
             let mut birth_nonce = None;
             let mut replay_digest = None;
             if headers.contains_key("idempotency-key") {
-                match direct_chat_billing::scoped_headless_birth(owner_id, ctx, headers, tofudb_tenant) {
+                match direct_chat_billing::scoped_headless_birth(
+                    owner_id,
+                    ctx,
+                    headers,
+                    tofudb_tenant,
+                ) {
                     Ok((id, nonce)) => {
                         task_id = id;
                         birth_nonce = Some(nonce);
                     }
-                    Err(error) => return super::v4_problem(
-                        method, error.status, &error.code, &error.title, &error.detail, path, request_id,
-                    ),
+                    Err(error) => {
+                        return super::v4_problem(
+                            method,
+                            error.status,
+                            &error.code,
+                            &error.title,
+                            &error.detail,
+                            path,
+                            request_id,
+                        )
+                    }
                 }
-                let digest = sha256_hex(tofu_contracts::legacy_json::canonical_json_str(&json!([is_async, obj])).as_bytes());
-                if let Some(response) = client_task::replay(routes, ctx, owner_id, &task_id, &digest, is_async, method, path, request_id).await {
+                let digest = sha256_hex(
+                    tofu_contracts::legacy_json::canonical_json_str(&json!([is_async, obj]))
+                        .as_bytes(),
+                );
+                if let Some(response) = client_task::replay(
+                    routes, ctx, owner_id, &task_id, &digest, is_async, method, path, request_id,
+                )
+                .await
+                {
                     return response;
                 }
                 replay_digest = Some(digest);
             }
             let selection = match structured_chat_selection(&obj) {
                 Ok(Some(selection)) => selection,
-                Ok(None) => return v4_bad_request(method, "Scoped client tools require a structured model selection.", path, request_id),
+                Ok(None) => {
+                    return v4_bad_request(
+                        method,
+                        "Scoped client tools require a structured model selection.",
+                        path,
+                        request_id,
+                    )
+                }
                 Err(detail) => return v4_bad_request(method, detail, path, request_id),
             };
             let target = match super::http_client::resolve_owner_headless_chat_target(
@@ -1170,48 +1366,123 @@ async fn handle_agent_run(
                 Err(detail) => return v4_service_unavailable(method, &detail, path, request_id),
             };
             let billing = if let Some(offer) = &target.paid_chat {
-                let output = max_tokens.map_or(offer.output_limit, |asked| asked.min(offer.output_limit));
+                let output =
+                    max_tokens.map_or(offer.output_limit, |asked| asked.min(offer.output_limit));
                 if output == 0 {
-                    return v4_bad_request(method, "max_tokens must be positive.", path, request_id);
+                    return v4_bad_request(
+                        method,
+                        "max_tokens must be positive.",
+                        path,
+                        request_id,
+                    );
                 }
-                let Some(paid) = direct_chat_billing::paid_headless_route(routes, ctx, owner_id, &target, offer, output, tofudb_tenant) else {
-                    return v4_service_unavailable(method, "The native wallet owner cannot admit this request.", path, request_id);
+                let Some(paid) = direct_chat_billing::paid_headless_route(
+                    routes,
+                    ctx,
+                    owner_id,
+                    &target,
+                    offer,
+                    output,
+                    tofudb_tenant,
+                ) else {
+                    return v4_service_unavailable(
+                        method,
+                        "The native wallet owner cannot admit this request.",
+                        path,
+                        request_id,
+                    );
                 };
                 Some(Box::new(paid))
-            } else { None };
-            client_task::Provider::ScopedClientTools { target, billing, birth_nonce, replay_digest, tofudb_tenant }
+            } else {
+                None
+            };
+            client_task::Provider::ScopedClientTools {
+                target,
+                billing,
+                birth_nonce,
+                replay_digest,
+                tofudb_tenant,
+            }
         } else {
             match obj.get("model").and_then(Value::as_object) {
-                Some(model) => match client_task::owner_route(model, obj.get("routing"), preferred_provider, &tenant) {
+                Some(model) => match client_task::owner_route(
+                    model,
+                    obj.get("routing"),
+                    preferred_provider,
+                    &tenant,
+                ) {
                     Ok(target) => target,
                     Err(message) => return v4_bad_request(method, message, path, request_id),
                 },
                 None => match resolve_owner_provider_target(
-                    routes, owner_id, &tenant, requested_model, preferred_provider, "chat",
-                ).await {
+                    routes,
+                    owner_id,
+                    &tenant,
+                    requested_model,
+                    preferred_provider,
+                    "chat",
+                )
+                .await
+                {
                     Ok(target) => client_task::Provider::Direct(target),
-                    Err(message) => return v4_service_unavailable(method, &message, path, request_id),
+                    Err(message) => {
+                        return v4_service_unavailable(method, &message, path, request_id)
+                    }
                 },
             }
         };
         return client_task::start(
-            routes, ctx, owner_id, &task_id, conv_id.as_deref(), messages, system_prompt, tools,
-            target, temperature, max_tokens, is_async, method, path, request_id,
-        ).await;
+            routes,
+            ctx,
+            owner_id,
+            &task_id,
+            conv_id.as_deref(),
+            messages,
+            system_prompt,
+            tools,
+            target,
+            temperature,
+            max_tokens,
+            is_async,
+            method,
+            path,
+            request_id,
+        )
+        .await;
     }
-    let free_standalone_agent = standalone_text && !is_async && !stream
-        && ["async", "stream"].iter().all(|key| obj.get(*key).is_none_or(|value| value == false));
+    let free_standalone_agent = standalone_text
+        && !is_async
+        && !stream
+        && ["async", "stream"]
+            .iter()
+            .all(|key| obj.get(*key).is_none_or(|value| value == false));
     let target_res = if obj.get("model").is_some_and(Value::is_object) {
         let selection = match structured_chat_selection(&obj) {
             Ok(Some(selection)) => selection,
-            Ok(None) => return v4_bad_request(method, "Expected a structured model selection.", path, request_id),
+            Ok(None) => {
+                return v4_bad_request(
+                    method,
+                    "Expected a structured model selection.",
+                    path,
+                    request_id,
+                )
+            }
             Err(message) => return v4_bad_request(method, message, path, request_id),
         };
-        super::http_client::resolve_owner_free_local_chat_selection(routes, owner_id, &tenant, &selection).await
+        super::http_client::resolve_owner_free_local_chat_selection(
+            routes, owner_id, &tenant, &selection,
+        )
+        .await
     } else {
         resolve_owner_provider_target(
-            routes, owner_id, &tenant, requested_model, preferred_provider, "chat",
-        ).await
+            routes,
+            owner_id,
+            &tenant,
+            requested_model,
+            preferred_provider,
+            "chat",
+        )
+        .await
     };
     let model_label = target_res
         .as_ref()
@@ -1223,10 +1494,17 @@ async fn handle_agent_run(
         }
     }
     let mut journal = match persist_task_upsert(
-        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None,
-        (free_standalone_agent && bound_sqlite)
-            .then_some(TaskJournalMode::FreeAgent),
-    ).await {
+        &routes.store_arc(),
+        owner_id,
+        &task_id,
+        conv_id.as_deref(),
+        model_label,
+        &messages,
+        None,
+        (free_standalone_agent && bound_sqlite).then_some(TaskJournalMode::FreeAgent),
+    )
+    .await
+    {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
@@ -1238,24 +1516,42 @@ async fn handle_agent_run(
                 Err(message) => ("error", json!({"error": message})),
                 Ok(target) => {
                     let (url, headers, body) = build_upstream_chat_request(
-                        &target, &messages, system.as_deref(), false, temperature, max_tokens, None,
+                        &target,
+                        &messages,
+                        system.as_deref(),
+                        false,
+                        temperature,
+                        max_tokens,
+                        None,
                     );
                     let result = request_bytes(
-                        "POST", &url, &headers, Some(body), DEFAULT_LLM_TIMEOUT_SECS, false,
+                        "POST",
+                        &url,
+                        &headers,
+                        Some(body),
+                        DEFAULT_LLM_TIMEOUT_SECS,
+                        false,
                         MAX_UPSTREAM_JSON_BYTES,
-                    ).await;
+                    )
+                    .await;
                     match result {
                         Ok(response) if (200..300).contains(&response.status) => {
                             match parse_blocking_completion(&target.protocol, &response.body) {
                                 Ok(raw) => {
                                     let (content, usage, finish_reason) =
                                         extract_completion_parts(&target.protocol, &raw);
-                                    ("done", json!({"content": content, "usage": usage, "finishReason": finish_reason}))
+                                    (
+                                        "done",
+                                        json!({"content": content, "usage": usage, "finishReason": finish_reason}),
+                                    )
                                 }
                                 Err(detail) => ("error", json!({"error": detail})),
                             }
                         }
-                        Ok(response) => ("error", json!({"error": format!("Upstream HTTP {}", response.status)})),
+                        Ok(response) => (
+                            "error",
+                            json!({"error": format!("Upstream HTTP {}", response.status)}),
+                        ),
                         Err(error) => ("error", json!({"error": error.detail})),
                     }
                 }
@@ -1274,11 +1570,24 @@ async fn handle_agent_run(
     };
 
     let request = build_upstream_chat_request(
-        &target, &messages, system_prompt, stream, temperature, max_tokens, obj.get("tools"),
+        &target,
+        &messages,
+        system_prompt,
+        stream,
+        temperature,
+        max_tokens,
+        obj.get("tools"),
     );
     if stream {
         return stream_headless_task(
-            journal, owner_id, task_id.clone(), task_id, target, request, "agent.run.chunk", request_id,
+            journal,
+            owner_id,
+            task_id.clone(),
+            task_id,
+            target,
+            request,
+            "agent.run.chunk",
+            request_id,
         );
     }
     let (upstream_url, upstream_headers, upstream_body) = request;
@@ -1296,7 +1605,10 @@ async fn handle_agent_run(
     {
         Ok(r) => r,
         Err(e) => {
-            if let Err(error) = journal.checkpoint("error", json!({"error": e.detail})).await {
+            if let Err(error) = journal
+                .checkpoint("error", json!({"error": e.detail}))
+                .await
+            {
                 return v4_storage_problem(method, &error, path, request_id, false);
             }
             let status = if e.timed_out {
@@ -1324,7 +1636,13 @@ async fn handle_agent_run(
         }
     };
     let (content, usage, finish_reason) = extract_completion_parts(&target.protocol, &raw);
-    if let Err(error) = journal.checkpoint("done", json!({"content": content, "usage": usage, "finishReason": finish_reason})).await {
+    if let Err(error) = journal
+        .checkpoint(
+            "done",
+            json!({"content": content, "usage": usage, "finishReason": finish_reason}),
+        )
+        .await
+    {
         return v4_storage_problem(method, &error, path, request_id, false);
     }
 

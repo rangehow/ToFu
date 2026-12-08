@@ -231,11 +231,19 @@ pub fn message_json(message: &Message) -> Value {
         }
     }
     if !message.images.is_empty() {
-        let references = message.images.iter().map(|image| image.reference().checkpoint_entry()).collect();
+        let references = message
+            .images
+            .iter()
+            .map(|image| image.reference().checkpoint_entry())
+            .collect();
         object.insert("_ownedImageRefs".into(), Value::Array(references));
     }
     if !message.videos.is_empty() {
-        let references = message.videos.iter().map(|video| video.reference().checkpoint_entry()).collect();
+        let references = message
+            .videos
+            .iter()
+            .map(|video| video.reference().checkpoint_entry())
+            .collect();
         object.insert("_ownedVideoRefs".into(), Value::Array(references));
     }
     if !message.tool_calls.is_empty() {

@@ -33,7 +33,9 @@ impl AccountReadScope {
     pub fn permits(&self, operation: &str) -> bool {
         i64::try_from(self.owner_user_id).is_ok_and(|owner| owner > 0)
             && (matches!(operation, PAYMENT_LIST | WALLET_GET | LEDGER_LIST)
-                || (matches!(operation, REDEEM_CODE_LIST | ADMIN_USER_GET | ADMIN_USER_LIST)
-                    && matches!(self.access, AccountReadAccess::Admin)))
+                || (matches!(
+                    operation,
+                    REDEEM_CODE_LIST | ADMIN_USER_GET | ADMIN_USER_LIST
+                ) && matches!(self.access, AccountReadAccess::Admin)))
     }
 }

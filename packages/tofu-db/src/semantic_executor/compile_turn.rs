@@ -1,10 +1,12 @@
-use std::io;
-use serde_json::json;
-use serde_json::Map;
-use serde_json::Value;
-use sha2::Digest;
-use sha2::Sha256;
-use uuid::Uuid;
+use super::{
+    canonical_json, canonical_request_raw, command_effects, command_effects_from_canonical,
+    command_effects_with_outbox, compile_event_item, deterministic_attempt_id,
+    deterministic_branch_lane_id, is_python_falsy_json, legacy_text_field,
+    lossy_nonnegative_integer, normalized_turn_projection, normalized_turn_projection_raw,
+    optional_nonnegative_integer, payload_object, positive_identity, required_text,
+    search_backfill_global, split_append_settled_payload, worker_job_now, AppendSettledRawFields,
+    SemanticExecutionError,
+};
 use crate::generated_tofudb_ir::MAX_TURN_PRESENTATION_ID_CHARACTERS;
 use crate::generated_tofudb_ir::MAX_WORKER_JOB_CLOCK_MILLISECONDS;
 use crate::generated_tofudb_ir::MAX_WORKER_JOB_PRIORITY;
@@ -12,7 +14,13 @@ use crate::semantic::AdmittedRequest;
 use crate::transaction_ir::TransactionIr;
 use crate::transaction_ir::TransactionIrResult;
 use crate::transaction_ir::TransactionIrStep;
-use super::{AppendSettledRawFields, SemanticExecutionError, canonical_json, canonical_request_raw, command_effects, command_effects_from_canonical, command_effects_with_outbox, compile_event_item, deterministic_attempt_id, deterministic_branch_lane_id, is_python_falsy_json, legacy_text_field, lossy_nonnegative_integer, normalized_turn_projection, normalized_turn_projection_raw, optional_nonnegative_integer, payload_object, positive_identity, required_text, search_backfill_global, split_append_settled_payload, worker_job_now};
+use serde_json::json;
+use serde_json::Map;
+use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
+use std::io;
+use uuid::Uuid;
 
 /// Compile one ordinary `turn.event.record` payload. The single command and
 /// every `turn.event.record_batch` entry share this exact admission.
@@ -98,11 +106,14 @@ fn compile_turn_event_record_request(
                 .and_then(|event| compile_event_item(event, logical_now))
         })
         .transpose()?;
-    let provider_event = payload.get("task_event").and_then(|carrier| carrier.get("event"));
+    let provider_event = payload
+        .get("task_event")
+        .and_then(|carrier| carrier.get("event"));
     let steer_delivery = tofu_contracts::turn_steer::Delivery::from_event(
         payload.get("steer_delivery"),
         provider_event.unwrap_or(&Value::Null),
-    ).map_err(SemanticExecutionError::InvalidPayloadFence)?;
+    )
+    .map_err(SemanticExecutionError::InvalidPayloadFence)?;
     let preceding_task_events = match payload
         .get("task_event")
         .and_then(Value::as_object)
@@ -162,7 +173,6 @@ fn compile_turn_event_record_request(
         now_ms: logical_now,
     })
 }
-
 
 /// Compile `turn.event.record_batch` into ordinary records of one task
 /// attempt. Terminal, interaction, background-acknowledgement and tool-effect
@@ -252,7 +262,6 @@ fn compile_turn_event_record_batch(
     Ok(requests)
 }
 
-
 fn validate_conversation_dispatch_principal(
     principal: &Map<String, Value>,
     user_id: u64,
@@ -272,9 +281,7 @@ fn validate_conversation_dispatch_principal(
     let subject_id = principal
         .get("subject_id")
         .and_then(Value::as_str)
-        .filter(|value| {
-            !value.is_empty() && value.trim() == *value && value.chars().count() <= 256
-        })
+        .filter(|value| !value.is_empty() && value.trim() == *value && value.chars().count() <= 256)
         .ok_or(SemanticExecutionError::InvalidPayload)?;
     let principal_owner = principal
         .get("owner_user_id")
@@ -314,14 +321,15 @@ fn validate_conversation_dispatch_principal(
     Ok(tenant_label)
 }
 
-
 fn validate_attended_dispatch(
     raw: &Value,
     identity: &Value,
     user_id: u64,
     tenant_id: u64,
 ) -> Result<String, SemanticExecutionError> {
-    let principal = raw.as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
+    let principal = raw
+        .as_object()
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
     let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
     if principal.get("kind").and_then(Value::as_str) != Some("user")
         || identity["version"] != 1
@@ -333,7 +341,6 @@ fn validate_attended_dispatch(
     }
     Ok(tenant_label)
 }
-
 
 pub(super) fn compile_turn(
     admitted: AdmittedRequest<'_>,
@@ -953,28 +960,34 @@ pub(super) fn compile_turn(
         let attempt_id = required_text(&payload, "attempt_id", 128)?.to_owned();
         let automation_agent = payload
             .get(tofu_contracts::automation_agent::QUEUE_FIELD)
-            .map(|value| serde_json::from_value(value.clone())
-                .map_err(|_| SemanticExecutionError::InvalidPayload))
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)
+            })
             .transpose()?;
-        let project_assignment = payload.get("project_assignment").map(|_| {
-            required_text(&payload, "project_assignment", 128).map(str::to_owned)
-        }).transpose()?;
+        let project_assignment = payload
+            .get("project_assignment")
+            .map(|_| required_text(&payload, "project_assignment", 128).map(str::to_owned))
+            .transpose()?;
         let principal = payload
             .get("principal")
             .and_then(Value::as_object)
             .ok_or(SemanticExecutionError::InvalidPayload)?;
         let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
-        let project_scope_change_id = payload.get("project_scope_change_id").map(|_| {
-            required_text(&payload, "project_scope_change_id", 128).map(str::to_owned)
-        }).transpose()?;
-        let cancel_staged_project_assignment = match payload.get("cancel_staged_project_assignment") {
+        let project_scope_change_id = payload
+            .get("project_scope_change_id")
+            .map(|_| required_text(&payload, "project_scope_change_id", 128).map(str::to_owned))
+            .transpose()?;
+        let cancel_staged_project_assignment = match payload.get("cancel_staged_project_assignment")
+        {
             None => false,
             Some(Value::Bool(true)) if project_assignment.is_some() => true,
             _ => return Err(SemanticExecutionError::InvalidPayload),
         };
         if usize::from(automation_agent.is_some())
             + usize::from(project_assignment.is_some())
-            + usize::from(project_scope_change_id.is_some()) > 1
+            + usize::from(project_scope_change_id.is_some())
+            > 1
         {
             return Err(SemanticExecutionError::InvalidPayload);
         }
@@ -982,7 +995,10 @@ pub(super) fn compile_turn(
         if priority > MAX_WORKER_JOB_PRIORITY as u64 {
             return Err(SemanticExecutionError::InvalidPayload);
         }
-        let now_ms = if automation_agent.is_some() || project_assignment.is_some() || project_scope_change_id.is_some() {
+        let now_ms = if automation_agent.is_some()
+            || project_assignment.is_some()
+            || project_scope_change_id.is_some()
+        {
             if payload.contains_key("now_ms") {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
@@ -1051,9 +1067,12 @@ pub(super) fn compile_turn(
             .and_then(|config| config.get("_humanGuidanceAnswer"));
         if operation == "answer_guidance" {
             let attended = payload.get("dispatch_principal").is_some();
-            if answer.and_then(|answer| {
-                tofu_contracts::pending_guidance::requested_answer(answer, attended)
-            }).is_none() {
+            if answer
+                .and_then(|answer| {
+                    tofu_contracts::pending_guidance::requested_answer(answer, attended)
+                })
+                .is_none()
+            {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
         } else if answer.is_some() {
@@ -1147,34 +1166,60 @@ pub(super) fn compile_turn(
         };
         let attempt_id =
             deterministic_attempt_id(admitted, &conversation_id, &turn_id, &command_id)?;
-        let attended_dispatch = payload.get("dispatch_principal").map(|principal| {
-            let regenerate = operation == "regenerate";
-            if dispatch_mode != "conversation_executor"
-                || (regenerate && (target_actor.as_deref() != Some("assistant") || target_kind.as_deref() != Some("reply")))
-                || (!regenerate && ((operation != "answer_guidance" && resume_anchor.is_none())
-                    || discard_later_turn_ids.as_ref().is_some_and(|ids| !ids.is_empty())))
-                || input_update.as_ref().is_some_and(|update| {
-                    expected_input_projection_revision.is_none()
-                        || if regenerate { !crate::turn::valid_attended_input_edit(update) }
-                           else { !crate::turn::valid_resume_input_update(update) }
+        let attended_dispatch = payload
+            .get("dispatch_principal")
+            .map(|principal| {
+                let regenerate = operation == "regenerate";
+                if dispatch_mode != "conversation_executor"
+                    || (regenerate
+                        && (target_actor.as_deref() != Some("assistant")
+                            || target_kind.as_deref() != Some("reply")))
+                    || (!regenerate
+                        && ((operation != "answer_guidance" && resume_anchor.is_none())
+                            || discard_later_turn_ids
+                                .as_ref()
+                                .is_some_and(|ids| !ids.is_empty())))
+                    || input_update.as_ref().is_some_and(|update| {
+                        expected_input_projection_revision.is_none()
+                            || if regenerate {
+                                !crate::turn::valid_attended_input_edit(update)
+                            } else {
+                                !crate::turn::valid_resume_input_update(update)
+                            }
+                    })
+                    || !config["_dispatchRequestStartedAtMs"]
+                        .as_u64()
+                        .is_some_and(|clock| clock > 0)
+                {
+                    return Err(SemanticExecutionError::InvalidPayload);
+                }
+                let tenant_label = validate_attended_dispatch(
+                    principal,
+                    &config["_conversationExecutionIdentity"],
+                    user_id,
+                    tenant_id,
+                )?;
+                let conversation_revision = payload
+                    .get("expected_conversation_revision")
+                    .and_then(Value::as_u64)
+                    .ok_or(SemanticExecutionError::InvalidPayload)?;
+                let reviewed_conversation_revision = payload
+                    .get("reviewed_conversation_revision")
+                    .filter(|revision| !revision.is_null())
+                    .map(|revision| {
+                        revision
+                            .as_u64()
+                            .ok_or(SemanticExecutionError::InvalidPayload)
+                    })
+                    .transpose()?;
+                Ok(crate::turn::AttendedAttemptDispatch {
+                    principal: principal.clone(),
+                    tenant_label,
+                    conversation_revision,
+                    reviewed_conversation_revision,
                 })
-                || !config["_dispatchRequestStartedAtMs"].as_u64().is_some_and(|clock| clock > 0)
-            {
-                return Err(SemanticExecutionError::InvalidPayload);
-            }
-            let tenant_label = validate_attended_dispatch(
-                principal, &config["_conversationExecutionIdentity"], user_id, tenant_id,
-            )?;
-            let conversation_revision = payload.get("expected_conversation_revision")
-                .and_then(Value::as_u64).ok_or(SemanticExecutionError::InvalidPayload)?;
-            let reviewed_conversation_revision = payload.get("reviewed_conversation_revision")
-                .filter(|revision| !revision.is_null())
-                .map(|revision| revision.as_u64().ok_or(SemanticExecutionError::InvalidPayload))
-                .transpose()?;
-            Ok(crate::turn::AttendedAttemptDispatch {
-                principal: principal.clone(), tenant_label, conversation_revision, reviewed_conversation_revision,
             })
-        }).transpose()?;
+            .transpose()?;
         return Ok(TransactionIr {
             tenant_id,
             owner_user_id: user_id,
@@ -1273,7 +1318,8 @@ pub(super) fn compile_turn(
                 )
                 .map_err(|_| SemanticExecutionError::InvalidPayload)?,
                 worker_process: payload.get("worker_process").cloned(),
-                project_segmented_grants: payload.get(tofu_contracts::project_dispatch::SEGMENTED_GRANTS_WORKER)
+                project_segmented_grants: payload
+                    .get(tofu_contracts::project_dispatch::SEGMENTED_GRANTS_WORKER)
                     == Some(&Value::Bool(true)),
                 committed_at_ms: now_unix_ms,
                 slot: 0,
@@ -1377,7 +1423,8 @@ pub(super) fn compile_turn(
                 _ => Err(SemanticExecutionError::InvalidPayload),
             };
             let mut dispatch_mode = defaulted_text("dispatch_mode", "", 64)?;
-            let planner_dispatch = dispatch_mode == tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE;
+            let planner_dispatch =
+                dispatch_mode == tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE;
             if planner_dispatch {
                 dispatch_mode = "conversation_executor".to_owned();
             }
@@ -1546,46 +1593,74 @@ pub(super) fn compile_turn(
                 return Err(SemanticExecutionError::InvalidPayload);
             }
             let output_kind = defaulted_text("kind", "reply", 128)?;
-            if planner_dispatch && (!dispatch_worker || input_actor != "human"
-                || !payload.contains_key("dispatch_principal")
-                || !tofu_contracts::conversation_dispatch::managed_planner(
-                    config.get("planMode").unwrap_or(&Value::Null), &output_actor, &output_kind,
-                ))
+            if planner_dispatch
+                && (!dispatch_worker
+                    || input_actor != "human"
+                    || !payload.contains_key("dispatch_principal")
+                    || !tofu_contracts::conversation_dispatch::managed_planner(
+                        config.get("planMode").unwrap_or(&Value::Null),
+                        &output_actor,
+                        &output_kind,
+                    ))
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
-            use tofu_contracts::automation_agent::{AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD};
-            let automation_agent: Option<QueueClaim> = payload.get(QUEUE_FIELD)
-                .map(|value| serde_json::from_value(value.clone()).map_err(|_| SemanticExecutionError::InvalidPayload))
+            use tofu_contracts::automation_agent::{
+                AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD,
+            };
+            let automation_agent: Option<QueueClaim> = payload
+                .get(QUEUE_FIELD)
+                .map(|value| {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| SemanticExecutionError::InvalidPayload)
+                })
                 .transpose()?;
-            let binding: Option<AttemptBinding> = config.get(ATTEMPT_FIELD)
-                .map(|value| serde_json::from_value(value.clone()).map_err(|_| SemanticExecutionError::InvalidPayload))
+            let binding: Option<AttemptBinding> = config
+                .get(ATTEMPT_FIELD)
+                .map(|value| {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| SemanticExecutionError::InvalidPayload)
+                })
                 .transpose()?;
             if automation_agent.is_some() != binding.is_some()
-                || binding.as_ref().is_some_and(|binding| !binding.matches_objective(
-                    input_projection.get("content").unwrap_or(&Value::Null),
-                    |bytes| format!("{:x}", Sha256::digest(bytes)),
-                ))
-                || (automation_agent.is_some() && (!dispatch_worker
-                    || project_birth.is_some() || input_actor != "virtual_user"
-                    || !payload.contains_key("dispatch_principal")))
+                || binding.as_ref().is_some_and(|binding| {
+                    !binding.matches_objective(
+                        input_projection.get("content").unwrap_or(&Value::Null),
+                        |bytes| format!("{:x}", Sha256::digest(bytes)),
+                    )
+                })
+                || (automation_agent.is_some()
+                    && (!dispatch_worker
+                        || project_birth.is_some()
+                        || input_actor != "virtual_user"
+                        || !payload.contains_key("dispatch_principal")))
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
-            let ids = binding.map(|binding| binding.attempt_ids(|bytes| format!("{:x}", Sha256::digest(bytes))));
-            let dispatch_principal = payload.get("dispatch_principal").map(|raw| {
-                if automation_agent.is_some() {
-                    let principal = raw.as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
-                    let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
-                    return Ok((raw.clone(), tenant_label));
-                }
-                if !dispatch_worker || project_birth.is_some() || input_actor != "human" {
-                    return Err(SemanticExecutionError::InvalidPayload);
-                }
-                let identity = config.get("_conversationExecutionIdentity").unwrap_or(&Value::Null);
-                let tenant_label = validate_attended_dispatch(raw, identity, user_id, tenant_id)?;
-                Ok((raw.clone(), tenant_label))
-            }).transpose()?;
+            let ids = binding
+                .map(|binding| binding.attempt_ids(|bytes| format!("{:x}", Sha256::digest(bytes))));
+            let dispatch_principal = payload
+                .get("dispatch_principal")
+                .map(|raw| {
+                    if automation_agent.is_some() {
+                        let principal = raw
+                            .as_object()
+                            .ok_or(SemanticExecutionError::InvalidPayload)?;
+                        let tenant_label =
+                            validate_conversation_dispatch_principal(principal, user_id)?;
+                        return Ok((raw.clone(), tenant_label));
+                    }
+                    if !dispatch_worker || project_birth.is_some() || input_actor != "human" {
+                        return Err(SemanticExecutionError::InvalidPayload);
+                    }
+                    let identity = config
+                        .get("_conversationExecutionIdentity")
+                        .unwrap_or(&Value::Null);
+                    let tenant_label =
+                        validate_attended_dispatch(raw, identity, user_id, tenant_id)?;
+                    Ok((raw.clone(), tenant_label))
+                })
+                .transpose()?;
             let input_attempt_id = (input_actor != "human").then(|| Uuid::new_v4().to_string());
             (
                 vec![TransactionIrStep::TurnCreatePair {
@@ -1639,10 +1714,17 @@ pub(super) fn compile_turn(
                         reject_if_human_queued: payload
                             .get("reject_if_human_queued")
                             .is_some_and(|value| !is_python_falsy_json(value)),
-                        input_turn_id: ids.as_ref().map_or_else(|| Uuid::new_v4().to_string(), |ids| ids.input_turn.clone()),
-                        output_turn_id: ids.as_ref().map_or_else(|| Uuid::new_v4().to_string(), |ids| ids.output_turn.clone()),
+                        input_turn_id: ids.as_ref().map_or_else(
+                            || Uuid::new_v4().to_string(),
+                            |ids| ids.input_turn.clone(),
+                        ),
+                        output_turn_id: ids.as_ref().map_or_else(
+                            || Uuid::new_v4().to_string(),
+                            |ids| ids.output_turn.clone(),
+                        ),
                         input_attempt_id,
-                        output_attempt_id: ids.map_or_else(|| Uuid::new_v4().to_string(), |ids| ids.attempt),
+                        output_attempt_id: ids
+                            .map_or_else(|| Uuid::new_v4().to_string(), |ids| ids.attempt),
                         queue_binding,
                         created_at_ms: logical_now,
                         committed_at_ms: now_unix_ms,

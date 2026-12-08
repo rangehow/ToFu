@@ -347,10 +347,7 @@ const GPU_QUERY: &[&str] = &[
 ];
 
 fn probe_gpus() -> Vec<GpuInfo> {
-    let Ok(output) = Command::new("nvidia-smi")
-        .args(GPU_QUERY)
-        .output()
-    else {
+    let Ok(output) = Command::new("nvidia-smi").args(GPU_QUERY).output() else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -412,36 +409,63 @@ pub(super) async fn observe_home_resources(
             .unwrap_or_default();
         let mut groups = BTreeMap::new();
         for gpu in gpus {
-            *groups.entry((gpu.name, gpu.vram_total_bytes)).or_insert(0u32) += 1;
+            *groups
+                .entry((gpu.name, gpu.vram_total_bytes))
+                .or_insert(0u32) += 1;
         }
         let (total, _, source) = probe_ram();
         let compute = ComputeFacts {
-            cpu_cores: std::thread::available_parallelism().ok().and_then(|cpu| u32::try_from(cpu.get()).ok()),
+            cpu_cores: std::thread::available_parallelism()
+                .ok()
+                .and_then(|cpu| u32::try_from(cpu.get()).ok()),
             memory_gib: total.map(|bytes| bytes as f64 / GIB),
-            accelerators: groups.into_iter().map(|((name, bytes), count)| AcceleratorFact {
-                kind: "gpu".into(), model: Some(name), count,
-                memory_gib_per_device: Some(bytes as f64 / GIB),
-            }).collect(),
+            accelerators: groups
+                .into_iter()
+                .map(|((name, bytes), count)| AcceleratorFact {
+                    kind: "gpu".into(),
+                    model: Some(name),
+                    count,
+                    memory_gib_per_device: Some(bytes as f64 / GIB),
+                })
+                .collect(),
         };
         (Some(compute), total.map(|_| source))
     } else {
         (None, None)
     };
-    let storage = selection.wants(Dimension::Storage).then(|| {
-        rustix::fs::statvfs(data_dir).ok().map(|stat| StorageObservation {
-            scope: StorageScope::HomeDataVolume,
-            disk_total_gib: Some(stat.f_blocks as f64 * stat.f_frsize as f64 / GIB),
-            disk_free_gib: Some(stat.f_bavail as f64 * stat.f_frsize as f64 / GIB),
+    let storage = selection
+        .wants(Dimension::Storage)
+        .then(|| {
+            rustix::fs::statvfs(data_dir)
+                .ok()
+                .map(|stat| StorageObservation {
+                    scope: StorageScope::HomeDataVolume,
+                    disk_total_gib: Some(stat.f_blocks as f64 * stat.f_frsize as f64 / GIB),
+                    disk_free_gib: Some(stat.f_bavail as f64 * stat.f_frsize as f64 / GIB),
+                })
         })
-    }).flatten();
+        .flatten();
     let runtimes = selection.wants(Dimension::Runtime).then(|| {
-        TOOLCHAINS.iter().filter(|(_, names, _)| names.iter().any(|name| find_program(name, None).is_some()))
-            .map(|(name, _, _)| ((*name).to_owned(), ToolchainFact { available: true, version: None }))
+        TOOLCHAINS
+            .iter()
+            .filter(|(_, names, _)| names.iter().any(|name| find_program(name, None).is_some()))
+            .map(|(name, _, _)| {
+                (
+                    (*name).to_owned(),
+                    ToolchainFact {
+                        available: true,
+                        version: None,
+                    },
+                )
+            })
             .collect()
     });
     LocalObservation {
         observed_at: crate::routes::now_millis() as f64 / 1000.0,
-        compute, memory_source, storage, runtimes,
+        compute,
+        memory_source,
+        storage,
+        runtimes,
     }
 }
 
@@ -865,7 +889,8 @@ pub(crate) async fn handle(
     match path {
         "/api/v4/local-serve/hardware" => {
             let data_dir = routes.data_dir();
-            let Ok(hw) = tokio::task::spawn_blocking(move || probe_hardware(&data_dir)).await else {
+            let Ok(hw) = tokio::task::spawn_blocking(move || probe_hardware(&data_dir)).await
+            else {
                 return Some(v4_internal_error(
                     method,
                     "Failed to probe local serving hardware",
@@ -886,7 +911,8 @@ pub(crate) async fn handle(
                 .trim()
                 .to_owned();
             let data_dir = routes.data_dir();
-            let Ok(hw) = tokio::task::spawn_blocking(move || probe_hardware(&data_dir)).await else {
+            let Ok(hw) = tokio::task::spawn_blocking(move || probe_hardware(&data_dir)).await
+            else {
                 return Some(v4_internal_error(
                     method,
                     "Failed to probe local serving hardware",

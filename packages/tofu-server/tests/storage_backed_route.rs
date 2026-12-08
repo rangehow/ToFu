@@ -57,26 +57,68 @@ impl Drop for FakeAuthority {
     }
 }
 
-#[path = "support/manual_compaction_sql.rs"]
-mod manual_compaction_sql;
-#[path = "support/scheduled_compaction.rs"]
-mod scheduled_compaction;
+#[path = "support/archived_turn_read.rs"]
+mod archived_turn_read;
+#[path = "support/automation_reads.rs"]
+mod automation_reads;
+#[path = "support/client_log_relay.rs"]
+mod client_log_relay;
 #[path = "support/compaction_working_view.rs"]
 mod compaction_working_view;
+#[path = "support/conversation_diagnostic.rs"]
+mod conversation_diagnostic;
+#[path = "support/conversation_wire.rs"]
+mod conversation_wire;
+#[path = "support/coordinator_attempts.rs"]
+mod coordinator_attempts;
+#[path = "support/coordinator_due_witness.rs"]
+mod coordinator_due_witness;
+#[path = "support/coordinator_report_authority.rs"]
+mod coordinator_report_authority;
+#[path = "support/coordinator_report_publication.rs"]
+mod coordinator_report_publication;
+#[path = "support/coordinator_report_relay.rs"]
+mod coordinator_report_relay;
+#[path = "support/database_backend.rs"]
+mod database_backend;
+#[path = "support/log_digest.rs"]
+mod log_digest;
+#[path = "support/manual_compaction_sql.rs"]
+mod manual_compaction_sql;
+#[path = "support/mcp_settings_save.rs"]
+mod mcp_settings_save;
+#[path = "support/myday_linked.rs"]
+mod myday_linked;
+#[path = "support/myday_sqlite.rs"]
+mod myday_sqlite;
+#[path = "support/optimizer_reads.rs"]
+mod optimizer_reads;
 #[path = "support/orchestration_control.rs"]
 mod orchestration_control;
 #[path = "support/orchestration_historical_layout.rs"]
 mod orchestration_historical_layout;
-#[path = "support/automation_reads.rs"]
-mod automation_reads;
 #[path = "support/project_lead_deliverables.rs"]
 mod project_lead_deliverables;
-#[path = "support/coordinator_report_authority.rs"]
-mod coordinator_report_authority;
-#[path = "support/conversation_wire.rs"]
-mod conversation_wire;
-#[path = "support/archived_turn_read.rs"]
-mod archived_turn_read;
+#[path = "support/provider_settings.rs"]
+mod provider_settings;
+#[path = "support/router_reads.rs"]
+mod router_reads;
+#[path = "support/scheduled_compaction.rs"]
+mod scheduled_compaction;
+#[path = "support/skill_zip.rs"]
+mod skill_zip;
+#[path = "support/subscription_usage.rs"]
+mod subscription_usage;
+#[path = "support/swarm_dependency.rs"]
+mod swarm_dependency;
+#[path = "support/swarm_dispatch.rs"]
+mod swarm_dispatch;
+#[path = "support/swarm_status.rs"]
+mod swarm_status;
+#[path = "support/trading_holdings_clear.rs"]
+mod trading_holdings_clear;
+#[path = "support/trading_market_coverage.rs"]
+mod trading_market_coverage;
 #[path = "support/trading_replay_activity.rs"]
 mod trading_replay_activity;
 #[cfg(target_os = "linux")]
@@ -84,223 +126,181 @@ mod trading_replay_activity;
 mod trading_replay_job;
 #[path = "support/trading_replay_performance.rs"]
 mod trading_replay_performance;
-#[path = "support/trading_market_coverage.rs"]
-mod trading_market_coverage;
-#[path = "support/trading_holdings_clear.rs"]
-mod trading_holdings_clear;
 #[path = "support/trading_sim_archive.rs"]
 mod trading_sim_archive;
-#[path = "support/conversation_diagnostic.rs"]
-mod conversation_diagnostic;
-#[path = "support/optimizer_reads.rs"]
-mod optimizer_reads;
-#[path = "support/provider_settings.rs"]
-mod provider_settings;
-#[path = "support/skill_zip.rs"]
-mod skill_zip;
-#[path = "support/log_digest.rs"]
-mod log_digest;
-#[path = "support/client_log_relay.rs"]
-mod client_log_relay;
-#[path = "support/mcp_settings_save.rs"]
-mod mcp_settings_save;
-#[path = "support/database_backend.rs"]
-mod database_backend;
-#[path = "support/swarm_status.rs"]
-mod swarm_status;
-#[path = "support/subscription_usage.rs"]
-mod subscription_usage;
-#[path = "support/swarm_dispatch.rs"]
-mod swarm_dispatch;
-#[path = "support/swarm_dependency.rs"]
-mod swarm_dependency;
-#[path = "support/router_reads.rs"]
-mod router_reads;
-#[path = "support/coordinator_report_publication.rs"]
-mod coordinator_report_publication;
-#[path = "support/coordinator_due_witness.rs"]
-mod coordinator_due_witness;
-#[path = "support/coordinator_report_relay.rs"]
-mod coordinator_report_relay;
-#[path = "support/coordinator_attempts.rs"]
-mod coordinator_attempts;
-#[path = "support/myday_sqlite.rs"]
-mod myday_sqlite;
-#[path = "support/myday_linked.rs"]
-mod myday_linked;
 
-#[path = "support/document_attachments.rs"]
-mod document_attachments;
-#[path = "support/usage_recovery_read.rs"]
-mod usage_recovery_read;
 #[cfg(target_os = "linux")]
 #[path = "support/attended_deadline.rs"]
 mod attended_deadline;
-#[cfg(target_os = "linux")]
-#[path = "support/plan_execution.rs"]
-mod plan_execution;
+#[path = "support/document_attachments.rs"]
+mod document_attachments;
 #[cfg(target_os = "linux")]
 #[cfg(unix)]
 #[path = "support/managed_file_write_history.rs"]
 mod managed_file_write_history;
+#[cfg(target_os = "linux")]
+#[path = "support/plan_execution.rs"]
+mod plan_execution;
+#[path = "support/usage_recovery_read.rs"]
+mod usage_recovery_read;
 
 #[path = "support/file_history_refusal.rs"]
 mod file_history_refusal;
 
-#[path = "support/planner_turn.rs"]
-mod planner_turn;
-#[cfg(target_os = "linux")]
-#[path = "support/attended_tool_budget.rs"]
-mod attended_tool_budget;
+#[path = "support/admin_user_read.rs"]
+mod admin_user_read;
+#[path = "support/antigravity_conversation.rs"]
+mod antigravity_conversation;
+#[path = "support/antigravity_install.rs"]
+mod antigravity_install;
+#[cfg(unix)]
+#[path = "support/antigravity_status.rs"]
+mod antigravity_status;
+#[cfg(unix)]
+#[path = "support/antigravity_verify.rs"]
+mod antigravity_verify;
+#[path = "support/artifact_owner_reads.rs"]
+mod artifact_owner_reads;
+#[path = "support/artifact_pptx_preview.rs"]
+mod artifact_pptx_preview;
 #[cfg(target_os = "linux")]
 #[path = "support/attended_token_budget.rs"]
 mod attended_token_budget;
-#[path = "support/image_attachments.rs"]
-mod image_attachments;
-#[path = "support/owned_video.rs"]
-mod owned_video;
-#[path = "support/knowledge_reindex.rs"]
-mod knowledge_reindex;
 #[cfg(target_os = "linux")]
-#[path = "support/research_discovery_budget.rs"]
-mod research_discovery_budget;
-#[path = "support/research_analysis_resume.rs"]
-mod research_analysis_resume;
-#[path = "support/research_discovery_birth.rs"]
-mod research_discovery_birth;
-#[path = "support/knowledge_batch_upload.rs"]
-mod knowledge_batch_upload;
-#[path = "support/slides_template_import.rs"]
-mod slides_template_import;
-#[path = "support/slides_page_elements.rs"]
-mod slides_page_elements;
-#[path = "support/slides_editor_html.rs"]
-mod slides_editor_html;
-#[path = "support/slides_editor_patch.rs"]
-mod slides_editor_patch;
-#[path = "support/knowledge_library_delete.rs"]
-mod knowledge_library_delete;
-#[path = "support/knowledge_asset.rs"]
-mod knowledge_asset;
-#[path = "support/daily_report_activity.rs"]
-mod daily_report_activity;
-#[path = "support/conversation_search.rs"]
-mod conversation_search;
-#[path = "support/response_document_publish.rs"]
-mod response_document_publish;
-#[path = "support/response_surfaces.rs"]
-mod response_surfaces;
-#[path = "support/artifact_owner_reads.rs"]
-mod artifact_owner_reads;
+#[path = "support/attended_tool_budget.rs"]
+mod attended_tool_budget;
+#[path = "support/automation_action_approval.rs"]
+mod automation_action_approval;
+#[path = "support/automation_project_put.rs"]
+mod automation_project_put;
+#[path = "support/billing_reads.rs"]
+mod billing_reads;
+#[path = "support/browser_extension_download.rs"]
+mod browser_extension_download;
 #[path = "support/channel_outbox_images.rs"]
 mod channel_outbox_images;
 #[path = "support/channel_outbox_reads.rs"]
 mod channel_outbox_reads;
 #[path = "support/channel_outbox_workspace.rs"]
 mod channel_outbox_workspace;
-#[path = "support/artifact_pptx_preview.rs"]
-mod artifact_pptx_preview;
+#[path = "support/conversation_search.rs"]
+mod conversation_search;
+#[path = "support/cost_experiment_report.rs"]
+mod cost_experiment_report;
+#[path = "support/daily_report_activity.rs"]
+mod daily_report_activity;
+#[path = "support/desktop_device_wait_list.rs"]
+mod desktop_device_wait_list;
+#[path = "support/desktop_registry_reads.rs"]
+mod desktop_registry_reads;
+#[path = "support/flat_memory_yaml.rs"]
+mod flat_memory_yaml;
+#[path = "support/folder_metadata.rs"]
+mod folder_metadata;
+#[path = "support/image_attachments.rs"]
+mod image_attachments;
+#[path = "support/knowledge_asset.rs"]
+mod knowledge_asset;
+#[path = "support/knowledge_batch_upload.rs"]
+mod knowledge_batch_upload;
+#[path = "support/knowledge_library_delete.rs"]
+mod knowledge_library_delete;
+#[path = "support/knowledge_reindex.rs"]
+mod knowledge_reindex;
+#[cfg(unix)]
+#[path = "support/legacy_subscription_directory.rs"]
+mod legacy_subscription_directory;
+#[path = "support/native_resource_manifest.rs"]
+mod native_resource_manifest;
+#[path = "support/oauth_account_metadata.rs"]
+mod oauth_account_metadata;
+#[path = "support/owned_video.rs"]
+mod owned_video;
+#[cfg(target_os = "linux")]
+#[path = "support/paper_cached_overleaf.rs"]
+mod paper_cached_overleaf;
 #[path = "support/paper_library_reads.rs"]
 mod paper_library_reads;
 #[path = "support/paper_local_discovery.rs"]
 mod paper_local_discovery;
+#[path = "support/paper_podcast_reads.rs"]
+mod paper_podcast_reads;
+#[path = "support/paper_podcast_script.rs"]
+mod paper_podcast_script;
 #[cfg(target_os = "linux")]
 #[path = "support/paper_reading_state.rs"]
 mod paper_reading_state;
 #[path = "support/paper_report_cache.rs"]
 mod paper_report_cache;
-#[path = "support/paper_podcast_reads.rs"]
-mod paper_podcast_reads;
-#[path = "support/desktop_device_wait_list.rs"]
-mod desktop_device_wait_list;
-#[path = "support/paper_podcast_script.rs"]
-mod paper_podcast_script;
 #[path = "support/paper_shelf_pdfs.rs"]
 mod paper_shelf_pdfs;
-#[path = "support/native_resource_manifest.rs"]
-mod native_resource_manifest;
-#[path = "support/desktop_registry_reads.rs"]
-mod desktop_registry_reads;
-#[path = "support/browser_extension_download.rs"]
-mod browser_extension_download;
-#[path = "support/timer_sqlite.rs"]
-mod timer_sqlite;
-#[path = "support/billing_reads.rs"]
-mod billing_reads;
-#[path = "support/cost_experiment_report.rs"]
-mod cost_experiment_report;
-#[path = "support/admin_user_read.rs"]
-mod admin_user_read;
 #[path = "support/password_session.rs"]
 mod password_session;
-#[cfg(unix)]
-#[path = "support/antigravity_status.rs"]
-mod antigravity_status;
-#[cfg(unix)]
-#[path = "support/legacy_subscription_directory.rs"]
-mod legacy_subscription_directory;
-#[path = "support/oauth_account_metadata.rs"]
-mod oauth_account_metadata;
-#[path = "support/subscription_credit_rotation.rs"]
-mod subscription_credit_rotation;
-#[path = "support/antigravity_conversation.rs"]
-mod antigravity_conversation;
-#[cfg(unix)]
-#[path = "support/antigravity_verify.rs"]
-mod antigravity_verify;
-#[path = "support/antigravity_install.rs"]
-mod antigravity_install;
-#[path = "support/automation_project_put.rs"]
-mod automation_project_put;
-#[path = "support/automation_action_approval.rs"]
-mod automation_action_approval;
+#[path = "support/planner_turn.rs"]
+mod planner_turn;
+#[path = "support/project_router_bootstrap.rs"]
+mod project_router_bootstrap;
+#[path = "support/project_router_replacement.rs"]
+mod project_router_replacement;
 #[cfg(target_os = "linux")]
-#[path = "support/resident_background_activity.rs"]
-mod resident_background_activity;
-#[path = "support/skill_package_metadata.rs"]
-mod skill_package_metadata;
-#[path = "support/flat_memory_yaml.rs"]
-mod flat_memory_yaml;
-#[path = "support/scheduler_owner_control.rs"]
-mod scheduler_owner_control;
-#[path = "support/scheduler_creator_view.rs"]
-mod scheduler_creator_view;
+#[path = "support/project_shared_files.rs"]
+mod project_shared_files;
+#[path = "support/research_analysis_resume.rs"]
+mod research_analysis_resume;
+#[path = "support/research_direction_reads.rs"]
+mod research_direction_reads;
+#[path = "support/research_discovery_birth.rs"]
+mod research_discovery_birth;
+#[cfg(target_os = "linux")]
+#[path = "support/research_discovery_budget.rs"]
+mod research_discovery_budget;
+#[path = "support/research_manuscript_scaffold.rs"]
+mod research_manuscript_scaffold;
+#[path = "support/research_mcp_capabilities.rs"]
+mod research_mcp_capabilities;
+#[path = "support/research_protocol_draft.rs"]
+mod research_protocol_draft;
 #[path = "support/research_workspace_history.rs"]
 mod research_workspace_history;
 #[path = "support/research_workspace_save.rs"]
 mod research_workspace_save;
 #[cfg(target_os = "linux")]
-#[path = "support/project_shared_files.rs"]
-mod project_shared_files;
-#[path = "support/research_manuscript_scaffold.rs"]
-mod research_manuscript_scaffold;
-#[path = "support/research_protocol_draft.rs"]
-mod research_protocol_draft;
-#[path = "support/research_direction_reads.rs"]
-mod research_direction_reads;
-#[path = "support/research_mcp_capabilities.rs"]
-mod research_mcp_capabilities;
-#[cfg(target_os = "linux")]
-#[path = "support/paper_cached_overleaf.rs"]
-mod paper_cached_overleaf;
-#[path = "support/timer_recovery.rs"]
-mod timer_recovery;
-#[path = "support/timer_evaluation.rs"]
-mod timer_evaluation;
-#[path = "support/timer_model_payer.rs"]
-mod timer_model_payer;
-#[path = "support/ui_language.rs"]
-mod ui_language;
-#[path = "support/folder_metadata.rs"]
-mod folder_metadata;
-#[path = "support/project_router_replacement.rs"]
-mod project_router_replacement;
-#[path = "support/project_router_bootstrap.rs"]
-mod project_router_bootstrap;
-#[path = "support/timer_literal.rs"]
-mod timer_literal;
+#[path = "support/resident_background_activity.rs"]
+mod resident_background_activity;
+#[path = "support/response_document_publish.rs"]
+mod response_document_publish;
+#[path = "support/response_surfaces.rs"]
+mod response_surfaces;
+#[path = "support/scheduler_creator_view.rs"]
+mod scheduler_creator_view;
+#[path = "support/scheduler_owner_control.rs"]
+mod scheduler_owner_control;
+#[path = "support/skill_package_metadata.rs"]
+mod skill_package_metadata;
+#[path = "support/slides_editor_html.rs"]
+mod slides_editor_html;
+#[path = "support/slides_editor_patch.rs"]
+mod slides_editor_patch;
+#[path = "support/slides_page_elements.rs"]
+mod slides_page_elements;
+#[path = "support/slides_template_import.rs"]
+mod slides_template_import;
+#[path = "support/subscription_credit_rotation.rs"]
+mod subscription_credit_rotation;
 #[path = "support/timer_due.rs"]
 mod timer_due;
+#[path = "support/timer_evaluation.rs"]
+mod timer_evaluation;
+#[path = "support/timer_literal.rs"]
+mod timer_literal;
+#[path = "support/timer_model_payer.rs"]
+mod timer_model_payer;
+#[path = "support/timer_recovery.rs"]
+mod timer_recovery;
+#[path = "support/timer_sqlite.rs"]
+mod timer_sqlite;
+#[path = "support/ui_language.rs"]
+mod ui_language;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,
@@ -309,25 +309,32 @@ fn pause_before_command(
     command_id: Option<String>,
 ) -> bool {
     let mut pending = pause.lock().unwrap();
-    let current = pending.as_ref().is_some_and(|fault| {
-        operation == fault.operation && fault.kind.is_none_or(|kind| {
-            payload["kind"] == kind || (
-                operation == "turn.event.record"
-                    && payload["task_event"]["event"]["type"] == "tool_effect"
-                    && payload["task_event"]["event"]["executionEffect"]["state"] == "entered"
-                    && payload["task_event"]["event"]["executionEffect"]["reconciliation"]["kind"] == kind
-            ) || (
-                operation == "turn.projection.update"
-                    && payload["projection"]["fileChanges"]["state"] == kind
-            ) || (
-                operation == "turn.event.record_batch"
-                    && payload["entries"].as_array().is_some_and(|entries| entries.iter().any(|entry| {
-                        let event = &entry["task_event"]["event"];
-                        event["type"] == "round_end" && event["reason"] == kind
-                    }))
-            )
+    let current = pending
+        .as_ref()
+        .is_some_and(|fault| {
+            operation == fault.operation
+                && fault.kind.is_none_or(|kind| {
+                    payload["kind"] == kind
+                        || (operation == "turn.event.record"
+                            && payload["task_event"]["event"]["type"] == "tool_effect"
+                            && payload["task_event"]["event"]["executionEffect"]["state"]
+                                == "entered"
+                            && payload["task_event"]["event"]["executionEffect"]["reconciliation"]
+                                ["kind"]
+                                == kind)
+                        || (operation == "turn.projection.update"
+                            && payload["projection"]["fileChanges"]["state"] == kind)
+                        || (operation == "turn.event.record_batch"
+                            && payload["entries"].as_array().is_some_and(|entries| {
+                                entries.iter().any(|entry| {
+                                    let event = &entry["task_event"]["event"];
+                                    event["type"] == "round_end" && event["reason"] == kind
+                                })
+                            }))
+                })
         })
-    }).then(|| pending.take()).flatten();
+        .then(|| pending.take())
+        .flatten();
     drop(pending);
     if let Some(fault) = current {
         let _ = fault.arrived.send(command_id);
@@ -342,7 +349,8 @@ fn fake_authority() -> FakeAuthority {
 }
 
 fn fake_authority_for_project(project: Option<PathBuf>) -> FakeAuthority {
-    let database = project.map(|root| Arc::new(Mutex::new(AuthorityDatabase::initialize(&root).unwrap())));
+    let database =
+        project.map(|root| Arc::new(Mutex::new(AuthorityDatabase::initialize(&root).unwrap())));
     authority_with_database(database)
 }
 
@@ -350,7 +358,10 @@ fn authority_with_database(database: Option<Arc<Mutex<AuthorityDatabase>>>) -> F
     authority_with_owner(database, 1)
 }
 
-fn authority_with_owner(database: Option<Arc<Mutex<AuthorityDatabase>>>, owner: u64) -> FakeAuthority {
+fn authority_with_owner(
+    database: Option<Arc<Mutex<AuthorityDatabase>>>,
+    owner: u64,
+) -> FakeAuthority {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake authority");
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -371,7 +382,12 @@ fn authority_with_owner(database: Option<Arc<Mutex<AuthorityDatabase>>>, owner: 
             thread::spawn(move || serve(stream, shared, database.as_deref(), owner, &pause));
         }
     });
-    FakeAuthority { port, seen, pause, listener: Some((stopping, accept)) }
+    FakeAuthority {
+        port,
+        seen,
+        pause,
+        listener: Some((stopping, accept)),
+    }
 }
 
 #[test]
@@ -382,7 +398,13 @@ fn dropped_fixture_authority_releases_the_accept_thread() {
     assert!(observation.upgrade().is_none());
 }
 
-fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Option<&Mutex<AuthorityDatabase>>, owner: u64, pause: &Mutex<Option<PausedStorageCommand>>) {
+fn serve(
+    stream: TcpStream,
+    seen: Arc<Mutex<Vec<(String, Value)>>>,
+    database: Option<&Mutex<AuthorityDatabase>>,
+    owner: u64,
+    pause: &Mutex<Option<PausedStorageCommand>>,
+) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
@@ -409,20 +431,36 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Op
         seen.lock()
             .unwrap()
             .push((request.operation.clone(), payload.clone()));
-        if pause_before_command(pause, &request.operation, &payload, request.command_id.clone()) {
+        if pause_before_command(
+            pause,
+            &request.operation,
+            &payload,
+            request.command_id.clone(),
+        ) {
             return;
         }
         if let Some(database) = database {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .unwrap().as_millis() as u64;
-            let scope = AuthenticatedScope { owner_id: owner, tenant_id: Some(1) };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            let scope = AuthenticatedScope {
+                owner_id: owner,
+                tenant_id: Some(1),
+            };
             let result = admit_request(&request, protocol, scope, now)
                 .map_err(|error| error.code())
-                .and_then(|admitted| execute_admitted_request(&mut database.lock().unwrap(), admitted, now)
-                    .map_err(|error| {
-                        eprintln!("fixture authority failed to execute {}: {error:?}", request.operation);
-                        error.code()
-                    }));
+                .and_then(|admitted| {
+                    execute_admitted_request(&mut database.lock().unwrap(), admitted, now).map_err(
+                        |error| {
+                            eprintln!(
+                                "fixture authority failed to execute {}: {error:?}",
+                                request.operation
+                            );
+                            error.code()
+                        },
+                    )
+                });
             let (status, payload, error_code) = match result {
                 Ok(payload) => (0, payload, None),
                 Err(code) => (1, Vec::new(), Some(code.to_owned())),
@@ -430,9 +468,15 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Vec<(String, Value)>>>, database: Op
             let response = Message::Response(Response {
                 correlation_id: request.correlation_id,
                 schema_id: request.schema_id,
-                payload, status, error_message: error_code.clone(), error_code, retryable: false,
+                payload,
+                status,
+                error_message: error_code.clone(),
+                error_code,
+                retryable: false,
             });
-            if write_frame(&mut writer, &response).is_err() { return; }
+            if write_frame(&mut writer, &response).is_err() {
+                return;
+            }
             continue;
         }
         let answer = match request.operation.as_str() {
@@ -491,7 +535,11 @@ fn start_native_authority(root: &Path, enable_search_projection: bool) -> Runnin
 }
 
 #[cfg(target_os = "linux")]
-fn start_native_authority_for_owner(root: &Path, owner: u64, enable_search_projection: bool) -> RunningServer {
+fn start_native_authority_for_owner(
+    root: &Path,
+    owner: u64,
+    enable_search_projection: bool,
+) -> RunningServer {
     drop(AuthorityDatabase::initialize(&root.join("authority")).unwrap());
     serve_native_authority_for_owner(root, owner, enable_search_projection)
 }
@@ -512,12 +560,16 @@ fn serve_native_authority_for_owner(
     command
         .args(["serve", "--data-dir"])
         .arg(data)
-        .arg("--owner-id").arg(owner.to_string()).args(["--tenant-id", "1"])
+        .arg("--owner-id")
+        .arg(owner.to_string())
+        .args(["--tenant-id", "1"])
         .env("TOFU_STORAGE_TOKEN", TOKEN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     if enable_search_projection {
-        command.arg("--search-projection-dir").arg(root.join("search-projection"));
+        command
+            .arg("--search-projection-dir")
+            .arg(root.join("search-projection"));
     }
     let mut child = command.spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -585,9 +637,13 @@ fn start_server_in(
     authority_port: u16,
     configure: impl FnOnce(&std::path::Path, &mut Command),
 ) -> RunningServer {
-    start_server_at_connection(root, json!({
-        "host":"127.0.0.1","port":authority_port,"token":TOKEN,"tenantId":1,
-    }), configure)
+    start_server_at_connection(
+        root,
+        json!({
+            "host":"127.0.0.1","port":authority_port,"token":TOKEN,"tenantId":1,
+        }),
+        configure,
+    )
 }
 
 fn start_server_at_connection(
@@ -704,7 +760,8 @@ fn request_with_body(
     token: Option<&str>,
     body: &str,
 ) -> String {
-    String::from_utf8_lossy(&request_with_body_bytes(address, method, path, token, body)).into_owned()
+    String::from_utf8_lossy(&request_with_body_bytes(address, method, path, token, body))
+        .into_owned()
 }
 
 fn request_with_body_bytes(
@@ -714,7 +771,14 @@ fn request_with_body_bytes(
     token: Option<&str>,
     body: &str,
 ) -> Vec<u8> {
-    request_with_body_bytes_timeout(address, method, path, token, body, HTTP_FIXTURE_RESPONSE_GUARD)
+    request_with_body_bytes_timeout(
+        address,
+        method,
+        path,
+        token,
+        body,
+        HTTP_FIXTURE_RESPONSE_GUARD,
+    )
 }
 
 fn request_with_body_bytes_timeout(
@@ -758,26 +822,42 @@ fn uploads_and_reads_a_native_composer_document_from_tofu_db() {
         .partition(|document| document["kind"] == "txt");
     assert!((1..=2).contains(&plain_text.len()));
     assert_eq!(plain_text[0]["scope"], "draft");
-    assert_eq!(plain_text[0]["chunks"][0]["content"], "Durable attachment text.");
+    assert_eq!(
+        plain_text[0]["chunks"][0]["content"],
+        "Durable attachment text."
+    );
     assert_eq!(word.len(), 1);
     assert_eq!(word[0]["scope"], "draft");
     assert_eq!(word[0]["kind"], "docx");
-    assert_eq!(word[0]["chunks"][0]["content"], "Quarterly revenue & operating costs");
+    assert_eq!(
+        word[0]["chunks"][0]["content"],
+        "Quarterly revenue & operating costs"
+    );
 }
 
 #[test]
 fn uploads_and_reads_a_native_composer_document_from_the_sqlite_sidecar() {
     let root = scratch("native-document-upload-sqlite");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
-    let server = start_server_at_connection(root, json!({
-        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
-        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
-    }), |_, _| {});
+    let server = start_server_at_connection(
+        root,
+        json!({
+            "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+        }),
+        |_, _| {},
+    );
     assert_document_attachment_lifecycle(&server);
     let seen = sidecar.authority.seen.lock().unwrap();
-    let indexed = seen.iter().find(|(operation, _)| operation == "knowledge.document.create").unwrap();
+    let indexed = seen
+        .iter()
+        .find(|(operation, _)| operation == "knowledge.document.create")
+        .unwrap();
     assert_eq!(indexed.1["user_id"], 1);
-    assert_eq!(indexed.1["document"]["chunks"][0]["content"], "Durable attachment text.");
+    assert_eq!(
+        indexed.1["document"]["chunks"][0]["content"],
+        "Durable attachment text."
+    );
 }
 
 fn assert_document_attachment_lifecycle(server: &RunningServer) {
@@ -788,7 +868,9 @@ fn assert_document_attachment_lifecycle(server: &RunningServer) {
         body.extend_from_slice(contents);
         body.extend_from_slice(b"\r\n--tofu-upload-fixture--\r\n");
         let mut socket = TcpStream::connect(server.address).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         write!(
             socket,
             "POST /api/v4/media/attachments HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=tofu-upload-fixture\r\nIdempotency-Key: composer-source-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -830,7 +912,11 @@ fn assert_document_attachment_lifecycle(server: &RunningServer) {
     let downloaded = get(server.address, source);
     assert!(downloaded.starts_with("HTTP/1.1 200 "), "{downloaded}");
     assert_eq!(downloaded.split_once("\r\n\r\n").unwrap().1, original);
-    let removed = request(server.address, "DELETE", &format!("/api/v4/media/attachments/{id}?draft=1"));
+    let removed = request(
+        server.address,
+        "DELETE",
+        &format!("/api/v4/media/attachments/{id}?draft=1"),
+    );
     assert!(removed.starts_with("HTTP/1.1 200 "), "{removed}");
     assert!(get(server.address, source).starts_with("HTTP/1.1 404 "));
 
@@ -840,23 +926,46 @@ fn assert_document_attachment_lifecycle(server: &RunningServer) {
     let (_, uploaded_json) = uploaded.split_once("\r\n\r\n").unwrap();
     let document: Value = serde_json::from_str(uploaded_json).unwrap();
     assert_eq!(document["data"]["method"], "docx-local");
-    let source_url = document["data"]["attachment"]["sourceUrl"].as_str().unwrap();
+    let source_url = document["data"]["attachment"]["sourceUrl"]
+        .as_str()
+        .unwrap();
     let mut socket = TcpStream::connect(server.address).unwrap();
-    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    write!(socket, "GET {source_url} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        socket,
+        "GET {source_url} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
     let mut response = Vec::new();
     socket.read_to_end(&mut response).unwrap();
-    let end_of_headers = response.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
+    let end_of_headers = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap();
     let headers = std::str::from_utf8(&response[..end_of_headers]).unwrap();
     assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
-    assert!(headers.contains("application/vnd.openxmlformats-officedocument.wordprocessingml.document"), "{headers}");
+    assert!(
+        headers.contains("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "{headers}"
+    );
     assert_eq!(&response[end_of_headers + 4..], word_document);
-    let word_id = document["data"]["attachment"]["attachmentId"].as_str().unwrap();
+    let word_id = document["data"]["attachment"]["attachmentId"]
+        .as_str()
+        .unwrap();
     let reindexed = request_with_body(
-        server.address, "POST", &format!("/api/v4/knowledge/documents/{word_id}/reindex"), None, "{}",
+        server.address,
+        "POST",
+        &format!("/api/v4/knowledge/documents/{word_id}/reindex"),
+        None,
+        "{}",
     );
     assert!(reindexed.starts_with("HTTP/1.1 200 "), "{reindexed}");
-    assert!(reindexed.contains("\"method\":\"docx-local\""), "{reindexed}");
+    assert!(
+        reindexed.contains("\"method\":\"docx-local\""),
+        "{reindexed}"
+    );
 }
 
 #[test]
@@ -867,7 +976,9 @@ fn debug_messages_projects_owned_storage_without_an_execution_host() {
     let directory = scratch("debug-messages");
     let mut database = AuthorityDatabase::initialize(&directory.join("db")).unwrap();
     let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let storage_protocol = NegotiatedProtocol {
         protocol_version: PROTOCOL_VERSION,
         schema_id: STORAGE_SCHEMA_VERSION,
@@ -883,27 +994,45 @@ fn debug_messages_projects_owned_storage_without_an_execution_host() {
             operation: operation.to_owned(),
             payload: serde_json::to_vec(&payload).unwrap(),
         };
-        let scope = AuthenticatedScope { owner_id, tenant_id: Some(1) };
+        let scope = AuthenticatedScope {
+            owner_id,
+            tenant_id: Some(1),
+        };
         let admitted = admit_request(&request, storage_protocol, scope, now).unwrap();
         execute_admitted_request(&mut database, admitted, now).unwrap();
     };
-    seed(1, "turn.append_settled", "owned-debug-message", json!({
-        "conversation_id":"owned-debug","user_id":1,"command_id":"owned-debug-message",
-        "actor":"human","turn_id":"owned-debug-message",
-        "projection":{"content":"A saved owner message.","images":[{
-            "mediaType":"image/png","base64":"HIDDEN_IMAGE_BYTES"
-        }]},
-        "conversation_defaults":{"allowCreate":true,"settings":{"systemPrompt":"HIDDEN_OWNED_SETTING"}}
-    }));
-    seed(2, "turn.append_settled", "foreign-debug-message", json!({
-        "conversation_id":"foreign-debug","user_id":2,"command_id":"foreign-debug-message",
-        "actor":"human","turn_id":"foreign-debug-message",
-        "projection":{"content":"HIDDEN_FOREIGN_TRANSCRIPT"},
-        "conversation_defaults":{"allowCreate":true}
-    }));
-    seed(1, "conversation.create", "owned-empty-debug", json!({
-        "conv_id":"owned-empty-debug","user_id":1
-    }));
+    seed(
+        1,
+        "turn.append_settled",
+        "owned-debug-message",
+        json!({
+            "conversation_id":"owned-debug","user_id":1,"command_id":"owned-debug-message",
+            "actor":"human","turn_id":"owned-debug-message",
+            "projection":{"content":"A saved owner message.","images":[{
+                "mediaType":"image/png","base64":"HIDDEN_IMAGE_BYTES"
+            }]},
+            "conversation_defaults":{"allowCreate":true,"settings":{"systemPrompt":"HIDDEN_OWNED_SETTING"}}
+        }),
+    );
+    seed(
+        2,
+        "turn.append_settled",
+        "foreign-debug-message",
+        json!({
+            "conversation_id":"foreign-debug","user_id":2,"command_id":"foreign-debug-message",
+            "actor":"human","turn_id":"foreign-debug-message",
+            "projection":{"content":"HIDDEN_FOREIGN_TRANSCRIPT"},
+            "conversation_defaults":{"allowCreate":true}
+        }),
+    );
+    seed(
+        1,
+        "conversation.create",
+        "owned-empty-debug",
+        json!({
+            "conv_id":"owned-empty-debug","user_id":1
+        }),
+    );
     let authority = authority_with_database(Some(Arc::new(Mutex::new(database))));
     let server = start_server_in(directory, authority.port, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
@@ -911,25 +1040,38 @@ fn debug_messages_projects_owned_storage_without_an_execution_host() {
     let url = "/api/v4/conversations/owned-debug/debug-messages?systemPrompt=Owner%20request";
     let response = get(server.address, url);
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
-    assert!(response.to_ascii_lowercase().contains("cache-control: private, no-cache"));
+    assert!(response
+        .to_ascii_lowercase()
+        .contains("cache-control: private, no-cache"));
     let body: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
     let snapshot = &body["data"];
     assert_eq!(snapshot["approx"], true);
     assert_eq!(snapshot["count"], 2);
-    assert_eq!(snapshot["messages"][0], json!({"role":"system","content":"Owner request"}));
+    assert_eq!(
+        snapshot["messages"][0],
+        json!({"role":"system","content":"Owner request"})
+    );
     assert_eq!(snapshot["messages"][1]["role"], "user");
-    assert!(snapshot["messages"][1]["content"].to_string().contains("A saved owner message."));
+    assert!(snapshot["messages"][1]["content"]
+        .to_string()
+        .contains("A saved owner message."));
     assert!(!response.contains("HIDDEN_"));
 
     let head = request(server.address, "HEAD", url);
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     assert_eq!(head.split_once("\r\n\r\n").unwrap().1, "");
-    let empty = get(server.address, "/api/v4/conversations/owned-empty-debug/debug-messages");
+    let empty = get(
+        server.address,
+        "/api/v4/conversations/owned-empty-debug/debug-messages",
+    );
     assert!(empty.starts_with("HTTP/1.1 200 "), "{empty}");
     let empty_body: Value = serde_json::from_str(empty.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(empty_body["data"]["messages"], json!([]));
     assert_eq!(empty_body["data"]["count"], 0);
-    let foreign = get(server.address, "/api/v4/conversations/foreign-debug/debug-messages");
+    let foreign = get(
+        server.address,
+        "/api/v4/conversations/foreign-debug/debug-messages",
+    );
     assert!(foreign.starts_with("HTTP/1.1 404 "), "{foreign}");
     assert!(!foreign.contains("HIDDEN_FOREIGN_TRANSCRIPT"));
     let seen = authority.seen.lock().unwrap();
@@ -940,7 +1082,8 @@ fn debug_messages_projects_owned_storage_without_an_execution_host() {
             && payload["derive_messages"] == true
     }));
     assert!(seen.iter().all(|(operation, _)| !matches!(
-        operation.as_str(), "turn.append_settled" | "turn.create_pair" | "record.put"
+        operation.as_str(),
+        "turn.append_settled" | "turn.create_pair" | "record.put"
     )));
 }
 
@@ -1042,7 +1185,9 @@ fn serves_a_storage_backed_native_route_without_python_or_server_py() {
     assert_eq!(fingerprint["kind"], "executable");
     let digest = fingerprint["digest"].as_str().unwrap();
     assert_eq!(digest.len(), 64);
-    assert!(digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    assert!(digest
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
 
     // `/api/v4/auth/mode` is public and its body is built from a real
     // `credential.exists` storage.v2 round trip.
@@ -1103,8 +1248,16 @@ fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage()
     use tofu_project::git_landing_engine::queue::LandingQueue;
 
     fn git(path: &Path, args: &[&str]) -> String {
-        let output = Command::new("git").current_dir(path).args(args).output().unwrap();
-        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let output = Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
@@ -1116,14 +1269,29 @@ fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage()
     std::fs::create_dir(&canonical).unwrap();
     git(&canonical, &["init", "-qb", "development"]);
     git(&canonical, &["config", "user.name", "Integration Test"]);
-    git(&canonical, &["config", "user.email", "tests@example.invalid"]);
+    git(
+        &canonical,
+        &["config", "user.email", "tests@example.invalid"],
+    );
     std::fs::write(canonical.join("file.txt"), "base\n").unwrap();
     git(&canonical, &["add", "."]);
     git(&canonical, &["commit", "-qm", "base"]);
     for (branch, path) in [("main", &target), ("writer", &writer)] {
-        git(&canonical, &["worktree", "add", "-qb", branch, path.to_str().unwrap()]);
+        git(
+            &canonical,
+            &["worktree", "add", "-qb", branch, path.to_str().unwrap()],
+        );
     }
-    git(&canonical, &["worktree", "add", "--quiet", "--detach", ready.to_str().unwrap()]);
+    git(
+        &canonical,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            ready.to_str().unwrap(),
+        ],
+    );
     std::fs::write(target.join("file.txt"), "target edit\n").unwrap();
     git(&target, &["commit", "-qam", "target edit"]);
     std::fs::write(writer.join("file.txt"), "writer edit\n").unwrap();
@@ -1138,32 +1306,56 @@ fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage()
     });
     assert!(get(server.address, "/api/health").starts_with("HTTP/1.1 200"));
     let storage = tofu_front_host::storage_auth::open_storage_client(
-        &server.data_dir.parent().unwrap().join("storage-connection.json"), 1,
-    ).unwrap();
+        &server
+            .data_dir
+            .parent()
+            .unwrap()
+            .join("storage-connection.json"),
+        1,
+    )
+    .unwrap();
     let create = json!({"conv_id":"conversation","user_id":1,"settings":{
         "model":"gpt-4.1","projectPath":canonical,
     }});
-    storage.command("conversation.create", create.as_object(), Some("integration-conversation"), None)
+    storage
+        .command(
+            "conversation.create",
+            create.as_object(),
+            Some("integration-conversation"),
+            None,
+        )
         .unwrap();
     let env = || std::env::vars().collect();
     assert!(LandingQueue::checkpoint(&canonical, "conversation", 1, env()).is_err());
     let submitted = LandingQueue::checkpoint(&writer, "conversation", 1, env()).unwrap();
     assert_eq!(submitted["sourceTip"], git(&writer, &["rev-parse", "HEAD"]));
     let independent = LandingQueue::checkpoint(&ready, "conversation", 1, env()).unwrap();
-    assert!(independent["branch"].as_str().unwrap().starts_with("tofu/checkpoints/"));
+    assert!(independent["branch"]
+        .as_str()
+        .unwrap()
+        .starts_with("tofu/checkpoints/"));
 
     let deadline = Instant::now() + Duration::from_secs(15);
     let queue = LandingQueue::open(&target, env()).unwrap();
     let (request, task) = loop {
-        let dispatch = authority.seen.lock().unwrap().iter()
-            .find(|(operation, _)| operation == "turn.create_pair").map(|(_, body)| body.clone());
+        let dispatch = authority
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(operation, _)| operation == "turn.create_pair")
+            .map(|(_, body)| body.clone());
         let state = queue.status().unwrap();
         if let Some(request) = dispatch.filter(|_| target.join("independent.txt").exists()) {
             if let Some(task) = state["records"]["writer"]["repair"]["taskId"].as_str() {
                 break (request, task.to_owned());
             }
         }
-        assert!(Instant::now() < deadline, "integration service did not dispatch and drain: {}", server.stderr.lock().unwrap());
+        assert!(
+            Instant::now() < deadline,
+            "integration service did not dispatch and drain: {}",
+            server.stderr.lock().unwrap()
+        );
         thread::sleep(Duration::from_millis(30));
     };
     assert_eq!(request["conversation_id"], "conversation");
@@ -1172,11 +1364,19 @@ fn standalone_server_drains_checkpoints_and_dispatches_repairs_through_storage()
     assert_eq!(request["dispatch_worker"], true);
     assert_eq!(request["require_lane_idle"], true);
     let key = json!({"task_id":task,"user_id":1});
-    let job = storage.query("worker_job.get", key.as_object(), None, None).unwrap();
+    let job = storage
+        .query("worker_job.get", key.as_object(), None, None)
+        .unwrap();
     assert_eq!(job["status"], "queued", "{job}");
-    assert!(request["config"]["tools"].as_array().unwrap().iter()
+    assert!(request["config"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
         .any(|tool| tool["function"]["name"] == "integration_checkpoint"));
-    assert_eq!(std::fs::read_to_string(target.join("file.txt")).unwrap(), "target edit\n");
+    assert_eq!(
+        std::fs::read_to_string(target.join("file.txt")).unwrap(),
+        "target edit\n"
+    );
 
     drop(server);
     std::fs::remove_dir_all(fixture).unwrap();
@@ -1337,7 +1537,10 @@ fn scene_regeneration_and_revert_reach_the_native_owner_over_http() {
         let scene = job.join("scenes/s1");
         std::fs::create_dir_all(scene.join(".versions")).unwrap();
         for (path, contents) in [
-            ("job.json", r#"{"user_id":1,"state":"done","width":640,"height":360}"#),
+            (
+                "job.json",
+                r#"{"user_id":1,"state":"done","width":640,"height":360}"#,
+            ),
             ("scenes.json", r#"[{"id":"s1","start":0,"end":1.5}]"#),
             ("scenes/s1/index.html", "current scene"),
             ("scenes/s1/s1.mp4", "prior clip"),
@@ -1353,28 +1556,43 @@ fn scene_regeneration_and_revert_reach_the_native_owner_over_http() {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
             path
         };
-        let render = install_fixture("render-fixture", r#"#!/bin/sh
+        let render = install_fixture(
+            "render-fixture",
+            r#"#!/bin/sh
 for out do :; done
 cat index.html > "$out"
-"#);
-        let ffprobe = install_fixture("probe-fixture", r#"#!/bin/sh
+"#,
+        );
+        let ffprobe = install_fixture(
+            "probe-fixture",
+            r#"#!/bin/sh
 printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_rate":"30/1","width":640,"height":360,"duration":"1.5"}]}'
-"#);
-        let ffmpeg = install_fixture("codec-fixture", r#"#!/bin/sh
+"#,
+        );
+        let ffmpeg = install_fixture(
+            "codec-fixture",
+            r#"#!/bin/sh
 while [ "$1" != -i ]; do shift; done
 src=$2
 for out do :; done
 cat "$src" > "$out"
-"#);
-        command.env("TOFU_FFMPEG", ffmpeg)
+"#,
+        );
+        command
+            .env("TOFU_FFMPEG", ffmpeg)
             .env("TOFU_FFPROBE", ffprobe)
             .env("TOFU_HYPERFRAMES_BIN", render);
     });
 
-    let send = |parent, scene, op, body| request_with_body(
-        server.address, "POST", &format!("/api/v4/motion/videos/{parent}/scenes/{scene}/{op}"),
-        None, body,
-    );
+    let send = |parent, scene, op, body| {
+        request_with_body(
+            server.address,
+            "POST",
+            &format!("/api/v4/motion/videos/{parent}/scenes/{scene}/{op}"),
+            None,
+            body,
+        )
+    };
     let parse = |response: &str| {
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
@@ -1389,7 +1607,10 @@ cat "$src" > "$out"
                 assert_eq!(view["data"]["status"], "done", "{view}");
                 break view;
             }
-            assert!(Instant::now() < deadline, "motion task did not settle: {view}");
+            assert!(
+                Instant::now() < deadline,
+                "motion task did not settle: {view}"
+            );
             thread::sleep(Duration::from_millis(10));
         }
     };
@@ -1398,14 +1619,28 @@ cat "$src" > "$out"
     let invalid = send("film", "s1", "revert", r#"{"version":0}"#);
     assert!(invalid.starts_with("HTTP/1.1 400 "), "{invalid}");
 
-    let file = |name: &str| server.data_dir.join(Path::new("motion_video/jobs/film")).join(name);
+    let file = |name: &str| {
+        server
+            .data_dir
+            .join(Path::new("motion_video/jobs/film"))
+            .join(name)
+    };
     let regen = wait(parse(&send("film", "s1", "regen", "{}")));
     assert_eq!(regen["data"]["result"]["regen_of"], "film");
-    assert_eq!(std::fs::read_to_string(file("final.mp4")).unwrap(), "current scene");
+    assert_eq!(
+        std::fs::read_to_string(file("final.mp4")).unwrap(),
+        "current scene"
+    );
     let revert = wait(parse(&send("film", "s1", "revert", r#"{"version":1}"#)));
     assert_eq!(revert["data"]["result"]["version"], 1);
-    assert_eq!(std::fs::read_to_string(file("final.mp4")).unwrap(), "archived scene");
-    assert_eq!(std::fs::read_to_string(file("scenes/s1/index.html")).unwrap(), "archived scene");
+    assert_eq!(
+        std::fs::read_to_string(file("final.mp4")).unwrap(),
+        "archived scene"
+    );
+    assert_eq!(
+        std::fs::read_to_string(file("scenes/s1/index.html")).unwrap(),
+        "archived scene"
+    );
 }
 
 #[cfg(unix)]
@@ -1425,8 +1660,7 @@ fn conversation_stop_fences_a_send_that_has_no_attempt_yet() {
     let route = format!("/api/v4/chat/abort-conv/{conversation}");
     let response = request_with_body(server.address, "POST", &route, None, "");
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
-    let receipt: Value =
-        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let receipt: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
     let stop = &receipt["data"];
     assert_eq!(stop["aborted"], 0);
     assert_eq!(stop["convId"], conversation);
@@ -1449,27 +1683,55 @@ fn conversation_stop_fences_a_send_that_has_no_attempt_yet() {
             operation: operation.to_owned(),
             payload: serde_json::to_vec(&payload).unwrap(),
         };
-        let protocol = NegotiatedProtocol { protocol_version: PROTOCOL_VERSION, schema_id: schema };
-        let scope = AuthenticatedScope { owner_id: 1, tenant_id: Some(1) };
+        let protocol = NegotiatedProtocol {
+            protocol_version: PROTOCOL_VERSION,
+            schema_id: schema,
+        };
+        let scope = AuthenticatedScope {
+            owner_id: 1,
+            tenant_id: Some(1),
+        };
         let admitted = admit_request(&request, protocol, scope, now).unwrap();
         let bytes = execute_admitted_request(&mut database.lock().unwrap(), admitted, now).unwrap();
         serde_json::from_slice(&bytes).unwrap()
     };
     let key = format!("1:{:x}", Sha256::digest(conversation.as_bytes()));
-    let fence = call("record.get", json!({"namespace":"conversation.pending_abort.v1","key":key}), None);
+    let fence = call(
+        "record.get",
+        json!({"namespace":"conversation.pending_abort.v1","key":key}),
+        None,
+    );
     assert_eq!(fence["value"]["occurredAt"], stop["timestamp"]);
-    let birth = |command: &str, started: u64| json!({
-        "conversation_id":conversation, "user_id":1, "command_id":command,
-        "input_projection":{"content":command},
-        "config":{"model":"fixture", "_dispatchRequestStartedAtMs":started},
-        "conversation_defaults":{"allowCreate":true},
-        "now":cutoff.ceil() as u64 + 1,
-    });
-    let before = call("turn.create_pair", birth("older-send", cutoff.floor() as u64 - 1), Some("older-send"));
+    let birth = |command: &str, started: u64| {
+        json!({
+            "conversation_id":conversation, "user_id":1, "command_id":command,
+            "input_projection":{"content":command},
+            "config":{"model":"fixture", "_dispatchRequestStartedAtMs":started},
+            "conversation_defaults":{"allowCreate":true},
+            "now":cutoff.ceil() as u64 + 1,
+        })
+    };
+    let before = call(
+        "turn.create_pair",
+        birth("older-send", cutoff.floor() as u64 - 1),
+        Some("older-send"),
+    );
     assert_eq!(before, json!({"aborted":true}));
-    assert!(call("conversation.get", json!({"conv_id":conversation,"user_id":1}), None).is_null());
-    let after = call("turn.create_pair", birth("newer-send", cutoff.ceil() as u64 + 1), Some("newer-send"));
-    assert_eq!(after["submittedTurn"]["projection"]["content"], "newer-send");
+    assert!(call(
+        "conversation.get",
+        json!({"conv_id":conversation,"user_id":1}),
+        None
+    )
+    .is_null());
+    let after = call(
+        "turn.create_pair",
+        birth("newer-send", cutoff.ceil() as u64 + 1),
+        Some("newer-send"),
+    );
+    assert_eq!(
+        after["submittedTurn"]["projection"]["content"],
+        "newer-send"
+    );
 }
 
 #[test]
@@ -1486,14 +1748,17 @@ fn conversation_stop_fences_an_older_send_while_its_http_body_is_in_flight() {
     let route = format!("/api/v4/conversations/{conversation}/turns");
     let body = |id| {
         json!({"commandId":id,"message":{"text":"Plain input"},
-            "config":{"model":"fixture"},"conversation":{"allowCreate":true}}).to_string()
+            "config":{"model":"fixture"},"conversation":{"allowCreate":true}})
+        .to_string()
     };
     let older = body("received-before-stop");
-    let mut pending = BufReader::new(TcpStream::connect_timeout(
-        &server.address,
-        Duration::from_secs(5),
-    ).unwrap());
-    pending.get_ref().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut pending = BufReader::new(
+        TcpStream::connect_timeout(&server.address, Duration::from_secs(5)).unwrap(),
+    );
+    pending
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     write!(
         pending.get_mut(),
         "POST {route} HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1505,7 +1770,11 @@ fn conversation_stop_fences_an_older_send_while_its_http_body_is_in_flight() {
     pending.read_line(&mut interim).unwrap();
     assert!(interim.ends_with("\r\n\r\n"), "{interim}");
     let stop = request_with_body(
-        server.address, "POST", &format!("/api/v4/chat/abort-conv/{conversation}"), None, "",
+        server.address,
+        "POST",
+        &format!("/api/v4/chat/abort-conv/{conversation}"),
+        None,
+        "",
     );
     assert!(stop.starts_with("HTTP/1.1 200 "), "{stop}");
     // Separate the two observations even when the server rounds its timestamps
@@ -1519,10 +1788,19 @@ fn conversation_stop_fences_an_older_send_while_its_http_body_is_in_flight() {
     assert_eq!(rejected["data"]["aborted"], true, "{rejected}");
     assert!(rejected["data"].get("attempt").is_none());
 
-    let fresh = request_with_body(server.address, "POST", &route, None, &body("received-after-stop"));
+    let fresh = request_with_body(
+        server.address,
+        "POST",
+        &route,
+        None,
+        &body("received-after-stop"),
+    );
     assert!(fresh.starts_with("HTTP/1.1 200 "), "{fresh}");
     let fresh: Value = serde_json::from_str(fresh.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(fresh["data"]["submittedTurn"]["projection"]["content"], "Plain input", "{fresh}");
+    assert_eq!(
+        fresh["data"]["submittedTurn"]["projection"]["content"], "Plain input",
+        "{fresh}"
+    );
     assert!(fresh["data"]["attempt"]["taskId"].is_string(), "{fresh}");
 }
 
@@ -1536,8 +1814,13 @@ fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
     ));
     let authority = authority_with_database(Some(database));
     let client = StorageV2Client::new(ClientConfig::new(
-        "127.0.0.1", authority.port, TOKEN.as_bytes(), 1, Some(1),
-    )).unwrap();
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let server = start_server_in(root, authority.port, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
@@ -1554,12 +1837,18 @@ fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
                 "conversation":{"allowCreate":true,"title":"Native browser fixture","settings":{}}
             }).to_string(),
         );
-        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
     let accepted = submit("stable-send", 200)["data"].clone();
     assert_eq!(accepted["conversationId"], conversation);
-    assert_eq!(accepted["submittedTurn"]["projection"]["content"], "Run this native Turn");
+    assert_eq!(
+        accepted["submittedTurn"]["projection"]["content"],
+        "Run this native Turn"
+    );
     let task = accepted["attempt"]["taskId"].as_str().unwrap();
     let attempt = accepted["attempt"]["attemptId"].as_str().unwrap();
     assert_eq!(task, format!("conversation-attempt:{attempt}"));
@@ -1570,7 +1859,9 @@ fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
     assert_eq!(replay["attempt"]["taskId"], task);
     assert_eq!(submit("competing-send", 409)["code"], "turn_in_progress");
     let query = json!({"user_id":1,"task_id":task});
-    let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
+    let job = client
+        .query("worker_job.get", query.as_object(), None, None)
+        .unwrap();
     assert_eq!(job["status"], "queued");
     assert_eq!(job["payload"]["attemptId"], attempt);
     assert_eq!(job["payload"]["principal"]["owner_user_id"], 1);
@@ -1583,8 +1874,7 @@ fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
         &format!("/api/v4/conversations/{conversation}/sync?segmentPayload=refs&toolPayload=lazy&turnWindow=tail-96&artifactHint=has-any&providerReplayPayload=none"),
     );
     assert!(snapshot.starts_with("HTTP/1.1 200 "), "{snapshot}");
-    let snapshot: Value =
-        serde_json::from_str(snapshot.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let snapshot: Value = serde_json::from_str(snapshot.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(snapshot["contract"], "tofu.conversation-sync.snapshot/v1");
     assert_eq!(snapshot["conversationId"], conversation);
     assert_eq!(snapshot["scope"]["ownerId"], 1);
@@ -1594,7 +1884,10 @@ fn ordinary_browser_send_persists_a_worker_job_through_native_storage() {
         snapshot["cursor"].as_str().unwrap().starts_with("c2."),
         "{snapshot}"
     );
-    assert_eq!(snapshot["turns"][0]["projection"]["content"], "Run this native Turn");
+    assert_eq!(
+        snapshot["turns"][0]["projection"]["content"],
+        "Run this native Turn"
+    );
     let page = get(
         server.address,
         &format!(
@@ -1621,28 +1914,51 @@ fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
     ));
     let authority = authority_with_database(Some(database));
     let client = StorageV2Client::new(ClientConfig::new(
-        "127.0.0.1", authority.port, TOKEN.as_bytes(), 1, Some(1),
-    )).unwrap();
+        "127.0.0.1",
+        authority.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let store = |operation: &str, receipt: &str, body: Value| {
-        client.command(operation, body.as_object(), Some(receipt), None).unwrap()
+        client
+            .command(operation, body.as_object(), Some(receipt), None)
+            .unwrap()
     };
     let conversation = "native-browser-regenerate";
-    store("conversation.create", "regenerate-fixture", json!({
-        "conv_id":conversation,"user_id":1,"settings":{"model":"fixture"},
-    }));
-    let original = store("turn.append_settled", "input-fixture", json!({
-        "conversation_id":conversation,"user_id":1,"command_id":"input","turn_id":"original-input",
-        "actor":"human","kind":"input","projection":{"content":"Original input","timestamp":123},
-    }));
-    let source = store("turn.append_settled", "reply-fixture", json!({
-        "conversation_id":conversation,"user_id":1,"command_id":"answer","turn_id":"original-answer",
-        "actor":"assistant","kind":"reply","projection":{"content":"Previous response"},
-    }));
-    let tail = store("turn.append_settled", "later-fixture", json!({
-        "conversation_id":conversation,"user_id":1,"command_id":"later","turn_id":"original-later",
-        "actor":"human","kind":"input","projection":{"content":"Text to keep until reviewed"},
-    }));
+    store(
+        "conversation.create",
+        "regenerate-fixture",
+        json!({
+            "conv_id":conversation,"user_id":1,"settings":{"model":"fixture"},
+        }),
+    );
+    let original = store(
+        "turn.append_settled",
+        "input-fixture",
+        json!({
+            "conversation_id":conversation,"user_id":1,"command_id":"input","turn_id":"original-input",
+            "actor":"human","kind":"input","projection":{"content":"Original input","timestamp":123},
+        }),
+    );
+    let source = store(
+        "turn.append_settled",
+        "reply-fixture",
+        json!({
+            "conversation_id":conversation,"user_id":1,"command_id":"answer","turn_id":"original-answer",
+            "actor":"assistant","kind":"reply","projection":{"content":"Previous response"},
+        }),
+    );
+    let tail = store(
+        "turn.append_settled",
+        "later-fixture",
+        json!({
+            "conversation_id":conversation,"user_id":1,"command_id":"later","turn_id":"original-later",
+            "actor":"human","kind":"input","projection":{"content":"Text to keep until reviewed"},
+        }),
+    );
     let server = start_server_in(root, authority.port, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
     });
@@ -1654,7 +1970,10 @@ fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
     });
     let submit = |body: &Value, status| {
         let response = request_with_body(server.address, "POST", &route, None, &body.to_string());
-        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
     let mut editing = body;
@@ -1671,20 +1990,35 @@ fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
     let review = submit(&editing, 409);
     assert_eq!(review["error"]["kind"], "later_turns_unacknowledged");
     assert_eq!(review["laterTurns"]["turnIds"], json!(["original-later"]));
-    assert_eq!(review["laterTurns"]["turns"][0]["preview"], "Text to keep until reviewed");
+    assert_eq!(
+        review["laterTurns"]["turns"][0]["preview"],
+        "Text to keep until reviewed"
+    );
     editing["discardLaterTurnIds"] = review["laterTurns"]["turnIds"].clone();
-    editing["config"]["discardLaterTurnsReviewRevision"] = review["laterTurnsReviewRevision"].clone();
-    store("turn.projection.update", "same-id-change", json!({
-        "conversation_id":conversation,"user_id":1,"turn_id":"original-later",
-        "expected_projection_revision":tail["turn"]["projectionRevision"],
-        "projection":{"content":"The same Turn changed after review"},
-    }));
+    editing["config"]["discardLaterTurnsReviewRevision"] =
+        review["laterTurnsReviewRevision"].clone();
+    store(
+        "turn.projection.update",
+        "same-id-change",
+        json!({
+            "conversation_id":conversation,"user_id":1,"turn_id":"original-later",
+            "expected_projection_revision":tail["turn"]["projectionRevision"],
+            "projection":{"content":"The same Turn changed after review"},
+        }),
+    );
     let renewed = submit(&editing, 409);
     assert_eq!(renewed["error"]["kind"], "later_turns_changed");
     assert_eq!(renewed["laterTurns"]["turnIds"], json!(["original-later"]));
-    assert_eq!(renewed["laterTurns"]["turns"][0]["preview"], "The same Turn changed after review");
-    assert_ne!(renewed["laterTurnsReviewRevision"], review["laterTurnsReviewRevision"]);
-    editing["config"]["discardLaterTurnsReviewRevision"] = renewed["laterTurnsReviewRevision"].clone();
+    assert_eq!(
+        renewed["laterTurns"]["turns"][0]["preview"],
+        "The same Turn changed after review"
+    );
+    assert_ne!(
+        renewed["laterTurnsReviewRevision"],
+        review["laterTurnsReviewRevision"]
+    );
+    editing["config"]["discardLaterTurnsReviewRevision"] =
+        renewed["laterTurnsReviewRevision"].clone();
     let result = submit(&editing, 200)["data"].clone();
     assert_eq!(result["conversationId"], conversation);
     assert_eq!(result["turn"]["turnId"], "original-answer");
@@ -1692,17 +2026,31 @@ fn ordinary_browser_regenerate_persists_one_attempt_on_the_existing_reply() {
     assert_eq!(result["attempt"]["operation"], "regenerate");
     assert_eq!(result["deletedTurnIds"], json!(["original-later"]));
     assert_eq!(result["submittedTurn"]["turnId"], "original-input");
-    assert_eq!(result["submittedTurn"]["projection"]["content"], "Edited input");
-    assert_eq!(result["submittedTurn"]["projection"]["segments"][0]["text"], "Edited input");
+    assert_eq!(
+        result["submittedTurn"]["projection"]["content"],
+        "Edited input"
+    );
+    assert_eq!(
+        result["submittedTurn"]["projection"]["segments"][0]["text"],
+        "Edited input"
+    );
     assert_eq!(result["submittedTurn"]["projection"]["timestamp"], 123);
     let task = result["attempt"]["taskId"].as_str().unwrap();
-    assert_eq!(task, format!("conversation-attempt:{}", result["attempt"]["attemptId"].as_str().unwrap()));
+    assert_eq!(
+        task,
+        format!(
+            "conversation-attempt:{}",
+            result["attempt"]["attemptId"].as_str().unwrap()
+        )
+    );
     assert_eq!(submit(&editing, 200)["data"]["attempt"], result["attempt"]);
     let mut stale = editing;
     stale["commandId"] = json!("stale-browser-retry");
     assert_eq!(submit(&stale, 409)["code"], "turn_projection_stale");
     let query = json!({"user_id":1,"task_id":task});
-    let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
+    let job = client
+        .query("worker_job.get", query.as_object(), None, None)
+        .unwrap();
     assert_eq!(job["status"], "queued");
     assert_eq!(job["payload"]["principal"]["tenant_id"], "1");
     assert_eq!(job["payload"]["operation"], "regenerate");
@@ -1719,20 +2067,32 @@ fn motion_creation_publishes_and_serves_an_owned_film() {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
             path
         };
-        let render = install("motion-render", r#"#!/bin/sh
+        let render = install(
+            "motion-render",
+            r#"#!/bin/sh
 test -s assets/gsap-3.14.2.min.js || exit 1
 for out do :; done
 printf '%s' 'verified fixture film' > "$out"
-"#);
-        let probe = install("motion-probe", r#"#!/bin/sh
+"#,
+        );
+        let probe = install(
+            "motion-probe",
+            r#"#!/bin/sh
 printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_rate":"30/1","width":1080,"height":1080,"duration":"1.5"}]}'
-"#);
-        command.env("TOFU_HYPERFRAMES_BIN", render)
+"#,
+        );
+        command
+            .env("TOFU_HYPERFRAMES_BIN", render)
             .env("TOFU_FFPROBE", probe)
             .env("TOFU_FFMPEG", "/bin/true");
     });
-    let response = request_with_body(server.address, "POST", "/api/v4/motion/videos", None,
-        r#"{"srt":"1\n00:00:00,000 --> 00:00:01,500\nCaption\n","aspect":"1080x1080","narration":false,"creative_mode":"director"}"#);
+    let response = request_with_body(
+        server.address,
+        "POST",
+        "/api/v4/motion/videos",
+        None,
+        r#"{"srt":"1\n00:00:00,000 --> 00:00:01,500\nCaption\n","aspect":"1080x1080","narration":false,"creative_mode":"director"}"#,
+    );
     let parse = |response: &str| {
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
@@ -1741,7 +2101,10 @@ printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_ra
     let id = receipt["data"]["task_id"].as_str().unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let state = parse(&get(server.address, &format!("/api/v4/motion/videos/poll/{id}?cursor=0")));
+        let state = parse(&get(
+            server.address,
+            &format!("/api/v4/motion/videos/poll/{id}?cursor=0"),
+        ));
         if state["data"]["done"] == true {
             assert_eq!(state["data"]["status"], "done", "{state}");
             break;
@@ -1752,80 +2115,145 @@ printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","r_frame_ra
     let published = get(server.address, &format!("/api/v4/motion/videos/{id}/file"));
     assert!(published.starts_with("HTTP/1.1 200 "), "{published}");
     assert!(published.ends_with("verified fixture film"));
-    let scenes = parse(&get(server.address, &format!("/api/v4/motion/videos/{id}/scenes")));
+    let scenes = parse(&get(
+        server.address,
+        &format!("/api/v4/motion/videos/{id}/scenes"),
+    ));
     assert_eq!(scenes["data"]["scenes"][0]["text"], "Caption");
 }
 
 #[test]
 fn public_project_consultation_queues_exact_association_and_isolates_batch_failures() {
-    use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
     use sha2::{Digest, Sha256};
+    use tofu_db::generated_storage_operations::STORAGE_SCHEMA_VERSION;
     use tofu_db::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
     use tofu_project::dispatch_repo_core::{repo_batch_assignment_id, repo_batch_requests_derive};
 
     let directory = scratch("public-project-consultation");
-    let database = Arc::new(Mutex::new(AuthorityDatabase::initialize(&directory.join("db")).unwrap()));
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&directory.join("db")).unwrap(),
+    ));
     let project = directory.join("project");
     std::fs::create_dir(&project).unwrap();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
     let timestamp = now.as_secs_f64();
     let call = |owner, operation: &str, body: Value, command: Option<&str>| {
         let schema = STORAGE_SCHEMA_VERSION;
         let request = Request {
-            correlation_id: [9; 16], deadline_unix_ms: now.as_millis() as u64 + 300_000,
-            owner_id: owner, tenant_id: Some(1), command_id: command.map(str::to_owned),
-            schema_id: schema, operation: operation.to_owned(), payload: serde_json::to_vec(&body).unwrap(),
+            correlation_id: [9; 16],
+            deadline_unix_ms: now.as_millis() as u64 + 300_000,
+            owner_id: owner,
+            tenant_id: Some(1),
+            command_id: command.map(str::to_owned),
+            schema_id: schema,
+            operation: operation.to_owned(),
+            payload: serde_json::to_vec(&body).unwrap(),
         };
-        let protocol = NegotiatedProtocol { protocol_version: PROTOCOL_VERSION, schema_id: schema };
-        let scope = AuthenticatedScope { owner_id: owner, tenant_id: Some(1) };
+        let protocol = NegotiatedProtocol {
+            protocol_version: PROTOCOL_VERSION,
+            schema_id: schema,
+        };
+        let scope = AuthenticatedScope {
+            owner_id: owner,
+            tenant_id: Some(1),
+        };
         let admitted = admit_request(&request, protocol, scope, now.as_millis() as u64).unwrap();
-        let bytes = execute_admitted_request(&mut database.lock().unwrap(), admitted, now.as_millis() as u64)
-            .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
+        let bytes = execute_admitted_request(
+            &mut database.lock().unwrap(),
+            admitted,
+            now.as_millis() as u64,
+        )
+        .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
         serde_json::from_slice::<Value>(&bytes).unwrap()
     };
-    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two", "browser-worker", "legacy-worker", "scope-unqueued"] {
-        call(1, "conversation.create", json!({"conv_id":id,"user_id":1,"settings":{"projectPath":project}}), Some(id));
+    for id in [
+        "lead",
+        "worker",
+        "supported",
+        "stopped",
+        "unsupported",
+        "invalid-one",
+        "invalid-two",
+        "browser-worker",
+        "legacy-worker",
+        "scope-unqueued",
+    ] {
+        call(
+            1,
+            "conversation.create",
+            json!({"conv_id":id,"user_id":1,"settings":{"projectPath":project}}),
+            Some(id),
+        );
     }
-    let source = call(1, "turn.append_settled", json!({
-        "conversation_id":"lead","user_id":1,"command_id":"human-source",
-        "actor":"human","kind":"input","projection":{"content":"human"},"turn_id":"source",
-    }), Some("human-source"));
-    let project_key = format!("1:{:x}", Sha256::digest(project.to_str().unwrap().as_bytes()));
+    let source = call(
+        1,
+        "turn.append_settled",
+        json!({
+            "conversation_id":"lead","user_id":1,"command_id":"human-source",
+            "actor":"human","kind":"input","projection":{"content":"human"},"turn_id":"source",
+        }),
+        Some("human-source"),
+    );
+    let project_key = format!(
+        "1:{:x}",
+        Sha256::digest(project.to_str().unwrap().as_bytes())
+    );
     let route = |verb: &str| format!("/api/v4/project/coordination/{verb}/dispatch");
-    call(1, "record.put", json!({
-        "namespace":"project.coordination.binding.v1","key":project_key,"expected_version":0,
-        "value":{"projectPath":project,"conversationId":"lead","revision":8,"availability":"available"},
-    }), Some("binding"));
+    call(
+        1,
+        "record.put",
+        json!({
+            "namespace":"project.coordination.binding.v1","key":project_key,"expected_version":0,
+            "value":{"projectPath":project,"conversationId":"lead","revision":8,"availability":"available"},
+        }),
+        Some("binding"),
+    );
     let witness = json!({"conversationId":"lead","turnId":"source","projectionRevision":source["turn"]["projectionRevision"]});
     let budget = json!({"deadline":timestamp+180.0,"maxTokens":800,"maxModelRequests":1});
-    let request = |recipient| json!({
-        "projectPath":project,"coordinatorId":"lead","recipientId":recipient,
-        "authorizationSource":witness,"brief":"Compare both choices","model":"frozen-model","budget":budget,
-    });
+    let request = |recipient| {
+        json!({
+            "projectPath":project,"coordinatorId":"lead","recipientId":recipient,
+            "authorizationSource":witness,"brief":"Compare both choices","model":"frozen-model","budget":budget,
+        })
+    };
     let grant = json!({
         "owner":1,"tenant":null,"subject":"user:1","createdAt":timestamp-5.0,"revoked":false,
         "revision":2,"bindingRevision":8,"lifecycleVersion":1,
     });
-    let assignment = |id: &str, request: Value| json!({
-        "collection":"assignments","id":id,"expected_version":0,
-        "value":{"id":id,"request":request,"grant":grant,"execution":null},
-    });
+    let assignment = |id: &str, request: Value| {
+        json!({
+            "collection":"assignments","id":id,"expected_version":0,
+            "value":{"id":id,"request":request,"grant":grant,"execution":null},
+        })
+    };
     let legacy = assignment("legacy", request("legacy-worker"))["value"].clone();
     let scope_id = tofu_project::dispatch_changes_budget::sc_command_identity(
-        &project_key, &json!("scope-history"), 256,
-    ).unwrap();
+        &project_key,
+        &json!("scope-history"),
+        256,
+    )
+    .unwrap();
     let notification_id = "ee7c35cf-31de-4ebc-8657-a52f61195072";
-    let mailbox = format!(r#"{{"owner": 1, "project": {}, "recipient": "worker"}}"#,
-        serde_json::to_string(&project).unwrap());
-    call(1, "record.put", json!({
-        "namespace":"project.conversation_messages.v1",
-        "key":format!("{:x}", Sha256::digest(mailbox.as_bytes())),
-        "expected_version":0,
-        "value":{"binding":{"owner":1,"project":project,"recipient":"worker"},"messages":[{
-            "id":notification_id,"revision":4,"state":"input_confirmed","sender":"lead",
-            "kind":"steer","content":"Conclude finished work","decision":"accept",
-        }]},
-    }), Some("scope-notification"));
+    let mailbox = format!(
+        r#"{{"owner": 1, "project": {}, "recipient": "worker"}}"#,
+        serde_json::to_string(&project).unwrap()
+    );
+    call(
+        1,
+        "record.put",
+        json!({
+            "namespace":"project.conversation_messages.v1",
+            "key":format!("{:x}", Sha256::digest(mailbox.as_bytes())),
+            "expected_version":0,
+            "value":{"binding":{"owner":1,"project":project,"recipient":"worker"},"messages":[{
+                "id":notification_id,"revision":4,"state":"input_confirmed","sender":"lead",
+                "kind":"steer","content":"Conclude finished work","decision":"accept",
+            }]},
+        }),
+        Some("scope-notification"),
+    );
     let scope_change = json!({
         "changeId":scope_id,"owner":1,"tenant":"","subject":"user:1","createdAt":timestamp-3.0,
         "request":{"projectPath":project,"coordinatorId":"lead","authorizationSource":witness,
@@ -1834,13 +2262,25 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
             "recipientId":"worker","execution":null,"cancellation":{"state":"unbound","error":"","status":""}}],
         "notifications":[{"recipientId":"worker","state":"submitted","messageId":notification_id,"error":""}],
     });
-    let read_legacy = || call(1, "record.get", json!({
-        "namespace":"project.dispatch.v1","key":project_key,
-    }), None);
-    call(1, "record.put", json!({
-        "namespace":"project.dispatch.v1","key":project_key,"expected_version":0,
-        "value":{"binding":{"owner":1,"projectPath":project},"assignments":[legacy],"scopeChanges":[scope_change]},
-    }), Some("legacy-project-grants"));
+    let read_legacy = || {
+        call(
+            1,
+            "record.get",
+            json!({
+                "namespace":"project.dispatch.v1","key":project_key,
+            }),
+            None,
+        )
+    };
+    call(
+        1,
+        "record.put",
+        json!({
+            "namespace":"project.dispatch.v1","key":project_key,"expected_version":0,
+            "value":{"binding":{"owner":1,"projectPath":project},"assignments":[legacy],"scopeChanges":[scope_change]},
+        }),
+        Some("legacy-project-grants"),
+    );
     let batch = |id: &str, recipients: &[&str], invalid: bool| {
         let workers: Vec<Value> = recipients.iter().map(|recipient| {
             json!({"recipientId":recipient,"brief":"Compare","model":"frozen-model","budget":budget})
@@ -1851,8 +2291,14 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
             "budget":{"deadline":timestamp+180.0,"maxTokens":800*workers.len(),"maxModelRequests":workers.len()},
         });
         let children = repo_batch_requests_derive(&batch_request).unwrap();
-        let ids: Vec<_> = (0..children.len()).map(|index| repo_batch_assignment_id(id, index).unwrap()).collect();
-        let mut rows: Vec<_> = ids.iter().zip(children).map(|(id, request)| assignment(id, request)).collect();
+        let ids: Vec<_> = (0..children.len())
+            .map(|index| repo_batch_assignment_id(id, index).unwrap())
+            .collect();
+        let mut rows: Vec<_> = ids
+            .iter()
+            .zip(children)
+            .map(|(id, request)| assignment(id, request))
+            .collect();
         if invalid {
             rows[1]["value"]["grant"]["tenant"] = json!("foreign");
         }
@@ -1875,38 +2321,74 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     ];
     changes.extend(children);
     changes.extend(invalid_children);
-    call(1, "project.dispatch.commit", json!({
-        "user_id":1,"project_path":project,"head":{"dagPump":{"owned":true}},"expected_revision":0,"changes":changes,
-    }), Some("grants"));
+    call(
+        1,
+        "project.dispatch.commit",
+        json!({
+            "user_id":1,"project_path":project,"head":{"dagPump":{"owned":true}},"expected_revision":0,"changes":changes,
+        }),
+        Some("grants"),
+    );
     let mut foreign = assignment("foreign", request("worker"));
     foreign["value"]["grant"]["owner"] = json!(2);
-    call(2, "project.dispatch.commit", json!({
-        "user_id":2,"project_path":project,"head":{},"expected_revision":0,"changes":[foreign],
-    }), Some("foreign-grant"));
+    call(
+        2,
+        "project.dispatch.commit",
+        json!({
+            "user_id":2,"project_path":project,"head":{},"expected_revision":0,"changes":[foreign],
+        }),
+        Some("foreign-grant"),
+    );
     // A genuine pre-existing pending Turn blocks its own batch child.
-    call(1, "turn.create_pair", json!({
-        "user_id":1,"conversation_id":"stopped","command_id":"busy",
-        "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
-        "input_projection":{"content":"human lane owner"},"config":{},
-    }), Some("busy"));
+    call(
+        1,
+        "turn.create_pair",
+        json!({
+            "user_id":1,"conversation_id":"stopped","command_id":"busy",
+            "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
+            "input_projection":{"content":"human lane owner"},"config":{},
+        }),
+        Some("busy"),
+    );
     let authority = authority_with_database(Some(database.clone()));
     let server = start_server("real-project-consultation", authority.port);
     let post = |kind: &str, field: &str, id: &str, status: u16| {
-        let response = request_with_body(server.address, "POST", &route(kind), None,
-            &json!({"projectPath":project,field:id}).to_string());
-        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}\n{:?}", authority.seen.lock().unwrap());
+        let response = request_with_body(
+            server.address,
+            "POST",
+            &route(kind),
+            None,
+            &json!({"projectPath":project,field:id}).to_string(),
+        );
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}\n{:?}",
+            authority.seen.lock().unwrap()
+        );
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
-    let read = |id: &str| call(1, "project.dispatch.get", json!({
-        "user_id":1,"project_path":project,"collection":"assignments","id":id,
-    }), None)["value"].clone();
+    let read = |id: &str| {
+        call(
+            1,
+            "project.dispatch.get",
+            json!({
+                "user_id":1,"project_path":project,"collection":"assignments","id":id,
+            }),
+            None,
+        )["value"]
+            .clone()
+    };
 
     let legacy_history = format!(
-        "/api/v4/project/coordination/assignments?path={}&assignmentId=legacy", project.display(),
+        "/api/v4/project/coordination/assignments?path={}&assignmentId=legacy",
+        project.display(),
     );
     let before = get(server.address, &legacy_history);
     assert!(before.starts_with("HTTP/1.1 200 "), "{before}");
-    let scopes = format!("/api/v4/project/coordination/scope-changes?path={}", project.display());
+    let scopes = format!(
+        "/api/v4/project/coordination/scope-changes?path={}",
+        project.display()
+    );
     let load_scopes = |url: &str| {
         let response = get(server.address, url);
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
@@ -1916,25 +2398,46 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     let scope_before = load_scopes(&scopes);
     assert_eq!(scope_before[0]["changeId"], scope_id);
     assert_eq!(scope_before[0]["stopConfirmed"], true);
-    assert_eq!(scope_before[0]["notifications"][0]["messageEvidence"], json!({
-        "id":notification_id,"revision":4,"state":"input_confirmed","decision":"accept",
-    }));
-    assert_eq!(scope_before, load_scopes(&format!("{scopes}&commandId=scope-history")));
+    assert_eq!(
+        scope_before[0]["notifications"][0]["messageEvidence"],
+        json!({
+            "id":notification_id,"revision":4,"state":"input_confirmed","decision":"accept",
+        })
+    );
+    assert_eq!(
+        scope_before,
+        load_scopes(&format!("{scopes}&commandId=scope-history"))
+    );
     assert_eq!(load_scopes(&format!("{scopes}&commandId=other")), json!([]));
     assert_eq!(read_legacy()["version"], 1, "GET must not start cutover");
-    let frozen = call(1, "project.dispatch.commit", json!({
-        "user_id":1,"project_path":project,"legacy_cutover":true,
-    }), Some("freeze-legacy-authorization"));
+    let frozen = call(
+        1,
+        "project.dispatch.commit",
+        json!({
+            "user_id":1,"project_path":project,"legacy_cutover":true,
+        }),
+        Some("freeze-legacy-authorization"),
+    );
     assert_eq!(frozen, json!({"ready":false}));
     let (arrived, reached) = mpsc::channel();
     let (release, released) = mpsc::channel();
     *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
-        operation:"project.dispatch.commit", kind:None, disconnect:true, arrived, release:released,
+        operation: "project.dispatch.commit",
+        kind: None,
+        disconnect: true,
+        arrived,
+        release: released,
     });
     let (first_legacy, second_legacy) = std::thread::scope(|scope| {
         let first = scope.spawn(|| post("assignments", "assignmentId", "legacy", 200));
-        let command = reached.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap().unwrap();
-        assert!(command.starts_with("project-dispatch-cutover:"), "{command}");
+        let command = reached
+            .recv_timeout(HTTP_RESPONSE_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        assert!(
+            command.starts_with("project-dispatch-cutover:"),
+            "{command}"
+        );
         assert_eq!(read_legacy()["version"], 2);
         assert_eq!(read_legacy()["value"]["original"]["assignments"][0], legacy);
         assert!(read(&tofu_project::dispatch_repo_ext::seg_key("legacy")).is_null());
@@ -1949,15 +2452,24 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert_eq!(imported["sequence"], 1);
     assert_eq!(imported["record"]["grant"], legacy["grant"]);
     assert_eq!(imported["record"]["request"], legacy["request"]);
-    assert_eq!(imported["record"]["execution"], first_legacy["data"]["execution"].as_object().map(|execution| json!({
-        "attemptId":execution["attemptId"],"turnId":execution["turnId"],
-    })).unwrap());
+    assert_eq!(
+        imported["record"]["execution"],
+        first_legacy["data"]["execution"]
+            .as_object()
+            .map(|execution| json!({
+                "attemptId":execution["attemptId"],"turnId":execution["turnId"],
+            }))
+            .unwrap()
+    );
     let source_receipt = read_legacy();
     assert_eq!(source_receipt["version"], 3);
     assert_eq!(source_receipt["value"]["sourceVersion"], 1);
     assert_eq!(source_receipt["value"]["original"], Value::Null);
     assert_eq!(load_scopes(&scopes), scope_before);
-    assert_eq!(load_scopes(&format!("{scopes}&commandId=scope-history")), scope_before);
+    assert_eq!(
+        load_scopes(&format!("{scopes}&commandId=scope-history")),
+        scope_before
+    );
     let after = get(server.address, &legacy_history);
     let after: Value = serde_json::from_str(after.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(after["data"]["assignments"].as_array().unwrap().len(), 1);
@@ -1975,17 +2487,28 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert_eq!(first, replay);
     let attempt = first["execution"]["attemptId"].as_str().unwrap();
     let task = format!("conversation-attempt:{attempt}");
-    let job = call(1, "worker_job.get", json!({"user_id":1,"task_id":task}), None);
+    let job = call(
+        1,
+        "worker_job.get",
+        json!({"user_id":1,"task_id":task}),
+        None,
+    );
     assert_eq!(job["taskId"], task);
     assert_eq!(job["payload"]["attemptId"], attempt);
-    assert_eq!(read("single")["execution"]["attemptId"], first["execution"]["attemptId"]);
+    assert_eq!(
+        read("single")["execution"]["attemptId"],
+        first["execution"]["attemptId"]
+    );
     assert_eq!(first["execution"]["status"], "pending");
     assert_eq!(first["execution"]["taskId"], task);
 
     let partial = post("batches", "batchId", batch_id, 200)["data"].clone();
     assert_eq!(partial["dispatches"][0]["status"], "accepted");
     assert_eq!(partial["dispatches"][1]["status"], "deferred");
-    assert_eq!(partial["assignments"][0]["execution"]["attemptId"], read(&ids[0])["execution"]["attemptId"]);
+    assert_eq!(
+        partial["assignments"][0]["execution"]["attemptId"],
+        read(&ids[0])["execution"]["attemptId"]
+    );
     assert!(read(&ids[1])["execution"].is_null());
     let replay = post("batches", "batchId", batch_id, 200)["data"].clone();
     assert_eq!(partial, replay);
@@ -2010,11 +2533,19 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
         stream.read_to_string(&mut response).unwrap_or_else(|error| {
             panic!("{endpoint} ({command}) did not complete within {read_budget:?}: {error}\n{response}")
         });
-        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
     let authorize = |input: &Value, status| {
-        mutate("/api/v4/project/coordination/assignments", "browser-assignment", input, status)
+        mutate(
+            "/api/v4/project/coordination/assignments",
+            "browser-assignment",
+            input,
+            status,
+        )
     };
     let requested = request("browser-worker");
     let (created, retry) = std::thread::scope(|scope| {
@@ -2028,29 +2559,53 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     let mut changed = requested;
     changed["model"] = json!("changed-model");
     authorize(&changed, 409);
-    let head = call(1, "project.dispatch.get", json!({
-        "user_id":1,"project_path":project,"collection":"head","id":"root",
-    }), None);
+    let head = call(
+        1,
+        "project.dispatch.get",
+        json!({
+            "user_id":1,"project_path":project,"collection":"head","id":"root",
+        }),
+        None,
+    );
     assert_eq!(head["value"]["state"]["dagPump"]["owned"], true);
     assert_eq!(head["value"]["state"]["phase"], "ready");
     assert_eq!(head["value"]["state"]["counts"]["assignments"], 2);
-    let index = call(1, "project.dispatch.get", json!({
-        "user_id":1,"project_path":project,"collection":"indexes","id":"assignments:order:00000000000000000003",
-    }), None);
+    let index = call(
+        1,
+        "project.dispatch.get",
+        json!({
+            "user_id":1,"project_path":project,"collection":"indexes","id":"assignments:order:00000000000000000003",
+        }),
+        None,
+    );
     assert_eq!(index["value"]["id"], id);
     let stored = read(&tofu_project::dispatch_repo_ext::seg_key(id));
     assert!(read(id).is_null());
     assert_eq!(stored["record"]["grant"]["bindingRevision"], 8);
     assert_eq!(stored["record"]["grant"]["revision"], 1);
-    assert_eq!(stored["record"]["execution"]["attemptId"], created["data"]["execution"]["attemptId"]);
-    let staged = call(1, "turn.create_pair", json!({
-        "user_id":1,"conversation_id":"scope-unqueued","command_id":"project-dispatch:scope-unqueued",
-        "expected_conversation_revision":0,"dispatch_mode":"project_dispatch_birth_v1",
-        "project_birth":{"assignment_id":"scope-unqueued","project_path":project,"tenant":null,"assignment_version":1},
-    }), Some("project-dispatch:scope-unqueued"));
+    assert_eq!(
+        stored["record"]["execution"]["attemptId"],
+        created["data"]["execution"]["attemptId"]
+    );
+    let staged = call(
+        1,
+        "turn.create_pair",
+        json!({
+            "user_id":1,"conversation_id":"scope-unqueued","command_id":"project-dispatch:scope-unqueued",
+            "expected_conversation_revision":0,"dispatch_mode":"project_dispatch_birth_v1",
+            "project_birth":{"assignment_id":"scope-unqueued","project_path":project,"tenant":null,"assignment_version":1},
+        }),
+        Some("project-dispatch:scope-unqueued"),
+    );
     let staged_attempt = staged["projectExecution"]["attemptId"].as_str().unwrap();
     let staged_task = format!("conversation-attempt:{staged_attempt}");
-    assert!(call(1, "worker_job.get", json!({"user_id":1,"task_id":staged_task}), None).is_null());
+    assert!(call(
+        1,
+        "worker_job.get",
+        json!({"user_id":1,"task_id":staged_task}),
+        None
+    )
+    .is_null());
 
     let scope_command = "browser-scope-shrink";
     let scope_request = json!({
@@ -2065,76 +2620,142 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     stale["targets"][1]["grantRevision"] = json!(99);
     mutate(scope_endpoint, scope_command, &stale, 409);
     assert_eq!(read("unsupported")["grant"]["revoked"], false);
-    assert_eq!(read(&tofu_project::dispatch_repo_ext::seg_key(id))["record"]["grant"]["revoked"], false);
+    assert_eq!(
+        read(&tofu_project::dispatch_repo_ext::seg_key(id))["record"]["grant"]["revoked"],
+        false
+    );
     let scoped_history = format!("{scopes}&commandId={scope_command}");
     assert_eq!(load_scopes(&scoped_history), json!([]));
 
-    let set_lead = |version, conversation, command| call(1, "record.put", json!({
-        "namespace":"project.coordination.binding.v1","key":project_key,"expected_version":version,
-        "value":{"projectPath":project,"conversationId":conversation,"revision":version + 8,"availability":"available"},
-    }), Some(command));
+    let set_lead = |version, conversation, command| {
+        call(
+            1,
+            "record.put",
+            json!({
+                "namespace":"project.coordination.binding.v1","key":project_key,"expected_version":version,
+                "value":{"projectPath":project,"conversationId":conversation,"revision":version + 8,"availability":"available"},
+            }),
+            Some(command),
+        )
+    };
     let (arrived, reached) = mpsc::channel();
     let (release, released) = mpsc::channel();
     *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
-        operation:"project.dispatch.commit", kind:None, disconnect:false, arrived, release:released,
+        operation: "project.dispatch.commit",
+        kind: None,
+        disconnect: false,
+        arrived,
+        release: released,
     });
     std::thread::scope(|scope| {
         let stale = scope.spawn(|| mutate(scope_endpoint, scope_command, &scope_request, 409));
-        let command = reached.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap().unwrap();
+        let command = reached
+            .recv_timeout(HTTP_RESPONSE_TIMEOUT)
+            .unwrap()
+            .unwrap();
         assert!(command.starts_with("project-scope-change:"), "{command}");
         set_lead(1, "supported", "rotate-before-scope-commit");
         release.send(()).unwrap();
         stale.join().unwrap();
     });
     assert_eq!(read("unsupported")["grant"]["revoked"], false);
-    assert_eq!(read(&tofu_project::dispatch_repo_ext::seg_key(id))["record"]["grant"]["revoked"], false);
+    assert_eq!(
+        read(&tofu_project::dispatch_repo_ext::seg_key(id))["record"]["grant"]["revoked"],
+        false
+    );
     assert_eq!(load_scopes(&scoped_history), json!([]));
     set_lead(2, "lead", "restore-coordinator-for-new-scope-command");
 
     let view = mutate(scope_endpoint, scope_command, &scope_request, 200)["data"].clone();
     assert_eq!(view["authorityRevoked"], true, "{view}");
     assert_eq!(view["stopConfirmed"], false, "{view}");
-    assert_eq!(view["revocations"][0]["cancellation"]["state"], "unbound", "{view}");
-    assert_eq!(view["revocations"][1]["cancellation"]["state"], "signaled", "{view}");
-    assert_eq!(view["revocations"][2]["cancellation"]["state"], "signaled", "{view}");
-    let staged_job = call(1, "worker_job.get", json!({"user_id":1,"task_id":staged_task}), None);
+    assert_eq!(
+        view["revocations"][0]["cancellation"]["state"], "unbound",
+        "{view}"
+    );
+    assert_eq!(
+        view["revocations"][1]["cancellation"]["state"], "signaled",
+        "{view}"
+    );
+    assert_eq!(
+        view["revocations"][2]["cancellation"]["state"], "signaled",
+        "{view}"
+    );
+    let staged_job = call(
+        1,
+        "worker_job.get",
+        json!({"user_id":1,"task_id":staged_task}),
+        None,
+    );
     assert_eq!(staged_job["payload"]["attemptId"], staged_attempt);
-    assert!(staged_job["cancelRequestedAtMs"].as_u64().is_some_and(|at| at > 0), "{staged_job}");
+    assert!(
+        staged_job["cancelRequestedAtMs"]
+            .as_u64()
+            .is_some_and(|at| at > 0),
+        "{staged_job}"
+    );
     let revoked = read(&tofu_project::dispatch_repo_ext::seg_key(id));
     assert_eq!(revoked["record"]["grant"]["revision"], 2);
     assert_eq!(revoked["record"]["grant"]["revoked"], true);
     assert_eq!(revoked["sequence"], stored["sequence"]);
     assert_eq!(read("unsupported")["grant"]["revision"], 3);
-    let cancelled = call(1, "worker_job.get", json!({
-        "user_id":1,"task_id":created["data"]["execution"]["taskId"],
-    }), None);
-    assert!(cancelled["cancelRequestedAtMs"].as_u64().is_some(), "{cancelled}");
+    let cancelled = call(
+        1,
+        "worker_job.get",
+        json!({
+            "user_id":1,"task_id":created["data"]["execution"]["taskId"],
+        }),
+        None,
+    );
+    assert!(
+        cancelled["cancelRequestedAtMs"].as_u64().is_some(),
+        "{cancelled}"
+    );
     let notifications = view["notifications"].as_array().unwrap();
     assert_eq!(notifications.len(), 3);
     for notification in notifications {
         assert_eq!(notification["state"], "submitted", "{notification}");
-        assert_eq!(notification["messageEvidence"]["id"], notification["messageId"], "{notification}");
+        assert_eq!(
+            notification["messageEvidence"]["id"], notification["messageId"],
+            "{notification}"
+        );
         assert_eq!(notification["messageEvidence"]["state"], "submitted");
         let recipient = notification["recipientId"].as_str().unwrap();
-        let mailbox = format!(r#"{{"owner": 1, "project": {}, "recipient": {}}}"#,
-            serde_json::to_string(&project).unwrap(), serde_json::to_string(recipient).unwrap());
-        let ticket = call(1, "record.get", json!({
-            "namespace":"project.conversation_messages.v1",
-            "key":format!("{:x}:tickets", Sha256::digest(mailbox.as_bytes())),
-        }), None);
+        let mailbox = format!(
+            r#"{{"owner": 1, "project": {}, "recipient": {}}}"#,
+            serde_json::to_string(&project).unwrap(),
+            serde_json::to_string(recipient).unwrap()
+        );
+        let ticket = call(
+            1,
+            "record.get",
+            json!({
+                "namespace":"project.conversation_messages.v1",
+                "key":format!("{:x}:tickets", Sha256::digest(mailbox.as_bytes())),
+            }),
+            None,
+        );
         assert_eq!(ticket["version"], 1, "{ticket}");
     }
     let replay = mutate(scope_endpoint, scope_command, &scope_request, 200);
     assert_eq!(replay["data"], view);
-    let retry = mutate(&format!("{scope_endpoint}/retry"), "browser-scope-retry", &json!({
-        "projectPath":project,"changeId":view["changeId"],
-    }), 200);
+    let retry = mutate(
+        &format!("{scope_endpoint}/retry"),
+        "browser-scope-retry",
+        &json!({
+            "projectPath":project,"changeId":view["changeId"],
+        }),
+        200,
+    );
     assert_eq!(retry["data"], view);
     assert_eq!(load_scopes(&scoped_history), json!([view]));
 
     let stop_command = "browser-stop-project";
     let current = ["single", "legacy", &ids[0], &ids[1], &invalid_ids[0]];
-    let targets: Vec<_> = current.iter().map(|id| json!({"assignmentId":id,"grantRevision":2})).collect();
+    let targets: Vec<_> = current
+        .iter()
+        .map(|id| json!({"assignmentId":id,"grantRevision":2}))
+        .collect();
     let mut stop = json!({
         "projectPath":project,"coordinatorId":"lead","authorizationSource":witness,
         "kind":"stop_project","note":"Stop every grant for this scope","targets":[],
@@ -2144,25 +2765,43 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     stop["targets"] = json!(targets);
     let stopped = mutate(scope_endpoint, stop_command, &stop, 200)["data"].clone();
     assert_eq!(stopped["authorityRevoked"], true, "{stopped}");
-    assert_eq!(stopped["revocations"].as_array().unwrap().len(), current.len());
+    assert_eq!(
+        stopped["revocations"].as_array().unwrap().len(),
+        current.len()
+    );
     let other_tenant = read(&invalid_ids[1]);
     assert_eq!(other_tenant["grant"]["tenant"], "foreign");
     assert_eq!(other_tenant["grant"]["revoked"], false);
     assert_eq!(stopped["stopConfirmed"], false, "{stopped}");
-    assert_eq!(load_scopes(&format!("{scopes}&commandId={stop_command}")), json!([stopped]));
+    assert_eq!(
+        load_scopes(&format!("{scopes}&commandId={stop_command}")),
+        json!([stopped])
+    );
 }
 
 #[test]
 fn public_project_dispatch_preserves_typed_refusal_on_an_authority_without_consultations() {
     let authority = fake_authority();
     let server = start_server("project-dispatch-unsupported", authority.port);
-    let response = request_with_body(server.address, "POST",
-        "/api/v4/project/coordination/assignments/dispatch", None,
-        r#"{"assignmentId":"one","projectPath":"/project"}"#);
+    let response = request_with_body(
+        server.address,
+        "POST",
+        "/api/v4/project/coordination/assignments/dispatch",
+        None,
+        r#"{"assignmentId":"one","projectPath":"/project"}"#,
+    );
     assert!(response.starts_with("HTTP/1.1 501 "), "{response}");
-    assert!(response.contains("project_dispatch_scope_unavailable"), "{response}");
-    assert!(authority.seen.lock().unwrap().iter().all(|(operation, _)|
-        operation != "turn.create_pair" && operation != "turn.attempt.dispatch_worker"));
+    assert!(
+        response.contains("project_dispatch_scope_unavailable"),
+        "{response}"
+    );
+    assert!(authority
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(operation, _)| operation != "turn.create_pair"
+            && operation != "turn.attempt.dispatch_worker"));
 }
 
 #[cfg(unix)]
@@ -2367,34 +3006,53 @@ fn retained_bot_accounts_can_be_disabled_or_cancel_setup_via_real_storage() {
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let credential = json!({"name":"channel.u1.qq.secret","managed":true});
     let seeds = [
-        ("qq", json!({
-            "enabled":true,"appId":"existing-qq-app","credential":credential,
-            "status":{"state":"connected","connectedAtMs":42},
-        })),
-        ("wechat", json!({
-            "enabled":true,"login":{"state":"waiting","content":"fixture"},
-            "status":{"state":"authorizing"},
-        })),
-        ("wecom", json!({
-            "enabled":true,"pairing":{"code":"TEST-PAIR"},
-            "status":{"state":"connected","connectedAtMs":43},
-        })),
+        (
+            "qq",
+            json!({
+                "enabled":true,"appId":"existing-qq-app","credential":credential,
+                "status":{"state":"connected","connectedAtMs":42},
+            }),
+        ),
+        (
+            "wechat",
+            json!({
+                "enabled":true,"login":{"state":"waiting","content":"fixture"},
+                "status":{"state":"authorizing"},
+            }),
+        ),
+        (
+            "wecom",
+            json!({
+                "enabled":true,"pairing":{"code":"TEST-PAIR"},
+                "status":{"state":"connected","connectedAtMs":43},
+            }),
+        ),
     ];
-    let lookup = |channel: &str| json!({"namespace":"channels.v1","key":format!("u1/account/{channel}")});
+    let lookup =
+        |channel: &str| json!({"namespace":"channels.v1","key":format!("u1/account/{channel}")});
     for (channel, seed) in seeds {
         let mut payload = lookup(channel);
         payload["value"] = seed;
         payload["expected_version"] = json!(0);
-        client.command("record.put", payload.as_object(), Some(channel), None).unwrap();
+        client
+            .command("record.put", payload.as_object(), Some(channel), None)
+            .unwrap();
     }
     let server = start_server_in(directory, authority.port, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
     });
     let put = |channel: &str, payload: &str, status| {
         let response = request_with_body(
-            server.address, "PUT", &format!("/api/v4/channels/{channel}"), None, payload,
+            server.address,
+            "PUT",
+            &format!("/api/v4/channels/{channel}"),
+            None,
+            payload,
         );
-        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{channel} {payload}: {response}");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{channel} {payload}: {response}"
+        );
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
     let qq = put("qq", r#"{"enabled":false}"#, 200);
@@ -2411,7 +3069,11 @@ fn retained_bot_accounts_can_be_disabled_or_cancel_setup_via_real_storage() {
     let enable = put("qq", r#"{"enabled":true}"#, 503);
     assert_eq!(enable["code"], "qq_unavailable");
 
-    let saved = |channel| client.query("record.get", lookup(channel).as_object(), None, None).unwrap();
+    let saved = |channel| {
+        client
+            .query("record.get", lookup(channel).as_object(), None, None)
+            .unwrap()
+    };
     let qq = saved("qq");
     assert_eq!(qq["version"], 2);
     assert_eq!(qq["value"]["enabled"], false);
@@ -2481,7 +3143,10 @@ fn text_export_reads_only_the_owned_head_and_tail_from_real_storage() {
         assert!(text.contains(&format!("fragment_{index:02}_end")), "{text}");
     }
     for index in 3..10 {
-        assert!(!text.contains(&format!("fragment_{index:02}_end")), "{text}");
+        assert!(
+            !text.contains(&format!("fragment_{index:02}_end")),
+            "{text}"
+        );
     }
     assert!(text.contains("7 message(s) omitted"), "{text}");
     {
@@ -2606,7 +3271,13 @@ fn compact_honors_current_and_historical_project_bindings_from_real_storage() {
             .unwrap();
     };
     write_binding("bind-router-for-compaction", project, "owned-router", 1, 0);
-    write_binding("mismatched-binding-for-compaction", invalid_project, "", 99, 0);
+    write_binding(
+        "mismatched-binding-for-compaction",
+        invalid_project,
+        "",
+        99,
+        0,
+    );
 
     let server = start_server_in(directory, authority.port, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
@@ -2619,7 +3290,10 @@ fn compact_honors_current_and_historical_project_bindings_from_real_storage() {
             None,
             "{}",
         );
-        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
     let coordinator = compact("owned-router", 200);
@@ -2726,8 +3400,11 @@ fn manual_compaction_over_http(
         ));
         authority_with_owner(Some(database), owner)
     });
-    let authority = sqlite_sidecar.as_ref().map(|sidecar| &sidecar.authority)
-        .or(tofu_authority.as_ref()).unwrap();
+    let authority = sqlite_sidecar
+        .as_ref()
+        .map(|sidecar| &sidecar.authority)
+        .or(tofu_authority.as_ref())
+        .unwrap();
     let connection = if sqlite {
         json!({"backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
             "port":authority.port,"token":TOKEN,"ownerId":owner})
@@ -2739,7 +3416,13 @@ fn manual_compaction_over_http(
         std::fs::write(&path, connection.to_string()).unwrap();
         tofu_storage_client::read_connection_file(&path).unwrap()
     } else {
-        ClientConfig::new("127.0.0.1", authority.port, TOKEN.as_bytes(), owner, Some(1))
+        ClientConfig::new(
+            "127.0.0.1",
+            authority.port,
+            TOKEN.as_bytes(),
+            owner,
+            Some(1),
+        )
     };
     let client = StorageV2Client::new(config).unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
@@ -2747,27 +3430,41 @@ fn manual_compaction_over_http(
         if let Some(sidecar) = &sqlite_sidecar {
             sidecar.seed(operation, payload, command)
         } else {
-            client.command(operation, payload.as_object(), Some(command), None).unwrap()
+            client
+                .command(operation, payload.as_object(), Some(command), None)
+                .unwrap()
         }
     };
     let wallet = "manual-compact-wallet";
     let key = "tofu_live_manual_compact_fixture";
     if paid {
         use sha2::{Digest, Sha256};
-        let account = seed("tenant.user.create", json!({
-            "user_id":wallet, "email":"manual-compact@example.test", "password_hash":"fixture",
-            "display_name":"Paid Compaction", "role":"user", "created_at":100,
-        }), "manual-wallet-owner");
+        let account = seed(
+            "tenant.user.create",
+            json!({
+                "user_id":wallet, "email":"manual-compact@example.test", "password_hash":"fixture",
+                "display_name":"Paid Compaction", "role":"user", "created_at":100,
+            }),
+            "manual-wallet-owner",
+        );
         assert_eq!(account["owner_user_id"], owner);
-        seed("credential.create", json!({
-            "owner_user_id":owner,"tenant_id":"","credential_id":"compact-test-key","account_user_id":wallet,
-            "name":"Compaction fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(key)),
-            "scopes":["conversations"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
-        }), "manual-wallet-key");
+        seed(
+            "credential.create",
+            json!({
+                "owner_user_id":owner,"tenant_id":"","credential_id":"compact-test-key","account_user_id":wallet,
+                "name":"Compaction fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(key)),
+                "scopes":["conversations"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+            }),
+            "manual-wallet-key",
+        );
     }
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
-    let base_url = if paid { format!("http://localhost:{}/v1", address.port()) } else { format!("http://{address}/v1") };
+    let base_url = if paid {
+        format!("http://localhost:{}/v1", address.port())
+    } else {
+        format!("http://{address}/v1")
+    };
     let conversation = "manual-compact-http";
     let mut routing = json!({
         "contract_version": "tofu.model-routing/v2",
@@ -2787,7 +3484,11 @@ fn manual_compaction_over_http(
         let payload = json!({
             "owner_user_id":owner,"tenant_id":"","expected_revision":expected,"document":document,"updated_at":11.0
         });
-        seed("model_routing.commit", payload, &format!("manual-route-{expected}"));
+        seed(
+            "model_routing.commit",
+            payload,
+            &format!("manual-route-{expected}"),
+        );
     };
     put_routing(&routing, 0);
     let source = format!(
@@ -2812,10 +3513,19 @@ fn manual_compaction_over_http(
         let health = client.health(None);
         assert_eq!(health["backend"], "sqlite");
         assert_eq!(health["ownerScopedManualCompaction"], 1);
-        let mut foreign = tofu_storage_client::read_connection_file(&directory.join("test-client-connection.json")).unwrap();
+        let mut foreign = tofu_storage_client::read_connection_file(
+            &directory.join("test-client-connection.json"),
+        )
+        .unwrap();
         foreign.owner_id = owner + 1;
         let other = StorageV2Client::new(foreign).unwrap();
-        let refused = other.query("billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None)
+        let refused = other
+            .query(
+                "billing.wallet.get",
+                json!({"user_id":wallet}).as_object(),
+                None,
+                None,
+            )
             .unwrap_err();
         assert_eq!(refused.code, "database_forbidden");
     }
@@ -2829,7 +3539,9 @@ fn manual_compaction_over_http(
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("server_config.json"), "{}").unwrap();
         if paid {
-            command.env("TOFU_AUTH_MODE", "multi-user").env("TOFUDB_OWNER_ID", owner.to_string())
+            command
+                .env("TOFU_AUTH_MODE", "multi-user")
+                .env("TOFUDB_OWNER_ID", owner.to_string())
                 .env("TOFU_RELAY_BILLING", "true");
             std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
         }
@@ -2870,10 +3582,14 @@ fn manual_compaction_over_http(
     );
 
     if paid {
-        seed("billing.wallet.apply", json!({
-            "user_id":wallet,"kind":"topup","amount_micro":50000,"ref_type":"deposit",
-            "ref_id":"paid-compaction-funds","ledger_id":"paid-compaction-funds"
-        }), "paid-compaction-funds");
+        seed(
+            "billing.wallet.apply",
+            json!({
+                "user_id":wallet,"kind":"topup","amount_micro":50000,"ref_type":"deposit",
+                "ref_id":"paid-compaction-funds","ledger_id":"paid-compaction-funds"
+            }),
+            "paid-compaction-funds",
+        );
     } else {
         routing["revision"] = json!(2);
         routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
@@ -2887,7 +3603,8 @@ fn manual_compaction_over_http(
             responses.push(json!({"prompt_tokens":5700}));
         }
         if complete_usage {
-            responses.push(json!({"prompt_tokens":5700,"completion_tokens":21,"total_tokens":5721}));
+            responses
+                .push(json!({"prompt_tokens":5700,"completion_tokens":21,"total_tokens":5721}));
         }
         for usage in responses {
             let (stream, _) = provider.accept().unwrap();
@@ -2959,14 +3676,34 @@ fn manual_compaction_over_http(
         let (response, duplicate) = compact(server.address);
         assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
         assert_eq!(duplicate["code"], "compaction_already_admitted");
-        assert_eq!(client.query("conversation.get", before.as_object(), None, None).unwrap(), original);
-        let balance = client.query("billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None).unwrap();
+        assert_eq!(
+            client
+                .query("conversation.get", before.as_object(), None, None)
+                .unwrap(),
+            original
+        );
+        let balance = client
+            .query(
+                "billing.wallet.get",
+                json!({"user_id":wallet}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
         assert_eq!(balance["balance_micro"], 50000 - 19661);
         let captured = authority.seen.lock().unwrap();
-        assert_eq!(captured.iter().filter(|(op, _)| op == "compaction_archive.create").count(), 1);
-        assert!(!captured.iter().any(|(op, payload)| op == "billing.wallet.settle"
-            || op == "turn.compact"
-            || (op == "billing.wallet.apply" && payload["kind"] == "request_invoice")));
+        assert_eq!(
+            captured
+                .iter()
+                .filter(|(op, _)| op == "compaction_archive.create")
+                .count(),
+            1
+        );
+        assert!(!captured
+            .iter()
+            .any(|(op, payload)| op == "billing.wallet.settle"
+                || op == "turn.compact"
+                || (op == "billing.wallet.apply" && payload["kind"] == "request_invoice")));
         return;
     }
 
@@ -2978,19 +3715,28 @@ fn manual_compaction_over_http(
         let (arrived, reached) = mpsc::channel();
         let (release, released) = mpsc::channel();
         *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
-            operation, kind, disconnect: true, arrived, release: released,
+            operation,
+            kind,
+            disconnect: true,
+            arrived,
+            release: released,
         });
         let mut interrupted = TcpStream::connect(server.address).unwrap();
         write!(interrupted,
             "POST /api/v4/conversations/{conversation}/compact HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {key}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         ).unwrap();
-        let command_id = reached.recv_timeout(Duration::from_secs(10))
-            .expect("API reached the selected pre-commit window").unwrap();
+        let command_id = reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("API reached the selected pre-commit window")
+            .unwrap();
         assert!(!command_id.is_empty());
         if matches!(crash, CompactionCrash::BeforePublish) {
             use sha2::{Digest, Sha256};
             let key = json!([owner, "", conversation, original["metadata"]["rev"]]);
-            let id = format!("manual-compaction:manual-compact-{:x}", Sha256::digest(key.to_string()));
+            let id = format!(
+                "manual-compaction:manual-compact-{:x}",
+                Sha256::digest(key.to_string())
+            );
             let expected = if sqlite {
                 format!("native-sql:{owner}:{:x}", Sha256::digest(id.as_bytes()))
             } else {
@@ -2998,14 +3744,24 @@ fn manual_compaction_over_http(
             };
             assert_eq!(command_id, expected);
         }
-        assert_eq!(client.query("conversation.get", before.as_object(), None, None).unwrap(), original);
+        assert_eq!(
+            client
+                .query("conversation.get", before.as_object(), None, None)
+                .unwrap(),
+            original
+        );
 
         let balance_query = json!({"user_id":wallet});
-        let before_restart = client.query("billing.wallet.get", balance_query.as_object(), None, None).unwrap();
-        assert_eq!(before_restart["balance_micro"], match crash {
-            CompactionCrash::BeforeInvoice => 50000 - 19661,
-            CompactionCrash::BeforePublish => 50000 - 6840,
-        });
+        let before_restart = client
+            .query("billing.wallet.get", balance_query.as_object(), None, None)
+            .unwrap();
+        assert_eq!(
+            before_restart["balance_micro"],
+            match crash {
+                CompactionCrash::BeforeInvoice => 50000 - 19661,
+                CompactionCrash::BeforePublish => 50000 - 6840,
+            }
+        );
         drop(server);
         drop(interrupted);
         release.send(()).unwrap();
@@ -3052,13 +3808,26 @@ fn manual_compaction_over_http(
     let billable = success["receipt"]["summary"]["route"]["billableMicro"].as_i64();
     assert_eq!(billable, Some(if paid { 6840 } else { 0 }));
     if paid {
-        let balance = client.query("billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None).unwrap();
+        let balance = client
+            .query(
+                "billing.wallet.get",
+                json!({"user_id":wallet}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
         assert_eq!(balance["balance_micro"], 50000 - 6840);
         let captured = authority.seen.lock().unwrap();
-        let steps: Vec<_> = captured.iter().filter(|(op,payload)| {
-            matches!(op.as_str(),"billing.wallet.apply" | "billing.wallet.settle" | "turn.compact")
-              && (op != "billing.wallet.apply" || payload["kind"] != "topup")
-        }).map(|(op,body)| (op.as_str(),body["kind"].as_str())).collect();
+        let steps: Vec<_> = captured
+            .iter()
+            .filter(|(op, payload)| {
+                matches!(
+                    op.as_str(),
+                    "billing.wallet.apply" | "billing.wallet.settle" | "turn.compact"
+                ) && (op != "billing.wallet.apply" || payload["kind"] != "topup")
+            })
+            .map(|(op, body)| (op.as_str(), body["kind"].as_str()))
+            .collect();
         let mut expected = vec![
             ("billing.wallet.apply", Some("reserve")), // Earlier insufficient funds.
             ("billing.wallet.apply", Some("reserve")),
@@ -3078,9 +3847,15 @@ fn manual_compaction_over_http(
         }
         assert_eq!(steps, expected);
         if matches!(crash, Some(CompactionCrash::BeforePublish)) {
-            let turns: Vec<_> = captured.iter().filter(|(operation, _)| operation == "turn.compact")
-                .map(|(_, payload)| payload).collect();
-            assert_eq!(turns[0], turns[1], "retried Turn payload must match the original");
+            let turns: Vec<_> = captured
+                .iter()
+                .filter(|(operation, _)| operation == "turn.compact")
+                .map(|(_, payload)| payload)
+                .collect();
+            assert_eq!(
+                turns[0], turns[1],
+                "retried Turn payload must match the original"
+            );
         }
     }
     if sqlite {
@@ -3091,11 +3866,23 @@ fn manual_compaction_over_http(
             "user_id":wallet, "ref_id":request_id, "reserved_micro":19661, "actual_micro":1,
             "release_id":"altered-compaction-release", "debit_id":"altered-compaction-debit",
         });
-        let refused = client.command("billing.wallet.settle", altered.as_object(),
-            Some("wrong-compaction-settlement"), None).unwrap_err();
+        let refused = client
+            .command(
+                "billing.wallet.settle",
+                altered.as_object(),
+                Some("wrong-compaction-settlement"),
+                None,
+            )
+            .unwrap_err();
         assert_eq!(refused.code, "database_conflict");
-        let balance = client.query("billing.wallet.get",
-            json!({"user_id":wallet}).as_object(), None, None).unwrap();
+        let balance = client
+            .query(
+                "billing.wallet.get",
+                json!({"user_id":wallet}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
         assert_eq!(balance["balance_micro"], 50000 - 6840);
     }
     let current = client
@@ -3152,17 +3939,21 @@ fn manual_compaction_over_http(
         assert!(headers.contains(&format!(
             "content-disposition: attachment; filename=\"compaction-{safe_id}{suffix}.json\""
         )));
-        assert!(headers.lines().any(|line| line == format!("content-length: {}", body.len())));
+        assert!(headers
+            .lines()
+            .any(|line| line == format!("content-length: {}", body.len())));
         let parsed: Value = serde_json::from_str(body).unwrap();
         let mut selected_view = archive_request.clone();
         selected_view["include_messages"] = json!(!after);
         selected_view["include_post_messages"] = json!(after);
-        let stored_view = client.query(
-            "compaction_archive.get",
-            selected_view.as_object(),
-            None,
-            None,
-        ).unwrap();
+        let stored_view = client
+            .query(
+                "compaction_archive.get",
+                selected_view.as_object(),
+                None,
+                None,
+            )
+            .unwrap();
         assert_eq!(parsed["archive"], stored_view["archive"]);
         assert!(parsed.get("data").is_none());
         if after {
@@ -3177,19 +3968,23 @@ fn manual_compaction_over_http(
         let response = request_with_token(server.address, "HEAD", &url, paid.then_some(key));
         let (headers, contents) = response.split_once("\r\n\r\n").unwrap();
         assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
-        assert!(headers.lines().any(|line| line.eq_ignore_ascii_case(&format!(
-            "content-length: {}", body.len()
-        ))));
+        assert!(headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case(&format!("content-length: {}", body.len()))));
         assert!(contents.is_empty());
     }
     let unknown = format!("/api/v4/conversations/{conversation}/compactions/missing?download=true");
     let response = request_with_token(server.address, "GET", &unknown, paid.then_some(key));
     assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
-    assert!(!response.to_ascii_lowercase().contains("content-disposition:"));
+    assert!(!response
+        .to_ascii_lowercase()
+        .contains("content-disposition:"));
     if paid {
         let response = get(server.address, &format!("{path}?download=true"));
         assert!(response.starts_with("HTTP/1.1 401 "), "{response}");
-        assert!(!response.to_ascii_lowercase().contains("content-disposition:"));
+        assert!(!response
+            .to_ascii_lowercase()
+            .contains("content-disposition:"));
     }
 }
 
@@ -3205,14 +4000,27 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
     let root = scratch("native-project-dag");
     let backend = fake_authority_for_project(Some(root.join("db")));
     let client = StorageV2Client::new(ClientConfig::new(
-        "127.0.0.1", backend.port, TOKEN.as_bytes(), 1, Some(1),
-    )).unwrap();
+        "127.0.0.1",
+        backend.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let project = "/fixture/dag";
-    client.command("conversation.create", json!({
-        "conv_id": "dag-project-lead", "user_id": 1,
-        "settings": {"projectPath": project, "model": "fixture"},
-    }).as_object(), Some("dag-lead"), None).unwrap();
+    client
+        .command(
+            "conversation.create",
+            json!({
+                "conv_id": "dag-project-lead", "user_id": 1,
+                "settings": {"projectPath": project, "model": "fixture"},
+            })
+            .as_object(),
+            Some("dag-lead"),
+            None,
+        )
+        .unwrap();
     client.command("record.put", json!({
         "namespace": "project.coordination.binding.v1",
         "key": format!("1:{:x}", Sha256::digest(project.as_bytes())),
@@ -3235,13 +4043,17 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
                 thread::sleep(Duration::from_millis(5));
                 continue;
             };
-            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut length = 0;
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                if line == "\r\n" || line.is_empty() { break; }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
                 if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     length = value.trim().parse::<usize>().unwrap();
                 }
@@ -3268,25 +4080,41 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
     ]}).to_string();
     let mut stream = TcpStream::connect(server.address).unwrap();
     // Admission waits for the worker launch before writing the HTTP response.
-    stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+    stream
+        .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+        .unwrap();
     stream.write_all(format!(
         "POST /api/v4/projects/dags?project_path=%2Ffixture%2Fdag HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: fixture-dag\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
     ).as_bytes()).unwrap();
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read DAG admission response");
+    stream
+        .read_to_string(&mut response)
+        .expect("read DAG admission response");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     for call in ["first worker", "dependent worker", "coordinator wake"] {
-        model_calls.recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+        model_calls
+            .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
             .unwrap_or_else(|error| panic!("missing {call} model call: {error}; HTTP {response}"));
     }
     drop(model_stop);
     model.join().unwrap();
-    assert_eq!(model_calls.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert_eq!(
+        model_calls.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    );
 
     for id in ["first", "second"] {
-        let node = client.query("project.dispatch.get", json!({
-            "user_id": 1, "project_path": project, "collection": "task_nodes", "id": id,
-        }).as_object(), None, None).unwrap();
+        let node = client
+            .query(
+                "project.dispatch.get",
+                json!({
+                    "user_id": 1, "project_path": project, "collection": "task_nodes", "id": id,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
         assert_eq!(node["value"]["state"]["status"], "succeeded", "{node}");
     }
 }

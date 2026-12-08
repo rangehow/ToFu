@@ -34,7 +34,9 @@ mod consultation;
 #[cfg(unix)]
 mod file_actions;
 mod integration;
-pub(super) use consultation::{read_assignment_history, read_batch_receipt, read_router_worker_summary};
+pub(super) use consultation::{
+    read_assignment_history, read_batch_receipt, read_router_worker_summary,
+};
 
 pub(super) async fn resume_responsibility_publication(
     routes: &NativeRoutes,
@@ -45,14 +47,33 @@ pub(super) async fn resume_responsibility_publication(
     request_id: &str,
 ) -> Response<BoxBody> {
     let Some(command) = row["commandId"].as_str().and_then(|id| id.parse().ok()) else {
-        return v4_bad_request(method, "Invalid responsibility publication identity", path, request_id);
+        return v4_bad_request(
+            method,
+            "Invalid responsibility publication identity",
+            path,
+            request_id,
+        );
     };
     let Some(request) = row["view"]["request"].as_object() else {
-        return v4_bad_request(method, "Invalid responsibility publication request", path, request_id);
+        return v4_bad_request(
+            method,
+            "Invalid responsibility publication request",
+            path,
+            request_id,
+        );
     };
     let mut headers = HeaderMap::new();
     headers.insert("idempotency-key", command);
-    consultation::responsibility::create(routes, method, path, &headers, auth, request.clone(), request_id).await
+    consultation::responsibility::create(
+        routes,
+        method,
+        path,
+        &headers,
+        auth,
+        request.clone(),
+        request_id,
+    )
+    .await
 }
 
 use crate::auth::AuthContext;
@@ -401,7 +422,10 @@ pub(crate) async fn handle(
         }
         (&Method::POST, "/api/v4/project/undo" | "/api/v4/project/redo") => {
             #[cfg(unix)]
-            return Some(file_actions::handle(routes, method, path, headers, body, principal, request_id).await);
+            return Some(
+                file_actions::handle(routes, method, path, headers, body, principal, request_id)
+                    .await,
+            );
             #[cfg(not(unix))]
             return Some(file_history_mutation_unsupported(method, path, request_id));
         }
@@ -426,19 +450,31 @@ pub(crate) async fn handle(
         (&Method::GET | &Method::HEAD, "/api/v4/project/integration/status") => {
             Some(integration::status(routes, method, path, query, principal, request_id).await)
         }
-        (&Method::POST, "/api/v4/project/integration/create" | "/api/v4/project/integration/register"
-            | "/api/v4/project/integration/discard" | "/api/v4/project/integration/checkpoint"
-            | "/api/v4/project/integration/submit" | "/api/v4/project/integration/retry") => {
-            Some(integration::writer::mutate(routes, method, path, headers, body, principal, request_id).await)
-        }
-        (&Method::POST, "/api/v4/project/integration/prune") => {
-            Some(integration::repository::prune(method, path, headers, body, principal, request_id).await)
-        }
         (
             &Method::POST,
-            "/api/v4/project/integration/promote"
-            | "/api/v4/project/integration/reconcile-head",
-        ) => Some(integration::repository::update_refs(routes, method, path, headers, body, principal, request_id).await),
+            "/api/v4/project/integration/create"
+            | "/api/v4/project/integration/register"
+            | "/api/v4/project/integration/discard"
+            | "/api/v4/project/integration/checkpoint"
+            | "/api/v4/project/integration/submit"
+            | "/api/v4/project/integration/retry",
+        ) => Some(
+            integration::writer::mutate(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        (&Method::POST, "/api/v4/project/integration/prune") => Some(
+            integration::repository::prune(method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        (
+            &Method::POST,
+            "/api/v4/project/integration/promote" | "/api/v4/project/integration/reconcile-head",
+        ) => Some(
+            integration::repository::update_refs(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await,
+        ),
         (&Method::POST, "/api/v4/project/brain/checkers/run") => {
             handle_checker_run(routes, method, path, headers, body, principal, request_id).await
         }
@@ -1055,9 +1091,12 @@ pub(super) fn file_history_mutation_unsupported(
     request_id: &str,
 ) -> Response<BoxBody> {
     v4_problem_with_code(
-        method, StatusCode::NOT_IMPLEMENTED, "file_history_mutation_unsupported",
+        method,
+        StatusCode::NOT_IMPLEMENTED,
+        "file_history_mutation_unsupported",
         "File history mutation requires the project journal and filesystem write authority",
-        path, request_id,
+        path,
+        request_id,
     )
 }
 
@@ -1628,8 +1667,17 @@ async fn handle_checker_run(
             request_id,
         ));
     }
-    let Some(version) = parsed.get("version").and_then(Value::as_i64).filter(|version| *version > 0) else {
-        return Some(v4_bad_request(method, "A positive checker version is required", path, request_id));
+    let Some(version) = parsed
+        .get("version")
+        .and_then(Value::as_i64)
+        .filter(|version| *version > 0)
+    else {
+        return Some(v4_bad_request(
+            method,
+            "A positive checker version is required",
+            path,
+            request_id,
+        ));
     };
     let work = match parsed.get("workId") {
         None => "",
@@ -1637,47 +1685,108 @@ async fn handle_checker_run(
         _ => return Some(v4_bad_request(method, "Invalid workId", path, request_id)),
     };
     let project_key = project.to_string_lossy().into_owned();
-    let projection = match super::projects::read_brain_projection(routes, owner, &project_key).await {
+    let projection = match super::projects::read_brain_projection(routes, owner, &project_key).await
+    {
         Ok(projection) => projection,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let definition = projection.get("checkers").and_then(Value::as_array)
-        .and_then(|checkers| checkers.iter().find(|checker| {
-            checker["checkerId"] == checker_id && checker["version"] == version
-        }));
+    let definition = projection
+        .get("checkers")
+        .and_then(Value::as_array)
+        .and_then(|checkers| {
+            checkers
+                .iter()
+                .find(|checker| checker["checkerId"] == checker_id && checker["version"] == version)
+        });
     let Some(definition) = definition else {
-        return Some(v4_bad_request(method, "Unknown checker version", path, request_id));
+        return Some(v4_bad_request(
+            method,
+            "Unknown checker version",
+            path,
+            request_id,
+        ));
     };
-    let definition = match tofu_turn_lifecycle::project_domain::validate_checker_definition(definition) {
-        Ok(definition) => definition,
-        Err(_) => return Some(v4_internal_error(method, "project_checker_definition_invalid", path, request_id)),
-    };
+    let definition =
+        match tofu_turn_lifecycle::project_domain::validate_checker_definition(definition) {
+            Ok(definition) => definition,
+            Err(_) => {
+                return Some(v4_internal_error(
+                    method,
+                    "project_checker_definition_invalid",
+                    path,
+                    request_id,
+                ))
+            }
+        };
     let Some(port) = routes.task_execution().cloned() else {
-        return Some(v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE, "project_checker_unavailable",
-            "The native project checker service is unavailable", path, request_id));
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "project_checker_unavailable",
+            "The native project checker service is unavailable",
+            path,
+            request_id,
+        ));
     };
     let label = definition["label"].clone();
-    let outcome = tokio::task::spawn_blocking(move || port.run_project_checker(owner, &project, &definition)).await;
+    let outcome =
+        tokio::task::spawn_blocking(move || port.run_project_checker(owner, &project, &definition))
+            .await;
     let mut result = match outcome {
         Ok(Ok(Value::Object(result))) => result,
-        Ok(Err(error)) => return Some(v4_problem_with_code(method, error.status, &error.code, &error.detail, path, request_id)),
-        _ => return Some(v4_internal_error(method, "project_checker_result_invalid", path, request_id)),
+        Ok(Err(error)) => {
+            return Some(v4_problem_with_code(
+                method,
+                error.status,
+                &error.code,
+                &error.detail,
+                path,
+                request_id,
+            ))
+        }
+        _ => {
+            return Some(v4_internal_error(
+                method,
+                "project_checker_result_invalid",
+                path,
+                request_id,
+            ))
+        }
     };
     result.extend(Map::from_iter([
-        ("checker_id".into(), json!(checker_id)), ("version".into(), json!(version)),
-        ("label".into(), label), ("work_id".into(), json!(work)),
-        ("reason".into(), json!("manual")), ("timestamp".into(), json!((now_seconds() * 1000.0) as u64)),
+        ("checker_id".into(), json!(checker_id)),
+        ("version".into(), json!(version)),
+        ("label".into(), label),
+        ("work_id".into(), json!(work)),
+        ("reason".into(), json!("manual")),
+        ("timestamp".into(), json!((now_seconds() * 1000.0) as u64)),
     ]));
-    let result = tofu_turn_lifecycle::domain_batch2_ops::build_checker_result(&Value::Object(result));
+    let result =
+        tofu_turn_lifecycle::domain_batch2_ops::build_checker_result(&Value::Object(result));
     let Ok(id) = random_hex(16) else {
-        return Some(v4_internal_error(method, "internal_error", path, request_id));
+        return Some(v4_internal_error(
+            method,
+            "internal_error",
+            path,
+            request_id,
+        ));
     };
     let saved = super::projects::brain_command(
-        routes, "project_brain.checker.result", &project_key, owner,
-        format!("project-checker-run:{id}"), Map::from_iter([("result".into(), result.clone())]),
-    ).await;
+        routes,
+        "project_brain.checker.result",
+        &project_key,
+        owner,
+        format!("project-checker-run:{id}"),
+        Map::from_iter([("result".into(), result.clone())]),
+    )
+    .await;
     Some(match saved {
-        Ok(_) => v4_json_response(method, StatusCode::OK, &json!({"result":result}), request_id),
+        Ok(_) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"result":result}),
+            request_id,
+        ),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     })
 }
@@ -1841,8 +1950,11 @@ async fn handle_coordination_dispatch_post(
                     request_id,
                 ));
             }
-            Some(Value::String(s)) if s.trim().is_empty()
-                && !(path == "/api/v4/project/coordination/assignments/review" && *req_key == "note") => {
+            Some(Value::String(s))
+                if s.trim().is_empty()
+                    && !(path == "/api/v4/project/coordination/assignments/review"
+                        && *req_key == "note") =>
+            {
                 return Some(v4_bad_request(
                     method,
                     &format!("'{req_key}' must be non-empty"),
@@ -1862,40 +1974,52 @@ async fn handle_coordination_dispatch_post(
         "/api/v4/project/coordination/batches/dispatch" => Some(("batchId", true)),
         _ => None,
     } {
-        return Some(consultation::dispatch(routes, method, path, auth, &parsed, id_field, batch, request_id).await);
+        return Some(
+            consultation::dispatch(
+                routes, method, path, auth, &parsed, id_field, batch, request_id,
+            )
+            .await,
+        );
     }
     if path == "/api/v4/project/coordination/assignments/review" {
         return Some(consultation::review(routes, method, path, auth, &parsed, request_id).await);
     }
     if path == "/api/v4/project/coordination/assignments/publish" {
-        return Some(consultation::publication::publish(
-            routes, method, path, auth, &parsed, request_id,
-        ).await);
+        return Some(
+            consultation::publication::publish(routes, method, path, auth, &parsed, request_id)
+                .await,
+        );
     }
     if path == "/api/v4/project/coordination/assignments/revoke" {
         return Some(consultation::revoke(routes, method, path, auth, &parsed, request_id).await);
     }
-    if matches!(path, "/api/v4/project/coordination/scope-changes" | "/api/v4/project/coordination/scope-changes/retry") {
-        return Some(consultation::scope_change::write(
-            routes, method, path, headers, auth, parsed, request_id,
-        ).await);
+    if matches!(
+        path,
+        "/api/v4/project/coordination/scope-changes"
+            | "/api/v4/project/coordination/scope-changes/retry"
+    ) {
+        return Some(
+            consultation::scope_change::write(
+                routes, method, path, headers, auth, parsed, request_id,
+            )
+            .await,
+        );
     }
     if path == "/api/v4/project/coordination/responsibilities" {
-        return Some(consultation::responsibility::create(
-            routes, method, path, headers, auth,
-            parsed, request_id,
-        ).await);
+        return Some(
+            consultation::responsibility::create(
+                routes, method, path, headers, auth, parsed, request_id,
+            )
+            .await,
+        );
     }
-    if matches!(path, "/api/v4/project/coordination/assignments" | "/api/v4/project/coordination/batches") {
-        return Some(consultation::authorize(
-            routes,
-            method,
-            path,
-            headers,
-            auth,
-            parsed,
-            request_id,
-        ).await);
+    if matches!(
+        path,
+        "/api/v4/project/coordination/assignments" | "/api/v4/project/coordination/batches"
+    ) {
+        return Some(
+            consultation::authorize(routes, method, path, headers, auth, parsed, request_id).await,
+        );
     }
     Some(crate::routes::v4_native_route_unavailable(
         method,

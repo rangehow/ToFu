@@ -1,4 +1,11 @@
-use std::io;
+use super::{
+    adjust_owner_index, asset_entity_key, asset_raw, digest_index_insert, digest_index_remove,
+    document_chunk_logical_key, document_entity_key, document_raw, in_queue_class, invalid_data,
+    is_scoped, link_raw, ordinal_raw, owner_key, parse_chunk_key, push_text, queue_delete,
+    queue_insert, reverse_raw, scan_prefix, term_raw, write_asset_record, write_chunk_record,
+    write_document_record, AssetRecord, ChunkRecord, DocumentRecord, ValidatedDocument,
+    ASSET_LOGICAL_NAMESPACE, CHUNK_LOGICAL_NAMESPACE, DOCUMENT_LOGICAL_NAMESPACE,
+};
 use crate::authority::AuthorityDatabase;
 use crate::authority::AuthorityTransaction;
 use crate::generated_tofudb_ir::KNOWLEDGE_ASSET_CHUNK_REVERSE_NAMESPACE;
@@ -10,7 +17,7 @@ use crate::generated_tofudb_ir::MAX_KNOWLEDGE_CHUNKS_PER_DOCUMENT;
 use crate::generated_tofudb_ir::MAX_KNOWLEDGE_CHUNK_DOCUMENT_BYTES;
 use crate::generated_tofudb_ir::MAX_KNOWLEDGE_SEARCH_POSTINGS_SCAN;
 use crate::versioned_document;
-use super::{ASSET_LOGICAL_NAMESPACE, AssetRecord, CHUNK_LOGICAL_NAMESPACE, ChunkRecord, DOCUMENT_LOGICAL_NAMESPACE, DocumentRecord, ValidatedDocument, adjust_owner_index, asset_entity_key, asset_raw, digest_index_insert, digest_index_remove, document_chunk_logical_key, document_entity_key, document_raw, in_queue_class, invalid_data, is_scoped, link_raw, ordinal_raw, owner_key, parse_chunk_key, push_text, queue_delete, queue_insert, reverse_raw, scan_prefix, term_raw, write_asset_record, write_chunk_record, write_document_record};
+use std::io;
 
 // ---------------------------------------------------------------------------
 // Document lifecycle: shared insert/cascade used by create/replace/delete.
@@ -151,7 +158,6 @@ pub(super) fn insert_document(
     adjust_owner_index(database, transaction, queue_contribution)?;
     Ok(())
 }
-
 
 pub(super) fn cascade_delete_document(
     database: &AuthorityDatabase,

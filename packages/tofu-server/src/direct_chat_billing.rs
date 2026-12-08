@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use http::StatusCode;
-use serde_json::{json, Value};
-use tofu_core_rs::engine::provider_routing::ProviderDialect;
 use crate::execution_host::direct_billing::{
     DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
 };
+use http::StatusCode;
+use serde_json::{json, Value};
+use tofu_core_rs::engine::provider_routing::ProviderDialect;
 use tofu_front_host::routes::execution::{
     direct_model_pricing::direct_chat_request_owner, DirectChatAdmission, DirectChatSettlement,
     TaskExecutionFailure,
@@ -134,9 +134,12 @@ impl DirectChatSettlement for AdmittedChat {
             )
         };
         if self.dialect == ProviderDialect::Anthropic
-            && [("cache_read_input_tokens", self.rates[2]), ("cache_creation_input_tokens", self.rates[3])]
-                .into_iter()
-                .any(|(field, rate)| rate > 0.0 && usage[field].as_u64().is_none())
+            && [
+                ("cache_read_input_tokens", self.rates[2]),
+                ("cache_creation_input_tokens", self.rates[3]),
+            ]
+            .into_iter()
+            .any(|(field, rate)| rate > 0.0 && usage[field].as_u64().is_none())
         {
             return Err(pending_usage());
         }

@@ -95,8 +95,9 @@ pub(crate) fn recover(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     let lookup = json!({"task_id":task_id, "user_id":owner});
     let row = scheduler_get(session, lookup.as_object().expect("retained schedule lookup"))?;
     let unchanged = || Ok(json!({"changed":false}));
-    let Some((scope, scheduled_at)) = deadline::retained_schedule(&row, request.user_id, digest)
-    else { return unchanged() };
+    let Some((scope, scheduled_at)) = deadline::retained_schedule(&row, request.user_id, digest) else {
+        return unchanged();
+    };
     if !scope_is_current(session, &scope)? {
         return unchanged();
     }
@@ -108,7 +109,10 @@ pub(crate) fn recover(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     let Some(conversation) = session.fetch_one_for_update(
         "SELECT settings_json FROM storage_conversations WHERE id=? AND user_id=?",
         &crate::params![&scope.coordinator_id, owner],
-    )? else { return unchanged() };
+    )?
+    else {
+        return unchanged();
+    };
     let settings = crate::codec::load(conversation.get("settings_json"))?;
     let model = deadline::recovery_model(&settings, &request.default_model);
     let now_ms = super::core::now_ms() as u64;

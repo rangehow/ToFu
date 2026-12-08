@@ -256,7 +256,9 @@ impl StorageProjection for LiveProjection {
             let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
             let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
             let delta_bytes = content_chunk.len().saturating_add(thinking_chunk.len());
-            if delta_bytes <= tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES {
+            if delta_bytes
+                <= tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES
+            {
                 if !content_chunk.is_empty() {
                     guard.content.push_str(content_chunk);
                 }
@@ -265,10 +267,14 @@ impl StorageProjection for LiveProjection {
                 }
                 let mut ops = Vec::with_capacity(2);
                 if !content_chunk.is_empty() {
-                    ops.push(json!({"op": "append_text", "path": ["content"], "value": content_chunk}));
+                    ops.push(
+                        json!({"op": "append_text", "path": ["content"], "value": content_chunk}),
+                    );
                 }
                 if !thinking_chunk.is_empty() {
-                    ops.push(json!({"op": "append_text", "path": ["thinking"], "value": thinking_chunk}));
+                    ops.push(
+                        json!({"op": "append_text", "path": ["thinking"], "value": thinking_chunk}),
+                    );
                 }
                 let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
                 let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);

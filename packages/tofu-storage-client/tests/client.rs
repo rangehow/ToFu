@@ -282,12 +282,16 @@ fn refuses_to_commit_a_response_file_that_requires_credential_redaction() {
         "GITHUB_TOKEN",
         Some("ghp_0123456789abcdef"),
     )])));
-    let refused = storage.command(
-        "artifact.create",
-        Some(&object(json!({"source":"response_file","content":"Token ghp_0123456789abcdef"}))),
-        Some("must-not-issue"),
-        None,
-    ).unwrap_err();
+    let refused = storage
+        .command(
+            "artifact.create",
+            Some(&object(
+                json!({"source":"response_file","content":"Token ghp_0123456789abcdef"}),
+            )),
+            Some("must-not-issue"),
+            None,
+        )
+        .unwrap_err();
     assert_eq!(refused.code, "database_forbidden");
     assert!(refused.request_not_dispatched);
     assert!(daemon.seen().is_empty());

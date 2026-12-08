@@ -40,7 +40,9 @@ fn assert_owned_image_turn(server: &RunningServer, root: &Path, connection: &Val
         body.extend_from_slice(bytes);
         body.extend_from_slice(b"\r\n--image-draft--\r\n");
         let mut socket = TcpStream::connect(server.address).unwrap();
-        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        socket
+            .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+            .unwrap();
         write!(socket,
             "POST /api/v4/media/attachments HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=image-draft\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len(),
@@ -48,7 +50,10 @@ fn assert_owned_image_turn(server: &RunningServer, root: &Path, connection: &Val
         socket.write_all(&body).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with(&format!("HTTP/1.1 {expected_status} ")), "{response}");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {expected_status} ")),
+            "{response}"
+        );
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
     let first = upload(PNG_BYTES, 200);
@@ -60,18 +65,28 @@ fn assert_owned_image_turn(server: &RunningServer, root: &Path, connection: &Val
     let repeat = upload(PNG_BYTES, 200);
     assert_eq!(repeat["data"]["duplicate"], true);
     assert_eq!(&repeat["data"]["attachment"], attachment);
-    assert_eq!(upload(b"<svg/>", 415)["code"], "attachment_format_unsupported");
+    assert_eq!(
+        upload(b"<svg/>", 415)["code"],
+        "attachment_format_unsupported"
+    );
 
     let source = attachment["sourceUrl"].as_str().unwrap();
     let content = request_with_body_bytes(server.address, "GET", source, None, "");
-    let body_start = content.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+    let body_start = content
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap()
+        + 4;
     let header = String::from_utf8_lossy(&content[..body_start]).to_ascii_lowercase();
     assert!(header.starts_with("http/1.1 200 "));
     assert!(header.contains("content-type: image/png\r\n"));
     assert!(header.contains("x-content-type-options: nosniff\r\n"));
     assert_eq!(&content[body_start..], PNG_BYTES);
 
-    let delete = format!("/api/v4/media/attachments/{}?draft=1", attachment["attachmentId"].as_str().unwrap());
+    let delete = format!(
+        "/api/v4/media/attachments/{}?draft=1",
+        attachment["attachmentId"].as_str().unwrap()
+    );
     assert!(request(server.address, "DELETE", &delete).starts_with("HTTP/1.1 200 "));
     assert!(request(server.address, "GET", source).starts_with("HTTP/1.1 404 "));
 
@@ -87,18 +102,28 @@ fn assert_owned_image_turn(server: &RunningServer, root: &Path, connection: &Val
             &json!({
                 "commandId":command,"message":{"text":"","images":images},
                 "conversation":{"allowCreate":true},"config":{"model":"gpt-4.1"},
-            }).to_string(),
+            })
+            .to_string(),
         );
-        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
-    send("missing-source", json!([{"kind":"image","attachmentId":"missing-image"}]), 409);
+    send(
+        "missing-source",
+        json!([{"kind":"image","attachmentId":"missing-image"}]),
+        409,
+    );
     let input = json!([
         {"kind":"image","attachmentId":id,"sourceUrl":"file:///forged.png","imageDigest":"forged"},
         {"kind":"image","attachmentId":id},
     ]);
     let admitted = send("owned-image", input.clone(), 200);
-    let images = admitted["data"]["submittedTurn"]["projection"]["images"].as_array().unwrap();
+    let images = admitted["data"]["submittedTurn"]["projection"]["images"]
+        .as_array()
+        .unwrap();
     assert_eq!(images.len(), 2);
     assert_eq!(images[0], images[1]);
     let stored = &images[0];
@@ -117,7 +142,9 @@ fn assert_owned_image_turn(server: &RunningServer, root: &Path, connection: &Val
     replacement.extend_from_slice(b"\0\0\0\x11tEXtTitle\0Replacement\xadV\x18\xfd");
     replacement.extend_from_slice(&PNG_BYTES[PNG_BYTES.len() - 12..]);
     let replacement = upload(&replacement, 200);
-    let replacement_id = replacement["data"]["attachment"]["attachmentId"].as_str().unwrap();
+    let replacement_id = replacement["data"]["attachment"]["attachmentId"]
+        .as_str()
+        .unwrap();
     assert_ne!(replacement_id, id);
     assert_resident_image_requests(server, root, connection, &admitted["data"], replacement_id);
     let delete = format!("/api/v4/media/attachments/{replacement_id}?draft=1");
@@ -133,14 +160,18 @@ fn assert_resident_image_requests(
 ) {
     let storage_config = root.join("resident-storage.json");
     std::fs::write(&storage_config, connection.to_string()).unwrap();
-    let client = StorageV2Client::new(tofu_storage_client::read_connection_file(&storage_config).unwrap()).unwrap();
+    let client =
+        StorageV2Client::new(tofu_storage_client::read_connection_file(&storage_config).unwrap())
+            .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (sent, received) = mpsc::channel();
     let provider = thread::spawn(move || {
         for _ in 0..4 {
             let (socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+            socket
+                .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+                .unwrap();
             let mut wire = BufReader::new(socket);
             let mut length = None;
             loop {
@@ -155,7 +186,8 @@ fn assert_resident_image_requests(
             }
             let mut body = vec![0; length.unwrap()];
             wire.read_exact(&mut body).unwrap();
-            sent.send(serde_json::from_slice::<Value>(&body).unwrap()).unwrap();
+            sent.send(serde_json::from_slice::<Value>(&body).unwrap())
+                .unwrap();
             let delta = json!({
                 "choices":[{"index":0,"delta":{"content":"Image received"},"finish_reason":"stop"}],
                 "usage":{"prompt_tokens":20,"completion_tokens":2},
@@ -170,7 +202,12 @@ fn assert_resident_image_requests(
     let log_path = root.join("resident-image.stderr");
     let mut resident = RunningServer {
         child: Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "checkpoint_continue::resident_child", "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
             .env("TOFU_CHECKPOINT_FIXTURE", root)
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
             .stdout(Stdio::null())
@@ -184,22 +221,33 @@ fn assert_resident_image_requests(
     let turn = admitted["turn"]["turnId"].as_str().unwrap();
     let submitted_turn = admitted["submittedTurn"]["turnId"].as_str().unwrap();
     let attempt_path = format!("/api/v4/conversations/owned-image/turns/{turn}/attempts");
-    let mut attempt = admitted["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    let mut attempt = admitted["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     for index in 0..4 {
         checkpoint_continue::wait_for_resident_attempt(&client, &attempt, &mut resident, &log_path);
         let request = received.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
-        let user = request["messages"].as_array().unwrap().iter()
-            .find(|entry| entry["role"] == "user").unwrap();
+        let user = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["role"] == "user")
+            .unwrap();
         let image = json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG_BASE64}")}});
         let expected = match index {
-            2 => json!([{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{REPLACEMENT_PNG_BASE64}")}}]),
+            2 => {
+                json!([{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{REPLACEMENT_PNG_BASE64}")}}])
+            }
             3 => json!("Edited without images"),
             _ => json!([image, image]),
         };
         assert_eq!(user["content"], expected);
         assert!(!request.to_string().contains("file:///forged.png"));
         if index < 3 {
-            let previous = tofu_core_rs::engine::storage_v2::read_turn_record(&client, 1, "owned-image", turn).unwrap();
+            let previous =
+                tofu_core_rs::engine::storage_v2::read_turn_record(&client, 1, "owned-image", turn)
+                    .unwrap();
             let mut command = json!({
                 "commandId":format!("image-regenerate-{index}"),"operation":"regenerate",
                 "config":{"model":"gpt-4.1"},
@@ -207,9 +255,14 @@ fn assert_resident_image_requests(
             });
             if index > 0 {
                 let submitted = tofu_core_rs::engine::storage_v2::read_turn_record(
-                    &client, 1, "owned-image", submitted_turn,
-                ).unwrap();
-                command["expectedInputProjectionRevision"] = submitted["projectionRevision"].clone();
+                    &client,
+                    1,
+                    "owned-image",
+                    submitted_turn,
+                )
+                .unwrap();
+                command["expectedInputProjectionRevision"] =
+                    submitted["projectionRevision"].clone();
                 command["inputUpdate"] = if index == 1 {
                     json!({"content":"","images":[{"kind":"image","attachmentId":replacement_id,
                         "sourceUrl":"file:///forged.png","imageDigest":"forged"}]})
@@ -220,22 +273,41 @@ fn assert_resident_image_requests(
                     let mut missing = command.clone();
                     missing["commandId"] = json!("missing-edit-image");
                     missing["inputUpdate"]["images"][0]["attachmentId"] = json!("missing-image");
-                    let response = request_with_body(server.address, "POST", &attempt_path, None, &missing.to_string());
+                    let response = request_with_body(
+                        server.address,
+                        "POST",
+                        &attempt_path,
+                        None,
+                        &missing.to_string(),
+                    );
                     assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
                     let mut stale = command.clone();
                     stale["commandId"] = json!("stale-edit-image");
                     stale["expectedInputProjectionRevision"] = json!(0);
-                    let response = request_with_body(server.address, "POST", &attempt_path, None, &stale.to_string());
+                    let response = request_with_body(
+                        server.address,
+                        "POST",
+                        &attempt_path,
+                        None,
+                        &stale.to_string(),
+                    );
                     assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
                 }
             }
-            let reply = request_with_body(server.address, "POST",
-                &attempt_path, None,
+            let reply = request_with_body(
+                server.address,
+                "POST",
+                &attempt_path,
+                None,
                 &command.to_string(),
             );
             assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
-            let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
-            attempt = body["data"]["attempt"]["attemptId"].as_str().unwrap().to_owned();
+            let body: Value =
+                serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+            attempt = body["data"]["attempt"]["attemptId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
         }
     }
     provider.join().unwrap();

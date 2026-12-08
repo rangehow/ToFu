@@ -32,10 +32,25 @@ fn steer_running_router(
     };
     let task = format!("conversation-attempt:{attempt}");
     let config = turn::current_main_attempt_config(
-        database, tx, conversation, &turn, &attempt, &task, Some("conversation_executor"),
+        database,
+        tx,
+        conversation,
+        &turn,
+        &attempt,
+        &task,
+        Some("conversation_executor"),
     )?;
-    if !config.as_ref().is_some_and(|config| reservation.matches_running_router(config))
-        || !worker_job::has_live_router_attempt_job(database, tx, &task, conversation, &turn, &attempt)?
+    if !config
+        .as_ref()
+        .is_some_and(|config| reservation.matches_running_router(config))
+        || !worker_job::has_live_router_attempt_job(
+            database,
+            tx,
+            &task,
+            conversation,
+            &turn,
+            &attempt,
+        )?
     {
         return Ok(());
     }
@@ -178,7 +193,10 @@ pub(crate) fn deliver(
                     },
                 )?;
                 let text = projection["content"].as_str().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "Router notice content is missing")
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Router notice content is missing",
+                    )
                 })?;
                 steer_running_router(database, tx, &reservation, &request.task_id, text, now_ms)?;
                 json!({"outcome":"delivered","turnId":request.task_id})

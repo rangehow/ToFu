@@ -604,7 +604,13 @@ pub fn evaluate_review_round_verdicts(
     uncertified: &HashMap<String, String>,
     round_number: i64,
 ) -> Value {
-    evaluate_review_round_verdicts_with_history(reviewers, statuses, uncertified, round_number, None)
+    evaluate_review_round_verdicts_with_history(
+        reviewers,
+        statuses,
+        uncertified,
+        round_number,
+        None,
+    )
 }
 
 /// Evaluate reviewer verdicts with optional prior-round convergence check.
@@ -675,7 +681,10 @@ pub fn evaluate_review_round_verdicts_with_history(
             .map(|r| {
                 (
                     r.get("label").and_then(Value::as_str).unwrap_or(""),
-                    r.get("findings").and_then(Value::as_str).unwrap_or("").trim(),
+                    r.get("findings")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim(),
                 )
             })
             .collect();
@@ -685,7 +694,10 @@ pub fn evaluate_review_round_verdicts_with_history(
             .map(|r| {
                 (
                     r.get("label").and_then(Value::as_str).unwrap_or(""),
-                    r.get("findings").and_then(Value::as_str).unwrap_or("").trim(),
+                    r.get("findings")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim(),
                 )
             })
             .collect();

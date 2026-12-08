@@ -54,8 +54,7 @@ fn tofudb_billing_reads_keep_account_and_admin_scope() {
 
 fn verify_sqlite_scope(connection: &Path) {
     use tofu_db::account_read::{
-        BILLING_SCOPE_FIELD as SCOPE_FIELD, LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST,
-        WALLET_GET,
+        BILLING_SCOPE_FIELD as SCOPE_FIELD, LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
     };
     let client = tofu_front_host::storage_auth::open_storage_client(connection, OWNER).unwrap();
     let mut foreign = json!({
@@ -179,7 +178,8 @@ fn verify(root: PathBuf, connection: Value) {
             .env("TOFU_AUTH_MODE", "multi-user")
             .env("TOFUDB_OWNER_ID", OWNER.to_string());
     });
-    let get = |path: &str, token: &str| request_with_token(server.address, "GET", path, Some(token));
+    let get =
+        |path: &str, token: &str| request_with_token(server.address, "GET", path, Some(token));
     let wallet = get("/api/v4/billing/wallet", SELF_TOKEN);
     let ledger = get("/api/v4/billing/ledger?kinds=topup", SELF_TOKEN);
     assert!(
@@ -191,7 +191,10 @@ fn verify(root: PathBuf, connection: Value) {
     assert_eq!(wallet["data"]["balance_micro"], 12_000);
     let ledger = json_response(&ledger, 200);
     assert_eq!(ledger["data"]["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(ledger["data"]["entries"][0]["id"], format!("{ACCOUNT}-deposit"));
+    assert_eq!(
+        ledger["data"]["entries"][0]["id"],
+        format!("{ACCOUNT}-deposit")
+    );
     assert_eq!(ledger["data"]["entries"][0]["amount_micro"], 12_000);
     for route in ["/api/v4/billing/wallet", "/api/v4/billing/ledger"] {
         let foreign = format!("{route}?user_id={OTHER}");

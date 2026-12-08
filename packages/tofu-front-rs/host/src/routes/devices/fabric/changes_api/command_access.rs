@@ -30,8 +30,9 @@ pub(super) async fn resolve(
             DraftRequest::ShareNamedService(request) => {
                 let providers = match &mut providers {
                     Some(providers) => providers,
-                    None => providers
-                        .insert(public_page::available_web_providers(routes, owner, tenant, None).await?),
+                    None => providers.insert(
+                        public_page::available_web_providers(routes, owner, tenant, None).await?,
+                    ),
                 };
                 public_page::resolve_named_service_review(routes, &request, providers, now)
             }
@@ -148,25 +149,48 @@ pub(super) async fn stage(
         ChangeIntent::SharePublicPage { .. } | ChangeIntent::SharePublicSite { .. } => {
             public_page::approve_web_share(routes, owner, tenant, config, intent).await
         }
-        ChangeIntent::SharePublicPageFromSite { endpoint, follow_delegated_providers } => {
+        ChangeIntent::SharePublicPageFromSite {
+            endpoint,
+            follow_delegated_providers,
+        } => {
             if !cfg!(target_os = "linux") || !tenant.is_empty() {
-                return Ok(Err("Shared page reading requires a personal Home on Linux.".into()));
+                return Ok(Err(
+                    "Shared page reading requires a personal Home on Linux.".into(),
+                ));
             }
             let home = tofu_resource_fabric::NodeId::parse("home").expect("stable Home identity");
             Ok(tofu_resource_fabric::changes::share_public_page_from_site(
-                config, endpoint, &home, *follow_delegated_providers, now_millis() as f64 / 1000.0,
+                config,
+                endpoint,
+                &home,
+                *follow_delegated_providers,
+                now_millis() as f64 / 1000.0,
             ))
         }
-        ChangeIntent::SetPublicWebAudience { endpoint, scope, paired_nodes } => {
+        ChangeIntent::SetPublicWebAudience {
+            endpoint,
+            scope,
+            paired_nodes,
+        } => {
             if !cfg!(target_os = "linux") || !tenant.is_empty() {
-                return Ok(Err("Shared page reading requires a personal Home on Linux.".into()));
+                return Ok(Err(
+                    "Shared page reading requires a personal Home on Linux.".into(),
+                ));
             }
             let home = tofu_resource_fabric::NodeId::parse("home").expect("stable Home identity");
-            Ok(tofu_resource_fabric::changes::parse_public_web_share(endpoint, *scope).and_then(|share| {
-                tofu_resource_fabric::changes::set_public_web_audience(
-                    config, &share, &home, *paired_nodes, now_millis() as f64 / 1000.0,
-                )
-            }))
+            Ok(
+                tofu_resource_fabric::changes::parse_public_web_share(endpoint, *scope).and_then(
+                    |share| {
+                        tofu_resource_fabric::changes::set_public_web_audience(
+                            config,
+                            &share,
+                            &home,
+                            *paired_nodes,
+                            now_millis() as f64 / 1000.0,
+                        )
+                    },
+                ),
+            )
         }
         ChangeIntent::EnableWorkspaceExecution { .. } => {
             let Some(review) = workspace_review else {

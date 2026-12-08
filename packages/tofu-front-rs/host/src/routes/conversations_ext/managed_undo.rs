@@ -20,17 +20,37 @@ pub(in crate::routes) enum UndoError {
 }
 
 impl UndoError {
-    pub(in crate::routes) fn into_problem(self, method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    pub(in crate::routes) fn into_problem(
+        self,
+        method: &Method,
+        path: &str,
+        request_id: &str,
+    ) -> Response<BoxBody> {
         let (code, detail) = match self {
-            Self::Storage(error) => return v4_storage_problem(method, &error, path, request_id, false),
-            Self::Stale => ("stale_projection", "The Turn projection revision has changed"),
-            Self::Changed => ("file_history_image_changed", "The current file or retained write evidence has changed"),
-            Self::Journal(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                ("file_history_busy", "A project file operation is still running")
+            Self::Storage(error) => {
+                return v4_storage_problem(method, &error, path, request_id, false)
             }
+            Self::Stale => (
+                "stale_projection",
+                "The Turn projection revision has changed",
+            ),
+            Self::Changed => (
+                "file_history_image_changed",
+                "The current file or retained write evidence has changed",
+            ),
+            Self::Journal(error) if error.kind() == io::ErrorKind::WouldBlock => (
+                "file_history_busy",
+                "A project file operation is still running",
+            ),
             Self::Journal(error) => {
-                eprintln!("Managed file history reconciliation failed: {:?}", error.kind());
-                ("file_history_reconciliation_required", "The retained file change could not be reconciled")
+                eprintln!(
+                    "Managed file history reconciliation failed: {:?}",
+                    error.kind()
+                );
+                (
+                    "file_history_reconciliation_required",
+                    "The retained file change could not be reconciled",
+                )
             }
         };
         v4_problem_with_code(method, StatusCode::CONFLICT, code, detail, path, request_id)
@@ -187,14 +207,9 @@ pub(in crate::routes) async fn apply(
         with_scope(root, relative, root_identity, |fs| restore(fs, &journal))?
     };
     let fresh_obj = fresh.as_object().ok_or(UndoError::Stale)?;
-    let mut projection = merge_file_changes_settlement(
-        fresh_obj,
-        command,
-        target_state,
-        Some(&effect),
-        None,
-    )
-    .map_err(|_| UndoError::Stale)?;
+    let mut projection =
+        merge_file_changes_settlement(fresh_obj, command, target_state, Some(&effect), None)
+            .map_err(|_| UndoError::Stale)?;
     if let Some(block) = projection.get_mut("fileChanges") {
         block["undoAvailable"] = json!(effect["undoReceipt"].is_string());
     }
@@ -516,7 +531,8 @@ async fn proof(
                 continue;
             }
             if effect["operationId"] != write_id
-                || !event["toolName"].as_str()
+                || !event["toolName"]
+                    .as_str()
                     .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement)
             {
                 return Ok(None);

@@ -1067,7 +1067,6 @@ async fn client_disconnect_immediately_releases_subscription_and_cancels_infligh
         "disconnect cleanup took too long: {:?}",
         drop_started.elapsed()
     );
-
 }
 
 #[tokio::test]
@@ -1200,7 +1199,6 @@ async fn catch_up_budget_lineage_resets_and_diagnostic_evidence_filtering() {
     assert_eq!(f_full["event"]["type"], "messages_snapshot");
     assert!(f_full.get("eventRef").is_none());
     drop(tcp_full);
-
 }
 
 #[tokio::test]
@@ -1231,5 +1229,4 @@ async fn malformed_multiplexed_requests_return_400_without_touching_storage() {
         assert_eq!(doc["request_id"], "bad-mux");
     }
     assert!(store.requests().is_empty());
-
 }

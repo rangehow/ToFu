@@ -789,15 +789,21 @@ mod tests {
         };
         let worker =
             LogicalOutboxWorker::start(sink, LogicalOutboxWorkerConfig::default()).unwrap();
-        let worker_id = worker.worker.lock().unwrap().as_ref().unwrap().thread().id();
+        let worker_id = worker
+            .worker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .thread()
+            .id();
         // Use a fixture watchdog around the actual durable receipt and shutdown.
         let watchdog = Duration::from_secs(30);
         let result = worker
             .submit(pending(1), Instant::now() + watchdog)
             .unwrap();
-        let (sink, publisher_metrics, worker_metrics) = worker
-            .shutdown_until(Instant::now() + watchdog)
-            .unwrap();
+        let (sink, publisher_metrics, worker_metrics) =
+            worker.shutdown_until(Instant::now() + watchdog).unwrap();
         assert_eq!(result.receipts[0].sequence, 1);
         assert_eq!(sink.publisher, Some(worker_id));
         assert_eq!(sink.engine.status().durable_sequence, 1);

@@ -73,10 +73,14 @@ pub(crate) fn run(
                 .unwrap_or("The file request was refused"),
         );
     };
-    if call.name != "read_files" && references.is_some_and(|source| {
-        paths.iter().filter_map(Value::as_str)
-            .any(|path| source.overlaps_mutation(Path::new(path)))
-    }) {
+    if call.name != "read_files"
+        && references.is_some_and(|source| {
+            paths
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|path| source.overlaps_mutation(Path::new(path)))
+        })
+    {
         return refused("Managed shared references are read-only for file grants");
     }
     let read = profile["readPaths"]
@@ -124,8 +128,12 @@ pub(crate) fn run(
                 return refused("This file grant has no source-capture binding");
             }
             let (output, is_error) = tool_read_file_with_prefix(&args, |relative, max_bytes| {
-                let request = FileRead { relative: relative.into(), max_bytes };
-                let result = match references.filter(|source| source.contains(Path::new(relative))) {
+                let request = FileRead {
+                    relative: relative.into(),
+                    max_bytes,
+                };
+                let result = match references.filter(|source| source.contains(Path::new(relative)))
+                {
                     Some(source) => {
                         let authorize_reference = |access: FileAccess<'_>| {
                             source.verify_root()?;
@@ -312,22 +320,38 @@ mod tests {
                 ..Default::default()
             },
             || Ok(()),
-        ).unwrap();
+        )
+        .unwrap();
         let references = tofu_project::git_lanes_engine::managed_references(&source).unwrap();
         let profile = json!({"mode":"files","tools":["read_files","write_file","edit_file"],
             "readPaths":["reference"],"writePaths":["reference"]});
         let active = Cell::new(true);
         let call = |name: &str, arguments: Value| {
             run(
-                &ToolCall { id: "fixture".into(), name: name.into(), arguments: arguments.to_string() },
-                &profile, &checkout, references.as_ref(),
-                || if active.get() { Ok(()) } else { Err(io::Error::from(io::ErrorKind::PermissionDenied)) },
+                &ToolCall {
+                    id: "fixture".into(),
+                    name: name.into(),
+                    arguments: arguments.to_string(),
+                },
+                &profile,
+                &checkout,
+                references.as_ref(),
+                || {
+                    if active.get() {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                    }
+                },
                 &CancelToken::new(),
             )
         };
         assert_eq!(
             call("read_files", json!({"path":"reference/note.txt"})),
-            ToolRun::Finished { output: "live reference\n".into(), is_error: false }
+            ToolRun::Finished {
+                output: "live reference\n".into(),
+                is_error: false
+            }
         );
         assert!(matches!(
             call("read_files", json!({"path":"reference/alias"})),
@@ -338,11 +362,20 @@ mod tests {
             ToolRun::RefusedBeforeEntry { .. }
         ));
         assert!(matches!(
-            call("write_file", json!({"path":"reference/note.txt","content":"overwrite"})),
+            call(
+                "write_file",
+                json!({"path":"reference/note.txt","content":"overwrite"})
+            ),
             ToolRun::RefusedBeforeEntry { .. }
         ));
-        assert_eq!(fs::read(checkout.join("reference/note.txt")).unwrap(), b"older copy\n");
-        assert_eq!(fs::read(source.join("reference/note.txt")).unwrap(), b"live reference\n");
+        assert_eq!(
+            fs::read(checkout.join("reference/note.txt")).unwrap(),
+            b"older copy\n"
+        );
+        assert_eq!(
+            fs::read(source.join("reference/note.txt")).unwrap(),
+            b"live reference\n"
+        );
         active.set(false);
         assert!(matches!(
             call("read_files", json!({"path":"reference/note.txt"})),

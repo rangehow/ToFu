@@ -298,13 +298,9 @@ fn response_proof_is_not_inferred_from_raw_entity_reads_or_operation_names() {
             missing: b"null".to_vec(),
         },
     );
-    let result = execute_transaction_ir_with_json_proof(
-        &mut database,
-        &ir,
-        &mut Vec::new(),
-        Duration::MAX,
-    )
-    .unwrap();
+    let result =
+        execute_transaction_ir_with_json_proof(&mut database, &ir, &mut Vec::new(), Duration::MAX)
+            .unwrap();
     assert!(!result.json_proven());
     assert_eq!(result.into_bytes(), b"not JSON");
 }
@@ -322,8 +318,8 @@ fn turn_sync_changes_honors_the_execution_deadline_budget() {
                 conversation_id: "deadline-conversation".to_owned(),
                 actor: "assistant".to_owned(),
                 status: "pending".to_owned(),
-                projection_json:
-                    br#"{"content":"","thinking":"","segments":[],"toolRounds":[]}"#.to_vec(),
+                projection_json: br#"{"content":"","thinking":"","segments":[],"toolRounds":[]}"#
+                    .to_vec(),
                 projection_timestamp: None,
                 settlement_json: b"{}".to_vec(),
                 lane_id: "main".to_owned(),
@@ -360,21 +356,13 @@ fn turn_sync_changes_honors_the_execution_deadline_budget() {
     );
     // A spent budget reaches the read loop as `deadline_elapsed` instead of
     // a silent caught-up page; an unbounded budget returns the full page.
-    let error = execute_transaction_ir_with_deadline(
-        &mut database,
-        &ir,
-        &mut Vec::new(),
-        Duration::ZERO,
-    )
-    .unwrap_err();
+    let error =
+        execute_transaction_ir_with_deadline(&mut database, &ir, &mut Vec::new(), Duration::ZERO)
+            .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    let full = execute_transaction_ir_with_deadline(
-        &mut database,
-        &ir,
-        &mut Vec::new(),
-        Duration::MAX,
-    )
-    .unwrap();
+    let full =
+        execute_transaction_ir_with_deadline(&mut database, &ir, &mut Vec::new(), Duration::MAX)
+            .unwrap();
     let page: Value = serde_json::from_slice(&full).unwrap();
     assert_eq!(page["events"].as_array().unwrap().len(), 2);
     assert_eq!(page["hasMore"], json!(false));
@@ -389,9 +377,7 @@ fn stream_command(key: StreamKey) -> TransactionIr {
         steps: vec![TransactionIrStep::StreamAppend {
             key,
             expected_next_sequence: 1,
-            events: vec![
-                StreamEvent::new(2_000, "delta", br#"{"text":"x"}"#.to_vec()).unwrap(),
-            ],
+            events: vec![StreamEvent::new(2_000, "delta", br#"{"text":"x"}"#.to_vec()).unwrap()],
         }],
         result: TransactionIrResult::Literal(br#"{"inserted":true}"#.to_vec()),
         command_effects: Some(TransactionIrCommandEffects {
@@ -514,8 +500,7 @@ fn rotation_admission_precedes_semantic_work_but_preserves_receipt_replay_and_re
 fn ordered_step_demand_exceeds_former_quota_with_late_conflict_rollback_and_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let stream = StreamKey::new(7, 11, "task_event", b"step-demand").unwrap();
-    let make_key =
-        |ordinal: u64| EntityKey::new(7, 11, "ir-test", &ordinal.to_be_bytes()).unwrap();
+    let make_key = |ordinal: u64| EntityKey::new(7, 11, "ir-test", &ordinal.to_be_bytes()).unwrap();
     {
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
         let mut command = stream_command(stream.clone());
@@ -686,8 +671,7 @@ fn sparse_slot_proof_and_residency_follow_touched_identifiers() {
 #[test]
 fn literal_demand_exceeds_former_aggregate_quota_with_atomic_rollback_and_reopen() {
     let directory = tempfile::tempdir().unwrap();
-    let make_key =
-        |ordinal: u64| EntityKey::new(7, 11, "ir-test", &ordinal.to_be_bytes()).unwrap();
+    let make_key = |ordinal: u64| EntityKey::new(7, 11, "ir-test", &ordinal.to_be_bytes()).unwrap();
     let stream = StreamKey::new(7, 11, "task_event", b"literal-demand").unwrap();
     {
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
@@ -866,11 +850,7 @@ fn fenced_item(
     }
 }
 
-fn fenced_step(
-    task_id: &str,
-    sequence: u64,
-    require_attempts_live: &[&str],
-) -> TransactionIrStep {
+fn fenced_step(task_id: &str, sequence: u64, require_attempts_live: &[&str]) -> TransactionIrStep {
     let item = fenced_item(task_id, sequence, require_attempts_live);
     TransactionIrStep::IndexedStreamAppend {
         task_id: item.task_id,
@@ -966,8 +946,7 @@ fn fenced_indexed_append_enforces_attempt_liveness_in_transaction() {
         fenced_step("fence-task-stale", 1, &["fence-settled-attempt"]),
     );
     let settled_result: Value =
-        serde_json::from_slice(&execute_transaction_ir(&mut database, &settled).unwrap())
-            .unwrap();
+        serde_json::from_slice(&execute_transaction_ir(&mut database, &settled).unwrap()).unwrap();
     assert_eq!(settled_result["inserted"], false);
     assert_eq!(settled_result["rejected"], "attempt_not_live");
 
@@ -977,8 +956,7 @@ fn fenced_indexed_append_enforces_attempt_liveness_in_transaction() {
         fenced_step("fence-task-missing", 1, &["fence-no-such-attempt"]),
     );
     let missing_result: Value =
-        serde_json::from_slice(&execute_transaction_ir(&mut database, &missing).unwrap())
-            .unwrap();
+        serde_json::from_slice(&execute_transaction_ir(&mut database, &missing).unwrap()).unwrap();
     assert_eq!(missing_result["inserted"], false);
     assert_eq!(missing_result["rejected"], "attempt_not_live");
 
@@ -1023,8 +1001,7 @@ fn fenced_indexed_append_batch_rejects_only_the_stale_rows() {
         },
     );
     let result: Value =
-        serde_json::from_slice(&execute_transaction_ir(&mut database, &batch).unwrap())
-            .unwrap();
+        serde_json::from_slice(&execute_transaction_ir(&mut database, &batch).unwrap()).unwrap();
     assert_eq!(result["inserted"], 2);
     assert_eq!(result["deduplicated"], 0);
     assert_eq!(result["rejected"], 1);
@@ -1042,8 +1019,7 @@ fn fenced_indexed_append_batch_rejects_only_the_stale_rows() {
         },
     );
     let plain_result: Value =
-        serde_json::from_slice(&execute_transaction_ir(&mut database, &plain).unwrap())
-            .unwrap();
+        serde_json::from_slice(&execute_transaction_ir(&mut database, &plain).unwrap()).unwrap();
     assert_eq!(plain_result["inserted"], 1);
     assert_eq!(plain_result["rejected"], 0);
 }

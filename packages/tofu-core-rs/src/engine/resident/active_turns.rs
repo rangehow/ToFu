@@ -30,7 +30,8 @@ struct ActiveTurnEntry {
     #[cfg(target_os = "linux")]
     handoff_delivery: Option<super::super::tools::command_background::Delivery>,
     command_rounds: HashMap<String, u32>,
-    command_events: HashMap<(String, std::thread::ThreadId), (String, super::super::ports::ToolEventPublisher)>,
+    command_events:
+        HashMap<(String, std::thread::ThreadId), (String, super::super::ports::ToolEventPublisher)>,
     started_at_ms: u64,
     steers: VecDeque<Value>,
     guidance_answers: VecDeque<String>,
@@ -77,7 +78,11 @@ pub struct CommandRoundGuard {
 
 impl Drop for CommandRoundGuard {
     fn drop(&mut self) {
-        let mut active = self.registry.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .registry
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = active.get_mut(&self.task_id) {
             if turn.command_rounds.get(&self.tool_call_id) == Some(&self.round) {
                 turn.command_rounds.remove(&self.tool_call_id);
@@ -94,7 +99,8 @@ pub struct ActiveTurnRegistry {
     turns: Mutex<HashMap<String, ActiveTurnEntry>>,
     background_commands: Mutex<HashMap<String, Arc<BackgroundCommandHandle>>>,
     #[cfg(target_os = "linux")]
-    pub(in crate::engine) background_poll_events: Arc<super::super::tools::command_background_wait::BackgroundPollEvents>,
+    pub(in crate::engine) background_poll_events:
+        Arc<super::super::tools::command_background_wait::BackgroundPollEvents>,
 }
 
 pub(crate) struct CommandEventsGuard {
@@ -105,7 +111,11 @@ pub(crate) struct CommandEventsGuard {
 
 impl Drop for CommandEventsGuard {
     fn drop(&mut self) {
-        let mut turns = self.registry.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut turns = self
+            .registry
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = turns.get_mut(&self.task) {
             turn.command_events.remove(&self.occurrence);
         }
@@ -128,10 +138,16 @@ impl ClientToolWaiter {
 
 impl Drop for ClientToolWaiter {
     fn drop(&mut self) {
-        let mut active = self.registry.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .registry
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.slot.close();
         if let Some(turn) = active.get_mut(&self.task) {
-            if turn.client_tool_calls.get(&self.call)
+            if turn
+                .client_tool_calls
+                .get(&self.call)
                 .is_some_and(|slot| Arc::ptr_eq(slot, &self.slot))
             {
                 turn.client_tool_calls.remove(&self.call);
@@ -249,10 +265,15 @@ impl ActiveTurnRegistry {
     }
 
     pub(in crate::engine) fn open_client_tool(
-        self: &Arc<Self>, owner: u64, task: &str, call: String,
+        self: &Arc<Self>,
+        owner: u64,
+        task: &str,
+        call: String,
     ) -> Option<ClientToolWaiter> {
         let mut active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        let turn = active.get_mut(task).filter(|turn| turn.owner_user_id == owner)?;
+        let turn = active
+            .get_mut(task)
+            .filter(|turn| turn.owner_user_id == owner)?;
         if turn.cancel.is_cancelled() {
             return None;
         }
@@ -262,7 +283,10 @@ impl ActiveTurnRegistry {
         let slot = Arc::new(PendingClientTool::default());
         entry.insert(Arc::clone(&slot));
         Some(ClientToolWaiter {
-            registry: Arc::clone(self), task: task.to_owned(), call, slot,
+            registry: Arc::clone(self),
+            task: task.to_owned(),
+            call,
+            slot,
             cancel: turn.cancel.clone(),
         })
     }
@@ -292,10 +316,13 @@ impl ActiveTurnRegistry {
         let Some(pending) = turn.client_tool_calls.get(call_id) else {
             return false;
         };
-        pending.deliver(&turn.cancel, ClientToolReply {
-            content: content.to_owned(),
-            is_error,
-        })
+        pending.deliver(
+            &turn.cancel,
+            ClientToolReply {
+                content: content.to_owned(),
+                is_error,
+            },
+        )
     }
 
     pub fn respond_to_command_stdin(&self, owner: u64, id: &str, line: Option<&str>) -> bool {
@@ -305,21 +332,34 @@ impl ActiveTurnRegistry {
     }
 
     pub(crate) fn command_events(
-        &self, owner: u64, task: &str, call: &str,
+        &self,
+        owner: u64,
+        task: &str,
+        call: &str,
     ) -> Option<(String, super::super::ports::ToolEventPublisher)> {
-        self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task)
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task)
             .filter(|turn| turn.owner_user_id == owner && !turn.conversation_id.is_empty())?
-            .command_events.get(&(call.to_owned(), std::thread::current().id())).cloned()
+            .command_events
+            .get(&(call.to_owned(), std::thread::current().id()))
+            .cloned()
     }
 
     pub(crate) fn attach_command_events(
-        self: &Arc<Self>, task: &str, call: &str, operation_id: &str,
+        self: &Arc<Self>,
+        task: &str,
+        call: &str,
+        operation_id: &str,
         publisher: super::super::ports::ToolEventPublisher,
     ) -> Option<CommandEventsGuard> {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let turn = turns.get_mut(task)?;
         let occurrence = (call.to_owned(), std::thread::current().id());
-        let std::collections::hash_map::Entry::Vacant(slot) = turn.command_events.entry(occurrence.clone()) else {
+        let std::collections::hash_map::Entry::Vacant(slot) =
+            turn.command_events.entry(occurrence.clone())
+        else {
             return None;
         };
         slot.insert((operation_id.to_owned(), publisher));
@@ -369,12 +409,17 @@ impl ActiveTurnRegistry {
 
     #[cfg(target_os = "linux")]
     pub(in crate::engine) fn bind_handoff_delivery(
-        &self, owner: u64, task: &str, conversation: &str,
-        delivery: super::super::tools::command_background::Delivery, stop_scope: Option<BackgroundCommandScope>,
+        &self,
+        owner: u64,
+        task: &str,
+        conversation: &str,
+        delivery: super::super::tools::command_background::Delivery,
+        stop_scope: Option<BackgroundCommandScope>,
     ) {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = turns.get_mut(task).filter(|turn| {
-            turn.owner_user_id == owner && turn.conversation_id == conversation
+            turn.owner_user_id == owner
+                && turn.conversation_id == conversation
                 && !turn.cancel.is_cancelled()
         }) {
             turn.handoff_stop_scope = stop_scope;
@@ -383,11 +428,17 @@ impl ActiveTurnRegistry {
     }
     #[cfg(target_os = "linux")]
     pub(in crate::engine) fn active_handoff_delivery(
-        &self, owner: u64, task: &str,
+        &self,
+        owner: u64,
+        task: &str,
     ) -> Option<super::super::tools::command_background::Delivery> {
-        self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task)
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task)
             .filter(|turn| turn.owner_user_id == owner && !turn.cancel.is_cancelled())?
-            .handoff_delivery.clone()
+            .handoff_delivery
+            .clone()
     }
 
     /// Transfer a still-live command occurrence before the handoff deadline.
@@ -400,10 +451,16 @@ impl ActiveTurnRegistry {
         deadline: Option<Instant>,
     ) -> Option<(Instant, String, Option<BackgroundCommandScope>)> {
         let mut active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        let turn = active.get_mut(task_id).filter(|turn| turn.owner_user_id == owner_user_id)?;
-        let index = turn.foreground_commands.iter().position(|slot| slot.pid == pid)?;
+        let turn = active
+            .get_mut(task_id)
+            .filter(|turn| turn.owner_user_id == owner_user_id)?;
+        let index = turn
+            .foreground_commands
+            .iter()
+            .position(|slot| slot.pid == pid)?;
         let now = Instant::now();
-        if deadline.is_some_and(|deadline| now >= deadline) || turn.cancel.is_cancelled()
+        if deadline.is_some_and(|deadline| now >= deadline)
+            || turn.cancel.is_cancelled()
             || turn.foreground_commands[index].interrupt.is_cancelled()
         {
             return None;
@@ -426,11 +483,20 @@ impl ActiveTurnRegistry {
     /// or the ability to signal its process group.
     #[cfg(target_os = "linux")]
     pub(in crate::engine) fn observe_recovered_background_command(
-        &self, owner: u64, conversation: &str, command_id: &str, command: &str,
-        pid: u32, started_at_ms: u64, supervisor_identity: &Value,
+        &self,
+        owner: u64,
+        conversation: &str,
+        command_id: &str,
+        command: &str,
+        pid: u32,
+        started_at_ms: u64,
+        supervisor_identity: &Value,
         source_scope: BackgroundCommandScope,
     ) -> Option<RecoveredBackgroundObservation> {
-        let mut commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
+        let mut commands = self
+            .background_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         commands.retain(|_, existing| !existing.reaped.load(Ordering::SeqCst));
         let Entry::Vacant(entry) = commands.entry(command_id.to_owned()) else {
             return None;
@@ -453,43 +519,76 @@ impl ActiveTurnRegistry {
             source_scope: Some(source_scope),
         });
         entry.insert(Arc::clone(&handle));
-        Some(RecoveredBackgroundObservation(handle, Arc::clone(&self.background_poll_events)))
+        Some(RecoveredBackgroundObservation(
+            handle,
+            Arc::clone(&self.background_poll_events),
+        ))
     }
 
     #[cfg(target_os = "linux")]
     pub(in crate::engine) fn owned_background_stop(
-        &self, owner: u64, conversation: &str, command_id: &str, scope: BackgroundCommandScope,
+        &self,
+        owner: u64,
+        conversation: &str,
+        command_id: &str,
+        scope: BackgroundCommandScope,
     ) -> Option<BackgroundStopTarget> {
-        let commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
+        let commands = self
+            .background_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let handle = commands.get(command_id).filter(|handle| {
-            handle.owner_user_id == owner && handle.conversation_id == conversation && handle.is_running()
+            handle.owner_user_id == owner
+                && handle.conversation_id == conversation
+                && handle.is_running()
         })?;
         if let Some(handoff) = &handle.handoff_stop {
-            return (handoff.scope == Some(scope)).then(|| BackgroundStopTarget::Handoff(handoff.clone()));
+            return (handoff.scope == Some(scope))
+                .then(|| BackgroundStopTarget::Handoff(handoff.clone()));
         }
-        handle.supervisor_identity.clone().map(BackgroundStopTarget::Recorded)
+        handle
+            .supervisor_identity
+            .clone()
+            .map(BackgroundStopTarget::Recorded)
     }
 
     pub(in crate::engine) fn register_direct_background_command(
-        &self, owner: u64, task: &str, conversation: &str,
+        &self,
+        owner: u64,
+        task: &str,
+        conversation: &str,
         launch_tracker: impl FnOnce() -> Option<Arc<BackgroundCommandHandle>>,
     ) -> bool {
         let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         if !turns.get(task).is_some_and(|turn| {
-            turn.owner_user_id == owner && turn.conversation_id == conversation
+            turn.owner_user_id == owner
+                && turn.conversation_id == conversation
                 && !turn.cancel.is_cancelled()
         }) {
             return false;
         }
-        let Some(handle) = launch_tracker() else { return false };
+        let Some(handle) = launch_tracker() else {
+            return false;
+        };
         self.register_background_command(handle);
         true
     }
 
-    pub(in crate::engine) fn owns_active_conversation(&self, owner: u64, task: &str, conversation: &str) -> bool {
-        self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task)
-            .is_some_and(|turn| turn.owner_user_id == owner
-                && turn.conversation_id == conversation && !turn.cancel.is_cancelled())
+    pub(in crate::engine) fn owns_active_conversation(
+        &self,
+        owner: u64,
+        task: &str,
+        conversation: &str,
+    ) -> bool {
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task)
+            .is_some_and(|turn| {
+                turn.owner_user_id == owner
+                    && turn.conversation_id == conversation
+                    && !turn.cancel.is_cancelled()
+            })
     }
 
     /// Whether a Turn still owns a foreground or background command. A
@@ -530,22 +629,32 @@ impl ActiveTurnRegistry {
 
     #[cfg(target_os = "linux")]
     pub(in crate::engine) fn background_commands_in_conversation(
-        &self, owner: u64, conversation: &str, scope: BackgroundCommandScope,
+        &self,
+        owner: u64,
+        conversation: &str,
+        scope: BackgroundCommandScope,
     ) -> BTreeMap<String, Value> {
-        let commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
-        commands.values().filter_map(|handle| {
-            if handle.owner_user_id != owner || handle.conversation_id != conversation
-                || handle.source_scope != Some(scope)
-                || handle.reaped.load(Ordering::SeqCst)
-            {
-                return None;
-            }
-            let mut info = handle.to_activity_json();
-            if info["status"] == "exited" {
-                info["status"] = json!("publishing");
-            }
-            Some((handle.command_id.clone(), info))
-        }).collect()
+        let commands = self
+            .background_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        commands
+            .values()
+            .filter_map(|handle| {
+                if handle.owner_user_id != owner
+                    || handle.conversation_id != conversation
+                    || handle.source_scope != Some(scope)
+                    || handle.reaped.load(Ordering::SeqCst)
+                {
+                    return None;
+                }
+                let mut info = handle.to_activity_json();
+                if info["status"] == "exited" {
+                    info["status"] = json!("publishing");
+                }
+                Some((handle.command_id.clone(), info))
+            })
+            .collect()
     }
 
     /// Reap all tracked background commands during host shutdown.
@@ -573,7 +682,9 @@ impl ActiveTurnRegistry {
         tool_call_id: &str,
         deadline_unix_ms: u64,
     ) -> Option<Value> {
-        let remaining_ms = deadline_unix_ms.saturating_sub(now_unix_ms()).min(ACKNOWLEDGEMENT_MS);
+        let remaining_ms = deadline_unix_ms
+            .saturating_sub(now_unix_ms())
+            .min(ACKNOWLEDGEMENT_MS);
         let deadline = Instant::now() + Duration::from_millis(remaining_ms);
         self.background_before(owner_user_id, task_id, round, tool_call_id, deadline)
     }
@@ -608,9 +719,7 @@ impl ActiveTurnRegistry {
                 match entry.foreground_commands.iter().rev().find(|slot| {
                     slot.tool_call_id == tool_call_id && slot.round == Some(round) && slot.pid > 0
                 }) {
-                    Some(slot) => {
-                        Ok(Arc::clone(&slot.handoff))
-                    }
+                    Some(slot) => Ok(Arc::clone(&slot.handoff)),
                     _ => Err("no_active_command"),
                 }
             }
@@ -648,9 +757,10 @@ impl ActiveTurnRegistry {
         catalog_revision: u64,
     ) {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = turns.get_mut(&identity.task_id).filter(|turn| {
-            turn.attempt_id == identity.attempt_id && !turn.cancel.is_cancelled()
-        }) {
+        if let Some(entry) = turns
+            .get_mut(&identity.task_id)
+            .filter(|turn| turn.attempt_id == identity.attempt_id && !turn.cancel.is_cancelled())
+        {
             entry.compaction_retry = Some(CompactionRetry {
                 generation: Arc::new(()),
                 worker: worker.clone(),
@@ -661,9 +771,15 @@ impl ActiveTurnRegistry {
         }
     }
 
-    pub(in crate::engine) fn end_compaction_retry(&self, task: &str, attempt: &str) -> Option<String> {
+    pub(in crate::engine) fn end_compaction_retry(
+        &self,
+        task: &str,
+        attempt: &str,
+    ) -> Option<String> {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = turns.get_mut(task).filter(|turn| turn.attempt_id == attempt)?;
+        let entry = turns
+            .get_mut(task)
+            .filter(|turn| turn.attempt_id == attempt)?;
         entry.compaction_retry.take()?.request_id
     }
 
@@ -707,9 +823,15 @@ impl ActiveTurnRegistry {
         let entry = turns.get_mut(&identity.task_id).filter(|entry| {
             entry.attempt_id == identity.attempt_id && !entry.cancel.is_cancelled()
         })?;
-        let retry = entry.compaction_retry.as_mut()
+        let retry = entry
+            .compaction_retry
+            .as_mut()
             .filter(|retry| Arc::ptr_eq(&retry.generation, &snapshot.generation))?;
-        if retry.request_id.as_deref().is_some_and(|id| id != request_id) {
+        if retry
+            .request_id
+            .as_deref()
+            .is_some_and(|id| id != request_id)
+        {
             return None;
         }
         retry.request_id = Some(request_id.to_owned());
@@ -811,15 +933,27 @@ impl ActiveTurnRegistry {
         let pending = entry.steers.len();
         drop(guard);
         #[cfg(target_os = "linux")]
-        self.background_poll_events.steer_queued(owner_user_id, task_id);
+        self.background_poll_events
+            .steer_queued(owner_user_id, task_id);
         Ok(pending)
     }
 
     #[cfg(target_os = "linux")]
-    pub(in crate::engine) fn has_pending_steer(&self, owner: u64, task: &str, conversation: &str) -> bool {
-        self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task)
-            .is_some_and(|entry| entry.owner_user_id == owner
-                && entry.conversation_id == conversation && !entry.steers.is_empty())
+    pub(in crate::engine) fn has_pending_steer(
+        &self,
+        owner: u64,
+        task: &str,
+        conversation: &str,
+    ) -> bool {
+        self.turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task)
+            .is_some_and(|entry| {
+                entry.owner_user_id == owner
+                    && entry.conversation_id == conversation
+                    && !entry.steers.is_empty()
+            })
     }
 
     /// Drain pending steers in FIFO order for consumption at the Turn's next boundary.

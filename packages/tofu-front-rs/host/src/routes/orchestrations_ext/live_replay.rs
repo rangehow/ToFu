@@ -51,7 +51,9 @@ impl ReplayState {
 }
 
 fn terminal_status(result: &Value) -> &str {
-    result["outcome"]["lifecycle_status"].as_str().unwrap_or("done")
+    result["outcome"]["lifecycle_status"]
+        .as_str()
+        .unwrap_or("done")
 }
 
 impl CompletedReplays {
@@ -64,7 +66,10 @@ impl CompletedReplays {
     }
 
     fn insert(&self, id: &str, run: Arc<CompletedRun>) {
-        let mut state = self.terminal.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self
+            .terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
         state.evict_expired(now);
         state.runs.insert(id.to_owned(), run);
@@ -74,7 +79,10 @@ impl CompletedReplays {
     }
 
     fn get(&self, id: &str, owner: i64, tenant: &str) -> Option<Arc<CompletedRun>> {
-        let mut state = self.terminal.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self
+            .terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         state.evict_expired(Instant::now());
         state
             .runs
@@ -155,9 +163,20 @@ pub(crate) async fn poll_completed(
     };
     let tenant = tenant_id_str(principal);
     if id.starts_with(super::text_role::ID_PREFIX) {
-        return Some(super::text_role::poll(
-            routes, method, path, &id, owner, &tenant, abort, safe_replay_cursor(query), request_id,
-        ).await);
+        return Some(
+            super::text_role::poll(
+                routes,
+                method,
+                path,
+                &id,
+                owner,
+                &tenant,
+                abort,
+                safe_replay_cursor(query),
+                request_id,
+            )
+            .await,
+        );
     }
     let run = routes.orchestration_replay.get(&id, owner, &tenant);
     if abort {

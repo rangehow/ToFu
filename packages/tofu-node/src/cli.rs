@@ -464,9 +464,21 @@ enum ConfigAction {
     },
     ListServices,
     RemoveService(String),
-    ShareWeb { url: String, scope: PublicWebScope, shared: bool },
-    DelegatePublicWeb { attachment: String, allowed: bool },
-    ShareEndpoint { id: String, url: String, tcp: bool, shared: bool },
+    ShareWeb {
+        url: String,
+        scope: PublicWebScope,
+        shared: bool,
+    },
+    DelegatePublicWeb {
+        attachment: String,
+        allowed: bool,
+    },
+    ShareEndpoint {
+        id: String,
+        url: String,
+        tcp: bool,
+        shared: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -659,13 +671,19 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
             }
             ConfigAction::ShareWeb {
                 url: positional[1].clone(),
-                scope: if action.ends_with("-site") { PublicWebScope::Site } else { PublicWebScope::Page },
+                scope: if action.ends_with("-site") {
+                    PublicWebScope::Site
+                } else {
+                    PublicWebScope::Page
+                },
                 shared: action.starts_with("share-"),
             }
         }
         action @ ("delegate-public-web" | "revoke-public-web") => {
             if has_perm_flags || positional.len() != 2 || positional[1].trim().is_empty() {
-                return Err(format!("config {action} requires a paired Home attachment ID"));
+                return Err(format!(
+                    "config {action} requires a paired Home attachment ID"
+                ));
             }
             ConfigAction::DelegatePublicWeb {
                 attachment: positional[1].trim().to_owned(),
@@ -674,11 +692,15 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
         }
         action @ ("share-http" | "unshare-http" | "share-tcp" | "unshare-tcp") => {
             if has_perm_flags || positional.len() != 3 {
-                return Err(format!("config {action} requires a service ID and exact endpoint"));
+                return Err(format!(
+                    "config {action} requires a service ID and exact endpoint"
+                ));
             }
             ConfigAction::ShareEndpoint {
-                id: positional[1].clone(), url: positional[2].clone(),
-                tcp: action.ends_with("-tcp"), shared: action.starts_with("share-"),
+                id: positional[1].clone(),
+                url: positional[2].clone(),
+                tcp: action.ends_with("-tcp"),
+                shared: action.starts_with("share-"),
             }
         }
         other => return Err(format!("unknown config action: {other:?}")),
@@ -1049,12 +1071,22 @@ fn config_main(argv: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        ConfigAction::DelegatePublicWeb { attachment, allowed } => {
-            let action = if allowed { "delegate-public-web" } else { "revoke-public-web" };
+        ConfigAction::DelegatePublicWeb {
+            attachment,
+            allowed,
+        } => {
+            let action = if allowed {
+                "delegate-public-web"
+            } else {
+                "revoke-public-web"
+            };
             match config::set_public_web_delegation(&attachment, allowed) {
                 Ok(changed) => {
                     if args.json {
-                        println!("{}", json!({"attachment_id":attachment,"delegated":allowed,"changed":changed}));
+                        println!(
+                            "{}",
+                            json!({"attachment_id":attachment,"delegated":allowed,"changed":changed})
+                        );
                     } else if allowed {
                         println!("Paired Home {attachment} can use this node for approved public web reads.");
                     } else {
@@ -1073,23 +1105,44 @@ fn config_main(argv: &[String]) -> ExitCode {
                 (PublicWebScope::Site, false) => "unshare-site",
             };
             let Some(share) = PublicWebShare::parse(&url, scope) else {
-                return config_error(args.json, action, "invalid_url", "Use a public HTTP(S) page URL without credentials, a query, or a fragment.");
+                return config_error(
+                    args.json,
+                    action,
+                    "invalid_url",
+                    "Use a public HTTP(S) page URL without credentials, a query, or a fragment.",
+                );
             };
             let endpoint = share.page().target();
             match config::set_public_web_shared(&share, shared) {
                 Ok(changed) => {
                     if args.json {
-                        println!("{}", json!({"url":endpoint,"shared":shared,"changed":changed}));
+                        println!(
+                            "{}",
+                            json!({"url":endpoint,"shared":shared,"changed":changed})
+                        );
                     } else {
-                        println!("{} {}", if shared { "Shared" } else { "Withdrew" }, endpoint);
+                        println!(
+                            "{} {}",
+                            if shared { "Shared" } else { "Withdrew" },
+                            endpoint
+                        );
                     }
                     ExitCode::SUCCESS
                 }
                 Err(error) => config_error(args.json, action, "config_failed", &error),
             }
         }
-        ConfigAction::ShareEndpoint { id, url, tcp, shared } => {
-            use tofu_resource_fabric::{changes, network::{http_service::address, tcp_service}, ServiceId};
+        ConfigAction::ShareEndpoint {
+            id,
+            url,
+            tcp,
+            shared,
+        } => {
+            use tofu_resource_fabric::{
+                changes,
+                network::{http_service::address, tcp_service},
+                ServiceId,
+            };
             let action = match (tcp, shared) {
                 (true, true) => "share-tcp",
                 (true, false) => "unshare-tcp",
@@ -1098,28 +1151,46 @@ fn config_main(argv: &[String]) -> ExitCode {
             };
             let id = match ServiceId::parse(id) {
                 Ok(id) => id,
-                Err(error) => return config_error(args.json, action, "invalid_service", &error.message),
+                Err(error) => {
+                    return config_error(args.json, action, "invalid_service", &error.message)
+                }
             };
             let (endpoint, result) = if tcp {
                 let service = match changes::parse_tcp_service(&id, &url) {
                     Ok(service) => service,
-                    Err(error) => return config_error(args.json, action, "invalid_service", &error),
+                    Err(error) => {
+                        return config_error(args.json, action, "invalid_service", &error)
+                    }
                 };
-                (service.endpoint().to_owned(), config::set_network_export(
-                    id.as_str(), service.target(), tcp_service::PROTOCOL, shared,
-                ))
+                (
+                    service.endpoint().to_owned(),
+                    config::set_network_export(
+                        id.as_str(),
+                        service.target(),
+                        tcp_service::PROTOCOL,
+                        shared,
+                    ),
+                )
             } else {
                 let service = match changes::parse_http_service(&id, &url) {
                     Ok(service) => service,
-                    Err(error) => return config_error(args.json, action, "invalid_service", &error),
+                    Err(error) => {
+                        return config_error(args.json, action, "invalid_service", &error)
+                    }
                 };
-                (service.endpoint().to_owned(), config::set_http_service_shared(&service, shared))
+                (
+                    service.endpoint().to_owned(),
+                    config::set_http_service_shared(&service, shared),
+                )
             };
             let address = address(&id);
             match result {
                 Ok(changed) => {
                     if args.json {
-                        println!("{}", json!({"address": address, "endpoint": endpoint, "offered": shared, "changed": changed}));
+                        println!(
+                            "{}",
+                            json!({"address": address, "endpoint": endpoint, "offered": shared, "changed": changed})
+                        );
                     } else {
                         println!("{} {address}", if shared { "Offered" } else { "Withdrew" });
                     }

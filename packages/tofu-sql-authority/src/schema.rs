@@ -316,9 +316,7 @@ mod tests {
 
         // Simulate v70 without the lifecycle tables, indexes, or resident role cursor.
         session.execute("DROP TABLE swarm_run_lifecycle", &[]).unwrap();
-        session
-            .execute("ALTER TABLE orchestration_runs DROP COLUMN resident_role_cursor", &[])
-            .unwrap();
+        session.execute("ALTER TABLE orchestration_runs DROP COLUMN resident_role_cursor", &[]).unwrap();
         for index in ["idx_swarm_sessions_run", "idx_swarm_mailbox_run", "idx_swarm_mailbox_disposed_key"] {
             session.execute(&format!("DROP INDEX {index}"), &[]).unwrap();
         }

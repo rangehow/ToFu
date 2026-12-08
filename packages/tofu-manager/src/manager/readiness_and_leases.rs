@@ -255,7 +255,12 @@ impl LifecycleManager {
         format!("{holder} holds the storage lease; refusing to start a second storage authority")
     }
 
-    pub(super) fn defer_for_storage_lease(&self, s: &mut Inner, lease: &Object, resume_source: &str) -> bool {
+    pub(super) fn defer_for_storage_lease(
+        &self,
+        s: &mut Inner,
+        lease: &Object,
+        resume_source: &str,
+    ) -> bool {
         let maintenance = lease.str_of("kind") == "offline_maintenance";
         let mut blocker: Object = [
             "held",

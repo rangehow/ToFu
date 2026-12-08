@@ -250,8 +250,7 @@ impl NativeExecutionHost {
         {
             let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
             for (task_id, entry) in active.iter() {
-                if entry.owner_user_id == owner_user_id
-                    && entry.conversation_id == conversation_id
+                if entry.owner_user_id == owner_user_id && entry.conversation_id == conversation_id
                 {
                     found = Some((task_id.clone(), Arc::clone(&entry.control)));
                     break;
@@ -716,8 +715,8 @@ mod conversation_abort_tests {
     use super::*;
     use crate::execution_host::engine::{NullEventSink, SessionLauncher};
     use crate::execution_host::ops::StartRequest;
-    use crate::execution_host::CancelToken;
     use crate::execution_host::task::{SessionReport, TaskStatus};
+    use crate::execution_host::CancelToken;
     use std::sync::Arc;
 
     struct BlockingLauncher;
@@ -761,7 +760,10 @@ mod conversation_abort_tests {
             model: "worker-model".to_owned(),
             fallback_model: None,
             auto_turn_retry_max: 0,
-            messages: vec![crate::execution_host::Message::text(crate::execution_host::Role::User, "Implement n1")],
+            messages: vec![crate::execution_host::Message::text(
+                crate::execution_host::Role::User,
+                "Implement n1",
+            )],
             content: String::new(),
             base_revision: 0,
             context: serde_json::json!({}),

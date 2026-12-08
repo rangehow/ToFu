@@ -12,7 +12,11 @@ pub(super) enum TaskJournalMode {
     Blocking,
     Streaming,
     FreeAgent,
-    ClientTools { birth_nonce: Option<String>, replay_digest: Option<String>, tofudb_tenant: Option<u64> },
+    ClientTools {
+        birth_nonce: Option<String>,
+        replay_digest: Option<String>,
+        tofudb_tenant: Option<u64>,
+    },
 }
 
 pub(crate) struct TaskJournal {
@@ -50,7 +54,13 @@ impl TaskJournal {
     }
 
     pub(super) fn configure_headless(&mut self, mode: TaskJournalMode) {
-        if !matches!(&mode, TaskJournalMode::ClientTools { tofudb_tenant: Some(_), .. }) {
+        if !matches!(
+            &mode,
+            TaskJournalMode::ClientTools {
+                tofudb_tenant: Some(_),
+                ..
+            }
+        ) {
             self.record[headless_completion_sqlite::RECORD_SCOPE] = json!(true);
         }
         match mode {
@@ -58,13 +68,20 @@ impl TaskJournal {
             TaskJournalMode::Streaming => {
                 self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] = json!(true);
             }
-            TaskJournalMode::ClientTools { birth_nonce, replay_digest, tofudb_tenant } => {
+            TaskJournalMode::ClientTools {
+                birth_nonce,
+                replay_digest,
+                tofudb_tenant,
+            } => {
                 self.birth_nonce = birth_nonce;
                 if let Some(digest) = replay_digest {
                     self.set_metadata(super::client_task::REPLAY_DIGEST, json!(digest));
                 }
                 if let Some(tenant) = tofudb_tenant {
-                    self.set_metadata(headless_client_sqlite::STORAGE_TENANT_METADATA, json!(tenant));
+                    self.set_metadata(
+                        headless_client_sqlite::STORAGE_TENANT_METADATA,
+                        json!(tenant),
+                    );
                     // TofuDB acknowledges a byte-identical record before version
                     // checking. Only this contender may win the task birth.
                     if let Some(nonce) = &self.birth_nonce {
@@ -152,22 +169,51 @@ impl TaskJournal {
         let version = self.version;
         let current = tokio::task::spawn_blocking(move || {
             let stop = json!({"task_id":task_id,"user_id":owner});
-            let result = store.query("task_results.abort_requested", stop.as_object().expect("task Stop query"));
+            let result = store.query(
+                "task_results.abort_requested",
+                stop.as_object().expect("task Stop query"),
+            );
             match result {
                 Ok(reply) if reply["requested"] == false => return Ok(None),
                 Ok(reply) if reply["requested"] == true => {}
-                Ok(_) => return Err(storage_error("database_conflict", "Storage returned an invalid Stop projection.")),
+                Ok(_) => {
+                    return Err(storage_error(
+                        "database_conflict",
+                        "Storage returned an invalid Stop projection.",
+                    ))
+                }
                 Err(error) if error.code == "database_unsupported" => return Ok(None),
                 Err(error) => return Err(error),
             }
             let lookup = json!({"key":task_id,"user_id":owner});
-            let record = store.query("task_results.replay_get", lookup.as_object().expect("task Stop checkpoint query"))?;
+            let record = store.query(
+                "task_results.replay_get",
+                lookup.as_object().expect("task Stop checkpoint query"),
+            )?;
             let next = record["version"].as_u64().filter(|next| *next >= version);
-            if record["task_id"] != task_id || record["user_id"] != owner || record["status"] != "running" {
-                return Err(storage_error("database_conflict", "The stopped task checkpoint is no longer active."));
+            if record["task_id"] != task_id
+                || record["user_id"] != owner
+                || record["status"] != "running"
+            {
+                return Err(storage_error(
+                    "database_conflict",
+                    "The stopped task checkpoint is no longer active.",
+                ));
             }
-            next.map(Some).ok_or_else(|| storage_error("database_conflict", "The Stop checkpoint version is unavailable."))
-        }).await.map_err(|_| storage_error("database_internal", "Task Stop storage call did not finish."))??;
+            next.map(Some).ok_or_else(|| {
+                storage_error(
+                    "database_conflict",
+                    "The Stop checkpoint version is unavailable.",
+                )
+            })
+        })
+        .await
+        .map_err(|_| {
+            storage_error(
+                "database_internal",
+                "Task Stop storage call did not finish.",
+            )
+        })??;
         if let Some(version) = current {
             self.version = version;
             Ok(true)
@@ -184,7 +230,10 @@ impl TaskJournal {
         });
         let command_id = if self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] == true {
             payload[headless_completion_sqlite::DELTA_SCOPE] = json!(true);
-            Some(format!("headless-task:{}:delta:{}", self.task_id, self.next_sequence))
+            Some(format!(
+                "headless-task:{}:delta:{}",
+                self.task_id, self.next_sequence
+            ))
         } else {
             None
         };

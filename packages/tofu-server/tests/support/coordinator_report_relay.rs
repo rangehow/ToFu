@@ -324,7 +324,9 @@ fn verify(sqlite: bool, probe: Probe) {
     let state = root.join("data/execution-service.json");
     let log = root.join("router-relay-resident.stderr");
     let resident_binary = if probe == Probe::LegacyResident {
-        std::env::var_os("TOFU_LEGACY_ROUTER_RESIDENT_BIN").unwrap().into()
+        std::env::var_os("TOFU_LEGACY_ROUTER_RESIDENT_BIN")
+            .unwrap()
+            .into()
     } else {
         std::env::current_exe().unwrap()
     };
@@ -350,44 +352,65 @@ fn verify(sqlite: bool, probe: Probe) {
     };
     wait_for_resident_ready(&mut resident, &state, &log);
     if let Some(turn) = live_turn {
-        verify_live_consumption(&client, &seed, &turn, &provider, &mut resident, &log, |commit, resident| {
-            if probe == Probe::CommittedSteer {
-                let peer = "[Peer notice fixture] This payload came from the owned project.";
-                return (peer.to_owned(), commit("fixture-committed-peer", peer), true);
-            }
-            let mut fresh = report.clone();
-            fresh.request.idempotency_key = "published-during-router-round".into();
-            fresh.request.message = match probe {
-                Probe::PublishedLongReport | Probe::LegacyResident => format!(
-                    "{} Exact suffix past the stored display preview.",
-                    "字".repeat(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS),
-                ),
-                _ => "Exact verified body while the Router is still running".into(),
-            };
-            let published = publish(&fresh);
-            let relay = reservation(&published["turnId"]);
-            let task = relay.task_id(digest);
-            wait_for_notice(&read_job, &task, resident, &log);
-            assert_eq!(publish(&fresh), published, "report publication replay");
-            let notice = client.query(
-                "turn.get", json!({"user_id":1,"conversation_id":ROUTER,"turn_id":task}).as_object(), None, None,
-            ).unwrap();
-            assert_eq!(notice["kind"], "router_report_notice");
-            assert_eq!(notice["projection"]["origin"]["initiator"], "peer");
-            assert_eq!(notice["projection"]["origin"]["sourceConversationId"], SOURCE);
-            let text = notice["projection"]["content"].as_str().unwrap();
-            assert!(text.contains(&fresh.request.message));
-            let prefix = if matches!(probe, Probe::PublishedLongReport | Probe::LegacyResident) {
-                "injection:router-report:"
-            } else {
-                "injection:user-steer:"
-            };
-            (
-                text.to_owned(),
-                json!({"turnId": turn["attempt"]["turnId"], "blockId": format!("{prefix}{task}")}),
-                probe != Probe::LegacyResident,
-            )
-        });
+        verify_live_consumption(
+            &client,
+            &seed,
+            &turn,
+            &provider,
+            &mut resident,
+            &log,
+            |commit, resident| {
+                if probe == Probe::CommittedSteer {
+                    let peer = "[Peer notice fixture] This payload came from the owned project.";
+                    return (
+                        peer.to_owned(),
+                        commit("fixture-committed-peer", peer),
+                        true,
+                    );
+                }
+                let mut fresh = report.clone();
+                fresh.request.idempotency_key = "published-during-router-round".into();
+                fresh.request.message = match probe {
+                    Probe::PublishedLongReport | Probe::LegacyResident => format!(
+                        "{} Exact suffix past the stored display preview.",
+                        "字".repeat(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS),
+                    ),
+                    _ => "Exact verified body while the Router is still running".into(),
+                };
+                let published = publish(&fresh);
+                let relay = reservation(&published["turnId"]);
+                let task = relay.task_id(digest);
+                wait_for_notice(&read_job, &task, resident, &log);
+                assert_eq!(publish(&fresh), published, "report publication replay");
+                let notice = client
+                    .query(
+                        "turn.get",
+                        json!({"user_id":1,"conversation_id":ROUTER,"turn_id":task}).as_object(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(notice["kind"], "router_report_notice");
+                assert_eq!(notice["projection"]["origin"]["initiator"], "peer");
+                assert_eq!(
+                    notice["projection"]["origin"]["sourceConversationId"],
+                    SOURCE
+                );
+                let text = notice["projection"]["content"].as_str().unwrap();
+                assert!(text.contains(&fresh.request.message));
+                let prefix = if matches!(probe, Probe::PublishedLongReport | Probe::LegacyResident)
+                {
+                    "injection:router-report:"
+                } else {
+                    "injection:user-steer:"
+                };
+                (
+                    text.to_owned(),
+                    json!({"turnId": turn["attempt"]["turnId"], "blockId": format!("{prefix}{task}")}),
+                    probe != Probe::LegacyResident,
+                )
+            },
+        );
         return;
     }
     let (receipt, active_task) = passive.unwrap();
@@ -572,12 +595,15 @@ fn verify_live_consumption(
         "{history:?}"
     );
     if !expect_delivery {
-        assert!(history.iter().all(|message| {
-            message["content"].as_str().is_none_or(|text| {
-                !text.contains("[Project report relay: nonhuman notice")
-                    && !text.contains(tofu_core_rs::engine::steer::PARTIAL_NOTE)
-            })
-        }), "An older resident carried a truncated report: {history:?}");
+        assert!(
+            history.iter().all(|message| {
+                message["content"].as_str().is_none_or(|text| {
+                    !text.contains("[Project report relay: nonhuman notice")
+                        && !text.contains(tofu_core_rs::engine::steer::PARTIAL_NOTE)
+                })
+            }),
+            "An older resident carried a truncated report: {history:?}"
+        );
     }
     let read_steer = |receipt: &Value| {
         let turn = client
@@ -605,15 +631,28 @@ fn verify_live_consumption(
     let preview = delivered["previews"][0]["text"].as_str().unwrap();
     assert_eq!(
         preview,
-        peer.chars().take(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS).collect::<String>(),
+        peer.chars()
+            .take(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS)
+            .collect::<String>(),
     );
     if peer.chars().count() >= tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS {
-        assert_eq!(delivered["_routerReportNotice"]["sourceConversationId"], SOURCE);
-        assert_eq!(delivered["_routerReportNotice"]["textSha256"], digest(&peer));
+        assert_eq!(
+            delivered["_routerReportNotice"]["sourceConversationId"],
+            SOURCE
+        );
+        assert_eq!(
+            delivered["_routerReportNotice"]["textSha256"],
+            digest(&peer)
+        );
     }
-    if delivered["commandId"].as_str().is_some_and(|id| id.starts_with("router-relay:")) {
-        eprintln!("Live Router report steer stored {} JSON bytes",
-            serde_json::to_vec(&delivered).unwrap().len());
+    if delivered["commandId"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("router-relay:"))
+    {
+        eprintln!(
+            "Live Router report steer stored {} JSON bytes",
+            serde_json::to_vec(&delivered).unwrap().len()
+        );
     }
     let late = commit(
         "fixture-peer-after-send",

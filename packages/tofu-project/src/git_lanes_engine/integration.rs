@@ -15,12 +15,14 @@ mod checkpoint;
 mod create;
 mod managed_folder;
 mod managed_references;
-pub use candidate::{update_integration_refs, CandidatePreparation, CandidateTransaction, IntegrationRefAction};
+pub use candidate::{
+    update_integration_refs, CandidatePreparation, CandidateTransaction, IntegrationRefAction,
+};
 pub use checkpoint::{prepare_integration_checkpoint, CheckpointPin};
 pub use create::{create_assignment_writer, create_integration_writer};
-pub use managed_folder::{prepare_managed_folder, ManagedFolderOptions};
-pub(super) use managed_folder::stage_managed_input;
 pub(crate) use managed_folder::refresh_managed_exclude;
+pub(super) use managed_folder::stage_managed_input;
+pub use managed_folder::{prepare_managed_folder, ManagedFolderOptions};
 pub use managed_references::{managed_references, ManagedReferences};
 
 pub(crate) fn linear_checkpoint(root: &Path, env: &HashMap<String, String>) -> ProjectResult<bool> {
@@ -92,7 +94,13 @@ pub fn integration_project_root(path: &Path) -> ProjectResult<PathBuf> {
 pub fn prune_integration_worktrees(path: &Path) -> ProjectResult<()> {
     let root = integration_project_root(path)?;
     lanes_git(
-        &root, &["worktree", "prune", "--expire=now"], &HashMap::new(), &[], "", None, true,
+        &root,
+        &["worktree", "prune", "--expire=now"],
+        &HashMap::new(),
+        &[],
+        "",
+        None,
+        true,
     )?;
     Ok(())
 }

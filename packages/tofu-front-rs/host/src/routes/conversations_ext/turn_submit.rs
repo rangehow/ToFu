@@ -4,13 +4,13 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
+use tofu_contracts::document_attachments::submitted_document_ids;
+use tofu_contracts::image_attachments::submitted_image_ids;
+use tofu_contracts::video_attachments::submitted_video_ids;
 use tofu_conversation_sync::command_policy::{
     plan_create_turn_phase2, validate_create_turn_input,
     ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
-use tofu_contracts::document_attachments::submitted_document_ids;
-use tofu_contracts::image_attachments::submitted_image_ids;
-use tofu_contracts::video_attachments::submitted_video_ids;
 use tofu_conversation_sync::execution_identity::{
     capture_execution_identity, validate_restore_execution_identity, CapabilityIssuance,
     IdentityContract, ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
@@ -34,11 +34,15 @@ fn identity_contract() -> &'static IdentityContract {
     })
 }
 
-pub(super) use tofu_contracts::conversation_dispatch::{meaningful, protected};
 use crate::routes::projects::{coordinator_turn_scope, project_error_response};
+pub(super) use tofu_contracts::conversation_dispatch::{meaningful, protected};
 use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
 
-pub(super) fn coordinator_workspace_matches(settings: &Map<String, Value>, project: &str, stored: bool) -> bool {
+pub(super) fn coordinator_workspace_matches(
+    settings: &Map<String, Value>,
+    project: &str,
+    stored: bool,
+) -> bool {
     let mut other = settings.clone();
     let selected = other.remove("projectPath");
     let roots = other.remove("projectPaths");
@@ -47,9 +51,17 @@ pub(super) fn coordinator_workspace_matches(settings: &Map<String, Value>, proje
         other.remove("_coordinatorProvision");
     }
     !protected("", &other)
-        && selected.as_ref().filter(|value| meaningful(value)).is_none_or(|path| path == project)
-        && roots.as_ref().filter(|value| meaningful(value)).is_none_or(|roots| roots == &json!([project]))
-        && read_only.as_ref().is_none_or(|roots| roots.is_null() || roots.as_array().is_some_and(Vec::is_empty))
+        && selected
+            .as_ref()
+            .filter(|value| meaningful(value))
+            .is_none_or(|path| path == project)
+        && roots
+            .as_ref()
+            .filter(|value| meaningful(value))
+            .is_none_or(|roots| roots == &json!([project]))
+        && read_only
+            .as_ref()
+            .is_none_or(|roots| roots.is_null() || roots.as_array().is_some_and(Vec::is_empty))
 }
 
 fn protected_except_plan(conversation: &str, settings: &Map<String, Value>) -> bool {
@@ -79,10 +91,7 @@ fn has_project_roots(settings: &Map<String, Value>) -> bool {
 /// becoming that project's Coordinator or Worker. A specialized role, flow,
 /// plan, autopilot or managed mode keeps the declared-owner fence: only the
 /// bound Coordinator may execute it.
-fn ordinary_project_chat(
-    conversation_id: &str,
-    sources: &[Option<&Map<String, Value>>],
-) -> bool {
+fn ordinary_project_chat(conversation_id: &str, sources: &[Option<&Map<String, Value>>]) -> bool {
     let mut has_roots = false;
     for settings in sources.iter().flatten() {
         if has_project_roots(settings) {
@@ -98,9 +107,7 @@ fn ordinary_project_chat(
 /// Canonicalize an existing owner-selected workspace and its roots. Managed
 /// conversation workspaces stay under the server data directory and are
 /// created separately; a project path is never created by admission.
-fn canonicalize_project_workspace(
-    config: &mut Map<String, Value>,
-) -> Result<(), AdmissionError> {
+fn canonicalize_project_workspace(config: &mut Map<String, Value>) -> Result<(), AdmissionError> {
     let canonical_directory = |raw: &str| -> Result<PathBuf, AdmissionError> {
         let path = Path::new(raw);
         if !path.is_absolute() {
@@ -108,9 +115,9 @@ fn canonicalize_project_workspace(
                 "Workspace paths must be absolute",
             ));
         }
-        let canonical = path.canonicalize().map_err(|_| {
-            AdmissionError::BadRequest("Workspace path is not available")
-        })?;
+        let canonical = path
+            .canonicalize()
+            .map_err(|_| AdmissionError::BadRequest("Workspace path is not available"))?;
         if !canonical.is_dir() {
             return Err(AdmissionError::BadRequest(
                 "Workspace path is not a directory",
@@ -189,9 +196,14 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
                 Value::String(id) => id.is_empty() || id.chars().count() > 256,
                 _ => true,
             },
-            "images" => meaningful(value) && value.as_array().is_none_or(|entries| {
-                entries.iter().any(|entry| entry["kind"] != "image" || entry.get("base64").is_some())
-            }),
+            "images" => {
+                meaningful(value)
+                    && value.as_array().is_none_or(|entries| {
+                        entries
+                            .iter()
+                            .any(|entry| entry["kind"] != "image" || entry.get("base64").is_some())
+                    })
+            }
             "pdfTexts" => meaningful(value),
             _ => true,
         }) {
@@ -210,7 +222,9 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
 }
 
 pub(super) fn valid_reply_quotes(value: &Value) -> bool {
-    value.as_array().is_some_and(|quotes| quotes.iter().all(Value::is_string))
+    value
+        .as_array()
+        .is_some_and(|quotes| quotes.iter().all(Value::is_string))
 }
 
 fn ensure_managed_directory(root: &Path, directory: &Path) -> std::io::Result<()> {
@@ -325,8 +339,14 @@ pub(crate) fn verify_managed_owner_workspace(
     let root = routes.data_dir().canonicalize().ok()?;
     let tenant_root = workspace_runtime_root(&root, tenant.as_deref());
     tofu_conversation_sync::workspace::verify_workspace_binding(
-        config, tenant_root.to_str()?, conversation, owner, false,
-    ).ok().map(PathBuf::from)
+        config,
+        tenant_root.to_str()?,
+        conversation,
+        owner,
+        false,
+    )
+    .ok()
+    .map(PathBuf::from)
 }
 
 pub(super) fn ordinary_config(
@@ -406,7 +426,9 @@ pub(super) fn ordinary_config(
         .is_none_or(|model| model.trim().is_empty())
     {
         if external_account.is_some() {
-            return Err(AdmissionError::BadRequest("An Antigravity model is required"));
+            return Err(AdmissionError::BadRequest(
+                "An Antigravity model is required",
+            ));
         }
         let default = crate::routes::server_config::default_conversation_model(routes);
         if default.trim().is_empty() {
@@ -418,7 +440,10 @@ pub(super) fn ordinary_config(
     }
     if external_account.is_some() {
         ordinary.remove("preferredProviderId");
-        ordinary.insert("externalRuntime".into(), json!({"runtime":"acp","subscription":"antigravity"}));
+        ordinary.insert(
+            "externalRuntime".into(),
+            json!({"runtime":"acp","subscription":"antigravity"}),
+        );
     } else if let Some(reference) = setting("modelRef").filter(|reference| meaningful(reference)) {
         let Some(reference) = super::super::conversations::normalize_model_ref(Some(reference))
         else {
@@ -446,7 +471,9 @@ pub(super) fn ordinary_config(
     ordinary.insert(
         tofu_contracts::working_facts_records::ATTEMPT_SCOPE.into(),
         tofu_contracts::working_facts_records::capture_attempt_scope(
-            owner as u64, principal.tenant_id.as_deref(), conversation_id,
+            owner as u64,
+            principal.tenant_id.as_deref(),
+            conversation_id,
         ),
     );
     let identity = match capture_execution_identity(
@@ -576,7 +603,16 @@ pub(super) async fn submit(
     }) {
         return bad_request("Invalid Turn lane or parent");
     }
-    let Some(TextInput { text, quotes, references, attachments, images, videos, folder_id }) = text_input(&parsed) else {
+    let Some(TextInput {
+        text,
+        quotes,
+        references,
+        attachments,
+        images,
+        videos,
+        folder_id,
+    }) = text_input(&parsed)
+    else {
         return unsupported("This Turn input requires its declared execution owner");
     };
     if quotes.is_some_and(|quotes| !valid_reply_quotes(quotes)) {
@@ -584,7 +620,9 @@ pub(super) async fn submit(
     }
     let attachments = attachments.unwrap_or(&Value::Null);
     if attachments.as_array().is_some_and(|entries| {
-        entries.iter().any(|entry| entry["kind"].is_string() && entry["kind"] != "document")
+        entries
+            .iter()
+            .any(|entry| entry["kind"].is_string() && entry["kind"] != "document")
     }) {
         return unsupported("This attachment requires its declared execution owner");
     }
@@ -640,7 +678,8 @@ pub(super) async fn submit(
         .and_then(|doc| doc.get("settings"))
         .or_else(|| metadata.and_then(|meta| meta.get("settings")))
         .and_then(Value::as_object);
-    let plan_mode = match config.get("planMode")
+    let plan_mode = match config
+        .get("planMode")
         .or_else(|| raw_settings.and_then(|settings| settings.get("planMode")))
         .or_else(|| stored_settings.and_then(|settings| settings.get("planMode")))
     {
@@ -649,12 +688,15 @@ pub(super) async fn submit(
         _ => return bad_request("planMode must be a boolean"),
     };
     let protected_selection = [Some(config), raw_settings, stored_settings, metadata]
-        .into_iter().flatten().any(|settings| protected_except_plan(conversation_id, settings));
+        .into_iter()
+        .flatten()
+        .any(|settings| protected_except_plan(conversation_id, settings));
     let project_ordinary = ordinary_project_chat(
         conversation_id,
         &[Some(config), raw_settings, stored_settings, metadata],
     );
-    let external = config.get("externalRuntime")
+    let external = config
+        .get("externalRuntime")
         .or_else(|| stored_settings.and_then(|settings| settings.get("externalRuntime")))
         .filter(|value| !value.is_null());
     if plan_mode && (protected_selection || external.is_some() || text.trim().is_empty()) {
@@ -665,33 +707,61 @@ pub(super) async fn submit(
         if selection != &json!({"runtime":"acp","subscription":"antigravity"}) {
             return bad_request("Invalid externalRuntime selection");
         }
-        if !cfg!(unix) || owner != crate::auth::PERSONAL_USER_ID
+        if !cfg!(unix)
+            || owner != crate::auth::PERSONAL_USER_ID
             || principal.tenant_id.is_some()
-            || !matches!(routes.auth_mode_state().mode, AuthMode::Open | AuthMode::Private)
+            || !matches!(
+                routes.auth_mode_state().mode,
+                AuthMode::Open | AuthMode::Private
+            )
             || !antigravity::personal_host_enabled(&routes.data_dir())
             || !principal.has_scope("admin")
         {
-            return v4_forbidden(method, "Antigravity requires the personal administrator", path, request_id);
+            return v4_forbidden(
+                method,
+                "Antigravity requires the personal administrator",
+                path,
+                request_id,
+            );
         }
         use tofu_tasks::external_runtime::check_external_runtime_interactive_only;
         if protected_selection
             || parsed.get("laneId").is_some_and(|lane| lane != "main")
-            || text.trim().is_empty() || quotes.is_some_and(meaningful) || references.is_some_and(meaningful)
-            || !attachment_ids.is_empty() || !image_ids.is_empty() || !video_ids.is_empty()
-            || [Some(config), raw_settings, stored_settings, metadata].into_iter().flatten()
-                .any(|settings| check_external_runtime_interactive_only(settings, false, false)
-                    || settings.get("chatMode").is_some_and(|mode| meaningful(mode) && mode != "chat"))
+            || text.trim().is_empty()
+            || quotes.is_some_and(meaningful)
+            || references.is_some_and(meaningful)
+            || !attachment_ids.is_empty()
+            || !image_ids.is_empty()
+            || !video_ids.is_empty()
+            || [Some(config), raw_settings, stored_settings, metadata]
+                .into_iter()
+                .flatten()
+                .any(|settings| {
+                    check_external_runtime_interactive_only(settings, false, false)
+                        || settings
+                            .get("chatMode")
+                            .is_some_and(|mode| meaningful(mode) && mode != "chat")
+                })
         {
             return unsupported("Antigravity requires an interactive standard text Turn");
         }
-        let routing = match routes.query("model_routing.get",
-            super::super::model_routing::model_routing_boundary(owner, "")).await
+        let routing = match routes
+            .query(
+                "model_routing.get",
+                super::super::model_routing::model_routing_boundary(owner, ""),
+            )
+            .await
         {
             Ok(routing) => routing,
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         };
         let Some(account) = antigravity::verified_account(&routing) else {
-            return v4_forbidden(method, "A verified Antigravity CLI account is required", path, request_id);
+            return v4_forbidden(
+                method,
+                "A verified Antigravity CLI account is required",
+                path,
+                request_id,
+            );
         };
         if !super::super::oauth::antigravity_turn_ready(routes).await {
             return unavailable();
@@ -719,15 +789,27 @@ pub(super) async fn submit(
                     return unsupported("This conversation requires its declared execution owner");
                 };
                 if !coordinator_workspace_matches(config, canonical, false)
-                    || raw_settings.is_some_and(|settings| !coordinator_workspace_matches(settings, canonical, false))
-                    || stored_settings.is_some_and(|settings| !coordinator_workspace_matches(settings, canonical, true))
-                    || metadata.is_some_and(|meta| !coordinator_workspace_matches(meta, canonical, true))
+                    || raw_settings.is_some_and(|settings| {
+                        !coordinator_workspace_matches(settings, canonical, false)
+                    })
+                    || stored_settings.is_some_and(|settings| {
+                        !coordinator_workspace_matches(settings, canonical, true)
+                    })
+                    || metadata
+                        .is_some_and(|meta| !coordinator_workspace_matches(meta, canonical, true))
                 {
-                    return v4_forbidden(method, "Coordinator request exceeds its bound project scope", path, request_id);
+                    return v4_forbidden(
+                        method,
+                        "Coordinator request exceeds its bound project scope",
+                        path,
+                        request_id,
+                    );
                 }
                 Some(scope)
             }
-            Ok(None) => return unsupported("This conversation requires its declared execution owner"),
+            Ok(None) => {
+                return unsupported("This conversation requires its declared execution owner")
+            }
             Err(error) => return project_error_response(method, path, request_id, error),
         }
     } else if protected_selection && !project_ordinary {
@@ -741,11 +823,13 @@ pub(super) async fn submit(
     if document.is_some() && expected_revision.is_none() {
         return unavailable();
     }
-    let references = match owned_references(routes, principal, owner, conversation_id, references).await {
-        Ok(references) => references,
-        Err(error) => return error.response(method, path, request_id),
-    };
-    if text.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty)
+    let references =
+        match owned_references(routes, principal, owner, conversation_id, references).await {
+            Ok(references) => references,
+            Err(error) => return error.response(method, path, request_id),
+        };
+    if text.trim().is_empty()
+        && references.as_ref().is_none_or(Vec::is_empty)
         && attachment_ids.is_empty()
         && image_ids.is_empty()
         && video_ids.is_empty()
@@ -819,9 +903,9 @@ pub(super) async fn submit(
         config.insert("planMode".into(), Value::Bool(true));
     }
     let (output_actor, output_kind) =
-        tofu_tasks::mode_identity::interaction_mode_generated_turn_identity(
-            Some(&json!({"planMode":plan_mode})),
-        );
+        tofu_tasks::mode_identity::interaction_mode_generated_turn_identity(Some(
+            &json!({"planMode":plan_mode}),
+        ));
     let planning = json!({
         "plan_mode":plan_mode,"output_actor_override":output_actor,"output_kind_override":output_kind,
         "data":parsed,"config":{},"command_id":command,"request_started_at":request_started_at_ms as f64 / 1000.0,
@@ -849,7 +933,9 @@ pub(super) async fn submit(
     let relay_destination = tofu_contracts::router_report_notice::ATTEMPT_DESTINATION;
     config.remove(relay_destination);
     if let Some(scope) = coordinator {
-        if let Some(destination) = crate::routes::router::coordinator_report_destination(routes, owner, &scope).await {
+        if let Some(destination) =
+            crate::routes::router::coordinator_report_destination(routes, owner, &scope).await
+        {
             config.insert(relay_destination.into(), json!(destination));
         }
         config.insert(COORDINATOR_REPORT_SCOPE.into(), scope);
@@ -864,23 +950,35 @@ pub(super) async fn submit(
         input_projection["convRefs"] = Value::Array(references);
     }
     if !attachment_ids.is_empty() {
-        input_projection["attachments"] = Value::Array(attachment_ids.into_iter().map(|id| {
-            json!({"kind":"document", "attachmentId":id})
-        }).collect());
+        input_projection["attachments"] = Value::Array(
+            attachment_ids
+                .into_iter()
+                .map(|id| json!({"kind":"document", "attachmentId":id}))
+                .collect(),
+        );
     }
     if !image_ids.is_empty() {
-        input_projection["images"] = Value::Array(image_ids.into_iter().map(|id| {
-            json!({"kind":"image","attachmentId":id})
-        }).collect());
+        input_projection["images"] = Value::Array(
+            image_ids
+                .into_iter()
+                .map(|id| json!({"kind":"image","attachmentId":id}))
+                .collect(),
+        );
     }
     if !video_ids.is_empty() {
-        input_projection["videos"] = Value::Array(video_ids.into_iter().map(|id| {
-            json!({"kind":"video","attachmentId":id})
-        }).collect());
+        input_projection["videos"] = Value::Array(
+            video_ids
+                .into_iter()
+                .map(|id| json!({"kind":"video","attachmentId":id}))
+                .collect(),
+        );
     }
     let mut payload = plan["pairKwargs"].as_object().cloned().unwrap_or_default();
     if plan_mode {
-        payload.insert("dispatch_mode".into(), json!(tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE));
+        payload.insert(
+            "dispatch_mode".into(),
+            json!(tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE),
+        );
     }
     payload.extend(Map::from_iter([
         ("conversation_id".into(), json!(conversation_id)),
@@ -1148,10 +1246,8 @@ mod tests {
             tenant: 37,
             writes: Mutex::default(),
         });
-        let data_dir = std::env::temp_dir().join(format!(
-            "tofu-turn-submit-cjk-{}",
-            std::process::id()
-        ));
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-turn-submit-cjk-{}", std::process::id()));
         std::fs::create_dir_all(&data_dir).unwrap();
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
         let mut body = browser_body();
@@ -1179,10 +1275,8 @@ mod tests {
             tenant: 37,
             writes: Mutex::default(),
         });
-        let data_dir = std::env::temp_dir().join(format!(
-            "tofu-turn-submit-tools-{}",
-            std::process::id()
-        ));
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-turn-submit-tools-{}", std::process::id()));
         std::fs::create_dir_all(&data_dir).unwrap();
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
         let mut body = browser_body();
@@ -1208,7 +1302,8 @@ mod tests {
             tenant: 37,
             writes: Mutex::default(),
         });
-        let data_dir = std::env::temp_dir().join(format!("tofu-timer-submit-{}", std::process::id()));
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-timer-submit-{}", std::process::id()));
         std::fs::create_dir_all(&data_dir).unwrap();
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
         for (id, scope, override_value, expected) in [
@@ -1227,17 +1322,18 @@ mod tests {
             let writes = store.writes.lock().unwrap();
             let payload = &writes.last().unwrap().1;
             assert_eq!(payload["config"]["schedulerEnabled"].as_bool(), expected);
-            assert_eq!(payload["conversation_defaults"]["settings"]["schedulerEnabled"].as_bool(), expected);
+            assert_eq!(
+                payload["conversation_defaults"]["settings"]["schedulerEnabled"].as_bool(),
+                expected
+            );
         }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
     async fn ordinary_project_chat_is_admitted_with_its_workspace() {
-        let project = std::env::temp_dir().join(format!(
-            "tofu-project-chat-{}",
-            std::process::id()
-        ));
+        let project =
+            std::env::temp_dir().join(format!("tofu-project-chat-{}", std::process::id()));
         std::fs::create_dir_all(&project).unwrap();
         let project = project.canonicalize().unwrap();
         let project_value = json!(project.to_string_lossy().into_owned());
@@ -1250,10 +1346,8 @@ mod tests {
             tenant: 37,
             writes: Mutex::default(),
         });
-        let data_dir = std::env::temp_dir().join(format!(
-            "tofu-project-chat-data-{}",
-            std::process::id()
-        ));
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-project-chat-data-{}", std::process::id()));
         std::fs::create_dir_all(&data_dir).unwrap();
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
         let mut body = browser_body();

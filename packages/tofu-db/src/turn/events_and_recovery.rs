@@ -31,11 +31,39 @@ use crate::generated_tofudb_ir::MAX_TURN_PROJECTION_HEAD_PATCHES;
 use crate::generated_tofudb_ir::MAX_TURN_PROJECTION_INLINE_LIVE_BYTES;
 use crate::generated_tofudb_ir::MAX_TURN_PROJECTION_PATCH_BYTES;
 
-use super::{CleanupRequest, EventPruneRequest, EventRecordRequest, RecoverRequest, SyncPruneRequest, TurnConflictKind, dispatchable_index, effect_interruption, event_retirement, execution_frame, metadata_summary, projection_residency, recovery_index, sync_attempt_reference, text_tail, typed_conflict};
-use super::keys_and_indexes::{ATTEMPT_EVENT_DOCUMENT_IDENTITY, AttemptEventAppend, DOCUMENT_IDENTITY, INDEX_PAGE_ROWS, SYNC_DOCUMENT_IDENTITY, after_key, append_attempt_event, attempt_event_head_key, attempt_event_key, attempt_event_prefix, attempt_event_retention_index_key, attempt_event_retention_index_value, attempt_is_live, attempt_superseded_index_key, attempt_sync_reference_key, attempt_sync_reference_prefix, attempt_turn_count_key, conflict, conversation_sync_age_index_key, conversation_sync_event_key, decode_superseded_index_key, decode_turn_value, decode_u64, directory_entry_text, encode_updated_index_value, invalid_data, invalid_input, load_attempt_turn_directory, projection_patch, put_lane_compaction_index, put_legacy_recovery_index, recovery_index_key, recovery_index_value, remove_directory_entry_indexes, store_attempt_turn_directory, store_changed_lane_turn, sync_age_index_value, terminal_attempt_settled_at, turn_key, turn_logical_key, updated_index_key};
-use super::projection::{AdjacentEventProjection, LoadedAttemptForUpdate, LoadedTurnForAttempt, ProjectionHeadDescriptor, encode_response, materialize_event_projection, materialize_turn, projection_head_from_document, projection_head_id, projection_head_value, retire_event_projection_head, retire_projection_head, store_projection_checkpoint, store_projection_head_patch, take_reusable_projection};
+use super::attempts::{
+    compact_timing_trace, json_truthy, load_attempt_for_update, load_current_turn_for_attempt,
+    load_current_turn_header_for_attempt, public_attempt, store_attempt_document,
+    store_attempt_document_with_verified_lane,
+};
+use super::keys_and_indexes::{
+    after_key, append_attempt_event, attempt_event_head_key, attempt_event_key,
+    attempt_event_prefix, attempt_event_retention_index_key, attempt_event_retention_index_value,
+    attempt_is_live, attempt_superseded_index_key, attempt_sync_reference_key,
+    attempt_sync_reference_prefix, attempt_turn_count_key, conflict,
+    conversation_sync_age_index_key, conversation_sync_event_key, decode_superseded_index_key,
+    decode_turn_value, decode_u64, directory_entry_text, encode_updated_index_value, invalid_data,
+    invalid_input, load_attempt_turn_directory, projection_patch, put_lane_compaction_index,
+    put_legacy_recovery_index, recovery_index_key, recovery_index_value,
+    remove_directory_entry_indexes, store_attempt_turn_directory, store_changed_lane_turn,
+    sync_age_index_value, terminal_attempt_settled_at, turn_key, turn_logical_key,
+    updated_index_key, AttemptEventAppend, ATTEMPT_EVENT_DOCUMENT_IDENTITY, DOCUMENT_IDENTITY,
+    INDEX_PAGE_ROWS, SYNC_DOCUMENT_IDENTITY,
+};
 use super::mutations::{guidance_receipts, preserve_guidance_answers};
-use super::attempts::{compact_timing_trace, json_truthy, load_attempt_for_update, load_current_turn_for_attempt, load_current_turn_header_for_attempt, public_attempt, store_attempt_document, store_attempt_document_with_verified_lane};
+use super::projection::{
+    encode_response, materialize_event_projection, materialize_turn, projection_head_from_document,
+    projection_head_id, projection_head_value, retire_event_projection_head,
+    retire_projection_head, store_projection_checkpoint, store_projection_head_patch,
+    take_reusable_projection, AdjacentEventProjection, LoadedAttemptForUpdate,
+    LoadedTurnForAttempt, ProjectionHeadDescriptor,
+};
+use super::{
+    dispatchable_index, effect_interruption, event_retirement, execution_frame, metadata_summary,
+    projection_residency, recovery_index, sync_attempt_reference, text_tail, typed_conflict,
+    CleanupRequest, EventPruneRequest, EventRecordRequest, RecoverRequest, SyncPruneRequest,
+    TurnConflictKind,
+};
 
 /// The generic record read joins worker entry's OCC witness, including when
 /// the record is absent. A concurrently committed Stop cannot slip past it.
@@ -441,21 +469,26 @@ fn load_event_record_state_with_projection(
         return Ok(None);
     }
 
-    if request.steer_delivery.is_some() && (
-        request.worker_claim.is_none()
-        || request.terminal
-        || request.slim
-        || request.status != "running"
-        || attempt_status != "running"
-        || loaded_turn.document.get("status").and_then(Value::as_str) != Some("running")
-        || loaded_turn.document.get("laneId").and_then(Value::as_str) != Some("main")
-        || !attempt_flow_root.is_empty()
-        || stored_task_id != format!("conversation-attempt:{}", request.attempt_id)
-        || stored_task_id != request.task_id
-        || request.event_type != "projection_updated"
-        || request.task_event.as_ref().is_none_or(|event| event.event_type != "round_end")
-    ) {
-        return Err(conflict("Steer delivery requires its live main-lane Worker"));
+    if request.steer_delivery.is_some()
+        && (request.worker_claim.is_none()
+            || request.terminal
+            || request.slim
+            || request.status != "running"
+            || attempt_status != "running"
+            || loaded_turn.document.get("status").and_then(Value::as_str) != Some("running")
+            || loaded_turn.document.get("laneId").and_then(Value::as_str) != Some("main")
+            || !attempt_flow_root.is_empty()
+            || stored_task_id != format!("conversation-attempt:{}", request.attempt_id)
+            || stored_task_id != request.task_id
+            || request.event_type != "projection_updated"
+            || request
+                .task_event
+                .as_ref()
+                .is_none_or(|event| event.event_type != "round_end"))
+    {
+        return Err(conflict(
+            "Steer delivery requires its live main-lane Worker",
+        ));
     }
     if attempt_flow_root.is_empty() {
         crate::worker_job::require_conversation_publication_claim(
@@ -792,8 +825,12 @@ fn event_record_with_projection(
         &mut next_projection,
     );
     if let Some(delivery) = &request.steer_delivery {
-        tofu_contracts::turn_steer::confirm_records(&previous_projection, &mut next_projection, delivery)
-            .map_err(conflict)?;
+        tofu_contracts::turn_steer::confirm_records(
+            &previous_projection,
+            &mut next_projection,
+            delivery,
+        )
+        .map_err(conflict)?;
     }
     if preserved_guidance || preserved_steers || request.steer_delivery.is_some() {
         patched_projection_bytes = None;
@@ -1592,7 +1629,9 @@ pub(super) fn restart_settlement(projection: &Map<String, Value>) -> Value {
 /// The settlement before RESTART-DRILL-1, when a restart interruption that
 /// produced nothing offered `regenerate` alone. Frame witnesses before
 /// version 4 measured this encoding; only their verification uses it.
-pub(super) fn restart_settlement_before_unproduced_resume(projection: &Map<String, Value>) -> Value {
+pub(super) fn restart_settlement_before_unproduced_resume(
+    projection: &Map<String, Value>,
+) -> Value {
     restart_settlement_with(projection, false)
 }
 

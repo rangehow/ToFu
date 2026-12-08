@@ -140,7 +140,10 @@ pub(super) fn launch(
     let mut jobs = Vec::with_capacity(plans.len());
     let mut spawned = Vec::with_capacity(plans.len());
     let group = plans.len() > 1;
-    let dependents: Vec<_> = plans.iter().filter(|plan| !plan.depends_on.is_empty()).collect();
+    let dependents: Vec<_> = plans
+        .iter()
+        .filter(|plan| !plan.depends_on.is_empty())
+        .collect();
     for plan in &plans {
         write_worker(database, tx, request, &identity, plan, "pending", json!({}))?;
         let worker_task = task_id(&run_digest, &plan.agent_id, group);
@@ -482,7 +485,9 @@ pub(super) fn worker_complete(
     }
     lifecycle::archive_native_agent(database, tx, identity, &launch.agent_id, request.now_ms)?;
     let mut terminated = lifecycle::finish_native_member(database, tx, identity)?;
-    let dependents = launch.frozen_dependents(&job["payload"]).map_err(invalid_data)?;
+    let dependents = launch
+        .frozen_dependents(&job["payload"])
+        .map_err(invalid_data)?;
     if !dependents.is_empty() {
         if terminated {
             return Err(conflict("Swarm dependent differs from the frozen edge"));
@@ -496,16 +501,18 @@ pub(super) fn worker_complete(
             lifecycle::native_dependency_archive(database, tx, identity, &launch.agent_id)?;
         let owner = tx.owner_user_id();
         let parent_job = worker_job::get(database, tx, caller, owner)?
-            .map(|raw| serde_json::from_slice::<Value>(&raw)).transpose()?;
+            .map(|raw| serde_json::from_slice::<Value>(&raw))
+            .transpose()?;
         let parent_open = parent_job.is_some_and(|parent| {
             matches!(parent["status"].as_str(), Some("running" | "succeeded"))
                 && parent["cancelRequestedAtMs"] == 0
                 && parent["payload"]["attemptId"] == launch.attempt_id
         });
-        let block = !parent_open || matches!(
-            result["recovery_reason"].as_str(),
-            Some(MODEL_OUTCOME_UNCONFIRMED | RUN_CANCELLED)
-        );
+        let block = !parent_open
+            || matches!(
+                result["recovery_reason"].as_str(),
+                Some(MODEL_OUTCOME_UNCONFIRMED | RUN_CANCELLED)
+            );
         let prerequisite = dependency_proof(&archive, &launch.agent_id)?;
         for dependent in dependents {
             let task = self::task_id(digest, &dependent.agent_id, true);

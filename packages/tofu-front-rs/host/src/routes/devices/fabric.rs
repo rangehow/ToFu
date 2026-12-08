@@ -10,12 +10,12 @@ mod public_page;
 pub(super) mod tcp;
 pub(super) use public_page::peer_public_page;
 #[cfg(target_os = "linux")]
-mod workspace_file;
+mod placement;
 #[cfg(target_os = "linux")]
-mod workspace_remote_write;
+mod workspace_file;
 mod workspace_lease;
 #[cfg(target_os = "linux")]
-mod placement;
+mod workspace_remote_write;
 
 use super::{
     ceiling_tiers, integrity_err, list_node_records, read_device_policy, read_node_row,
@@ -33,8 +33,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use tofu_resource_fabric::{
-    apply_delta, inventory, summary::resource_center_with_graph, Inventory, InventoryDelta, ManifestMergeOutcome,
-    NodeId, NodeManifest, ResourceGraph,
+    apply_delta, inventory, summary::resource_center_with_graph, Inventory, InventoryDelta,
+    ManifestMergeOutcome, NodeId, NodeManifest, ResourceGraph,
 };
 
 use tofu_resource_fabric::discovery::DiscoveryState;
@@ -51,7 +51,10 @@ struct ResourcePoll {
 
 impl ResourcePresence {
     pub(super) fn forget_credential(&self, owner: i64, credential_id: &str) {
-        let mut owners = self.owners.lock().unwrap_or_else(|error| error.into_inner());
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if let Some(nodes) = owners.get_mut(&owner) {
             nodes.retain(|_, entry| entry.credential_id != credential_id);
             if nodes.is_empty() {
@@ -138,7 +141,9 @@ async fn load_config(
     let record = routes
         .query(
             "record.get",
-            json_map(json!({"namespace": CONFIG_NAMESPACE, "key": owner.to_string(), "user_id": owner})),
+            json_map(
+                json!({"namespace": CONFIG_NAMESPACE, "key": owner.to_string(), "user_id": owner}),
+            ),
         )
         .await?;
     let (saved, rev) = if record.is_null() {
@@ -167,12 +172,22 @@ async fn write_config(
     expected_version: i64,
 ) -> Result<i64, RouteStorageError> {
     let command_id = random_hex(16).map_err(integrity_err)?;
-    write_config_command(routes, owner, config, expected_version, format!("resource-config:{command_id}")).await
+    write_config_command(
+        routes,
+        owner,
+        config,
+        expected_version,
+        format!("resource-config:{command_id}"),
+    )
+    .await
 }
 
 async fn write_config_command(
-    routes: &NativeRoutes, owner: i64, config: &Map<String, Value>,
-    expected_version: i64, command_id: String,
+    routes: &NativeRoutes,
+    owner: i64,
+    config: &Map<String, Value>,
+    expected_version: i64,
+    command_id: String,
 ) -> Result<i64, RouteStorageError> {
     #[cfg(unix)]
     let exports = config_list(config, "network_exports").map_err(integrity_err)?;
@@ -192,7 +207,9 @@ async fn write_config_command(
         .as_i64()
         .ok_or_else(|| integrity_err("Invalid resource configuration receipt"))?;
     #[cfg(unix)]
-    routes.workspace_bridge.recheck_tcp_exports(owner, &exports, rev, now_millis() as f64 / 1000.0);
+    routes
+        .workspace_bridge
+        .recheck_tcp_exports(owner, &exports, rev, now_millis() as f64 / 1000.0);
     routes.notify_devices_changed(owner);
     Ok(rev)
 }
@@ -344,7 +361,8 @@ async fn verify_native_workspace(
     let Some((observed, _)) = read_observation(routes, owner, id).await? else {
         return Ok(Err(MISSING.into()));
     };
-    let manifest = node["credentialId"].as_str()
+    let manifest = node["credentialId"]
+        .as_str()
         .filter(|_| node["state"] == "active")
         .and_then(|credential| observed.manifest_for(id, credential));
     let Some(manifest) = manifest else {
@@ -352,7 +370,12 @@ async fn verify_native_workspace(
     };
     let now = now_millis() as f64 / 1000.0;
     let Some(root) = registered::declared_workspace_roots(manifest, now)
-        .iter().find(|root| root.id == share.root_id && root.path == path && root.filesystem_id == share.filesystem_id)
+        .iter()
+        .find(|root| {
+            root.id == share.root_id
+                && root.path == path
+                && root.filesystem_id == share.filesystem_id
+        })
     else {
         return Ok(Err(MISSING.into()));
     };
@@ -361,7 +384,9 @@ async fn verify_native_workspace(
         if root.access != tofu_resource_fabric::discovery::RootAccess::ReadWrite
             || ceiling_tiers(&policy, id)["write"] != true
         {
-            return Ok(Err("The paired node and the Home must both allow writes to this workspace.".into()));
+            return Ok(Err(
+                "The paired node and the Home must both allow writes to this workspace.".into(),
+            ));
         }
     }
     Ok(Ok(()))
@@ -372,14 +397,22 @@ async fn read_ssh_observations(
     owner: i64,
     config: &Map<String, Value>,
 ) -> Result<Vec<SshObservation>, RouteStorageError> {
-    if config.get("ssh_hosts").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+    if config
+        .get("ssh_hosts")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty)
+    {
         return Ok(Vec::new());
     }
     let mut after = String::new();
     let mut observations = Vec::new();
     loop {
-        let page = routes.query("record.list", SshObservation::page_query(owner, &after)).await?;
-        let rows = page.as_array().ok_or_else(|| integrity_err("Invalid SSH observation page"))?;
+        let page = routes
+            .query("record.list", SshObservation::page_query(owner, &after))
+            .await?;
+        let rows = page
+            .as_array()
+            .ok_or_else(|| integrity_err("Invalid SSH observation page"))?;
         for row in rows {
             let observation = SshObservation::decode_row(owner, row).map_err(integrity_err)?;
             after = SshObservation::key(owner, &observation.manifest.node.id);
@@ -405,7 +438,8 @@ async fn build_inventory_with_egress(
     config: &Map<String, Value>,
     egress: Option<&mut public_page::EgressEvidence>,
 ) -> Result<Result<Inventory, String>, RouteStorageError> {
-    Ok(capture_inventory(routes, owner, config, egress).await?
+    Ok(capture_inventory(routes, owner, config, egress)
+        .await?
         .and_then(|observed| observed.project(config)))
 }
 
@@ -422,7 +456,11 @@ struct InventoryEvidence {
 impl InventoryEvidence {
     fn project(self, config: &Map<String, Value>) -> Result<Inventory, String> {
         let mut inventory = registered::project_with_ssh_observations(
-            config, self.native_nodes, self.native_manifests, self.ssh_observations, self.now,
+            config,
+            self.native_nodes,
+            self.native_manifests,
+            self.ssh_observations,
+            self.now,
         )?;
         if !self.delegated_exports.is_empty() {
             inventory.network_exports.extend(self.delegated_exports);
@@ -450,10 +488,13 @@ async fn capture_inventory(
         Ok(grants) => grants,
         Err(message) => return Ok(Err(message)),
     };
-    let delegated_public_web: Vec<_> = delegated_public_web.iter().filter_map(|grant| {
-        tofu_resource_fabric::network::public_page::PublicWebShare::from_target(&grant.target)
-            .map(|share| (grant, share))
-    }).collect();
+    let delegated_public_web: Vec<_> = delegated_public_web
+        .iter()
+        .filter_map(|grant| {
+            tofu_resource_fabric::network::public_page::PublicWebShare::from_target(&grant.target)
+                .map(|share| (grant, share))
+        })
+        .collect();
     let home = NodeId::parse("home").map_err(|_| integrity_err("Invalid Home identity"))?;
     let mut delegated_exports = Vec::new();
     let mut native_nodes = Vec::new();
@@ -482,14 +523,24 @@ async fn capture_inventory(
                 .is_some_and(|seen| now_ms - seen < LIVENESS_WINDOW_S * 1000)
         });
         let tiers = ceiling_tiers(&policy, id);
-        let personal = node.get("tenantId").and_then(Value::as_str).unwrap_or_default().is_empty();
+        let personal = node
+            .get("tenantId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .is_empty();
         if let Some(egress) = egress.as_deref_mut().filter(|_| personal) {
             if let Some(credential) = node["credentialId"].as_str() {
-                egress.record(node_id.clone(), credential, tiers["egress"] == true,
-                    observation.as_ref().map(|value| &value.manifest));
+                egress.record(
+                    node_id.clone(),
+                    credential,
+                    tiers["egress"] == true,
+                    observation.as_ref().map(|value| &value.manifest),
+                );
             }
         }
-        if online && observation.is_some() && !delegated_public_web.is_empty()
+        if online
+            && observation.is_some()
+            && !delegated_public_web.is_empty()
             && personal
             && tiers["egress"] == true
         {
@@ -497,10 +548,21 @@ async fn capture_inventory(
             use tofu_resource_fabric::network::public_page::DELEGATION_FEATURE;
             if let Some(credential) = node["credentialId"].as_str() {
                 let binding = CommandBinding::new(owner, "", id, credential);
-                if routes.desktop_commands.web_feature_available(&binding, DELEGATION_FEATURE) {
+                if routes
+                    .desktop_commands
+                    .web_feature_available(&binding, DELEGATION_FEATURE)
+                {
                     for (grant, share) in &delegated_public_web {
-                        if routes.desktop_commands.public_web_scope_available(&binding, grant.provider_scope(share)) {
-                            grant.project_provider(share, &home, node_id.clone(), &mut delegated_exports);
+                        if routes
+                            .desktop_commands
+                            .public_web_scope_available(&binding, grant.provider_scope(share))
+                        {
+                            grant.project_provider(
+                                share,
+                                &home,
+                                node_id.clone(),
+                                &mut delegated_exports,
+                            );
                         }
                     }
                 }
@@ -533,7 +595,13 @@ async fn capture_inventory(
             read_write: false,
         });
     }
-    Ok(Ok(InventoryEvidence { now, native_nodes, native_manifests, ssh_observations, delegated_exports }))
+    Ok(Ok(InventoryEvidence {
+        now,
+        native_nodes,
+        native_manifests,
+        ssh_observations,
+        delegated_exports,
+    }))
 }
 
 impl NativeRoutes {
@@ -547,16 +615,29 @@ impl NativeRoutes {
         #[cfg(target_os = "linux")]
         use tofu_resource_fabric::observations::Dimension;
 
-        let unavailable = || FabricError::new(codes::NO_CANDIDATE, "The Home resource inventory is unavailable.");
+        let unavailable = || {
+            FabricError::new(
+                codes::NO_CANDIDATE,
+                "The Home resource inventory is unavailable.",
+            )
+        };
         let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
-        let inventory = build_inventory(self, owner, &config).await
-            .map_err(|_| unavailable())?.map_err(|detail| unavailable().with_reason(detail))?;
+        let inventory = build_inventory(self, owner, &config)
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|detail| unavailable().with_reason(detail))?;
         let selected = request.select(&inventory)?;
         #[cfg(target_os = "linux")]
-        let local = if sample_home && selected.includes_node(&inventory.home.node_id)
-            && [Dimension::Compute, Dimension::Storage, Dimension::Runtime].into_iter().any(|dimension| selected.wants(dimension))
+        let local = if sample_home
+            && selected.includes_node(&inventory.home.node_id)
+            && [Dimension::Compute, Dimension::Storage, Dimension::Runtime]
+                .into_iter()
+                .any(|dimension| selected.wants(dimension))
         {
-            Some(crate::routes::local_serve::observe_home_resources(&selected, &self.data_dir()).await)
+            Some(
+                crate::routes::local_serve::observe_home_resources(&selected, &self.data_dir())
+                    .await,
+            )
         } else {
             None
         };
@@ -653,26 +734,44 @@ pub(super) async fn get_network_route(
     };
     if !tenant_id_str(principal).is_empty() {
         return v4_problem_with_code(
-            method, StatusCode::FORBIDDEN, "no_access_path",
-            "Shared network route checks require a personal Home.", path, request_id,
+            method,
+            StatusCode::FORBIDDEN,
+            "no_access_path",
+            "Shared network route checks require a personal Home.",
+            path,
+            request_id,
         );
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (routes, owner, query);
         v4_problem_with_code(
-            method, StatusCode::NOT_IMPLEMENTED, "no_access_path",
-            "Shared network route checks require a Linux Home.", path, request_id,
+            method,
+            StatusCode::NOT_IMPLEMENTED,
+            "no_access_path",
+            "Shared network route checks require a Linux Home.",
+            path,
+            request_id,
         )
     }
     #[cfg(target_os = "linux")]
     {
         use tofu_resource_fabric::{error::codes, placement_advice::AdviceRequest};
-        let invalid = || v4_bad_request(method, "Provide one network address and an optional workspace.", path, request_id);
+        let invalid = || {
+            v4_bad_request(
+                method,
+                "Provide one network address and an optional workspace.",
+                path,
+                request_id,
+            )
+        };
         let mut inputs = Map::new();
         for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
-            if !matches!(key.as_ref(), "network" | "workspace") || value.trim().is_empty()
-                || inputs.insert(key.into_owned(), json!(value.trim())).is_some()
+            if !matches!(key.as_ref(), "network" | "workspace")
+                || value.trim().is_empty()
+                || inputs
+                    .insert(key.into_owned(), json!(value.trim()))
+                    .is_some()
             {
                 return invalid();
             }
@@ -686,8 +785,14 @@ pub(super) async fn get_network_route(
         match routes.advise_resource_placement(owner, request).await {
             Ok(mut result) => {
                 let Some(route) = result.get_mut("network").and_then(Value::as_object_mut) else {
-                    return v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE, codes::CONTRACT,
-                        "The network placement decision is unavailable.", path, request_id);
+                    return v4_problem_with_code(
+                        method,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        codes::CONTRACT,
+                        "The network placement decision is unavailable.",
+                        path,
+                        request_id,
+                    );
                 };
                 if !principal.is_some_and(|p| p.has_scope("admin")) {
                     route.remove("review_request");
@@ -695,18 +800,36 @@ pub(super) async fn get_network_route(
                 }
                 let body = json!({"evidence": "authorized_resource_placement", "network": route});
                 crate::routes::v4_json_response_with_headers(
-                    method, StatusCode::OK, &body, request_id, Some("no-store"), &[],
+                    method,
+                    StatusCode::OK,
+                    &body,
+                    request_id,
+                    Some("no-store"),
+                    &[],
                 )
             }
             Err(error) => {
                 let status = match error.code.as_str() {
-                    codes::UNKNOWN_WORKSPACE | codes::UNKNOWN_ALIAS | codes::UNKNOWN_SERVICE => StatusCode::NOT_FOUND,
-                    codes::POLICY_DENIED | codes::AUTH_REQUIRED | codes::UNAUTHORIZED => StatusCode::FORBIDDEN,
-                    codes::NETWORK_UNAVAILABLE | codes::NO_ACCESS_PATH | codes::NODE_OFFLINE => StatusCode::CONFLICT,
+                    codes::UNKNOWN_WORKSPACE | codes::UNKNOWN_ALIAS | codes::UNKNOWN_SERVICE => {
+                        StatusCode::NOT_FOUND
+                    }
+                    codes::POLICY_DENIED | codes::AUTH_REQUIRED | codes::UNAUTHORIZED => {
+                        StatusCode::FORBIDDEN
+                    }
+                    codes::NETWORK_UNAVAILABLE | codes::NO_ACCESS_PATH | codes::NODE_OFFLINE => {
+                        StatusCode::CONFLICT
+                    }
                     codes::NO_CANDIDATE | codes::CONTRACT => StatusCode::SERVICE_UNAVAILABLE,
                     _ => StatusCode::BAD_REQUEST,
                 };
-                v4_problem_with_code(method, status, &error.code, &error.message, path, request_id)
+                v4_problem_with_code(
+                    method,
+                    status,
+                    &error.code,
+                    &error.message,
+                    path,
+                    request_id,
+                )
             }
         }
     }
@@ -726,31 +849,62 @@ pub(super) async fn workspace_move_preflight(
         return v4_unauthorized(method, path, request_id);
     };
     if !tenant_id_str(principal).is_empty() {
-        return v4_problem_with_code(method, StatusCode::FORBIDDEN, "no_access_path",
-            "Workspace move checks require a personal Home.", path, request_id);
+        return v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "no_access_path",
+            "Workspace move checks require a personal Home.",
+            path,
+            request_id,
+        );
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (routes, owner, query, input);
-        v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED, "no_access_path",
-            "Workspace move checks require a Linux Home.", path, request_id)
+        v4_problem_with_code(
+            method,
+            StatusCode::NOT_IMPLEMENTED,
+            "no_access_path",
+            "Workspace move checks require a Linux Home.",
+            path,
+            request_id,
+        )
     }
     #[cfg(target_os = "linux")]
     {
-        use tofu_resource_fabric::{error::codes, placement_advice::AdviceRequest, workspace::parse_workspace_uri};
+        use tofu_resource_fabric::{
+            error::codes, placement_advice::AdviceRequest, workspace::parse_workspace_uri,
+        };
         let request = if let Some((headers, body)) = input {
-            let payload = match parse_json_body(body, headers, true, true, Some(&["workspace_move", "runtimes", "services"])) {
+            let payload = match parse_json_body(
+                body,
+                headers,
+                true,
+                true,
+                Some(&["workspace_move", "runtimes", "services"]),
+            ) {
                 Ok(value) => value,
                 Err(message) => return v4_bad_request(method, &message, path, request_id),
             };
             AdviceRequest::parse_workspace_move_recheck(&Value::Object(payload))
         } else {
-            let invalid = || v4_bad_request(method, "Provide one workspace binding address and optional destination.",
-                path, request_id);
+            let invalid = || {
+                v4_bad_request(
+                    method,
+                    "Provide one workspace binding address and optional destination.",
+                    path,
+                    request_id,
+                )
+            };
             let mut selector = Map::new();
             for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
                 let value = match (key.as_ref(), value.trim()) {
-                    ("workspace", uri) if parse_workspace_uri(uri).is_ok_and(|(_, _, relative)| relative.is_empty()) => json!(uri),
+                    ("workspace", uri)
+                        if parse_workspace_uri(uri)
+                            .is_ok_and(|(_, _, relative)| relative.is_empty()) =>
+                    {
+                        json!(uri)
+                    }
                     ("destination_node", node) if !node.is_empty() => json!(node),
                     ("workspace_exec", "true") => json!(true),
                     ("workspace_exec", "false") => json!(false),
@@ -771,27 +925,49 @@ pub(super) async fn workspace_move_preflight(
         };
         match routes.advise_resource_placement(owner, request).await {
             Ok(mut result) => {
-                let Some(movement) = result.get_mut("workspace_move").and_then(Value::as_object_mut) else {
-                    return v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE, codes::CONTRACT,
-                        "The workspace placement decision is unavailable.", path, request_id);
+                let Some(movement) = result
+                    .get_mut("workspace_move")
+                    .and_then(Value::as_object_mut)
+                else {
+                    return v4_problem_with_code(
+                        method,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        codes::CONTRACT,
+                        "The workspace placement decision is unavailable.",
+                        path,
+                        request_id,
+                    );
                 };
                 if !principal.is_some_and(|p| p.has_scope("admin")) {
                     movement.remove("review_request");
                     movement.remove("recheck");
-                    if let Some(network) = movement.get_mut("network").and_then(Value::as_object_mut) {
+                    if let Some(network) =
+                        movement.get_mut("network").and_then(Value::as_object_mut)
+                    {
                         network.remove("service_reviews");
                     }
                 }
                 crate::routes::v4_json_response_with_headers(
-                    method, StatusCode::OK, &result, request_id, Some("no-store"), &[],
+                    method,
+                    StatusCode::OK,
+                    &result,
+                    request_id,
+                    Some("no-store"),
+                    &[],
                 )
             }
             Err(error) => {
                 let status = match error.code.as_str() {
-                    codes::UNKNOWN_WORKSPACE | codes::UNKNOWN_ALIAS | codes::UNKNOWN_NODE | codes::UNKNOWN_RESOURCE =>
-                        StatusCode::NOT_FOUND,
-                    codes::POLICY_DENIED | codes::AUTH_REQUIRED | codes::UNAUTHORIZED => StatusCode::FORBIDDEN,
-                    codes::NO_CANDIDATE | codes::NO_ACCESS_PATH | codes::NODE_OFFLINE => StatusCode::CONFLICT,
+                    codes::UNKNOWN_WORKSPACE
+                    | codes::UNKNOWN_ALIAS
+                    | codes::UNKNOWN_NODE
+                    | codes::UNKNOWN_RESOURCE => StatusCode::NOT_FOUND,
+                    codes::POLICY_DENIED | codes::AUTH_REQUIRED | codes::UNAUTHORIZED => {
+                        StatusCode::FORBIDDEN
+                    }
+                    codes::NO_CANDIDATE | codes::NO_ACCESS_PATH | codes::NODE_OFFLINE => {
+                        StatusCode::CONFLICT
+                    }
                     codes::CONTRACT => StatusCode::SERVICE_UNAVAILABLE,
                     _ => StatusCode::BAD_REQUEST,
                 };
@@ -833,7 +1009,10 @@ pub(super) async fn get_observations(
     let Some(request) = request else {
         return v4_bad_request(method, "Choose one node or workspace.", path, request_id);
     };
-    match routes.observe_resources(owner, request, *method == Method::GET).await {
+    match routes
+        .observe_resources(owner, request, *method == Method::GET)
+        .await
+    {
         Ok(value) => crate::routes::v4_json_response_with_headers(
             method,
             StatusCode::OK,
@@ -850,7 +1029,14 @@ pub(super) async fn get_observations(
                 codes::NO_CANDIDATE | codes::CONTRACT => StatusCode::SERVICE_UNAVAILABLE,
                 _ => StatusCode::BAD_REQUEST,
             };
-            v4_problem_with_code(method, status, &error.code, &error.message, path, request_id)
+            v4_problem_with_code(
+                method,
+                status,
+                &error.code,
+                &error.message,
+                path,
+                request_id,
+            )
         }
     }
 }
@@ -959,23 +1145,26 @@ pub(super) async fn put(
         Err(message) => return v4_bad_request(method, &message, path, request_id),
     };
     #[cfg(target_os = "linux")]
-    let _workspace_leases = match workspace_remote_write::guard_configuration_change(
-        routes, owner, &previous, &config,
-    ).await {
-        Ok(leases) => leases,
-        Err(error) => return v4_problem_with_code(
-            method,
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            },
-            "resource_workspace_write_unsettled",
-            &error.to_string(),
-            path,
-            request_id,
-        ),
-    };
+    let _workspace_leases =
+        match workspace_remote_write::guard_configuration_change(routes, owner, &previous, &config)
+            .await
+        {
+            Ok(leases) => leases,
+            Err(error) => {
+                return v4_problem_with_code(
+                    method,
+                    if error.kind() == std::io::ErrorKind::WouldBlock {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                    "resource_workspace_write_unsettled",
+                    &error.to_string(),
+                    path,
+                    request_id,
+                )
+            }
+        };
     match write_config(routes, owner, &config, rev).await {
         Ok(_) => v4_json_response(method, StatusCode::OK, &value, request_id),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
@@ -1031,8 +1220,17 @@ pub(super) async fn discover_ssh(
         Ok(record) => record,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    let Some(expected_version) = record["version"].as_i64().or_else(|| record.is_null().then_some(0)) else {
-        return v4_storage_problem(method, &integrity_err("Invalid SSH observation revision"), path, request_id, false);
+    let Some(expected_version) = record["version"]
+        .as_i64()
+        .or_else(|| record.is_null().then_some(0))
+    else {
+        return v4_storage_problem(
+            method,
+            &integrity_err("Invalid SSH observation revision"),
+            path,
+            request_id,
+            false,
+        );
     };
     let payload = json!({
         "namespace": SSH_OBSERVATION_NAMESPACE, "key": key, "user_id": owner,
@@ -1042,7 +1240,10 @@ pub(super) async fn discover_ssh(
         Ok(_) => {
             routes.notify_devices_changed(owner);
             v4_json_response(
-                method, StatusCode::OK, &json!({"rev": rev, "manifest": observation.manifest}), request_id,
+                method,
+                StatusCode::OK,
+                &json!({"rev": rev, "manifest": observation.manifest}),
+                request_id,
             )
         }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),

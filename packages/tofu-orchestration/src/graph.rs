@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::{json, Map, Value};
 
-use crate::specs::{
-    py_repr, py_str_repr, resolve_node_runtime_param, MAX_SUBFLOW_DEPTH,
-};
+use crate::specs::{py_repr, py_str_repr, resolve_node_runtime_param, MAX_SUBFLOW_DEPTH};
 
 // ── GraphNavigator ──────────────────────────────────────────────────────
 
@@ -254,7 +252,9 @@ impl GraphNavigator {
         if branches.is_empty() {
             return None;
         }
-        let mut iter = branches.iter().map(|branch| self.reachable_before(branch, boundary));
+        let mut iter = branches
+            .iter()
+            .map(|branch| self.reachable_before(branch, boundary));
         let mut common = iter.next().unwrap_or_default();
         for set in iter {
             common = common.intersection(&set).cloned().collect();

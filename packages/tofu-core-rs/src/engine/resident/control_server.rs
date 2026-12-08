@@ -345,7 +345,10 @@ impl ResidentControlHandler {
 
 impl ControlHandler for ResidentControlHandler {
     fn handle(&self, request: &ControlRequest, closing: bool) -> Result<Value, String> {
-        if matches!(request.method.as_str(), "swarm_status" | "swarm_agent_stop" | "swarm_abort") {
+        if matches!(
+            request.method.as_str(),
+            "swarm_status" | "swarm_agent_stop" | "swarm_abort"
+        ) {
             if let Some(tenant) = request.params.get("tenantId") {
                 let storage = self.storage_client.get().ok_or("control_unavailable")?;
                 if tenant.as_u64() != storage.tenant_id() {
@@ -359,9 +362,10 @@ impl ControlHandler for ResidentControlHandler {
                     Some(ep) => (ep.service_id.as_str(), ep.host.as_str(), ep.port),
                     None => ("", "127.0.0.1", 0),
                 };
-                let storage_scope = self.storage_client.get().filter(|client| {
-                    !closing && client.owner_id() == request.owner_id
-                });
+                let storage_scope = self
+                    .storage_client
+                    .get()
+                    .filter(|client| !closing && client.owner_id() == request.owner_id);
                 let durable_jobs = storage_scope.zip(self.durable_job_kinds.get()).map(|(client, kinds)| {
                     let (host, port) = client.endpoint();
                     json!({"storageEndpoint":[host,port],"storageTenantId":client.tenant_id(),"kinds":kinds})
@@ -382,21 +386,39 @@ impl ControlHandler for ResidentControlHandler {
                 "turns": self.registry.list_owned(request.owner_id),
             })),
             "scheduled_compaction_hint" => {
-                let tenant = request.params["tenantId"].as_str().ok_or("control_refused")?;
-                let conversation = request.params["conversationId"].as_str().ok_or("control_refused")?;
-                let marker = request.params["requestId"].as_str().ok_or("control_refused")?;
-                let Some(client) = self.storage_client.get().filter(|client| {
-                    !closing && client.owner_id() == request.owner_id
-                }) else {
+                let tenant = request.params["tenantId"]
+                    .as_str()
+                    .ok_or("control_refused")?;
+                let conversation = request.params["conversationId"]
+                    .as_str()
+                    .ok_or("control_refused")?;
+                let marker = request.params["requestId"]
+                    .as_str()
+                    .ok_or("control_refused")?;
+                let Some(client) = self
+                    .storage_client
+                    .get()
+                    .filter(|client| !closing && client.owner_id() == request.owner_id)
+                else {
                     return Ok(Value::Null);
                 };
-                Ok(self.registry.attach_scheduled_compaction(
-                    request.owner_id, tenant, conversation, marker, |identity, worker, revision| {
-                        super::super::serve::verify_scheduled_compaction_hint(
-                            client, identity, worker, tenant, marker, revision,
-                        )
-                    },
-                ).map_or(Value::Null, |attempt| json!({"requestId": marker, "attemptId": attempt})))
+                Ok(self
+                    .registry
+                    .attach_scheduled_compaction(
+                        request.owner_id,
+                        tenant,
+                        conversation,
+                        marker,
+                        |identity, worker, revision| {
+                            super::super::serve::verify_scheduled_compaction_hint(
+                                client, identity, worker, tenant, marker, revision,
+                            )
+                        },
+                    )
+                    .map_or(
+                        Value::Null,
+                        |attempt| json!({"requestId": marker, "attemptId": attempt}),
+                    ))
             }
             "wake" => {
                 let mut dispatched_attempt_id = Value::Null;
@@ -520,7 +542,10 @@ impl ControlHandler for ResidentControlHandler {
                 .interrupt_owned(request.owner_id, &request.task_id, "user_abort")
                 .unwrap_or(Value::Null)),
             "background" => {
-                let round = request.params.get("round_num").and_then(Value::as_u64)
+                let round = request
+                    .params
+                    .get("round_num")
+                    .and_then(Value::as_u64)
                     .and_then(|round| u32::try_from(round).ok())
                     .ok_or_else(|| "control_refused".to_owned())?;
                 let tool_call_id = request
@@ -554,9 +579,10 @@ impl ControlHandler for ResidentControlHandler {
                     .stop_agent_owned(request.owner_id, &request.task_id, agent_id)
                     .unwrap_or(Value::Null))
             }
-            "swarm_status" => {
-                Ok(self.swarms.status_owned(request.owner_id, &request.task_id).unwrap_or(Value::Null))
-            }
+            "swarm_status" => Ok(self
+                .swarms
+                .status_owned(request.owner_id, &request.task_id)
+                .unwrap_or(Value::Null)),
             "browser_poll" | "browser_status" => {
                 use tofu_browser::bridge::BridgePort;
                 let browser = self.browser.get().ok_or("browser_bridge_unavailable")?;
@@ -572,24 +598,36 @@ impl ControlHandler for ResidentControlHandler {
                 let browser = self.browser.get().ok_or("browser_bridge_unavailable")?;
                 let params = CookiePresenceRequest::from_wire(&request.params)
                     .ok_or("invalid_browser_poll")?;
-                let presence = browser.clone().cookie_presence(request.owner_id, params)
+                let presence = browser
+                    .clone()
+                    .cookie_presence(request.owner_id, params)
                     .map_err(|error| error.code().to_owned())?;
                 Ok(presence.to_wire())
             }
-            "client_tool_result" => Ok(if self.registry.resolve_client_tool(
-                request.owner_id, &request.task_id, &request.params,
-            ) {
-                json!({"resolved": true})
-            } else {
-                Value::Null
-            }),
-            "stdin_response" => {
-                let line = request.params.get("input").and_then(Value::as_str);
-                Ok(if self.registry.respond_to_command_stdin(request.owner_id, &request.task_id, line) {
+            "client_tool_result" => Ok(
+                if self.registry.resolve_client_tool(
+                    request.owner_id,
+                    &request.task_id,
+                    &request.params,
+                ) {
                     json!({"resolved": true})
                 } else {
                     Value::Null
-                })
+                },
+            ),
+            "stdin_response" => {
+                let line = request.params.get("input").and_then(Value::as_str);
+                Ok(
+                    if self.registry.respond_to_command_stdin(
+                        request.owner_id,
+                        &request.task_id,
+                        line,
+                    ) {
+                        json!({"resolved": true})
+                    } else {
+                        Value::Null
+                    },
+                )
             }
             "guidance_answer" => {
                 let response = request
@@ -598,14 +636,18 @@ impl ControlHandler for ResidentControlHandler {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if let Some(command) = request.params.get("liveCommand") {
-                    let command: LiveGuidanceCommand = serde_json::from_value(command.clone()).map_err(|_| "invalid_request")?;
-                    return self.human_gates.answer_attended(request.owner_id, &request.task_id, response, &command)
-                        .map(|answer| answer.unwrap_or(Value::Null)).map_err(|error| error.code);
+                    let command: LiveGuidanceCommand =
+                        serde_json::from_value(command.clone()).map_err(|_| "invalid_request")?;
+                    return self
+                        .human_gates
+                        .answer_attended(request.owner_id, &request.task_id, response, &command)
+                        .map(|answer| answer.unwrap_or(Value::Null))
+                        .map_err(|error| error.code);
                 }
-                if let Some(res) =
-                    self.human_gates
-                        .answer_owned(request.owner_id, &request.task_id, response)
-                        .map_err(|error| error.code)?
+                if let Some(res) = self
+                    .human_gates
+                    .answer_owned(request.owner_id, &request.task_id, response)
+                    .map_err(|error| error.code)?
                 {
                     return Ok(res);
                 }
@@ -621,36 +663,55 @@ impl ControlHandler for ResidentControlHandler {
             "storage_rpc_metrics" => Ok(json!({
                 "histograms": self.storage_metrics.snapshot(),
             })),
-            "mcp_catalog_snapshot" | "mcp_connect_configured" | "mcp_disconnect_configured"
-            | "mcp_replace_tool_filter" | "mcp_remove_configured" => {
+            "mcp_catalog_snapshot"
+            | "mcp_connect_configured"
+            | "mcp_disconnect_configured"
+            | "mcp_replace_tool_filter"
+            | "mcp_remove_configured" => {
                 let storage = self.storage_client.get().ok_or("control_unavailable")?;
                 let tenant = request.params.get("tenantId").and_then(Value::as_u64);
-                if closing || request.owner_id != storage.owner_id() || tenant != storage.tenant_id() {
+                if closing
+                    || request.owner_id != storage.owner_id()
+                    || tenant != storage.tenant_id()
+                {
                     return Err("control_unavailable".to_owned());
                 }
-                let max_budget = Duration::from_millis(ACKNOWLEDGEMENT_MS) + reply_work_budget(&request.method);
-                let budget = Duration::from_millis(request.deadline_unix_ms.saturating_sub(now_unix_ms()))
-                    .min(max_budget);
+                let max_budget =
+                    Duration::from_millis(ACKNOWLEDGEMENT_MS) + reply_work_budget(&request.method);
+                let budget =
+                    Duration::from_millis(request.deadline_unix_ms.saturating_sub(now_unix_ms()))
+                        .min(max_budget);
                 if budget.is_zero() {
                     return Err("control_unavailable".to_owned());
                 }
                 let mcp = self.mcp_catalog.get().ok_or("control_unavailable")?;
                 let name = request.params.get("server").and_then(Value::as_str);
                 let result = match request.method.as_str() {
-                    "mcp_connect_configured" => mcp.connect_configured(request.owner_id, name, budget),
-                    "mcp_disconnect_configured" => mcp.disconnect_configured(request.owner_id, name, budget),
+                    "mcp_connect_configured" => {
+                        mcp.connect_configured(request.owner_id, name, budget)
+                    }
+                    "mcp_disconnect_configured" => {
+                        mcp.disconnect_configured(request.owner_id, name, budget)
+                    }
                     "mcp_remove_configured" => mcp.remove_saved_server(
-                        request.owner_id, name.ok_or("invalid_request")?, budget,
+                        request.owner_id,
+                        name.ok_or("invalid_request")?,
+                        budget,
                     ),
                     "mcp_replace_tool_filter" => {
                         let name = name.ok_or("invalid_request")?;
-                        let tools: Vec<String> = serde_json::from_value(request.params["disabled_tools"].clone())
-                            .map_err(|_| "invalid_request")?;
+                        let tools: Vec<String> =
+                            serde_json::from_value(request.params["disabled_tools"].clone())
+                                .map_err(|_| "invalid_request")?;
                         mcp.replace_tool_filter(request.owner_id, name, &tools, budget)
                     }
                     _ => match request.params.get("view").and_then(Value::as_str) {
                         Some("settings") => mcp.settings_snapshot(request.owner_id, budget),
-                        view => mcp.live_catalog_snapshot(request.owner_id, budget, view == Some("management")),
+                        view => mcp.live_catalog_snapshot(
+                            request.owner_id,
+                            budget,
+                            view == Some("management"),
+                        ),
                     },
                 };
                 result.map_err(|_| "control_unavailable".to_owned())
@@ -896,46 +957,73 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .is_some_and(|id| !id.is_empty())
         }
         "browser_status" => params.is_empty(),
-        "browser_cookie_presence" => tofu_browser::bridge::CookiePresenceRequest::from_wire(params).is_some(),
+        "browser_cookie_presence" => {
+            tofu_browser::bridge::CookiePresenceRequest::from_wire(params).is_some()
+        }
         "browser_poll" => true,
         "client_tool_result" => client_tool_handoff::valid_callback(task_id, params),
         "stdin_response" => {
-            task_id.chars().count() <= 256 && params.len() == 1
+            task_id.chars().count() <= 256
+                && params.len() == 1
                 && params.get("input").is_some_and(|input| {
-                    input.is_null() || input.as_str().is_some_and(|text| {
-                        text.chars().count() <= MAX_HUMAN_GATE_RESPONSE_LENGTH
-                    })
+                    input.is_null()
+                        || input.as_str().is_some_and(|text| {
+                            text.chars().count() <= MAX_HUMAN_GATE_RESPONSE_LENGTH
+                        })
                 })
         }
         "guidance_answer" => {
-            (params.len() == 1 || (params.len() == 2 && params.get("liveCommand").is_some_and(|value| {
-                serde_json::from_value::<LiveGuidanceCommand>(value.clone()).is_ok_and(|command| command.is_valid())
-            }))) && params
+            (params.len() == 1
+                || (params.len() == 2
+                    && params.get("liveCommand").is_some_and(|value| {
+                        serde_json::from_value::<LiveGuidanceCommand>(value.clone())
+                            .is_ok_and(|command| command.is_valid())
+                    })))
+                && params
                     .get("response")
                     .and_then(Value::as_str)
                     .is_some_and(|r| {
                         !r.trim().is_empty() && r.chars().count() <= MAX_HUMAN_GATE_RESPONSE_LENGTH
                     })
         }
-        "mcp_catalog_snapshot" | "mcp_connect_configured" | "mcp_disconnect_configured"
-        | "mcp_replace_tool_filter" | "mcp_remove_configured" => {
-            let tenant_valid = params.get("tenantId").is_some_and(|tenant| {
-                tenant.is_null() || tenant.as_u64().is_some_and(|id| id > 0)
-            });
-            tenant_valid && if method == "mcp_catalog_snapshot" {
-                params.len() == 1 || (params.len() == 2
-                    && matches!(params.get("view").and_then(Value::as_str), Some("management" | "settings")))
-            } else if method == "mcp_replace_tool_filter" {
-                params.len() == 3
-                    && params.get("server").and_then(Value::as_str).is_some_and(|name| !name.trim().is_empty())
-                    && params.get("disabled_tools").and_then(Value::as_array).is_some_and(|tools| {
-                        tools.iter().all(|tool| tool.as_str().is_some_and(|name| !name.trim().is_empty()))
-                    })
-            } else {
-                (method != "mcp_remove_configured" && params.len() == 1)
-                    || (params.len() == 2 && params.get("server").and_then(Value::as_str)
-                    .is_some_and(|name| !name.is_empty() && name.trim() == name))
-            }
+        "mcp_catalog_snapshot"
+        | "mcp_connect_configured"
+        | "mcp_disconnect_configured"
+        | "mcp_replace_tool_filter"
+        | "mcp_remove_configured" => {
+            let tenant_valid = params
+                .get("tenantId")
+                .is_some_and(|tenant| tenant.is_null() || tenant.as_u64().is_some_and(|id| id > 0));
+            tenant_valid
+                && if method == "mcp_catalog_snapshot" {
+                    params.len() == 1
+                        || (params.len() == 2
+                            && matches!(
+                                params.get("view").and_then(Value::as_str),
+                                Some("management" | "settings")
+                            ))
+                } else if method == "mcp_replace_tool_filter" {
+                    params.len() == 3
+                        && params
+                            .get("server")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| !name.trim().is_empty())
+                        && params
+                            .get("disabled_tools")
+                            .and_then(Value::as_array)
+                            .is_some_and(|tools| {
+                                tools.iter().all(|tool| {
+                                    tool.as_str().is_some_and(|name| !name.trim().is_empty())
+                                })
+                            })
+                } else {
+                    (method != "mcp_remove_configured" && params.len() == 1)
+                        || (params.len() == 2
+                            && params
+                                .get("server")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| !name.is_empty() && name.trim() == name))
+                }
         }
         "mcp_reconcile" => {
             params.len() == 2
@@ -978,11 +1066,15 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
         }
         "scheduled_compaction_hint" => {
             params.len() == 3
-                && params.get("tenantId").and_then(Value::as_str).is_some_and(|id| id.len() <= 128)
+                && params
+                    .get("tenantId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.len() <= 128)
                 && ["conversationId", "requestId"].iter().all(|key| {
-                    params.get(*key).and_then(Value::as_str).is_some_and(|id| {
-                        !id.is_empty() && id.len() <= 128
-                    })
+                    params
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.is_empty() && id.len() <= 128)
                 })
         }
         "steer" => {
@@ -999,14 +1091,15 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
         }
         "paper_build" => {
             params.len() == 5
-                && params.get("viewer_task_id").and_then(Value::as_str)
+                && params
+                    .get("viewer_task_id")
+                    .and_then(Value::as_str)
                     .is_some_and(tofu_contracts::paper_build_viewer::valid_task_id)
                 && params
                     .get("project_id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| {
-                        id.len() == 24
-                            && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        id.len() == 24 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                     })
                 && params
                     .get("mcp_server")
@@ -1330,7 +1423,8 @@ fn run_paper_control(
     handler: &dyn ControlHandler,
 ) -> Result<Value, String> {
     let mut peer = stream.try_clone().map_err(|_| "control_unavailable")?;
-    peer.set_read_timeout(None).map_err(|_| "control_unavailable")?;
+    peer.set_read_timeout(None)
+        .map_err(|_| "control_unavailable")?;
     let cancel = CancelToken::new();
     thread::scope(|scope| {
         thread::Builder::new()
@@ -1339,7 +1433,8 @@ fn run_paper_control(
                 while peer
                     .read(&mut byte)
                     .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
-                {}
+                {
+                }
                 cancel.cancel("paper viewer released the request");
             })
             .map_err(|_| "control_unavailable")?;
@@ -1388,10 +1483,15 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
                             Ok(Err(code))
                                 if matches!(
                                     code.as_str(),
-                                    "control_refused" | "control_unavailable" | "control_failed"
-                                        | "invalid_browser_poll" | "browser_upgrade_required" | "browser_bridge_unavailable"
+                                    "control_refused"
+                                        | "control_unavailable"
+                                        | "control_failed"
+                                        | "invalid_browser_poll"
+                                        | "browser_upgrade_required"
+                                        | "browser_bridge_unavailable"
                                 ) || (req.method == "paper_build"
-                                    && code == tofu_contracts::paper_build_viewer::CANCELLED_CODE) =>
+                                    && code
+                                        == tofu_contracts::paper_build_viewer::CANCELLED_CODE) =>
                             {
                                 (Value::Null, Some(code))
                             }
@@ -1400,8 +1500,10 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
                                     && req.params.get("liveCommand").is_some()
                                     && matches!(
                                         code.as_str(),
-                                        "database_not_found" | "database_invalid_payload"
-                                            | "database_forbidden" | "database_conflict"
+                                        "database_not_found"
+                                            | "database_invalid_payload"
+                                            | "database_forbidden"
+                                            | "database_conflict"
                                             | "turn_projection_stale"
                                     ) =>
                             {

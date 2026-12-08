@@ -826,8 +826,8 @@ fn pending_decision_projection(payload: &Value) -> Result<Value, RpcError> {
         None | Some(Value::Null) => {}
         Some(Value::Array(items)) => {
             for item in items {
-                let record: StoredRedlineDecision = serde_json::from_value(item.clone())
-                    .map_err(|error| {
+                let record: StoredRedlineDecision =
+                    serde_json::from_value(item.clone()).map_err(|error| {
                         RpcError::value(format!("invalid redline decision: {error}"))
                     })?;
                 store.insert(record.decision_id.clone(), record);
@@ -835,8 +835,8 @@ fn pending_decision_projection(payload: &Value) -> Result<Value, RpcError> {
         }
         Some(Value::Object(map)) => {
             for value in map.values() {
-                let record: StoredRedlineDecision = serde_json::from_value(value.clone())
-                    .map_err(|error| {
+                let record: StoredRedlineDecision =
+                    serde_json::from_value(value.clone()).map_err(|error| {
                         RpcError::value(format!("invalid redline decision: {error}"))
                     })?;
                 store.insert(record.decision_id.clone(), record);
@@ -1089,7 +1089,10 @@ mod tests {
         )
         .expect("projection");
         assert_eq!(view["decisions"].as_array().unwrap().len(), 1);
-        assert_eq!(view["decisions"][0]["decisionId"], json!("dec:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert_eq!(
+            view["decisions"][0]["decisionId"],
+            json!("dec:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
         assert_eq!(view["facts"][0]["fact"], json!("decision"));
 
         // The same store after the TTL elapses projects nothing.

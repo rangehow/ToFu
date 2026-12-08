@@ -632,4 +632,3 @@ pub(super) async fn handle_append_settled_turn_v3(
     routes.notify_conv_changed(owner_id, conv_id, None, false);
     Some(raw_v3_ok(method, &result))
 }
-

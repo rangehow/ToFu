@@ -1002,15 +1002,17 @@ pub(crate) fn finish_manual_compaction(
     encoded: &[u8],
     committed_at_ms: u64,
 ) -> io::Result<()> {
-    let archive: Value =
-        serde_json::from_slice(encoded).map_err(|_| invalid_input("Invalid manual archive result"))?;
+    let archive: Value = serde_json::from_slice(encoded)
+        .map_err(|_| invalid_input("Invalid manual archive result"))?;
     let receipt = &archive["receipt"];
     if receipt["status"] != "completed"
         || receipt["trigger"] != "manual"
         || receipt["summary"]["complete"] != true
         || receipt["summary"]["accepted"] != true
     {
-        return Err(invalid_input("Manual archive needs a complete accepted receipt"));
+        return Err(invalid_input(
+            "Manual archive needs a complete accepted receipt",
+        ));
     }
     let summary = archive["summary"]
         .as_str()
@@ -1024,9 +1026,12 @@ pub(crate) fn finish_manual_compaction(
         .filter(|messages| !messages.is_empty())
         .ok_or_else(|| invalid_input("Manual archive needs its post-compaction view"))?;
 
-    let unavailable = || conflict("Manual archive does not match the pending conversation revision");
+    let unavailable =
+        || conflict("Manual archive does not match the pending conversation revision");
     let claim_key = global_claim_key(transaction, archive_id)?;
-    let claim = database.entity_get(transaction, &claim_key)?.ok_or_else(unavailable)?;
+    let claim = database
+        .entity_get(transaction, &claim_key)?
+        .ok_or_else(unavailable)?;
     if !claim_matches(&claim, transaction.owner_user_id(), "", conversation_id) {
         return Err(unavailable());
     }
@@ -1300,11 +1305,7 @@ pub(crate) fn slim_conversation_archives(
             COMPACTION_ARCHIVE_RECEIPT_NAMESPACE,
             &archive_id,
         )?
-        .and_then(|(val, _)| {
-            val.get("status")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+        .and_then(|(val, _)| val.get("status").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_default();
         if matches!(receipt_status.as_str(), "completed" | "pending") {
             latest_active_archive_id = Some(archive_id.clone());

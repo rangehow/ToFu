@@ -12,8 +12,8 @@
 //! - `POST` `/api/v4/oauth/antigravity/install`
 //! - `POST` `/api/v4/oauth/accounts/commands`
 
-use crate::auth::AuthContext;
 use super::oauth_reachability::{self, OAuthEndpoint};
+use crate::auth::AuthContext;
 use crate::routes::oauth_local_tokens::{
     has_any_local_token, read_local_tokens, token_expiry, token_subject,
 };
@@ -397,7 +397,9 @@ pub(crate) async fn handle(
             if !provider.is_empty() && !OAUTH_PROVIDERS.contains(&provider.as_str()) {
                 return Some(v4_bad_request(method, "Invalid provider", path, request_id));
             }
-            let has_tokens = has_any_oauth_token(routes, owner, auth_ctx).await.unwrap_or(false);
+            let has_tokens = has_any_oauth_token(routes, owner, auth_ctx)
+                .await
+                .unwrap_or(false);
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
             let stored_rows: Vec<Map<String, Value>> = if has_tokens {
@@ -421,9 +423,11 @@ pub(crate) async fn handle(
                 && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
             {
                 let mut status = owned_host_codex_status(routes, owner, auth_ctx)
-                    .await.unwrap_or_else(|| unauthenticated_provider_status("codex"));
+                    .await
+                    .unwrap_or_else(|| unauthenticated_provider_status("codex"));
                 if let Some(flow) = is_human_ui_provenance(auth_ctx, headers, query, owner)
-                    .then(|| routes.oauth_device.projection()).flatten()
+                    .then(|| routes.oauth_device.projection())
+                    .flatten()
                 {
                     for key in ["status", "device", "error"] {
                         status[key] = flow[key].clone();
@@ -497,7 +501,12 @@ pub(crate) async fn handle(
             };
             if data["device"].is_object() || data["codex"]["device"].is_object() {
                 return Some(super::v4_json_response_with_headers(
-                    method, StatusCode::OK, &data, request_id, Some("no-store"), &[],
+                    method,
+                    StatusCode::OK,
+                    &data,
+                    request_id,
+                    Some("no-store"),
+                    &[],
                 ));
             }
             Some(v4_conditional_read_response(
@@ -537,12 +546,19 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let flow = (provider == "codex" && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+            let flow = (provider == "codex"
+                && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
                 && is_human_ui_provenance(auth_ctx, headers, query, owner))
-                .then(|| routes.oauth_device.projection()).flatten();
+            .then(|| routes.oauth_device.projection())
+            .flatten();
             if let Some(flow) = flow {
                 return Some(super::v4_json_response_with_headers(
-                    method, StatusCode::OK, &flow, request_id, Some("no-store"), &[],
+                    method,
+                    StatusCode::OK,
+                    &flow,
+                    request_id,
+                    Some("no-store"),
+                    &[],
                 ));
             }
             Some(v4_conditional_read_response(
@@ -583,14 +599,24 @@ pub(crate) async fn handle(
                 ));
             }
             if provider == "kimi" {
-                return Some(super::v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED,
+                return Some(super::v4_problem_with_code(
+                    method,
+                    StatusCode::NOT_IMPLEMENTED,
                     "device_login_unavailable",
-                    "Add a Kimi Code API key under Kimi Code in Settings → Subscriptions.", path, request_id));
+                    "Add a Kimi Code API key under Kimi Code in Settings → Subscriptions.",
+                    path,
+                    request_id,
+                ));
             }
             if !super::oauth::can_use_host_oauth_files(routes, auth_ctx)
                 || !is_human_ui_provenance(auth_ctx, headers, query, owner)
             {
-                return Some(v4_forbidden(method, "Start Codex device login from your own Settings page.", path, request_id));
+                return Some(v4_forbidden(
+                    method,
+                    "Start Codex device login from your own Settings page.",
+                    path,
+                    request_id,
+                ));
             }
             Some(match super::oauth_device::start(routes, owner).await {
                 Ok(started) => super::v4_json_response_with_headers(
@@ -890,18 +916,35 @@ pub(crate) async fn handle(
                 ));
             }
             if matches!(action, "rename" | "default" | "remove") {
-                if let Some(response) =
-                    account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
-                        .await
+                if let Some(response) = account_metadata::handle(
+                    routes, method, path, request_id, owner, auth_ctx, &parsed,
+                )
+                .await
                 {
                     return Some(response);
                 }
             }
-            if matches!(action, "add" | "reauth") && provider == "kimi" && parsed["method"] == "api_key" {
-                return Some(kimi_plan_key::manage(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
+            if matches!(action, "add" | "reauth")
+                && provider == "kimi"
+                && parsed["method"] == "api_key"
+            {
+                return Some(
+                    kimi_plan_key::manage(
+                        routes, method, path, request_id, owner, auth_ctx, &parsed,
+                    )
+                    .await,
+                );
             }
-            if matches!(action, "add" | "reauth") && provider == "codex" && parsed["method"] == "api_credit" {
-                return Some(credit_rotation::handle(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
+            if matches!(action, "add" | "reauth")
+                && provider == "codex"
+                && parsed["method"] == "api_credit"
+            {
+                return Some(
+                    credit_rotation::handle(
+                        routes, method, path, request_id, owner, auth_ctx, &parsed,
+                    )
+                    .await,
+                );
             }
             let Some(expected) = parsed.get("expected_revision").and_then(is_strict_int) else {
                 return Some(v4_bad_request(
@@ -912,20 +955,23 @@ pub(crate) async fn handle(
                 ));
             };
             if tier_command {
-                return Some(tier::commit(
-                    routes,
-                    method,
-                    path,
-                    request_id,
-                    tier::Selection {
-                        owner,
-                        tenant: &super::tenant_id_str(principal),
-                        provider,
-                        expected,
-                        tier: parsed.get("tier").and_then(Value::as_str),
-                        clear: action == "clear_tier",
-                    },
-                ).await);
+                return Some(
+                    tier::commit(
+                        routes,
+                        method,
+                        path,
+                        request_id,
+                        tier::Selection {
+                            owner,
+                            tenant: &super::tenant_id_str(principal),
+                            provider,
+                            expected,
+                            tier: parsed.get("tier").and_then(Value::as_str),
+                            clear: action == "clear_tier",
+                        },
+                    )
+                    .await,
+                );
             }
             let (current_revision, current_document) = match load_authority_document(
                 routes,
@@ -1030,12 +1076,7 @@ pub(crate) async fn handle(
                     ) {
                         Ok(result) => result,
                         Err(error) => {
-                            return Some(v4_bad_request(
-                                method,
-                                error.message(),
-                                path,
-                                request_id,
-                            ))
+                            return Some(v4_bad_request(method, error.message(), path, request_id))
                         }
                     };
                     if let Some(Value::Object(document)) = result.get("document") {
@@ -1067,10 +1108,7 @@ pub(crate) async fn handle(
                         .unwrap_or_default();
                 }
                 "add" => {
-                    let method_str = parsed
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
+                    let method_str = parsed.get("method").and_then(Value::as_str).unwrap_or("");
                     if !matches!(method_str, "api_key" | "api_credit") {
                         return Some(v4_bad_request(
                             method,
@@ -1146,18 +1184,10 @@ pub(crate) async fn handle(
                                 &[staged.reference],
                             )
                             .await;
-                            return Some(v4_bad_request(
-                                method,
-                                error.message(),
-                                path,
-                                request_id,
-                            ));
+                            return Some(v4_bad_request(method, error.message(), path, request_id));
                         }
                     };
-                    candidate = result
-                        .get("document")
-                        .cloned()
-                        .unwrap_or(candidate);
+                    candidate = result.get("document").cloned().unwrap_or(candidate);
                     if let Some(rows) = result.get("rows") {
                         if let Some(object) = candidate.as_object_mut() {
                             object.insert("subscription_accounts".to_owned(), rows.clone());

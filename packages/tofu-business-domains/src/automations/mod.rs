@@ -496,7 +496,10 @@ mod tests {
         }))
         .expect("prepare_step");
         assert_eq!(prepped["step_id"], json!("step-1"));
-        assert_eq!(prepped["run"]["steps"]["step-1"]["status"], json!("dispatching"));
+        assert_eq!(
+            prepped["run"]["steps"]["step-1"]["status"],
+            json!("dispatching")
+        );
 
         let recorded = record_output_op(&json!({
             "now": 1_700_000_003.0,

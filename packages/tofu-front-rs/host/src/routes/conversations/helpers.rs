@@ -130,7 +130,8 @@ pub(super) const UNSAFE_TOOL_FLAGS: [&str; 10] = [
     "rejection",
     "error",
 ];
-pub(super) const UNSAFE_TOOL_STATUSES: [&str; 5] = ["error", "failed", "rejected", "interrupted", "running"];
+pub(super) const UNSAFE_TOOL_STATUSES: [&str; 5] =
+    ["error", "failed", "rejected", "interrupted", "running"];
 pub(super) const RESERVED_EXECUTION_FIELDS: [&str; 13] = [
     "_turnOwnerUserId",
     "_turnPrincipalKind",
@@ -369,4 +370,3 @@ pub(super) fn sniff_image_mime(head: &[u8]) -> Option<&'static str> {
     }
     None
 }
-

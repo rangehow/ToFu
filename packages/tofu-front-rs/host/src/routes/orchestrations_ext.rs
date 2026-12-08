@@ -44,7 +44,6 @@ pub(super) fn hides_text_role_task_alias(task: &str, tenant_labeled: bool) -> bo
         || (tenant_labeled && task.starts_with(text_role::ID_PREFIX))
 }
 
-
 pub(super) use live_replay::{poll_completed, CompletedReplays};
 
 const MAX_DEFINITION_VERSION: i64 = 9_007_199_254_740_991;

@@ -447,7 +447,10 @@ where
     let lock = file_mutex_for(path);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     #[cfg(unix)]
-    let _server_config_lock = if path.file_name().is_some_and(|name| name == "server_config.json") {
+    let _server_config_lock = if path
+        .file_name()
+        .is_some_and(|name| name == "server_config.json")
+    {
         Some(
             tofu_core_utils::server_config::lock::acquire(path)
                 .map_err(|error| JsonFileError::Io(error.to_string()))?,

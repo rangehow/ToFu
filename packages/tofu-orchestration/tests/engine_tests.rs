@@ -115,9 +115,10 @@ fn native_control_flow_executes_inline_subflows_and_preserves_the_definition() {
     assert_eq!(run.result["final"], "parent input");
 
     let inner = &mut flow["nodes"][1]["params"]["definition"];
-    inner["nodes"].as_array_mut().unwrap().push(
-        json!({"id":"worker","type":"role","role":"worker"}),
-    );
+    inner["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"worker","type":"role","role":"worker"}));
     inner["edges"] = json!([
         {"from":"inner-start","to":"worker"},
         {"from":"worker","to":"inner-stop"}
@@ -155,7 +156,9 @@ fn tool_free_role_plan_resolves_the_authored_model_and_preserves_seed_and_object
     assert_eq!(plan.input_context, "Owner's draft");
     assert_eq!(plan.start_event["type"], "flow_start");
     assert_eq!(
-        engine_runtime::plan_text_role_flow(&definition, "").unwrap().input_context,
+        engine_runtime::plan_text_role_flow(&definition, "")
+            .unwrap()
+            .input_context,
         "Seed draft"
     );
     assert!(matches!(
@@ -163,10 +166,12 @@ fn tool_free_role_plan_resolves_the_authored_model_and_preserves_seed_and_object
         Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
     ));
 
-    let refusal = |flow| assert!(matches!(
-        engine_runtime::plan_text_role_flow(&flow, "Owner's draft"),
-        Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
-    ));
+    let refusal = |flow| {
+        assert!(matches!(
+            engine_runtime::plan_text_role_flow(&flow, "Owner's draft"),
+            Err(engine_runtime::ControlFlowRunError::RequiresResidentExecutor)
+        ))
+    };
     for (field, value) in [
         ("tools", json!(null)),
         ("tools", json!(["write_file"])),
@@ -211,9 +216,14 @@ fn linear_role_chain_uses_committed_predecessor_outputs_in_graph_order() {
     assert_eq!(first.input_context, "Seed draft");
     let second = chain.next_step(&[("draft", "Committed draft")]).unwrap();
     assert_eq!(second.input_context, "## draft\nCommitted draft");
-    assert!(second.messages()[1]["content"].as_str().unwrap().contains("Committed draft"));
+    assert!(second.messages()[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Committed draft"));
     assert!(chain.next_step(&[("polish", "Wrong role")]).is_none());
-    assert!(chain.next_step(&[("draft", "Draft"), ("polish", "Final")]).is_none());
+    assert!(chain
+        .next_step(&[("draft", "Draft"), ("polish", "Final")])
+        .is_none());
 
     let mut invalid = definition.clone();
     invalid["nodes"][1]["params"]["tools"] = json!(["write_file"]);

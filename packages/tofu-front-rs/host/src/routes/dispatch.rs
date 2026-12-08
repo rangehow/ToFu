@@ -327,12 +327,9 @@ pub(crate) async fn handle(
                         if let Ok(Value::Object(projected)) =
                             tofu_core_utils::key_stats::project_all_stats(&Value::Object(payload))
                         {
-                            if let Some(keys) =
-                                projected.get("keys").and_then(Value::as_object)
-                            {
+                            if let Some(keys) = projected.get("keys").and_then(Value::as_object) {
                                 for (pk, row) in keys {
-                                    let Some((bucket, credential_id)) = pk.split_once("::")
-                                    else {
+                                    let Some((bucket, credential_id)) = pk.split_once("::") else {
                                         continue;
                                     };
                                     if !bucket.starts_with(&namespace) {
@@ -342,10 +339,7 @@ pub(crate) async fn handle(
                                         .entry(bucket.to_owned())
                                         .or_insert_with(|| Value::Object(Map::new()));
                                     if let Some(bucket_map) = bucket_entry.as_object_mut() {
-                                        bucket_map.insert(
-                                            credential_id.to_owned(),
-                                            row.clone(),
-                                        );
+                                        bucket_map.insert(credential_id.to_owned(), row.clone());
                                     }
                                 }
                             }

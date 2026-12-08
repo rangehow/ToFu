@@ -462,45 +462,60 @@ const PUBLIC_WEB_DELEGATION: &str = "public_web_delegation";
 
 /// Consent belongs to this node's exact saved Home credential. Routes within
 /// that pairing may change while a different pairing receives no authority.
-pub(crate) fn delegates_public_web(
-    cfg: &Config,
-    node: &str,
-    base: &str,
-    credential: &str,
-) -> bool {
+pub(crate) fn delegates_public_web(cfg: &Config, node: &str, base: &str, credential: &str) -> bool {
     let rows = if cfg.get("agent_id").and_then(Value::as_str) == Some(node) {
         cfg.get("attachments")
     } else {
         let key = host_identity::host_key();
-        if cfg.get("agent_ids").and_then(|ids| ids.get(&key)).and_then(Value::as_str)
+        if cfg
+            .get("agent_ids")
+            .and_then(|ids| ids.get(&key))
+            .and_then(Value::as_str)
             != Some(node)
         {
             return false;
         }
-        cfg.get("host_attachments").and_then(|slots| slots.get(&key))
+        cfg.get("host_attachments")
+            .and_then(|slots| slots.get(&key))
     };
     if credential.is_empty() {
         return false;
     }
-    rows.and_then(Value::as_array).into_iter().flatten()
+    rows.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter_map(Value::as_object)
         .any(|row| {
             row.get("state").and_then(Value::as_str) == Some("active")
                 && row.get("secret").and_then(Value::as_str) == Some(credential)
                 && row.get(PUBLIC_WEB_DELEGATION).and_then(Value::as_bool) == Some(true)
-                && route_list(row).iter().any(|route| route.trim_end_matches('/') == base)
+                && route_list(row)
+                    .iter()
+                    .any(|route| route.trim_end_matches('/') == base)
         })
 }
 
-pub(crate) fn set_public_web_delegation(attachment_id: &str, allowed: bool) -> Result<bool, String> {
+pub(crate) fn set_public_web_delegation(
+    attachment_id: &str,
+    allowed: bool,
+) -> Result<bool, String> {
     attachment_transaction(|rows| {
-        let row = rows.iter_mut().filter_map(Value::as_object_mut).find(|row| {
-            row.get("id").and_then(Value::as_str) == Some(attachment_id)
-                && row.get("state").and_then(Value::as_str) == Some("active")
-                && row.get("secret").and_then(Value::as_str).is_some_and(|secret| !secret.is_empty())
-        });
+        let row = rows
+            .iter_mut()
+            .filter_map(Value::as_object_mut)
+            .find(|row| {
+                row.get("id").and_then(Value::as_str) == Some(attachment_id)
+                    && row.get("state").and_then(Value::as_str) == Some("active")
+                    && row
+                        .get("secret")
+                        .and_then(Value::as_str)
+                        .is_some_and(|secret| !secret.is_empty())
+            });
         let Some(row) = row else {
-            return (Err("Choose an active paired Home's attachment ID.".into()), false);
+            return (
+                Err("Choose an active paired Home's attachment ID.".into()),
+                false,
+            );
         };
         let previous = row.get(PUBLIC_WEB_DELEGATION).and_then(Value::as_bool) == Some(true);
         if allowed {
@@ -594,7 +609,10 @@ pub fn update_attachment_checked(
                             obj.insert("candidates".into(), json!(merged));
                         }
                     }
-                    if fields.get("secret").is_some_and(|secret| obj.get("secret") != Some(secret)) {
+                    if fields
+                        .get("secret")
+                        .is_some_and(|secret| obj.get("secret") != Some(secret))
+                    {
                         obj.remove(PUBLIC_WEB_DELEGATION);
                     }
                     obj.extend(fields);
@@ -742,12 +760,40 @@ mod tests {
                     "secret":"first-secret", "state":"active", "public_web_delegation":true},
                 {"url":"https://second.example", "secret":"second-secret", "state":"active"}
             ]
-        }).as_object().unwrap().clone();
-        assert!(delegates_public_web(&config, "node", "https://first.example", "first-secret"));
-        assert!(delegates_public_web(&config, "node", "https://alternate.example", "first-secret"));
-        assert!(!delegates_public_web(&config, "node", "https://second.example", "second-secret"));
-        assert!(!delegates_public_web(&config, "node", "https://first.example", "second-secret"));
-        assert!(!delegates_public_web(&config, "other-node", "https://first.example", "first-secret"));
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(delegates_public_web(
+            &config,
+            "node",
+            "https://first.example",
+            "first-secret"
+        ));
+        assert!(delegates_public_web(
+            &config,
+            "node",
+            "https://alternate.example",
+            "first-secret"
+        ));
+        assert!(!delegates_public_web(
+            &config,
+            "node",
+            "https://second.example",
+            "second-secret"
+        ));
+        assert!(!delegates_public_web(
+            &config,
+            "node",
+            "https://first.example",
+            "second-secret"
+        ));
+        assert!(!delegates_public_web(
+            &config,
+            "other-node",
+            "https://first.example",
+            "first-secret"
+        ));
     }
 
     fn host(key: &str, machine: &str, hostname: &str, container: &str) -> Host {
@@ -849,17 +895,32 @@ pub(crate) fn set_public_web_shared(
 ) -> Result<bool, String> {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(share.target().as_bytes());
-    set_network_export(&format!("page-{digest:x}"), share.target(), share.page().protocol(), shared)
+    set_network_export(
+        &format!("page-{digest:x}"),
+        share.target(),
+        share.page().protocol(),
+        shared,
+    )
 }
 
 pub(crate) fn set_http_service_shared(
     service: &tofu_resource_fabric::network::http_service::HttpService,
     shared: bool,
 ) -> Result<bool, String> {
-    set_network_export(service.id().as_str(), service.target(), service.protocol(), shared)
+    set_network_export(
+        service.id().as_str(),
+        service.target(),
+        service.protocol(),
+        shared,
+    )
 }
 
-pub(crate) fn set_network_export(id: &str, target: &str, protocol: &str, shared: bool) -> Result<bool, String> {
+pub(crate) fn set_network_export(
+    id: &str,
+    target: &str,
+    protocol: &str,
+    shared: bool,
+) -> Result<bool, String> {
     update(
         |cfg| {
             let fabric = cfg

@@ -49,8 +49,10 @@ fn encode_hints(hints: &BTreeSet<Hint>, worker_owner: Option<i64>) -> Value {
     Value::Array(
         hints
             .iter()
-            .filter(|hint| !matches!(hint, Hint::Task(owner, _)
-                if worker_owner.is_some_and(|requested| requested != *owner)))
+            .filter(|hint| {
+                !matches!(hint, Hint::Task(owner, _)
+                if worker_owner.is_some_and(|requested| requested != *owner))
+            })
             .map(|hint| match hint {
                 Hint::Task(_, task) => Value::String(task.clone()),
                 Hint::Conversation(owner, conversation) => {
@@ -111,9 +113,9 @@ impl CommitWatch {
             }
         }
         for waiter in state.waiters.values_mut() {
-            waiter.observed.extend(hints.iter().filter(|hint| {
-                waiter.scope.as_ref().is_none_or(|scope| scope == *hint)
-            }).cloned());
+            waiter
+                .observed
+                .extend(hints.iter().filter(|hint| waiter.scope.as_ref().is_none_or(|scope| scope == *hint)).cloned());
         }
         self.condition.notify_all();
     }
@@ -139,7 +141,11 @@ impl CommitWatch {
     }
 
     pub fn watch_filtered(
-        &self, payload: &Value, deadline: Instant, scope: Option<Hint>, worker_owner: Option<i64>,
+        &self,
+        payload: &Value,
+        deadline: Instant,
+        scope: Option<Hint>,
+        worker_owner: Option<i64>,
     ) -> Result<Value, StorageError> {
         let invalid_request = || StorageError::protocol("Invalid commit watch request");
         let Value::Object(payload) = payload else { return Err(invalid_request()) };
@@ -213,7 +219,12 @@ impl Default for WorkerControl {
 }
 
 impl WorkerControl {
-    pub fn publish(&self, queue_changed: bool, cancelled: &BTreeSet<(i64, String)>, conversations: &BTreeSet<(i64, String)>) {
+    pub fn publish(
+        &self,
+        queue_changed: bool,
+        cancelled: &BTreeSet<(i64, String)>,
+        conversations: &BTreeSet<(i64, String)>,
+    ) {
         let mut changed = Vec::new();
         if queue_changed {
             changed.push("queue");
@@ -281,10 +292,7 @@ mod tests {
 
     #[test]
     fn scoped_worker_watch_returns_only_cancellations_for_its_owner() {
-        let hints = BTreeSet::from([
-            Hint::Task(11, "owned-attempt".into()),
-            Hint::Task(12, "foreign-attempt".into()),
-        ]);
+        let hints = BTreeSet::from([Hint::Task(11, "owned-attempt".into()), Hint::Task(12, "foreign-attempt".into())]);
         assert_eq!(encode_hints(&hints, Some(11)), json!(["owned-attempt"]));
         assert_eq!(encode_hints(&hints, Some(12)), json!(["foreign-attempt"]));
         assert_eq!(encode_hints(&hints, Some(13)), json!([]));
@@ -298,10 +306,17 @@ mod tests {
         let scope = swarm_result_watch::Scope::new(11, "conversation", &run).unwrap();
         let first = control.swarms.watch(&json!({"cursor":null}), Instant::now()).unwrap();
         std::thread::scope(|threads| {
-            let waiting = threads.spawn(|| control.swarms.watch_filtered(
-                &json!({"cursor":first["cursor"]}), Instant::now() + Duration::from_secs(5),
-                Some(Hint::Swarm(scope.clone())), None,
-            ).unwrap());
+            let waiting = threads.spawn(|| {
+                control
+                    .swarms
+                    .watch_filtered(
+                        &json!({"cursor":first["cursor"]}),
+                        Instant::now() + Duration::from_secs(5),
+                        Some(Hint::Swarm(scope.clone())),
+                        None,
+                    )
+                    .unwrap()
+            });
             let deadline = Instant::now() + Duration::from_secs(2);
             while control.swarms.state.lock().unwrap().waiters.is_empty() {
                 assert!(Instant::now() < deadline, "Swarm watch did not enrol");

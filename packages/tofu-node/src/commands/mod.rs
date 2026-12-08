@@ -63,7 +63,9 @@ const STREAMED_COMMANDS: &[&str] = &[
 
 /// Commands the link runs itself: the paper build worker and cancellations.
 const LINK_COMMANDS: &[&str] = &[
-    "paper_build", "paper_build_cancel", "egress_cancel",
+    "paper_build",
+    "paper_build_cancel",
+    "egress_cancel",
     tofu_resource_fabric::native_workspace::VERSION,
     tofu_resource_fabric::native_workspace::READ,
     tofu_resource_fabric::native_workspace::LIST,

@@ -1,10 +1,10 @@
 //! Execution arms for low-level entities, versioned documents, artifacts, and event streams.
 
-use std::io;
-use serde_json::{json, Value};
 use super::super::helpers::{condition_matches, execute_fenced_indexed_append, invalid_input};
 use super::super::types::{IndexedStreamRetentionClass, TransactionIrStep};
 use super::PrepareContext;
+use serde_json::{json, Value};
+use std::io;
 
 pub(super) fn execute_step<F: Fn() -> bool>(
     ctx: &mut PrepareContext<'_, F>,
@@ -171,7 +171,8 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             condition,
         } => {
             if condition_matches(*condition, &ctx.slots)? {
-                ctx.database.entity_put(ctx.transaction, key.clone(), value.clone())?;
+                ctx.database
+                    .entity_put(ctx.transaction, key.clone(), value.clone())?;
             }
         }
         TransactionIrStep::EntityDelete { key, condition } => {
@@ -179,12 +180,28 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 ctx.database.entity_delete(ctx.transaction, key.clone())?;
             }
         }
-        TransactionIrStep::VersionedDocumentRequireVersion { key, namespace, logical_key, version } => {
-            let observed = ctx.database.entity_get(ctx.transaction, key)?
-                .map(|stored| crate::versioned_document::stored_document_version(&stored, namespace, logical_key))
+        TransactionIrStep::VersionedDocumentRequireVersion {
+            key,
+            namespace,
+            logical_key,
+            version,
+        } => {
+            let observed = ctx
+                .database
+                .entity_get(ctx.transaction, key)?
+                .map(|stored| {
+                    crate::versioned_document::stored_document_version(
+                        &stored,
+                        namespace,
+                        logical_key,
+                    )
+                })
                 .transpose()?;
             if observed != Some(*version) {
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, "Dispatch coordination binding changed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Dispatch coordination binding changed",
+                ));
             }
         }
         TransactionIrStep::VersionedDocumentGet {
@@ -247,11 +264,20 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             slot,
         } => {
             crate::swarm::guard_run_result_write(
-                ctx.database, ctx.transaction, namespace, logical_key, Some(value_json),
+                ctx.database,
+                ctx.transaction,
+                namespace,
+                logical_key,
+                Some(value_json),
             )?;
             if namespace == tofu_contracts::coordinator_report::head_namespace() {
                 crate::coordinator_report_publication::note_read_acknowledgement(
-                    ctx.database, ctx.transaction, key, logical_key, value_json, *expected_version,
+                    ctx.database,
+                    ctx.transaction,
+                    key,
+                    logical_key,
+                    value_json,
+                    *expected_version,
                 )?;
             }
             ctx.slots[*slot] = Some(Some(crate::versioned_document::put(
@@ -276,7 +302,11 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             slot,
         } => {
             crate::swarm::guard_run_result_write(
-                ctx.database, ctx.transaction, namespace, logical_key, None,
+                ctx.database,
+                ctx.transaction,
+                namespace,
+                logical_key,
+                None,
             )?;
             ctx.slots[*slot] = Some(Some(crate::versioned_document::delete_matching(
                 ctx.database,
@@ -477,7 +507,8 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     // never run ahead of the retained entries. The
                     // fallback only preserves the pre-watermark behavior
                     // for an effect-free execution (defense in depth).
-                    now_unix_ms: ctx.ir
+                    now_unix_ms: ctx
+                        .ir
                         .command_effects
                         .as_ref()
                         .map(|effects| effects.committed_at_ms)

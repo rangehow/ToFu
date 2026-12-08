@@ -84,7 +84,8 @@ pub fn storage_facts(agent_id: &str, share_roots: &[Value], writable: bool) -> V
         let read_only = entry
             .get("read_only")
             .and_then(Value::as_bool)
-            .unwrap_or(false) || !writable;
+            .unwrap_or(false)
+            || !writable;
         let id = share_id(agent_id, name);
         let mut obj = Map::new();
         obj.insert("id".into(), json!(id));

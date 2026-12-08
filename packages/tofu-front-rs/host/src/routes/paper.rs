@@ -57,34 +57,69 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-mod folders_library;
-mod notes_review;
-mod media_caches;
+mod builds;
 mod documents;
 mod documents_open;
-mod builds;
-mod synctex;
+mod folders_library;
+mod media_caches;
+mod notes_review;
 mod poll_lookup;
+mod synctex;
 
-use builds::{handle_build_artifact, handle_build_layout, handle_build_location, handle_build_location_inverse, handle_build_viewers};
+use builds::{
+    handle_build_artifact, handle_build_layout, handle_build_location,
+    handle_build_location_inverse, handle_build_viewers,
+};
 #[cfg(test)]
 use builds::{parse_single_byte_range, ParsedByteRange};
-use documents::{PaperBuildErr, build_failure_response, cas_update_conv_settings, get_owned_conversation_settings, handle_document_overleaf_remove, handle_document_reading, handle_document_research_open, is_lower_hex_len, paper_document_tenant_matches, paper_references, paper_root_dir, paper_safe_path, paper_source_binding_key, path_to_posix_rel, read_paper_source_bytes, require_tasks_scope, scan_local_paper_documents, storage_build_failure_response, validate_overleaf_main_file, validate_paper_document_v1, validated_local_selection};
 #[cfg(test)]
 use documents::tex_contains_documentclass;
-use documents_open::{handle_document_discover, handle_document_open, handle_document_select, handle_document_source};
-pub(super) use folders_library::{is_valid_paper_id};
-use folders_library::{handle_create_paper_folder, handle_delete_paper_folder, handle_library_delete, handle_library_get, handle_library_list, handle_library_prune_broken, handle_library_put, handle_list_paper_folders, handle_reorder_paper_folders, handle_update_paper_folder, truncate_chars, value_as_py_text};
-pub(crate) use media_caches::{legacy_cached_report_image};
-pub(super) use media_caches::{cached_podcast_view, cached_report_images, podcast_default_voice, podcast_tts_models, valid_podcast_variant};
-use media_caches::{handle_podcast_audio, handle_podcast_script, handle_podcast_status, handle_report_cache, handle_report_export, handle_translate_cache, reopen_paper_report};
+use documents::{
+    build_failure_response, cas_update_conv_settings, get_owned_conversation_settings,
+    handle_document_overleaf_remove, handle_document_reading, handle_document_research_open,
+    is_lower_hex_len, paper_document_tenant_matches, paper_references, paper_root_dir,
+    paper_safe_path, paper_source_binding_key, path_to_posix_rel, read_paper_source_bytes,
+    require_tasks_scope, scan_local_paper_documents, storage_build_failure_response,
+    validate_overleaf_main_file, validate_paper_document_v1, validated_local_selection,
+    PaperBuildErr,
+};
+use documents_open::{
+    handle_document_discover, handle_document_open, handle_document_select, handle_document_source,
+};
+pub(super) use folders_library::is_valid_paper_id;
+use folders_library::{
+    handle_create_paper_folder, handle_delete_paper_folder, handle_library_delete,
+    handle_library_get, handle_library_list, handle_library_prune_broken, handle_library_put,
+    handle_list_paper_folders, handle_reorder_paper_folders, handle_update_paper_folder,
+    truncate_chars, value_as_py_text,
+};
+pub(crate) use media_caches::legacy_cached_report_image;
+pub(super) use media_caches::{
+    cached_podcast_view, cached_report_images, podcast_default_voice, podcast_tts_models,
+    valid_podcast_variant,
+};
 #[cfg(test)]
 use media_caches::{ensure_title_heading_md, safe_report_export_slug};
-pub(super) use notes_review::{is_safe_hash_dir};
-use notes_review::{handle_note_create, handle_note_delete, handle_note_update, handle_notes_list, handle_review_venues, paper_text_hash};
-pub(crate) use poll_lookup::{handle_paper_poll_idle};
-use poll_lookup::{handle_paper_abort_idle, handle_paper_task_stop, handle_podcast_lookup, handle_recommend_abort, handle_report_lookup, handle_translate_lookup, handle_translate_pdf_status, handle_video_lookup};
-use synctex::{MAX_SYNCTEX_DECOMPRESSED_BYTES, parse_geometry_text_bottom_bp, parse_pdf_mediabox_height, parse_synctex_raw, scan_build_layout_sections, strip_tex_comments_lines, synctex_inverse_json, synctex_locate_json};
+use media_caches::{
+    handle_podcast_audio, handle_podcast_script, handle_podcast_status, handle_report_cache,
+    handle_report_export, handle_translate_cache, reopen_paper_report,
+};
+pub(super) use notes_review::is_safe_hash_dir;
+use notes_review::{
+    handle_note_create, handle_note_delete, handle_note_update, handle_notes_list,
+    handle_review_venues, paper_text_hash,
+};
+pub(crate) use poll_lookup::handle_paper_poll_idle;
+use poll_lookup::{
+    handle_paper_abort_idle, handle_paper_task_stop, handle_podcast_lookup, handle_recommend_abort,
+    handle_report_lookup, handle_translate_lookup, handle_translate_pdf_status,
+    handle_video_lookup,
+};
+use synctex::{
+    parse_geometry_text_bottom_bp, parse_pdf_mediabox_height, parse_synctex_raw,
+    scan_build_layout_sections, strip_tex_comments_lines, synctex_inverse_json,
+    synctex_locate_json, MAX_SYNCTEX_DECOMPRESSED_BYTES,
+};
 
 const LIB_TITLE_CAP: usize = 500;
 const LIB_PARSED_TEXT_CAP: usize = 200_000;
@@ -611,8 +646,13 @@ pub(crate) async fn handle(
         PaperRoute::PodcastAbort(task_id) => {
             handle_paper_task_stop(
                 crate::routes::paper_pipeline::CancellablePaperKind::Podcast,
-                &task_id, method, path, principal, request_id,
-            ).await
+                &task_id,
+                method,
+                path,
+                principal,
+                request_id,
+            )
+            .await
         }
         PaperRoute::VideoLookup => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -684,8 +724,13 @@ pub(crate) async fn handle(
         PaperRoute::ReportAbort(task_id) => {
             handle_paper_task_stop(
                 crate::routes::paper_pipeline::CancellablePaperKind::Report,
-                &task_id, method, path, principal, request_id,
-            ).await
+                &task_id,
+                method,
+                path,
+                principal,
+                request_id,
+            )
+            .await
         }
         PaperRoute::ReportCache => {
             if *method != Method::POST {
@@ -747,13 +792,11 @@ pub(crate) async fn handle(
                 return Some(v4_unauthorized(method, path, request_id));
             };
             if let Some(tid) = query_param(query, "task_id") {
-                if let Some(task) =
-                    crate::routes::paper_pipeline::get_paper_task(
-                        owner_id,
-                        &crate::routes::tenant_id_str(principal),
-                        tid.trim(),
-                    )
-                {
+                if let Some(task) = crate::routes::paper_pipeline::get_paper_task(
+                    owner_id,
+                    &crate::routes::tenant_id_str(principal),
+                    tid.trim(),
+                ) {
                     return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
                 }
             }
@@ -932,7 +975,6 @@ pub(crate) async fn handle(
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

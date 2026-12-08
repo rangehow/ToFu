@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::{
-    headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat,
-    scheduled_compaction,
+    headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat, scheduled_compaction,
 };
 
 use super::codecs::{encoded_task_result_document, hydrated_task_result_value, project_usage_container};
@@ -144,18 +143,14 @@ fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
     Ok(())
 }
 
-pub(crate) fn authorize_tool_archive(
-    session: &Session<'_>,
-    operation: &str,
-    payload: &Payload,
-) -> OpResult<()> {
+pub(crate) fn authorize_tool_archive(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<()> {
     use tofu_contracts::tool_archive_records;
     if !payload.contains_key(tool_archive_records::CONVERSATION) {
         return Ok(());
     }
     let owner = integer(payload, "user_id", None, Some(1), None)?;
-    let Some(scope) = tool_archive_records::scope(owner as u64, operation, payload,
-        |bytes| format!("{:x}", Sha256::digest(bytes)))
+    let Some(scope) =
+        tool_archive_records::scope(owner as u64, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)))
     else {
         return fail("database_forbidden", "Tool archive escaped its configured scope");
     };
@@ -165,10 +160,12 @@ pub(crate) fn authorize_tool_archive(
             &params![task, scope.conversation, owner],
         )?.is_some()
     } else {
-        session.fetch_one(
-            "SELECT 1 FROM storage_conversations WHERE id=? AND user_id=?",
-            &params![scope.conversation, owner],
-        )?.is_some()
+        session
+            .fetch_one(
+                "SELECT 1 FROM storage_conversations WHERE id=? AND user_id=?",
+                &params![scope.conversation, owner],
+            )?
+            .is_some()
     };
     if !owned {
         return fail("database_not_found", "Tool archive owner scope is unavailable");
@@ -176,25 +173,21 @@ pub(crate) fn authorize_tool_archive(
     Ok(())
 }
 
-pub(crate) fn authorize_working_facts(
-    session: &Session<'_>,
-    operation: &str,
-    payload: &Payload,
-) -> OpResult<()> {
+pub(crate) fn authorize_working_facts(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<()> {
     use tofu_contracts::working_facts_records;
     if !working_facts_records::owns(payload) {
         return Ok(());
     }
     let owner = integer(payload, "user_id", None, Some(1), None)?;
-    let Some((_, conversation)) = working_facts_records::sqlite_scope(
-        owner as u64, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
-    ) else {
+    let Some((_, conversation)) = working_facts_records::sqlite_scope(owner as u64, operation, payload, |bytes| {
+        format!("{:x}", Sha256::digest(bytes))
+    }) else {
         return fail("database_forbidden", "Working facts record escaped its owner or conversation");
     };
-    if session.fetch_one(
-        "SELECT 1 FROM storage_conversations WHERE id = ? AND user_id = ?",
-        &params![conversation, owner],
-    )?.is_none() {
+    if session
+        .fetch_one("SELECT 1 FROM storage_conversations WHERE id = ? AND user_id = ?", &params![conversation, owner])?
+        .is_none()
+    {
         return fail("database_not_found", "Working facts conversation is unavailable");
     }
     let Ok(admission) = working_facts_records::worker_admission(payload) else {
@@ -203,12 +196,23 @@ pub(crate) fn authorize_working_facts(
     if let Some(admission) = admission {
         let task = admission.task_id();
         crate::ops::turns::require_owner_publication_claim(
-            session, &admission.attempt_id, &task, owner, &admission.worker_claim,
+            session,
+            &admission.attempt_id,
+            &task,
+            owner,
+            &admission.worker_claim,
         )?;
         let attempt = crate::ops::turns::current_main_attempt(
-            session, owner, conversation, &admission.turn_id, &admission.attempt_id, &task,
+            session,
+            owner,
+            conversation,
+            &admission.turn_id,
+            &admission.attempt_id,
+            &task,
         )?;
-        let tenant = attempt.as_ref().and_then(|(config, _, _)| config.as_object())
+        let tenant = attempt
+            .as_ref()
+            .and_then(|(config, _, _)| config.as_object())
             .and_then(|config| working_facts_records::attempt_tenant(config, owner as u64, conversation));
         if tenant != Some(None) {
             return fail("database_conflict", "Working facts require the current scope of the running attempt");
@@ -217,19 +221,15 @@ pub(crate) fn authorize_working_facts(
     Ok(())
 }
 
-pub(crate) fn authorize_acceptance(
-    session: &Session<'_>,
-    operation: &str,
-    payload: &Payload,
-) -> OpResult<()> {
+pub(crate) fn authorize_acceptance(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<()> {
     use tofu_contracts::acceptance_records::{self, Target};
     if !acceptance_records::owns(payload) {
         return Ok(());
     }
     let owner = integer(payload, "user_id", None, Some(1), None)?;
-    let Some((_, target)) = acceptance_records::sqlite_scope(
-        owner as u64, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
-    ) else {
+    let Some((_, target)) = acceptance_records::sqlite_scope(owner as u64, operation, payload, |bytes| {
+        format!("{:x}", Sha256::digest(bytes))
+    }) else {
         return fail("database_forbidden", "Review record escaped its owner or target");
     };
     let owned = match target {
@@ -238,13 +238,13 @@ pub(crate) fn authorize_acceptance(
             let meta = crate::ops::artifacts::artifact_get(session, lookup.as_object().expect("artifact lookup"))?;
             meta["id"] == artifact && meta["source"] != "response_asset"
         }
-        Target::Turn { conversation, turn } => {
-            session.fetch_one(
+        Target::Turn { conversation, turn } => session
+            .fetch_one(
                 "SELECT 1 FROM storage_conversation_turns WHERE user_id=? AND conversation_id=? \
                  AND turn_id=? AND actor='assistant' AND lane_id='main'",
                 &params![owner, conversation, turn],
-            )?.is_some()
-        }
+            )?
+            .is_some(),
     };
     if !owned {
         return fail("database_not_found", "Review target is unavailable");
@@ -591,10 +591,7 @@ pub fn device_policy_commit(session: &Session<'_>, payload: &Payload) -> OpResul
 }
 
 fn record_approve_channel_item(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    if payload
-        .keys()
-        .any(|key| !matches!(key.as_str(), "namespace" | "user_id" | "channels_approval"))
-    {
+    if payload.keys().any(|key| !matches!(key.as_str(), "namespace" | "user_id" | "channels_approval")) {
         return protocol("Invalid channel approval request");
     }
     let owner = integer(payload, "user_id", None, Some(1), None)?;
@@ -625,34 +622,23 @@ fn record_approve_channel_item(session: &Session<'_>, payload: &Payload) -> OpRe
     let base = format!("u{owner}");
     let index_key = |sequence| format!("{base}/outbox-active/{thread_id}/{sequence:020}-{item_id}");
     let put = |key: String, value: Value, version: i64| {
-        let payload =
-            json!({"namespace":namespace,"key":key,"value":value,"expected_version":version});
-        record_put_owned(
-            session,
-            payload.as_object().expect("record mutation is an object"),
-        )
+        let payload = json!({"namespace":namespace,"key":key,"value":value,"expected_version":version});
+        record_put_owned(session, payload.as_object().expect("record mutation is an object"))
     };
     put(
         format!("{base}/thread/{thread_id}"),
         Value::Object(thread.clone()),
         integer(approval, "thread_version", None, Some(0), None)?,
     )?;
-    let receipt = put(
-        format!("{base}/outbox/{item_id}"),
-        Value::Object(item.clone()),
-        item_version,
-    )?;
+    let receipt = put(format!("{base}/outbox/{item_id}"), Value::Object(item.clone()), item_version)?;
     put(index_key(position), json!({"itemId":item_id}), 0)?;
     let old_index = json!({"namespace":namespace,"key":index_key(previous)});
-    record_delete_owned(
-        session,
-        old_index.as_object().expect("record mutation is an object"),
-    )?;
+    record_delete_owned(session, old_index.as_object().expect("record mutation is an object"))?;
     Ok(receipt)
 }
 
-mod discovery_publication;
 mod discovery_birth;
+mod discovery_publication;
 mod survey_map;
 
 fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -668,33 +654,20 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         tofu_contracts::research_discovery::acknowledged_publication_protocol()
     };
     let key = required_text_512(payload, "key")?;
-    let index_version = crate::payload::integer(
-        payload,
-        "research_resume_index_version",
-        None,
-        Some(0),
-        None,
-    )?;
+    let index_version = crate::payload::integer(payload, "research_resume_index_version", None, Some(0), None)?;
     let Some(record) = payload.get("value").and_then(Value::as_object) else {
         return protocol("Research resume requires a terminal record");
     };
     let task = required_text(record, "task_id", 160)?;
-    let Some(created_at) = record
-        .get("created_at")
-        .and_then(Value::as_u64)
-        .and_then(|value| 9_999_999_999_999u64.checked_sub(value))
+    let Some(created_at) =
+        record.get("created_at").and_then(Value::as_u64).and_then(|value| 9_999_999_999_999u64.checked_sub(value))
     else {
         return protocol("Invalid Research resume timestamp");
     };
     if payload["namespace"] != "research.runs.v1"
         || key != format!("{owner}:{task}")
-        || !task
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        || !matches!(
-            record.get("status").and_then(Value::as_str),
-            Some("done" | "degraded")
-        )
+        || !task.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        || !matches!(record.get("status").and_then(Value::as_str), Some("done" | "degraded"))
         || record.get("published_resume_v1") != Some(&Value::Bool(true))
         || payload.get("expected_version").and_then(Value::as_str) != Some(expected_protocol)
     {
@@ -707,28 +680,12 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         return fail("database_conflict", "Research recovery has a retained budget binding");
     }
     let mut summary = Map::new();
-    for field in [
-        "schema_version",
-        "task_id",
-        "direction",
-        "lang",
-        "status",
-        "created_at",
-        "updated_at",
-        "research_progress",
-    ] {
-        summary.insert(
-            field.to_owned(),
-            record.get(field).cloned().unwrap_or(Value::Null),
-        );
+    for field in
+        ["schema_version", "task_id", "direction", "lang", "status", "created_at", "updated_at", "research_progress"]
+    {
+        summary.insert(field.to_owned(), record.get(field).cloned().unwrap_or(Value::Null));
     }
-    let record_version = crate::payload::integer(
-        payload,
-        "research_resume_record_version",
-        None,
-        Some(1),
-        None,
-    )?;
+    let record_version = crate::payload::integer(payload, "research_resume_record_version", None, Some(1), None)?;
     let mut record = payload.clone();
     record.insert("expected_version".to_owned(), json!(record_version));
     let result = record_put_owned(session, &record)?;
@@ -747,10 +704,7 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         };
         if rows.iter().any(|row| {
             row["meta"]["direction"] != terminal["direction"]
-                || row["lang_key"]
-                    .as_str()
-                    .and_then(|key| key.split_once(':'))
-                    .map(|(_, language)| language)
+                || row["lang_key"].as_str().and_then(|key| key.split_once(':')).map(|(_, language)| language)
                     != Some(lang)
         }) {
             return protocol("Research publication does not belong to the terminal record");
@@ -795,15 +749,16 @@ pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     {
         return crate::ops::desktop_pairing::redeem(session, payload);
     }
-    if matches!(payload.get("expected_version").and_then(Value::as_str),
-        Some(tofu_contracts::research_discovery_birth::BIRTH_PROTOCOL
-            | tofu_contracts::research_discovery_birth::HARVEST_PROTOCOL))
-    {
+    if matches!(
+        payload.get("expected_version").and_then(Value::as_str),
+        Some(
+            tofu_contracts::research_discovery_birth::BIRTH_PROTOCOL
+                | tofu_contracts::research_discovery_birth::HARVEST_PROTOCOL
+        )
+    ) {
         return discovery_birth::transition(session, payload);
     }
-    if payload.get("expected_version").and_then(Value::as_str)
-        == Some(tofu_contracts::research_survey_map::PROTOCOL)
-    {
+    if payload.get("expected_version").and_then(Value::as_str) == Some(tofu_contracts::research_survey_map::PROTOCOL) {
         return survey_map::transition(session, payload);
     }
     use tofu_contracts::research_review_dispatch::{protocol as review_protocol, scoped_task, DispatchCommand};
@@ -816,7 +771,10 @@ pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         if payload.get("namespace").and_then(Value::as_str) != Some(tofu_contracts::research_discovery::RUNS) {
             return protocol("Research review requires the discovery record namespace");
         }
-        let Some(command) = payload.get("research_review").and_then(|value| serde_json::from_value::<DispatchCommand>(value.clone()).ok()) else {
+        let Some(command) = payload
+            .get("research_review")
+            .and_then(|value| serde_json::from_value::<DispatchCommand>(value.clone()).ok())
+        else {
             return protocol("Invalid Research review transition");
         };
         return discovery_publication::transition_review(session, owner, task, command);
@@ -844,29 +802,23 @@ fn claim_scheduled_compaction(session: &Session<'_>, payload: &Payload) -> OpRes
         return protocol("Invalid scheduled compaction claim");
     };
     let key = format!("{}:{:x}", claim.owner, Sha256::digest(claim.conversation.as_bytes()));
-    if session.sqlite_connection().is_none()
-        || payload.get("key").and_then(Value::as_str) != Some(key.as_str())
-    {
+    if session.sqlite_connection().is_none() || payload.get("key").and_then(Value::as_str) != Some(key.as_str()) {
         return fail("database_forbidden", "Scheduled compaction claim escaped its SQLite authority");
     }
     let Ok(owner) = i64::try_from(claim.owner) else {
         return protocol("Invalid scheduled compaction owner");
     };
     let task = format!("conversation-attempt:{}", claim.attempt);
-    crate::ops::turns::require_owner_publication_claim(
-        session, claim.attempt, &task, owner, claim.worker_claim,
-    )?;
-    if crate::ops::turns::current_main_attempt(
-        session, owner, claim.conversation, claim.turn, claim.attempt, &task,
-    )?.is_none() {
+    crate::ops::turns::require_owner_publication_claim(session, claim.attempt, &task, owner, claim.worker_claim)?;
+    if crate::ops::turns::current_main_attempt(session, owner, claim.conversation, claim.turn, claim.attempt, &task)?
+        .is_none()
+    {
         return fail("database_conflict", "Scheduled compaction needs the current running Turn");
     }
     let namespace = scheduled_compaction::NAMESPACE;
     session.lock_key("record", &format!("{namespace}:{key}"));
     let current = record_get_owned(session, payload)?;
-    if current["version"].as_u64() != Some(claim.version)
-        || current.get("value") != Some(claim.expected)
-    {
+    if current["version"].as_u64() != Some(claim.version) || current.get("value") != Some(claim.expected) {
         return fail("database_conflict", "Scheduled compaction marker changed");
     }
     if scheduled_compaction_applying(session, claim.expected, &key)? {
@@ -879,11 +831,7 @@ fn claim_scheduled_compaction(session: &Session<'_>, payload: &Payload) -> OpRes
     record_put_owned(session, put.as_object().expect("scheduled compaction put"))
 }
 
-fn scheduled_compaction_applying(
-    session: &Session<'_>,
-    marker: &Value,
-    key: &str,
-) -> OpResult<bool> {
+fn scheduled_compaction_applying(session: &Session<'_>, marker: &Value, key: &str) -> OpResult<bool> {
     let claim = match scheduled_compaction::LiveClaim::from_marker(marker) {
         Ok(Some(claim)) => claim,
         Ok(None) => return Ok(false),
@@ -901,9 +849,8 @@ fn scheduled_compaction_applying(
     if !crate::ops::turns::owner_worker_can_settle(session, claim.attempt, &task, owner, &proof)? {
         return Ok(false);
     }
-    Ok(crate::ops::turns::current_main_attempt(
-        session, owner, claim.conversation, claim.turn, claim.attempt, &task,
-    )?.is_some())
+    Ok(crate::ops::turns::current_main_attempt(session, owner, claim.conversation, claim.turn, claim.attempt, &task)?
+        .is_some())
 }
 
 pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -984,9 +931,7 @@ pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpRe
             "user_id": owner, "conversation_id": value["coordinatorId"],
             "turn_id": value["reportTurnId"], "include_projection": false,
         });
-        let turn = crate::ops::turns::read::turn_get(
-            session, turn_query.as_object().expect("Turn query object"),
-        )?;
+        let turn = crate::ops::turns::read::turn_get(session, turn_query.as_object().expect("Turn query object"))?;
         if !coordinator_report::is_report_turn(&turn) {
             return fail("database_forbidden", "Coordinator report link requires an owned report Turn");
         }
@@ -1011,17 +956,19 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
         let key = required_text_512(payload, "key")?;
         session.lock_key("record", &format!("{namespace}:{key}"));
         let current = record_get_owned(session, payload)?;
-        if truthy(&current) && (attr_get(&current["value"], "sealedByTeardown")? == &Value::Bool(true)
-            || current["value"]["swarmRunId"].as_str()
-                .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest).is_some())
+        if truthy(&current)
+            && (attr_get(&current["value"], "sealedByTeardown")? == &Value::Bool(true)
+                || current["value"]["swarmRunId"]
+                    .as_str()
+                    .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest)
+                    .is_some())
         {
             return fail("database_conflict", "Swarm archive is sealed");
         }
     }
     if namespace == "task_results" {
         let key = required_text_512(payload, "key")?;
-        if crate::ops::workflows::text_role::is_task_id(&key)
-            || worker_root_for_task(session, &key, None)?.is_some() {
+        if crate::ops::workflows::text_role::is_task_id(&key) || worker_root_for_task(session, &key, None)?.is_some() {
             return protocol("Durable invocation deletion requires its domain owner");
         }
         guard_child_record(session, &key, None)?;
@@ -1050,8 +997,7 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
         if current.int("version")? != version || load(raw)? != *expected_value {
             return fail("database_conflict", "Storage record witness conflict");
         }
-        if namespace == scheduled_compaction::NAMESPACE
-            && scheduled_compaction_applying(session, expected_value, &key)?
+        if namespace == scheduled_compaction::NAMESPACE && scheduled_compaction_applying(session, expected_value, &key)?
         {
             return Ok(json!({"deleted":false,"applying":true}));
         }
@@ -1060,7 +1006,8 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
         if session.execute(
             "DELETE FROM storage_records WHERE namespace = ? AND record_key = ? AND version = ? AND value_json = ?",
             &params![&namespace, &key, version, raw],
-        )? == 0 {
+        )? == 0
+        {
             return fail("database_conflict", "Storage record witness conflict");
         }
         return Ok(json!({"deleted":true}));
@@ -1122,7 +1069,8 @@ fn replay_task_result(session: &Session<'_>, payload: &Payload, headless: bool) 
     let key = required_text_512(payload, "key")?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let blocking_chat_scope = payload.contains_key(blocking_chat::REPLAY_SCOPE);
-    if blocking_chat_scope && (map_get(payload, blocking_chat::REPLAY_SCOPE) != true || !blocking_chat::replay(payload)) {
+    if blocking_chat_scope && (map_get(payload, blocking_chat::REPLAY_SCOPE) != true || !blocking_chat::replay(payload))
+    {
         return protocol("Invalid blocking completion replay");
     }
     let include_terminal_payload =
@@ -1226,9 +1174,9 @@ fn replay_task_result(session: &Session<'_>, payload: &Payload, headless: bool) 
 }
 
 pub fn task_results_headless_replay_page(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    let Ok(request) = serde_json::from_value::<tofu_contracts::headless_client_sqlite::ReplayPage>(
-        Value::Object(payload.clone()),
-    ) else {
+    let Ok(request) =
+        serde_json::from_value::<tofu_contracts::headless_client_sqlite::ReplayPage>(Value::Object(payload.clone()))
+    else {
         return protocol("Invalid headless task replay page");
     };
     if !request.valid_for(request.user_id) {
@@ -1744,7 +1692,8 @@ fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: b
     if checkpoint["owned"] == true {
         let scoped_client = payload.contains_key(client_tools::CHECKPOINT_SCOPE);
         if scoped_client
-            || (payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) && value[blocking_chat::STREAM_RECORD_SCOPE] == true)
+            || (payload.contains_key(blocking_chat::CHECKPOINT_SCOPE)
+                && value[blocking_chat::STREAM_RECORD_SCOPE] == true)
         {
             super::events::require_next_chat_sequence(session, &key, event["seq"].as_i64().unwrap_or_default())?;
         }
@@ -1794,9 +1743,7 @@ fn checkpoint_orchestration_role(session: &Session<'_>, payload: &Payload) -> Op
     {
         return protocol("Invalid orchestration role terminal checkpoint");
     }
-    let accepted = checkpoint_for_claim(
-        session, &key, owner, map_get(payload, "worker_claim"), status == "aborted",
-    )?;
+    let accepted = checkpoint_for_claim(session, &key, owner, map_get(payload, "worker_claim"), status == "aborted")?;
     if accepted["status"] != "running"
         || expected_version(payload)? != accepted["version"].as_i64()
         || accepted["metadata"]["model"] != value["metadata"]["model"]
@@ -1809,9 +1756,8 @@ fn checkpoint_orchestration_role(session: &Session<'_>, payload: &Payload) -> Op
         return fail("database_conflict", "The orchestration role terminal was not accepted");
     }
     let replay = json!({"task_id":key,"user_id":owner,"sequence":event["seq"],"event":event});
-    let appended = super::events::append_orchestration_role_event(
-        session, replay.as_object().expect("role replay event"),
-    )?;
+    let appended =
+        super::events::append_orchestration_role_event(session, replay.as_object().expect("role replay event"))?;
     if appended["inserted"] != true {
         return fail("database_conflict", "The orchestration role terminal event already exists");
     }
@@ -1991,7 +1937,8 @@ fn checkpoint_task_result(session: &Session<'_>, payload: &Payload, role_fenced:
                 && map_get(current_value, blocking_chat::STREAM_RECORD_SCOPE) == true
                 && map_get(&checkpoint_value, "status") == "aborted";
             if scoped_chat
-                && ((expected != 1 && !stop_terminal) || (accepted_stop && !stop_terminal)
+                && ((expected != 1 && !stop_terminal)
+                    || (accepted_stop && !stop_terminal)
                     || current_status != "running"
                     || map_get(current_value, blocking_chat::RECORD_SCOPE) != true
                     || map_get(current_value, "task_id").as_str() != Some(key.as_str())
@@ -2097,8 +2044,8 @@ pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let source = required_text(payload, "source", 128)?;
     let scoped_stream = payload.contains_key(blocking_chat::STOP_SCOPE);
-    if scoped_stream && (map_get(payload, blocking_chat::STOP_SCOPE) != true
-        || !blocking_chat::stop(payload, user_id as u64, true))
+    if scoped_stream
+        && (map_get(payload, blocking_chat::STOP_SCOPE) != true || !blocking_chat::stop(payload, user_id as u64, true))
     {
         return protocol("Invalid streaming chat Stop");
     }
@@ -2135,8 +2082,8 @@ pub fn task_results_abort_requested(session: &Session<'_>, payload: &Payload) ->
     let key = required_text_512(payload, "task_id")?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let scoped_stream = payload.contains_key(blocking_chat::STOP_SCOPE);
-    if scoped_stream && (map_get(payload, blocking_chat::STOP_SCOPE) != true
-        || !blocking_chat::stop(payload, user_id as u64, false))
+    if scoped_stream
+        && (map_get(payload, blocking_chat::STOP_SCOPE) != true || !blocking_chat::stop(payload, user_id as u64, false))
     {
         return protocol("Invalid streaming chat Stop read");
     }

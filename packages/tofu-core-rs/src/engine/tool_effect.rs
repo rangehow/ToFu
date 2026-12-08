@@ -801,10 +801,7 @@ pub fn occurrence_from_projection(row: &Value) -> OccurrenceRow {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        task_id: row
-            .get("taskId")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        task_id: row.get("taskId").and_then(Value::as_str).map(str::to_owned),
         attempt_id: row
             .get("attemptId")
             .and_then(Value::as_str)
@@ -946,13 +943,7 @@ pub fn record_interrupted_file_effects(
         return;
     };
     let rows: Vec<OccurrenceRow> = rounds.iter().map(occurrence_from_projection).collect();
-    let receipts = interrupted_write_receipts(
-        &rows,
-        conversation_id,
-        turn_id,
-        attempt_id,
-        task_id,
-    );
+    let receipts = interrupted_write_receipts(&rows, conversation_id, turn_id, attempt_id, task_id);
     for receipt in receipts {
         let Some(Value::Object(row)) = rounds.get_mut(receipt.index) else {
             continue;

@@ -180,9 +180,11 @@ impl ChunkEncoder {
         let memo_active = REQUEST_CHUNK_MEMO.with(|cell| cell.borrow().is_some());
         let raw_hash = if memo_active {
             let hash = *blake3::hash(raw).as_bytes();
-            if let Some(cached) = REQUEST_CHUNK_MEMO
-                .with(|cell| cell.borrow().as_ref().and_then(|map| map.get(&hash).cloned()))
-            {
+            if let Some(cached) = REQUEST_CHUNK_MEMO.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|map| map.get(&hash).cloned())
+            }) {
                 return Ok(cached);
             }
             Some(hash)
@@ -197,7 +199,9 @@ impl ChunkEncoder {
         // Retain the lease through framing: a panic anywhere in encoding must
         // preserve the original shared encoder's fail-closed poison boundary.
         let frame = match raw_hash {
-            Some(ref hash) => crate::blob::encode_compressed_chunk_with_hash(raw, hash, &compressed),
+            Some(ref hash) => {
+                crate::blob::encode_compressed_chunk_with_hash(raw, hash, &compressed)
+            }
             None => crate::blob::encode_compressed_chunk(raw, &compressed),
         };
         drop(lease);

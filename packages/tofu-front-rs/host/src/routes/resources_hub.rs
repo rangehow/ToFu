@@ -147,11 +147,14 @@ pub(crate) async fn handle(
         HubRoute::ListItems => {
             Some(handle_list_items(routes, method, path, headers, principal, request_id).await)
         }
-        HubRoute::CreateItem => {
-            Some(handle_create_item(routes, method, path, headers, body, principal, request_id).await)
-        }
+        HubRoute::CreateItem => Some(
+            handle_create_item(routes, method, path, headers, body, principal, request_id).await,
+        ),
         HubRoute::GetItem(item_id) => Some(
-            handle_get_item(routes, method, path, &item_id, headers, principal, request_id).await,
+            handle_get_item(
+                routes, method, path, &item_id, headers, principal, request_id,
+            )
+            .await,
         ),
         HubRoute::PatchItem(item_id) => Some(
             handle_patch_item(
@@ -514,7 +517,9 @@ async fn handle_snapshot(
             for node in &center.nodes {
                 let node_id = node.id.to_string();
                 let is_home = node_id == "home"
-                    || node.roles.contains(&tofu_resource_fabric::domain::NodeRole::Home);
+                    || node
+                        .roles
+                        .contains(&tofu_resource_fabric::domain::NodeRole::Home);
                 if is_home {
                     has_home_node = true;
                 }
@@ -609,7 +614,14 @@ async fn handle_snapshot(
 
                 let mut summary_parts = vec![access_tags.join(" / ")];
                 if !node.runtimes.is_empty() {
-                    summary_parts.push(node.runtimes.iter().take(4).cloned().collect::<Vec<_>>().join(", "));
+                    summary_parts.push(
+                        node.runtimes
+                            .iter()
+                            .take(4)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
                 }
 
                 items.push(HubResourceItem {
@@ -714,14 +726,19 @@ async fn handle_snapshot(
                     })
                     .collect();
                 let rw = ws.bindings.iter().any(|b| {
-                    matches!(b.mode, tofu_resource_fabric::workspace::WorkspaceMode::ReadWrite)
+                    matches!(
+                        b.mode,
+                        tofu_resource_fabric::workspace::WorkspaceMode::ReadWrite
+                    )
                 });
-                let mut metrics = vec![HubMetric::text(
-                    "Bindings",
-                    ws.bindings.len().to_string(),
-                )];
+                let mut metrics = vec![HubMetric::text("Bindings", ws.bindings.len().to_string())];
                 if !ws.requirements.runtimes.is_empty() {
-                    let rt: Vec<&str> = ws.requirements.runtimes.iter().map(String::as_str).collect();
+                    let rt: Vec<&str> = ws
+                        .requirements
+                        .runtimes
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
                     metrics.push(HubMetric::text("Runtimes", rt.join(", ")));
                 }
                 items.push(HubResourceItem {
@@ -820,8 +837,11 @@ async fn handle_snapshot(
         if let Some((total, free)) = home_disk {
             if total > 0.0 {
                 metrics.push(
-                    HubMetric::text("Disk Free", format!("{} / {}", format_gib(free), format_gib(total)))
-                        .with_ratio(((total - free) / total).clamp(0.0, 1.0)),
+                    HubMetric::text(
+                        "Disk Free",
+                        format!("{} / {}", format_gib(free), format_gib(total)),
+                    )
+                    .with_ratio(((total - free) / total).clamp(0.0, 1.0)),
                 );
             }
         }
@@ -863,8 +883,11 @@ async fn handle_snapshot(
             if total > 0.0 {
                 let ratio = ((total - free) / total).clamp(0.0, 1.0);
                 metrics.push(
-                    HubMetric::text("Free", format!("{} / {}", format_gib(free), format_gib(total)))
-                        .with_ratio(ratio),
+                    HubMetric::text(
+                        "Free",
+                        format!("{} / {}", format_gib(free), format_gib(total)),
+                    )
+                    .with_ratio(ratio),
                 );
                 format!("{backend} · {} free", format_gib(free))
             } else {
@@ -954,7 +977,12 @@ async fn handle_snapshot(
                 access_mode: None,
                 linked_subscription: Some("Gemini / Colab".into()),
                 metrics,
-                tags: vec!["colab".into(), "gemini".into(), "gpu".into(), "cloud".into()],
+                tags: vec![
+                    "colab".into(),
+                    "gemini".into(),
+                    "gpu".into(),
+                    "cloud".into(),
+                ],
                 notes: None,
                 source: HubSourceKind::Colab,
                 managed: false,
@@ -1081,10 +1109,7 @@ async fn handle_snapshot(
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("Proxy Route");
-                let scope = obj
-                    .get("scope")
-                    .and_then(Value::as_str)
-                    .unwrap_or("global");
+                let scope = obj.get("scope").and_then(Value::as_str).unwrap_or("global");
                 let clean_url = sanitize_proxy_url(url_raw);
                 let id_seg = obj
                     .get("id")
@@ -1119,7 +1144,10 @@ async fn handle_snapshot(
                     source: HubSourceKind::NetworkConfig,
                     managed: false,
                     enabled,
-                    has_secret: obj.get("password").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                    has_secret: obj
+                        .get("password")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()),
                     version: None,
                     last_probe: None,
                     action: Some(HubActionHint {
@@ -1183,7 +1211,9 @@ async fn handle_snapshot(
 
             let mut oauth_tokens = Map::new();
             if let Some(auth_ctx) = principal {
-                if let Some(status) = oauth_ext::owned_host_codex_status(routes, owner, auth_ctx).await {
+                if let Some(status) =
+                    oauth_ext::owned_host_codex_status(routes, owner, auth_ctx).await
+                {
                     oauth_tokens.insert("codex".to_owned(), json!({"expire": status["expire"]}));
                 }
             }
@@ -1218,14 +1248,8 @@ async fn handle_snapshot(
                         .get("provider_id")
                         .and_then(Value::as_str)
                         .unwrap_or("sub");
-                    let name = sub
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(pid);
-                    let brand = sub
-                        .get("brand")
-                        .and_then(Value::as_str)
-                        .unwrap_or(pid);
+                    let name = sub.get("name").and_then(Value::as_str).unwrap_or(pid);
+                    let brand = sub.get("brand").and_then(Value::as_str).unwrap_or(pid);
                     items.push(HubResourceItem {
                         id: format!("sub:{pid}"),
                         category: HubCategory::Subscriptions,
@@ -1239,7 +1263,11 @@ async fn handle_snapshot(
                         },
                         summary: format!(
                             "{} · {} account(s)",
-                            if connected { "Connected" } else { "Needs re-auth" },
+                            if connected {
+                                "Connected"
+                            } else {
+                                "Needs re-auth"
+                            },
                             account_count.max(u64::from(connected))
                         ),
                         location: None,
@@ -1622,7 +1650,12 @@ async fn handle_create_item(
     };
 
     if existing.iter().any(|(r, _)| r.id == id) {
-        return v4_conflict(method, "A resource with this id already exists.", path, request_id);
+        return v4_conflict(
+            method,
+            "A resource with this id already exists.",
+            path,
+            request_id,
+        );
     }
 
     let sealed_secret = match payload.get("secret").and_then(Value::as_str) {
@@ -1889,10 +1922,7 @@ async fn handle_probe_item(
     };
 
     let started = Instant::now();
-    let probe = if let Some(endpoint) = record
-        .endpoint
-        .as_deref()
-        .filter(|e| is_http_probeable(e))
+    let probe = if let Some(endpoint) = record.endpoint.as_deref().filter(|e| is_http_probeable(e))
     {
         if let Some(probe_port) = &routes.resource_endpoint_probe {
             match probe_port.status(owner as u64, endpoint).await {
@@ -1959,7 +1989,9 @@ async fn handle_probe_item(
             probed_at_ms: now_millis(),
             latency_ms: None,
             http_status: None,
-            detail: Some("Registered logical resource (no HTTP endpoint or local mount to probe)".into()),
+            detail: Some(
+                "Registered logical resource (no HTTP endpoint or local mount to probe)".into(),
+            ),
         }
     };
 
@@ -2014,7 +2046,10 @@ mod tests {
         ));
         assert!(match_route(&Method::GET, "/api/v4/resources").is_none());
         assert!(match_route(&Method::GET, "/api/v4/resources/colab").is_none());
-        assert!(claims_mutation(&Method::POST, "/api/v4/resources/hub/items"));
+        assert!(claims_mutation(
+            &Method::POST,
+            "/api/v4/resources/hub/items"
+        ));
         assert!(claims_mutation(
             &Method::POST,
             "/api/v4/resources/hub/items/x/probe"

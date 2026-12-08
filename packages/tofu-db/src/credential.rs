@@ -494,7 +494,7 @@ pub(crate) fn get(
     boundary: &Boundary,
     id: &str,
 ) -> io::Result<Option<Vec<u8>>> {
-        get_for_boundary(database, transaction, boundary, id, false)
+    get_for_boundary(database, transaction, boundary, id, false)
 }
 
 pub(crate) fn get_for_boundary(

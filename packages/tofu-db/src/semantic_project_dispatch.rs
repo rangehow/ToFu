@@ -192,26 +192,39 @@ pub(super) fn compile(
                     slot: 0,
                 });
             }
-            "project.dispatch.commit" if payload.contains_key(tofu_contracts::project_file_grant::FIELD) => {
-                let effect: tofu_contracts::project_file_grant::FileGrantEffect = serde_json::from_value(
-                    payload[tofu_contracts::project_file_grant::FIELD].clone(),
-                ).map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            "project.dispatch.commit"
+                if payload.contains_key(tofu_contracts::project_file_grant::FIELD) =>
+            {
+                let effect: tofu_contracts::project_file_grant::FileGrantEffect =
+                    serde_json::from_value(
+                        payload[tofu_contracts::project_file_grant::FIELD].clone(),
+                    )
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
                 if payload.len() != 3 || !effect.valid() {
                     return Err(SemanticExecutionError::InvalidPayload);
                 }
                 steps.push(TransactionIrStep::ProjectFileGrantEffect {
-                    project: project.to_owned(), effect, committed_at_ms: now, slot: 0,
+                    project: project.to_owned(),
+                    effect,
+                    committed_at_ms: now,
+                    slot: 0,
                 });
             }
-            "project.dispatch.commit" if payload.contains_key(tofu_contracts::project_model_settlement::FIELD) => {
+            "project.dispatch.commit"
+                if payload.contains_key(tofu_contracts::project_model_settlement::FIELD) =>
+            {
                 let value = &payload[tofu_contracts::project_model_settlement::FIELD];
-                let settlement: tofu_contracts::project_model_settlement::ModelSettlement = serde_json::from_value(value.clone())
-                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+                let settlement: tofu_contracts::project_model_settlement::ModelSettlement =
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| SemanticExecutionError::InvalidPayload)?;
                 if payload.len() != 3 || !settlement.valid() {
                     return Err(SemanticExecutionError::InvalidPayload);
                 }
                 steps.push(TransactionIrStep::ProjectModelSettlement {
-                    project: project.to_owned(), settlement, committed_at_ms: now, slot: 0,
+                    project: project.to_owned(),
+                    settlement,
+                    committed_at_ms: now,
+                    slot: 0,
                 });
             }
             "project.dispatch.commit" => {
@@ -250,11 +263,17 @@ pub(super) fn compile(
                     });
                 }
                 if payload.contains_key(tofu_contracts::coordinator_deadline::DUE_WITNESS) {
-                    let proposal = tofu_contracts::coordinator_deadline::ProposedWake::from_dispatch(
-                        &payload, owner, project, |value| format!("{:x}", Sha256::digest(value)),
-                    ).ok_or(SemanticExecutionError::InvalidPayload)?;
+                    let proposal =
+                        tofu_contracts::coordinator_deadline::ProposedWake::from_dispatch(
+                            &payload,
+                            owner,
+                            project,
+                            |value| format!("{:x}", Sha256::digest(value)),
+                        )
+                        .ok_or(SemanticExecutionError::InvalidPayload)?;
                     steps.push(TransactionIrStep::VerifyCoordinatorDueWitness {
-                        proposal, observed_at_ms: now.max(1),
+                        proposal,
+                        observed_at_ms: now.max(1),
                     });
                 }
                 let mut linked_rework_rows = 0;
@@ -313,7 +332,10 @@ pub(super) fn compile(
                     let collection = collection(change)?;
                     let id = identity(change.get("id"), false)?;
                     let logical_key = format!("{project_key}:{collection}:{id}");
-                    if verify_linked_rework && collection == "assignments" && change.get("expected_version").and_then(Value::as_u64) == Some(0) {
+                    if verify_linked_rework
+                        && collection == "assignments"
+                        && change.get("expected_version").and_then(Value::as_u64) == Some(0)
+                    {
                         let assignment = &change.get("value").unwrap_or(&Value::Null)["record"];
                         if !assignment["request"]["reworkOf"].is_null() {
                             steps.push(TransactionIrStep::VerifyProjectLinkedRework {
@@ -414,8 +436,7 @@ mod contract_tests {
     /// runtime.
     #[test]
     fn generated_collections_match_the_dispatch_storage_contract() {
-        const CONTRACT: &str =
-            include_str!("../../../contracts/project_dispatch_storage_v2.json");
+        const CONTRACT: &str = include_str!("../../../contracts/project_dispatch_storage_v2.json");
         let parsed: Value = serde_json::from_str(CONTRACT).expect("contract JSON parses");
         let declared: Vec<&str> = parsed["collections"]
             .as_array()
@@ -434,8 +455,7 @@ mod contract_tests {
     /// an id format cannot drift silently from the contract.
     #[test]
     fn autonomy_collections_declare_their_primary_key_format() {
-        const CONTRACT: &str =
-            include_str!("../../../contracts/project_dispatch_storage_v2.json");
+        const CONTRACT: &str = include_str!("../../../contracts/project_dispatch_storage_v2.json");
         let parsed: Value = serde_json::from_str(CONTRACT).expect("contract JSON parses");
         let keys = parsed["collectionKeys"]
             .as_object()
@@ -456,11 +476,15 @@ mod contract_tests {
                 .and_then(Value::as_object)
                 .unwrap_or_else(|| panic!("{collection} must declare its key rule"));
             assert!(
-                rule.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()),
+                rule.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty()),
                 "{collection} key id is required"
             );
             assert!(
-                rule.get("format").and_then(Value::as_str).is_some_and(|f| !f.is_empty()),
+                rule.get("format")
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| !f.is_empty()),
                 "{collection} key format is required"
             );
         }

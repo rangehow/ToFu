@@ -14,15 +14,21 @@ use sha2::{Digest, Sha256};
 use crate::tools_catalog::contracts::tool_schema_name;
 use crate::tools_catalog::error::{ToolsError, ToolsResult};
 use crate::tools_catalog::gateway_schema::{
-    execute_program_schema, execute_schema, gateway_tool_schemas, normalize_provider_tool_schema, sanitize_wire_tools,
-    source_wire_tool_schema_error, wire_tool_schema_error, without_schema_annotations,
+    execute_program_schema, execute_schema, gateway_tool_schemas, normalize_provider_tool_schema,
+    sanitize_wire_tools, source_wire_tool_schema_error, wire_tool_schema_error,
+    without_schema_annotations,
 };
 use crate::tools_catalog::gateway_search::normalize_unified_execute_payload;
 use crate::tools_catalog::json_exact::dump_python_json;
 
 const BACKGROUND_TOOL_NAMES: &[&str] = &["poll", "kill"];
 const EXECUTION_GATEWAY_NAMES: &[&str] = &["execute", "execute_tools", "execute_program"];
-const GATEWAY_TOOL_NAMES: &[&str] = &["execute", "execute_tools", "execute_program", "search_tools"];
+const GATEWAY_TOOL_NAMES: &[&str] = &[
+    "execute",
+    "execute_tools",
+    "execute_program",
+    "search_tools",
+];
 const CODE_CORE_DIRECT_TOOL_NAMES: &[&str] = &[
     "read_files",
     "search_files",
@@ -57,7 +63,10 @@ pub fn gateway_budget_preflight(payload: &Value) -> ToolsResult<Value> {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let kimi = payload.get("kimi").and_then(Value::as_bool).unwrap_or(false);
+    let kimi = payload
+        .get("kimi")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let required_names: HashSet<String> = payload
         .get("required_names")
         .and_then(Value::as_array)
@@ -95,7 +104,9 @@ pub fn gateway_budget_preflight(payload: &Value) -> ToolsResult<Value> {
         let name = tool_schema_name(tool);
         let source_err = source_wire_tool_schema_error(tool, kimi);
         if !source_err.is_empty() {
-            error_logs.push(json!({"tool": if name.is_empty() { "?" } else { &name }, "error": source_err}));
+            error_logs.push(
+                json!({"tool": if name.is_empty() { "?" } else { &name }, "error": source_err}),
+            );
             events.push(json!({
                 "tool_name": name,
                 "stage": "budget_preflight",
@@ -106,7 +117,9 @@ pub fn gateway_budget_preflight(payload: &Value) -> ToolsResult<Value> {
         }
         let (norm_val, repairs, norm_err, unchanged) = normalize_provider_tool_schema(tool, kimi);
         if !norm_err.is_empty() {
-            error_logs.push(json!({"tool": if name.is_empty() { "?" } else { &name }, "error": norm_err}));
+            error_logs.push(
+                json!({"tool": if name.is_empty() { "?" } else { &name }, "error": norm_err}),
+            );
             events.push(json!({
                 "tool_name": name,
                 "stage": "budget_preflight",
@@ -122,7 +135,9 @@ pub fn gateway_budget_preflight(payload: &Value) -> ToolsResult<Value> {
         let effective = if unchanged { tool.clone() } else { norm_val };
         let wire_err = wire_tool_schema_error(&effective, kimi);
         if !wire_err.is_empty() {
-            error_logs.push(json!({"tool": if name.is_empty() { "?" } else { &name }, "error": wire_err}));
+            error_logs.push(
+                json!({"tool": if name.is_empty() { "?" } else { &name }, "error": wire_err}),
+            );
             events.push(json!({
                 "tool_name": name,
                 "stage": "budget_preflight",
@@ -213,7 +228,10 @@ pub fn gateway_sanitize_wire_batch(payload: &Value) -> ToolsResult<Value> {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let kimi = payload.get("kimi").and_then(Value::as_bool).unwrap_or(false);
+    let kimi = payload
+        .get("kimi")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(sanitize_wire_tools(tools, kimi))
 }
 
@@ -524,12 +542,7 @@ const ENV_CAPABILITIES: &[&str] = &[
     "devices",
     "lan_discovery",
 ];
-const ENV_REASONS: &[&str] = &[
-    "not_installed",
-    "local_kernel",
-    "loopback_bind",
-    "disabled",
-];
+const ENV_REASONS: &[&str] = &["not_installed", "local_kernel", "loopback_bind", "disabled"];
 
 fn env_label(cap: &str) -> Option<&'static str> {
     match cap {
@@ -641,7 +654,10 @@ pub fn env_caps_public_section(payload: &Value) -> Value {
     })
 }
 
-pub fn env_caps_missing(requirements: &HashSet<String>, unavail: &Map<String, Value>) -> Vec<String> {
+pub fn env_caps_missing(
+    requirements: &HashSet<String>,
+    unavail: &Map<String, Value>,
+) -> Vec<String> {
     ENV_CAPABILITIES
         .iter()
         .filter(|cap| requirements.contains(**cap) && unavail.contains_key(**cap))
@@ -1081,11 +1097,11 @@ pub fn program_results_validate_query(query: &Value) -> ToolsResult<Value> {
     Ok(query.clone())
 }
 
-pub fn program_results_validate_selector(selector: &Value, arguments: &Value) -> ToolsResult<Value> {
-    let args_empty = arguments
-        .as_object()
-        .map(|m| m.is_empty())
-        .unwrap_or(false);
+pub fn program_results_validate_selector(
+    selector: &Value,
+    arguments: &Value,
+) -> ToolsResult<Value> {
+    let args_empty = arguments.as_object().map(|m| m.is_empty()).unwrap_or(false);
     let valid = selector
         .as_object()
         .map(|m| {
@@ -1095,7 +1111,9 @@ pub fn program_results_validate_selector(selector: &Value, arguments: &Value) ->
                     .map(|s| {
                         s.len() == 38
                             && s.starts_with("input_")
-                            && s[6..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                            && s[6..]
+                                .bytes()
+                                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                     })
                     .unwrap_or(false)
         })
@@ -1250,7 +1268,13 @@ pub fn result_value_capture_mcp(payload: &Value) -> Value {
         .get("execution_status")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| if is_error { "error".into() } else { "ok".into() });
+        .unwrap_or_else(|| {
+            if is_error {
+                "error".into()
+            } else {
+                "ok".into()
+            }
+        });
     let source_coverage = payload
         .get("source_coverage")
         .and_then(Value::as_str)
@@ -1335,10 +1359,7 @@ pub fn result_value_capture_mcp(payload: &Value) -> Value {
             if meta.get("status").and_then(Value::as_str) == Some("unavailable") {
                 any_unavail = true;
             }
-            let mime = media
-                .get("mimeType")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let mime = media.get("mimeType").and_then(Value::as_str).unwrap_or("");
             parts.push(json!({
                 "kind": "media",
                 "text": "",
@@ -1407,10 +1428,7 @@ pub fn result_value_capture_mcp(payload: &Value) -> Value {
                     .filter(|s| !s.is_empty())
                     .or_else(|| media.get("reference").and_then(Value::as_str))
                     .unwrap_or("");
-                let mime = media
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let mime = media.get("mimeType").and_then(Value::as_str).unwrap_or("");
                 parts.push(json!({
                     "kind": "media",
                     "text": "",
@@ -1449,7 +1467,9 @@ pub fn result_value_capture_mcp(payload: &Value) -> Value {
 
 fn expand_schema_refs(val: &Value, defs: &Map<String, Value>) -> Value {
     match val {
-        Value::Array(arr) => Value::Array(arr.iter().map(|i| expand_schema_refs(i, defs)).collect()),
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(|i| expand_schema_refs(i, defs)).collect())
+        }
         Value::Object(obj) => {
             if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
                 if let Some(key) = ref_str.rsplit('/').next() {
@@ -1540,17 +1560,20 @@ mod tests {
             "unavailable": {"devices": "local_kernel", "git": "not_installed"},
         }));
         assert_eq!(out["reason_code"], "environment_capability_missing");
-        assert!(out["message"].as_str().unwrap().contains("git is not installed in this kernel"));
-        assert!(out["recovery_hint"].as_str().unwrap().contains("apt install git"));
+        assert!(out["message"]
+            .as_str()
+            .unwrap()
+            .contains("git is not installed in this kernel"));
+        assert!(out["recovery_hint"]
+            .as_str()
+            .unwrap()
+            .contains("apt install git"));
     }
 
     #[test]
     fn program_results_selector_rejects_artifact_ref() {
-        let err = program_results_validate_selector(
-            &json!({"ref": "tool-result:abc"}),
-            &json!({}),
-        )
-        .unwrap_err();
+        let err = program_results_validate_selector(&json!({"ref": "tool-result:abc"}), &json!({}))
+            .unwrap_err();
         assert!(err.to_string().contains("artifact reference"));
     }
 

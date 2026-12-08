@@ -9,9 +9,9 @@ mod flow;
 mod mcp_reads;
 mod responsibility;
 #[cfg(target_os = "linux")]
-mod skill_source;
-#[cfg(target_os = "linux")]
 mod skill_snapshots;
+#[cfg(target_os = "linux")]
+mod skill_source;
 mod verification;
 pub(super) use agent::{load_skill_material, AgentProvider};
 pub(super) use clock::execute as execute_clock;
@@ -153,10 +153,14 @@ fn run(
             if let Some(next) = next.filter(|next| next != actual) {
                 row = controller.advance(&row, next)?;
             } else {
-                let reply = ctx.client.conversation_watch(cursor, now_unix_ms() + ACTION_WAIT_MS, None)
+                let reply = ctx
+                    .client
+                    .conversation_watch(cursor, now_unix_ms() + ACTION_WAIT_MS, None)
                     .map_err(|error| error.message)?;
                 cursor = reply["cursor"].clone();
-                row = ctx.client.query("record.get", lookup.as_object(), None, None)
+                row = ctx
+                    .client
+                    .query("record.get", lookup.as_object(), None, None)
                     .map_err(|error| error.message)?;
             }
             continue;
@@ -173,16 +177,20 @@ fn run(
         };
         let step_id = prepared["step_id"].as_str();
         if let Some(step_id) = step_id {
-            let action = actual["snapshot"]["steps"].as_array()
+            let action = actual["snapshot"]["steps"]
+                .as_array()
                 .and_then(|steps| steps.iter().find(|step| step["id"] == step_id))
                 .and_then(|step| step["action"].as_str())
                 .ok_or("Automation step is absent from the frozen definition")?;
-            let supported = matches!(
-                action,
-                "task.show_time" | responsibility::ACTION | flow::ACTION | verification::ACTION
-            ) || tofu_contracts::automation_agent::ConversationAction::from_name(action).is_some();
+            let supported =
+                matches!(
+                    action,
+                    "task.show_time" | responsibility::ACTION | flow::ACTION | verification::ACTION
+                ) || tofu_contracts::automation_agent::ConversationAction::from_name(action)
+                    .is_some();
             #[cfg(target_os = "linux")]
-            let supported = supported || matches!(action, skill_snapshots::CHECK | skill_snapshots::ACTIVATE);
+            let supported =
+                supported || matches!(action, skill_snapshots::CHECK | skill_snapshots::ACTIVATE);
             if !supported {
                 return controller.defer(actual);
             }

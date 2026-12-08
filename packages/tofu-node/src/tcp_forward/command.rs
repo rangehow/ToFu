@@ -51,7 +51,11 @@ pub(crate) fn bind_command_services(
         .collect::<io::Result<_>>()?;
     let mut environment = BTreeMap::new();
     services.add_environment(&mut environment, &ports)?;
-    let web = bind_command_web(services, &mut environment, super::web::reader(home.clone(), true))?;
+    let web = bind_command_web(
+        services,
+        &mut environment,
+        super::web::reader(home.clone(), true),
+    )?;
 
     let mut forwarders = CommandForwarders {
         listeners: Vec::new(),
@@ -114,7 +118,12 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Some(connections) = self.active.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(connections) = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
             connections.remove(&self.key);
         }
     }

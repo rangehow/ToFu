@@ -340,13 +340,13 @@ export function openFolderSettings(ports: FolderSettingsPorts, initial?: FolderS
     footer.querySelectorAll<HTMLButtonElement>('button').forEach(button => { if (button !== cancel) button.disabled = true; });
     form.setAttribute('aria-busy', 'true');
     save.textContent = t('folder.settings.saving');
-    // A directory delete in flight may still restore a root it unstaged.
-    if (browser.busy()) await browser.settled();
-    if (disposed) return;
-    const values: FolderSettingsValues = { name, color: (colorField.control as HTMLSelectElement).value,
-      projectPaths: [...paths], readOnlyPaths: paths.filter(path => readOnly.has(path)),
-      ...(initial ? { expectedRevision } : {}) };
     try {
+      // A directory delete in flight may still restore a root it unstaged.
+      if (browser.busy()) await browser.settled();
+      if (disposed) return;
+      const values: FolderSettingsValues = { name, color: (colorField.control as HTMLSelectElement).value,
+        projectPaths: [...paths], readOnlyPaths: paths.filter(path => readOnly.has(path)),
+        ...(initial ? { expectedRevision } : {}) };
       const result = initial ? await ports.update(initial.id, values) : await ports.create(values);
       requireAcknowledgement(result, t('folder.settings.saveFailed'));
       if (!disposed) { ports.onSaved?.(result); dispose(); }

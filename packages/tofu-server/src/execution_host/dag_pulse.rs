@@ -156,7 +156,7 @@ fn heartbeat_once(
 /// Per-worker pulse sink. Sending is non-blocking; one dedicated thread drains
 /// the channel and publishes at most one heartbeat per batch of tool steps.
 pub struct DispatchLeasePulse {
-    tx: Sender<String>,
+    tx: Option<Sender<String>>,
     conversation_id: String,
 }
 
@@ -170,7 +170,7 @@ impl DispatchLeasePulse {
     ) -> Arc<Self> {
         let (tx, rx): (Sender<String>, Receiver<String>) = mpsc::channel();
         let thread_conversation = conversation_id.clone();
-        std::thread::Builder::new()
+        let tx = match std::thread::Builder::new()
             .name("tofu-dag-lease".to_owned())
             .spawn(move || {
                 drain_pulses(
@@ -181,8 +181,15 @@ impl DispatchLeasePulse {
                     node_id,
                     thread_conversation,
                 )
-            })
-            .expect("spawn DAG lease pulse thread");
+            }) {
+            Ok(_) => Some(tx),
+            Err(error) => {
+                eprintln!(
+                    "tofu-server execution_host: failed to spawn DAG lease pulse thread: {error}"
+                );
+                None
+            }
+        };
         Arc::new(Self {
             tx,
             conversation_id,
@@ -245,9 +252,11 @@ impl DagPulseSink for DispatchLeasePulse {
         if pulse.conversation_id != self.conversation_id {
             return;
         }
-        // Unbounded send: dropping a pulse would be worse than queueing it, and
-        // the drain thread coalesces bursts into one commit.
-        let _ = self.tx.send(pulse.tool_name.clone());
+        if let Some(tx) = &self.tx {
+            // Unbounded send: dropping a pulse would be worse than queueing it, and
+            // the drain thread coalesces bursts into one commit.
+            let _ = tx.send(pulse.tool_name.clone());
+        }
     }
 }
 

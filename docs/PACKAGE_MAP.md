@@ -68,7 +68,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
 | `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `ctl`, `desktop_launcher`, … |
 | `tofu-compaction` | `anchor`, `common`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, `manual`, … |
-| `tofu-contracts` | `paper_build_viewer`, `acceptance_records`, `account_patch`, `account_read`, `password_session`, `automation_agent`, `automation_flow`, `continuation_policy`, … |
+| `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `continuation_policy`, `conversation_dispatch`, … |
 | `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `family`, `pyjson`, `reasoning`, `round`, `route`, … |
 | `tofu-core-utils` | `artifacts`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `git_benchmark`, `json_store`, … |
@@ -94,7 +94,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-runtime-ops` | `desktop`, `error`, `rootless_vm`, `serverctl` |
 | `tofu-scheduler` | `authority`, `calendar`, `contract`, `cron`, `manager`, `proactive` |
 | `tofu-search-native` | `authority`, `bm25`, `chars`, `citations`, `core`, `dedup`, `engine_ops`, `evidence`, … |
-| `tofu-server` | `dispatch_effects`, `composition`, `config`, `engine`, `execution`, `execution_host`, `instance_lock`, `lifecycle`, … |
+| `tofu-server` | `composition`, `config`, `dispatch_effects`, `engine`, `execution`, `execution_host`, `instance_lock`, `lifecycle`, … |
 | `tofu-sql-authority` | `attempt_event_metrics`, `backend`, `backup`, `codec`, `control`, `error`, `fastpath`, `faults`, … |
 | `tofu-storage-client` | `contract`, `policy`, `redaction`, `semantics`, `swarm_archive`, `trading_archive`, `trading_replay_job` |
 | `tofu-tasks` | `background`, `compaction_payload`, `external_runtime`, `message_builder`, `mode_identity`, `segments`, `snapshot_replay`, `wire_inspector` |

@@ -62,4 +62,32 @@ describe('mountDevicesPill', () => {
     expect(status.tone).toBe('idle');
     expect(typeof status.text).toBe('string');
   });
+
+  it('stores a pending resource-hub intent when Quick-Peek triggers navigation before the surface mounts', async () => {
+    vi.resetModules();
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: () => ({ matches: false }),
+    });
+    const { mountDevicesPill } = await import('./devices-pill');
+    const { consumePendingResourceHubIntent } = await import('./devices/navigation');
+    consumePendingResourceHubIntent();
+    document.body.innerHTML =
+      '<div id="sidebarResourceDock">' +
+      '<a id="sidebarDevicesPill" href="#/resources"><span data-devices-pill-status></span></a>' +
+      '<button id="resourceDockPeekBtn" type="button"></button>' +
+      '<div id="resourceDockPeek" hidden></div>' +
+      '</div>';
+    mountDevicesPill();
+    document.getElementById('resourceDockPeekBtn')!.click();
+    const addBtn = document.querySelector<HTMLButtonElement>('.resource-dock__peek-action--primary')!;
+    expect(addBtn).not.toBeNull();
+    addBtn.click();
+    expect(consumePendingResourceHubIntent()).toEqual({ category: 'all', openAdd: true });
+
+    document.getElementById('resourceDockPeekBtn')!.click();
+    const firstRow = document.querySelector<HTMLButtonElement>('.resource-dock__peek-row')!;
+    firstRow.click();
+    expect(consumePendingResourceHubIntent()).toEqual({ category: 'nodes', openAdd: false });
+  });
 });

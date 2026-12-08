@@ -29,6 +29,8 @@ import type { RoundOutlineTranslator } from '../ui/round-outline';
 import type { RevealTarget } from '../ui/surface-contracts';
 
 const RETAINED_TAIL_CONVERSATIONS = 64;
+const MAX_TRANSLATION_ACTIVITY_CONVERSATIONS = 64;
+const MAX_TRANSLATION_ACTIVITY_TURNS_PER_CONVERSATION = 64;
 
 export interface ConversationDocument extends Record<string, unknown> {
   id: string;
@@ -116,6 +118,14 @@ export function createConversationSurfaceController(
     string,
     Map<string, TranslationActivity>
   >();
+  const pruneTranslationActivity = (): void => {
+    if (translationActivityByConversation.size <= MAX_TRANSLATION_ACTIVITY_CONVERSATIONS) return;
+    for (const id of [...translationActivityByConversation.keys()]) {
+      if (translationActivityByConversation.size <= MAX_TRANSLATION_ACTIVITY_CONVERSATIONS) break;
+      if (id === surfaceConversationId || host.isActive(id)) continue;
+      translationActivityByConversation.delete(id);
+    }
+  };
   const noTranslationActivity: ReadonlyMap<string, TranslationActivity> = new Map();
   const surfaceTranslationActivity = (): ReadonlyMap<string, TranslationActivity> => (
     translationActivityByConversation.get(surfaceConversationId) ?? noTranslationActivity
@@ -294,6 +304,12 @@ export function createConversationSurfaceController(
       disposeSurface();
       surfaceConversationId = conversation.id;
       surfaceContainer = container;
+      const existingActivity = translationActivityByConversation.get(conversation.id);
+      if (existingActivity) {
+        translationActivityByConversation.delete(conversation.id);
+        translationActivityByConversation.set(conversation.id, existingActivity);
+      }
+      pruneTranslationActivity();
     }
     currentConversation = conversation;
     currentState = currentState?.conversationId === conversation.id
@@ -444,9 +460,19 @@ export function createConversationSurfaceController(
       if (activity) {
         if (!byTurn) {
           byTurn = new Map();
-          translationActivityByConversation.set(conversationId, byTurn);
+        } else {
+          translationActivityByConversation.delete(conversationId);
         }
-        byTurn.set(turnId, mergeTranslationActivity(byTurn.get(turnId), activity));
+        translationActivityByConversation.set(conversationId, byTurn);
+        const merged = mergeTranslationActivity(byTurn.get(turnId), activity);
+        byTurn.delete(turnId);
+        byTurn.set(turnId, merged);
+        while (byTurn.size > MAX_TRANSLATION_ACTIVITY_TURNS_PER_CONVERSATION) {
+          const oldestTurnId = byTurn.keys().next().value;
+          if (oldestTurnId === undefined) break;
+          byTurn.delete(oldestTurnId);
+        }
+        pruneTranslationActivity();
       } else {
         if (!byTurn || !byTurn.delete(turnId)) return;
         if (!byTurn.size) translationActivityByConversation.delete(conversationId);

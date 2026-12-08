@@ -23,6 +23,14 @@ import { ensureRelay } from './devices/relay';
 import { getDevicesStore } from './devices/shell';
 import type { ResourceChange } from './devices/model';
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function pageBase(): string {
   const origin = window.location.origin;
   if (!/^https?:\/\//.test(origin)) return '';
@@ -89,7 +97,7 @@ export function _mountDevicesPage(): void {
     const closed = () => { if (current === entry) closeDevicesOverlay(path, route); };
     current = entry;
     if (sub === 'add') {
-      const confirm = rest.length ? decodeURIComponent(rest.join('/')) : undefined;
+      const confirm = rest.length ? safeDecodeURIComponent(rest.join('/')) : undefined;
       entry.close = openAddDeviceWizard(store, { pageBase, openBrowserExtension: openBrowserExtension() }, confirm, closed);
     } else if (sub === 'colab' && (rest.length === 0 || (rest.length === 1 && rest[0] === 'authorization-failed'))) {
       entry.close = openColab(
@@ -119,7 +127,7 @@ export function _mountDevicesPage(): void {
         prefillWorkUnitComposer(document, t('devicesPage.colab.chatUse', { id: allocationId }), () => {});
       }, initialReview, resumeAfterApply ? { returnToPreflight: true } : undefined);
     } else {
-      entry.close = openDeviceDrawer(store, decodeURIComponent([sub, ...rest].join('/')),
+      entry.close = openDeviceDrawer(store, safeDecodeURIComponent([sub, ...rest].join('/')),
         {
           ensureRelay: () => ensureRelay(),
           openBrowserAccess: () => {

@@ -211,6 +211,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
   }
 
   function _onPanelClick(e) {
+    if (!(e.target instanceof Element)) return;
     const libBtn = e.target.closest("[data-art-lib-id]");
     if (libBtn) {
       const id = libBtn.getAttribute("data-art-lib-id");
@@ -253,6 +254,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
   }
 
   function _onPanelChange(e) {
+    if (!(e.target instanceof Element)) return;
     const sel = e.target.closest("[data-art-version]");
     if (sel && sel.value && sel.value !== _activeId) {
       open(sel.value);
@@ -260,6 +262,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
   }
 
   function _onPanelInput(e) {
+    if (!(e.target instanceof Element)) return;
     const search = e.target.closest("[data-art-lib-search]");
     if (search) {
       _filterLibrary(search.value || "");

@@ -622,7 +622,7 @@ function _applyMemoryUI(enabled) {
   /* memory.js is DEFERRED (Epic-E sub-9): the modal button painter is
    * absent until the lazy ESM domain lands — gate, or the composer-settings
    * application path throws ReferenceError. */
-  if (typeof _updateMemoryModalBtn === 'function') _updateMemoryModalBtn();
+  runtimeScope._updateMemoryModalBtn?.();
 }
 function _applyImageGenToolUI(enabled) {
   imageGenEnabled = !!enabled;
@@ -970,7 +970,7 @@ function _resetToolsToDefaults() {
    * derivation setters again, but they were just set to matching defaults
    * above, so it's a no-op paint + segmented-control highlight. */
   if (typeof _applyChatModeUI === 'function') _applyChatModeUI('chat');
-  if (typeof paperMode !== 'undefined' && paperMode && typeof exitPaperMode === 'function') exitPaperMode();
+  if (runtimeScope.paperMode && typeof runtimeScope.exitPaperMode === 'function') runtimeScope.exitPaperMode();
   _applyAutoTranslateUI(convAutoTranslate(null));
   /* Reset image gen creative mode settings to defaults */
   _igSelectedAspect = '1:1';
@@ -1121,7 +1121,7 @@ function _startBuildWatch() {
       toggleSidebar: () => toggleSidebar(),
       closeApply: closeApplyModal, closePreview,
       closeMemory: () => runtimeScope.closeMemoryModal?.(),
-      closeUpdate: () => runtimeScope.closeUpdateDialog?.(),
+      closeUpdate: () => runtimeScope.closeUpdateModal?.(),
       closeSysPrompt: () => runtimeScope.closeSysPromptModal?.(),
       closeProjectBrain: () => runtimeScope.closeProjectBrain?.(),
       closeSettings: () => runtimeScope.closeSettings(), closeProject: () => runtimeScope.closeProjectModal(),

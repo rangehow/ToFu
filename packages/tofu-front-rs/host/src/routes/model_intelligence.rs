@@ -12,9 +12,9 @@ use crate::routes::fernet::{mark_model_routing_secrets_changed, seal_bound_secre
 use crate::routes::http_client::request_bytes;
 use crate::routes::pricing::pricing_for_model;
 use crate::routes::{
-    now_seconds, parse_json_body, require_owner_id, tenant_id_str, update_json_file_atomic,
-    v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_json_response,
-    v4_not_found, NativeRoutes,
+    now_seconds, parse_json_body, random_hex, require_owner_id, tenant_id_str,
+    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
+    v4_json_response, v4_not_found, v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -882,23 +882,45 @@ pub(crate) async fn handle(
                     if !fillable.is_empty() {
                         applied = fill_document_list_pricing(&mut doc, fillable);
                         if !applied.is_empty() {
-                            let mut put_payload = Map::new();
-                            put_payload
+                            let next_revision = revision + 1;
+                            doc.entry("contract_version".to_owned()).or_insert_with(|| {
+                                Value::String("tofu.model-routing/v2".to_owned())
+                            });
+                            doc.insert("revision".to_owned(), Value::from(next_revision));
+                            let commit_suffix = random_hex(8).unwrap_or_else(|_| "0".to_owned());
+                            let mut commit_payload = Map::new();
+                            commit_payload
                                 .insert("owner_user_id".to_owned(), Value::from(owner_user_id));
-                            put_payload
+                            commit_payload
                                 .insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
-                            put_payload
+                            commit_payload
                                 .insert("expected_revision".to_owned(), Value::from(revision));
-                            put_payload.insert("document".to_owned(), Value::Object(doc.clone()));
-                            if let Ok(Value::Object(committed)) =
-                                routes.command("model_routing.put", put_payload, None).await
+                            commit_payload
+                                .insert("document".to_owned(), Value::Object(doc.clone()));
+                            commit_payload
+                                .insert("updated_at".to_owned(), Value::from(now_seconds()));
+                            let committed = match routes
+                                .command(
+                                    "model_routing.commit",
+                                    commit_payload,
+                                    Some(format!(
+                                        "model_routing.commit:{owner_user_id}:{commit_suffix}"
+                                    )),
+                                )
+                                .await
                             {
-                                if let Some(new_rev) =
-                                    committed.get("revision").and_then(Value::as_i64)
-                                {
-                                    revision = new_rev;
+                                Ok(val) => val,
+                                Err(err) => {
+                                    return Some(v4_storage_problem(
+                                        method, &err, path, request_id, false,
+                                    ));
                                 }
-                            }
+                            };
+                            revision = committed
+                                .get("revision")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(next_revision);
+                            routes.notify_model_routing_changed(owner_user_id);
                         }
                     }
                 }

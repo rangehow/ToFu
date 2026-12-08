@@ -40,7 +40,10 @@ pub async fn handle(
 
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_user_id));
-    payload.insert("task_kinds".to_owned(), json!(["conversation"]));
+    payload.insert(
+        "task_kinds".to_owned(),
+        json!([super::conversations::CONVERSATION_TASK_KIND]),
+    );
     let jobs = match routes.query("worker_job.active.list", payload).await {
         Ok(Value::Array(items)) => items,
         Ok(Value::Object(obj)) => obj

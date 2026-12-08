@@ -775,11 +775,16 @@ function pathDetail(labelKey: string, value: string): HTMLElement {
   if (value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value)) {
     const copy = createButton({ label: t('settings.dbCopyPath'), size: 'sm', onClick: () => {
       const clipboard = row.ownerDocument.defaultView?.navigator.clipboard;
-      if (!clipboard) { toast(t('settings.dbCopyFailed')); return; }
+      if (!clipboard?.writeText) { toast(t('settings.dbCopyFailed')); return; }
       const lifecycle = _lifecycleVersion;
-      void clipboard.writeText(value).then(() => {
-        if (currentLifecycle(lifecycle)) toast(t('settings.dbCopied'));
-      }, () => { if (currentLifecycle(lifecycle)) toast(t('settings.dbCopyFailed')); });
+      const fail = () => { if (currentLifecycle(lifecycle)) toast(t('settings.dbCopyFailed')); };
+      try {
+        void clipboard.writeText(value).then(() => {
+          if (currentLifecycle(lifecycle)) toast(t('settings.dbCopied'));
+        }).catch(fail);
+      } catch {
+        fail();
+      }
     }});
     copy.dataset.i18n = 'settings.dbCopyPath';
     row.append(copy);

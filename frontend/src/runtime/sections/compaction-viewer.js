@@ -791,11 +791,15 @@
     if (_state !== state || state.selectionVersion !== version) return;
     const txt = JSON.stringify(compactionPostExport(
       state.activeArchive, state.activeMessages, state.postSnapshot), null, 2);
+    if (!navigator.clipboard?.writeText) {
+      if (typeof showToast === 'function') showToast(_t('compactionViewer.copyFailed', { err: 'Clipboard unavailable' }), 'error');
+      return;
+    }
     navigator.clipboard.writeText(txt).then(() => {
       if (typeof showToast === 'function') showToast('✅ ' + _t('compactionViewer.copied'), 'info');
-    }, (err) => {
+    }).catch((err) => {
       console.error('[compaction-viewer] copy failed:', err);
-      if (typeof showToast === 'function') showToast(_t('compactionViewer.copyFailed', { err: err.message }), 'error');
+      if (typeof showToast === 'function') showToast(_t('compactionViewer.copyFailed', { err: err?.message || String(err || '') }), 'error');
     });
   }
 

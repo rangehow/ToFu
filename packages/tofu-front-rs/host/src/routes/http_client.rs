@@ -248,11 +248,17 @@ pub(crate) fn ip_is_public(ip: IpAddr) -> bool {
     }
 }
 
-/// SSRF guard for user-supplied remote URLs (e.g. image fetch).
-pub(crate) fn validate_public_fetch_url(
+const DNS_LOOKUP_TIMEOUT_SECS: u64 = 5;
+
+enum PublicFetchHostCheck {
+    Allowed,
+    ResolveDns { host: String, port: u16 },
+}
+
+fn check_public_fetch_url_host(
     raw_url: &str,
     allow_hosts_env: Option<&str>,
-) -> Result<(), String> {
+) -> Result<PublicFetchHostCheck, String> {
     let parsed = url::Url::parse(raw_url).map_err(|e| format!("Invalid URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http and https URLs are allowed".to_owned());
@@ -267,7 +273,7 @@ pub(crate) fn validate_public_fetch_url(
                 .split(',')
                 .any(|h| h.trim().eq_ignore_ascii_case(&host_lower))
             {
-                return Ok(());
+                return Ok(PublicFetchHostCheck::Allowed);
             }
         }
     }
@@ -285,12 +291,19 @@ pub(crate) fn validate_public_fetch_url(
         if !ip_is_public(ip) {
             return Err(format!("IP {ip} is blocked by SSRF policy"));
         }
-        return Ok(());
+        return Ok(PublicFetchHostCheck::Allowed);
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
+    Ok(PublicFetchHostCheck::ResolveDns {
+        host: host.to_owned(),
+        port,
+    })
+}
+
+fn check_resolved_public_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Result<(), String> {
     let mut saw_any = false;
     for addr in addrs {
         saw_any = true;
@@ -305,6 +318,44 @@ pub(crate) fn validate_public_fetch_url(
         return Err(format!("No IP addresses resolved for {host}"));
     }
     Ok(())
+}
+
+/// SSRF guard for user-supplied remote URLs (e.g. image fetch).
+#[allow(dead_code)]
+pub(crate) fn validate_public_fetch_url(
+    raw_url: &str,
+    allow_hosts_env: Option<&str>,
+) -> Result<(), String> {
+    let PublicFetchHostCheck::ResolveDns { host, port } =
+        check_public_fetch_url_host(raw_url, allow_hosts_env)?
+    else {
+        return Ok(());
+    };
+    let addrs = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
+    check_resolved_public_addrs(&host, addrs)
+}
+
+/// Async SSRF guard for user-supplied remote URLs; uses bounded
+/// `tokio::net::lookup_host` so DNS resolution never blocks Tokio workers.
+pub(crate) async fn validate_public_fetch_url_async(
+    raw_url: &str,
+    allow_hosts_env: Option<&str>,
+) -> Result<(), String> {
+    let PublicFetchHostCheck::ResolveDns { host, port } =
+        check_public_fetch_url_host(raw_url, allow_hosts_env)?
+    else {
+        return Ok(());
+    };
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(DNS_LOOKUP_TIMEOUT_SECS),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| format!("DNS resolution timed out for {host}"))?
+    .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
+    check_resolved_public_addrs(&host, addrs)
 }
 
 /// Perform a bounded outbound HTTP/HTTPS request using native async `reqwest`.

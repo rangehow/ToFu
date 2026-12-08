@@ -87,17 +87,17 @@ fn has_project_roots(settings: &Map<String, Value>) -> bool {
         .any(|key| settings.get(*key).is_some_and(meaningful))
 }
 
-/// An ordinary attended chat may select the owner's project roots without
-/// becoming that project's Coordinator or Worker. A specialized role, flow,
-/// plan, autopilot or managed mode keeps the declared-owner fence: only the
-/// bound Coordinator may execute it.
+/// An ordinary attended chat may select the owner's project roots (with or
+/// without Plan Mode) without becoming that project's Coordinator or Worker.
+/// A specialized role, flow, autopilot or managed mode keeps the
+/// declared-owner fence: only the bound Coordinator may execute it.
 fn ordinary_project_chat(conversation_id: &str, sources: &[Option<&Map<String, Value>>]) -> bool {
     let mut has_roots = false;
     for settings in sources.iter().flatten() {
         if has_project_roots(settings) {
             has_roots = true;
         }
-        if protected(conversation_id, &without_project_roots(settings)) {
+        if protected_except_plan(conversation_id, &without_project_roots(settings)) {
             return false;
         }
     }
@@ -695,11 +695,12 @@ pub(super) async fn submit(
         conversation_id,
         &[Some(config), raw_settings, stored_settings, metadata],
     );
+    let coordinator_required = protected_selection && !project_ordinary;
     let external = config
         .get("externalRuntime")
         .or_else(|| stored_settings.and_then(|settings| settings.get("externalRuntime")))
         .filter(|value| !value.is_null());
-    if plan_mode && (protected_selection || external.is_some() || text.trim().is_empty()) {
+    if plan_mode && (coordinator_required || external.is_some() || text.trim().is_empty()) {
         return unsupported("Plan Mode requires a managed text Turn");
     }
     let external_account = if let Some(selection) = external {
@@ -775,7 +776,6 @@ pub(super) async fn submit(
     // the binding names exactly one conversation, so it stays the Coordinator
     // even when its identity does not use the coordinator prefix. Only other
     // conversations remain ordinary project chats.
-    let coordinator_required = protected_selection && !project_ordinary;
     let coordinator = if (coordinator_required || project_ordinary)
         && principal.has_scope("conversations")
         && !conversation_id.starts_with("worker-")
@@ -784,7 +784,19 @@ pub(super) async fn submit(
         let project = stored_settings
             .and_then(|settings| settings.get("projectPath"))
             .and_then(Value::as_str)
-            .filter(|project| !project.is_empty());
+            .filter(|project| !project.is_empty())
+            .or_else(|| {
+                raw_settings
+                    .and_then(|settings| settings.get("projectPath"))
+                    .and_then(Value::as_str)
+                    .filter(|project| !project.is_empty())
+            })
+            .or_else(|| {
+                config
+                    .get("projectPath")
+                    .and_then(Value::as_str)
+                    .filter(|project| !project.is_empty())
+            });
         if project.is_none() && coordinator_required {
             return unsupported("This conversation requires its declared execution owner");
         }
@@ -794,6 +806,9 @@ pub(super) async fn submit(
                 .await
             {
                 Ok(Some(scope)) => {
+                    if plan_mode {
+                        return unsupported("Plan Mode requires a managed text Turn");
+                    }
                     let Some(canonical) = scope["projectPath"].as_str() else {
                         return unsupported(
                             "This conversation requires its declared execution owner",
@@ -1383,6 +1398,68 @@ mod tests {
         assert_eq!(defaults["projectPath"], project_value);
         assert_eq!(defaults["projectPaths"], json!([project_value]));
         assert_eq!(defaults["folderId"], "f_project_folder");
+        drop(writes);
+        let _ = std::fs::remove_dir_all(data_dir);
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[tokio::test]
+    async fn ordinary_project_chat_accepts_plan_mode_with_project_path() {
+        let project =
+            std::env::temp_dir().join(format!("tofu-project-plan-chat-{}", std::process::id()));
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let project_str = project.to_string_lossy().into_owned();
+        let project_value = json!(project_str);
+
+        let mut plan_settings = Map::new();
+        plan_settings.insert("projectPath".into(), project_value.clone());
+        plan_settings.insert("planMode".into(), Value::Bool(true));
+        assert!(ordinary_project_chat("project-chat", &[Some(&plan_settings)]));
+        assert!(!ordinary_project_chat(
+            "coordinator-1",
+            &[Some(&plan_settings)]
+        ));
+
+        let store = Arc::new(Store {
+            settings: json!({
+                "projectPath": project_value.clone(),
+                "projectPaths": [project_value.clone()],
+                "readOnlyPaths": [],
+                "planMode": true,
+            }),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let data_dir = std::env::temp_dir().join(format!(
+            "tofu-project-plan-chat-data-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+
+        for conv_id in ["project-chat", "new-conversation"] {
+            let mut body = browser_body();
+            body["commandId"] = json!(format!("plan-{conv_id}"));
+            body["message"]["text"] = json!("Plan the refactor");
+            body["config"]["projectPath"] = project_value.clone();
+            body["config"]["projectPaths"] = json!([project_value.clone()]);
+            body["config"]["readOnlyPaths"] = json!([]);
+            body["config"]["planMode"] = json!(true);
+            let (status, response) = request(&routes, conv_id, "chat", Some("37"), body).await;
+            assert_eq!(status, StatusCode::OK, "{conv_id}: {response}");
+        }
+
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 2);
+        for (_, payload) in writes.iter() {
+            assert_eq!(payload["config"]["projectPath"], project_value);
+            assert_eq!(payload["config"]["planMode"], true);
+            assert_eq!(
+                payload["dispatch_mode"],
+                tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE
+            );
+        }
         drop(writes);
         let _ = std::fs::remove_dir_all(data_dir);
         let _ = std::fs::remove_dir_all(project);

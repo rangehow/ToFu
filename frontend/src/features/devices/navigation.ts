@@ -1,5 +1,34 @@
 /** Overlay history for the lazy Devices workspace. The shell still owns workspace dispatch. */
 import { goToWorkspace, workspacePath } from '../../application-shell/page-host';
+import type { HubCategory } from './hub-model';
+
+export type ResourceHubIntentCategory = 'all' | HubCategory;
+
+export interface ResourceHubIntent {
+  category?: ResourceHubIntentCategory;
+  openAdd?: boolean;
+}
+
+export const RESOURCE_HUB_INTENT_EVENT = 'tofu:resource-hub-intent';
+
+let pendingResourceHubIntent: ResourceHubIntent | null = null;
+
+/** Publish a Resource Hub navigation intent.
+ * Stores the intent for a lazily mounted surface to consume on mount AND
+ * dispatches the live event so an already mounted surface reacts immediately. */
+export function publishResourceHubIntent(detail: ResourceHubIntent): void {
+  pendingResourceHubIntent = { ...detail };
+  window.dispatchEvent(new CustomEvent<ResourceHubIntent>(RESOURCE_HUB_INTENT_EVENT, {
+    detail: { ...detail },
+  }));
+}
+
+/** Consume and clear any pending Resource Hub intent published before mount. */
+export function consumePendingResourceHubIntent(): ResourceHubIntent | null {
+  const intent = pendingResourceHubIntent;
+  pendingResourceHubIntent = null;
+  return intent;
+}
 
 const LIST = 'devices';
 const isListPath = (value: string): boolean => value === 'devices' || value === 'resources';

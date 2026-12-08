@@ -1199,13 +1199,15 @@ fn extract_device_ids(lines: &[&str]) -> Vec<i64> {
             if !prev_word {
                 if orig[i..].starts_with(b"cuda:") {
                     if let Some(end) = match_digits_1plus(bytes, i + 5) {
-                        if let Ok(n) = lower[i + 5..end].parse::<i64>() {
-                            ids.insert(n);
+                        if let Ok(digits) = std::str::from_utf8(&bytes[i + 5..end]) {
+                            if let Ok(n) = digits.parse::<i64>() {
+                                ids.insert(n);
+                            }
                         }
                     }
                 }
                 for kw in ["worker", "gpu", "rank", "device"] {
-                    if lower[i..].starts_with(kw) {
+                    if bytes[i..].starts_with(kw.as_bytes()) {
                         let mut p = i + kw.len();
                         if kw == "worker" {
                             while p < bytes.len() && bytes[p].is_ascii_whitespace() {
@@ -1223,8 +1225,10 @@ fn extract_device_ids(lines: &[&str]) -> Vec<i64> {
                             }
                         }
                         if let Some(end) = match_digits_1plus(bytes, p) {
-                            if let Ok(n) = lower[p..end].parse::<i64>() {
-                                ids.insert(n);
+                            if let Ok(digits) = std::str::from_utf8(&bytes[p..end]) {
+                                if let Ok(n) = digits.parse::<i64>() {
+                                    ids.insert(n);
+                                }
                             }
                         }
                     }
@@ -1874,4 +1878,21 @@ async fn incident_digest(
         "fallback": "incident_journal",
         "diagnostics": report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_device_ids_handles_multibyte_chinese_logs() {
+        assert_eq!(
+            extract_device_ids(&[
+                "训练任务开始 cuda:0 分配到 GPU_1 和 worker 2，rank:3 完成",
+                "中文测试普通日志无设备编号",
+            ]),
+            vec![0, 1, 2, 3]
+        );
+        assert!(extract_device_ids(&["中文测试普通消息"]).is_empty());
+    }
 }

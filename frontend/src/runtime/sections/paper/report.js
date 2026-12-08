@@ -1223,7 +1223,10 @@ function _syncReportToolbar(running, view) {
 function _copyPaperReport(view) {
   view = view || _reportView('report');
   if (!view.cache) return;
-  navigator.clipboard.writeText(view.cache).then(function() { debugLog((typeof t === 'function') ? t('paper.reportCopied') : 'Copied', 'success'); });
+  if (!navigator.clipboard?.writeText) return;
+  navigator.clipboard.writeText(view.cache)
+    .then(function() { debugLog((typeof t === 'function') ? t('paper.reportCopied') : 'Copied', 'success'); })
+    .catch(function() {});
 }
 
 function _copyPaperReview() { return _copyPaperReport(_reportView('review')); }
@@ -1286,6 +1289,7 @@ function _togglePaperReportExportMenu(ev, view) {
   dd.classList.toggle('open', willOpen);
   if (willOpen) {
     var closeOnClick = function(e) {
+      if (!(e.target instanceof Element)) return;
       if (!dd.contains(e.target) && !e.target.closest(menuSel)) {
         dd.classList.remove('open');
         document.removeEventListener('click', closeOnClick, true);

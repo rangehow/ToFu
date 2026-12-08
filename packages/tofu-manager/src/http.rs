@@ -668,7 +668,10 @@ impl Server {
             .unwrap_or(0) as u16;
         match probe::get_json(port, "/health/quiescence", 2.0) {
             Ok((404, _)) => None,
-            Ok((_, payload)) => payload.get("quiet").and_then(Value::as_bool),
+            Ok((_, payload)) => payload
+                .get("quiet")
+                .or_else(|| payload.get("quiescent"))
+                .and_then(Value::as_bool),
             Err(_) => None,
         }
     }

@@ -11,8 +11,9 @@ function openOrchestration() {
   /* Studio is an unfinished product surface. Hiding its launch controls is
    * not enough: compatibility callers and cached action markup must fail
    * closed under the same deployment flag until the product is released. */
-  if (typeof _featureFlags === 'undefined'
-      || _featureFlags.debug_mode !== true) return false;
+  var flags = (typeof runtimeScope !== 'undefined' && runtimeScope._featureFlags)
+    || (typeof _featureFlags !== 'undefined' ? _featureFlags : null);
+  if (!flags || flags.debug_mode !== true) return false;
   return _orchStudioApi.open();
 }
 

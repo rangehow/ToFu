@@ -51,6 +51,7 @@ function _showFolderPicker(convId, anchorEl) {
   // Handle clicks
   picker.addEventListener('click', async (ev) => {
     ev.stopPropagation();
+    if (!(ev.target instanceof Element)) return;
     const item = ev.target.closest('.folder-picker-item');
     if (!item) return;
 
@@ -208,6 +209,7 @@ function _initFolderTabs() {
     if (!event.persisted) disposeConfigInteractions();
   });
   tabsEl.addEventListener('click', (e) => {
+    if (!(e.target instanceof Element)) return;
     const collapseBtn = e.target.closest('.project-rail-collapse');
     if (collapseBtn) { e.stopPropagation(); _toggleProjectRail(); return; }
     const settingsBtn = e.target.closest('.folder-tab-settings');
@@ -229,6 +231,7 @@ function _initFolderTabs() {
 
   // Right-click / context menu on folder tabs (rename/delete)
   tabsEl.addEventListener('contextmenu', (e) => {
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (!tab || tab.classList.contains('folder-tab-add') || !tab.dataset.folderId) return;
     e.preventDefault();
@@ -246,6 +249,7 @@ function _initFolderTabs() {
     const _lpCancel = () => { if (_lpTimer) { clearTimeout(_lpTimer); _lpTimer = null; } };
     tabsEl.addEventListener('touchstart', (e) => {
       _lpFired = false;
+      if (!(e.target instanceof Element)) return;
       const touch = e.touches[0];
       const tab = touch && e.target.closest('.folder-tab');
       if (!tab || tab.classList.contains('folder-tab-add') || !tab.dataset.folderId) return;
@@ -272,6 +276,7 @@ function _initFolderTabs() {
   // Drag-and-drop: allow dragging conversations onto folder tabs
   tabsEl.addEventListener('dragover', (e) => {
     if (!_dragConvId) return;
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (!tab || tab.classList.contains('folder-tab-add')) return;
     e.preventDefault();
@@ -281,6 +286,7 @@ function _initFolderTabs() {
   });
 
   tabsEl.addEventListener('dragleave', (e) => {
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (tab) tab.classList.remove('folder-tab-drop');
   });
@@ -289,6 +295,7 @@ function _initFolderTabs() {
     e.preventDefault();
     const convId = _dragConvId || e.dataTransfer.getData('text/plain');
     if (!convId) return;
+    if (!(e.target instanceof Element)) return;
     const tab = e.target.closest('.folder-tab');
     if (!tab || tab.classList.contains('folder-tab-add')) return;
     const folderId = tab.dataset.folderId || null;
@@ -335,6 +342,7 @@ function _showFolderTabMenu(folderId, x, y) {
   makeFolderContextMenuAccessible(menu);
 
   menu.addEventListener('click', (e) => {
+    if (!(e.target instanceof Element)) return;
     const item = e.target.closest('.folder-tab-menu-item');
     if (!item) return;
     menu.remove();
@@ -358,6 +366,7 @@ function _initFolderDragDrop() {
   if (!convList) return;
 
   function _onDragStart(e) {
+    if (!(e.target instanceof Element)) return;
     const item = e.target.closest('.conv-item');
     if (!item || !item.dataset.convId) return;
     _dragConvId = item.dataset.convId;
@@ -662,6 +671,7 @@ window.addEventListener('resize', (function() {
   // After the page loads, intercept conversation clicks
   document.addEventListener("click", function(e) {
     if (!isDrawerViewport()) return;
+    if (!(e.target instanceof Element)) return;
     const convItem = e.target.closest(".conv-item");
     if (convItem) {
       // Let the real click handler fire first, then close sidebar

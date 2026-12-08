@@ -166,11 +166,15 @@ startBootSplash({
 let featureRecoveryNotice: ToastHandle | undefined;
 const featureLoadRecovery = createFeatureLoadRecovery({
   now: () => Date.now(),
-  readValue: (key: string) => window.sessionStorage.getItem(key),
-  writeValue: (key: string, value: string) => {
-    window.sessionStorage.setItem(key, value);
+  readValue: (key: string) => {
+    try { return window.sessionStorage.getItem(key); } catch { return null; }
   },
-  removeValue: (key: string) => { window.sessionStorage.removeItem(key); },
+  writeValue: (key: string, value: string) => {
+    try { window.sessionStorage.setItem(key, value); } catch { /* private mode / blocked storage */ }
+  },
+  removeValue: (key: string) => {
+    try { window.sessionStorage.removeItem(key); } catch { /* private mode / blocked storage */ }
+  },
   offerReload: (onClick) => {
     if (featureRecoveryNotice?.el.isConnected) return;
     featureRecoveryNotice = toast(t('feature.loadFailed'), {
@@ -272,6 +276,8 @@ const mountStudioLaunchpad = (host: HTMLElement | null) => {
   if (host && !host.dataset.surface) {
     void import('./surfaces/studio-launchpad').then(m => {
       if (host.isConnected) m.mountStudioLaunchpadSurface(host);
+    }).catch((error: unknown) => {
+      console.warn('[app] lazy feature load failed:', error);
     });
   }
 };
@@ -281,7 +287,16 @@ if (document.getElementById('welcome')?.getClientRects().length) {
 }
 /* Composer @-mention conversation reference chips lazy-load their lit-html surface only when non-empty. */
 let convRefsPromise: Promise<typeof import('./surfaces/conv-refs')> | null = null;
-const loadConvRefs = () => (convRefsPromise ??= import('./surfaces/conv-refs'));
+const loadConvRefs = () => {
+  if (!convRefsPromise) {
+    const pending = import('./surfaces/conv-refs').catch((error: unknown) => {
+      if (convRefsPromise === pending) convRefsPromise = null;
+      throw error;
+    });
+    convRefsPromise = pending;
+  }
+  return convRefsPromise;
+};
 setRuntimeService('renderConvRefChipsSurface', (
   host: HTMLElement | null,
   items: ReadonlyArray<{ id: string; title: string; subtitle: string }>,
@@ -295,17 +310,32 @@ setRuntimeService('renderConvRefChipsSurface', (
   }
   void loadConvRefs().then(m => {
     if (host.isConnected) m.renderConvRefChipsInto(host, items, removeLabel, onRemove);
+  }).catch((error: unknown) => {
+    console.warn('[app] lazy feature load failed:', error);
   });
 });
 /* First-run onboarding wizard: synchronous dismissal gate keeps returning users
  * from fetching the lit-html surface chunk. */
 const ONBOARD_DISMISS_KEY = 'tofu_onboarding_v1_done';
 let onboardingPromise: Promise<typeof import('./surfaces/onboarding')> | null = null;
-const loadOnboarding = () => (onboardingPromise ??= import('./surfaces/onboarding'));
+const loadOnboarding = () => {
+  if (!onboardingPromise) {
+    const pending = import('./surfaces/onboarding').catch((error: unknown) => {
+      if (onboardingPromise === pending) onboardingPromise = null;
+      throw error;
+    });
+    onboardingPromise = pending;
+  }
+  return onboardingPromise;
+};
 const closeOnboardingAction = (): void => {
   try { window.localStorage.setItem(ONBOARD_DISMISS_KEY, '1'); } catch { /* private mode */ }
   document.getElementById('onboardingModal')?.remove();
-  if (onboardingPromise) void onboardingPromise.then(m => m.closeOnboardingSurface());
+  if (onboardingPromise) {
+    void onboardingPromise.then(m => m.closeOnboardingSurface()).catch((error: unknown) => {
+      console.warn('[app] lazy feature load failed:', error);
+    });
+  }
 };
 setRuntimeService('_obClose', closeOnboardingAction);
 registerAction('_obClose', closeOnboardingAction);
@@ -323,9 +353,18 @@ setRuntimeService('maybeShowOnboarding', (opts?: { force?: boolean }): boolean =
 /* Log noise detection & cleaning: short pastes (< 5 lines) and normal clears
  * never fetch the lit-html surface chunk. */
 let logCleanPromise: Promise<ReturnType<typeof import('./surfaces/log-clean').getLogCleanController>> | null = null;
-const ensureLogClean = () => (
-  logCleanPromise ??= import('./surfaces/log-clean').then(m => m.getLogCleanController())
-);
+const ensureLogClean = () => {
+  if (!logCleanPromise) {
+    const pending = import('./surfaces/log-clean')
+      .then(m => m.getLogCleanController())
+      .catch((error: unknown) => {
+        if (logCleanPromise === pending) logCleanPromise = null;
+        throw error;
+      });
+    logCleanPromise = pending;
+  }
+  return logCleanPromise;
+};
 setRuntimeService('detectLogNoise', async (text: unknown) => {
   if (!text || typeof text !== 'string' || text.split('\n').length < 5) return null;
   return (await ensureLogClean()).detectLogNoise(text);
@@ -336,24 +375,42 @@ setRuntimeService('showLogCleanBanner', (result: unknown) => {
     if (getRuntimeService('_pendingLogClean') === result) {
       ctrl.showLogCleanBanner(result as Parameters<typeof ctrl.showLogCleanBanner>[0]);
     }
+  }).catch((error: unknown) => {
+    console.warn('[app] lazy feature load failed:', error);
   });
 });
 const hideLogCleanBannerAction = () => {
   const banner = document.getElementById('logCleanBanner');
   if (banner) banner.style.display = 'none';
   setRuntimeService('_pendingLogClean', null);
-  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.hideLogCleanBanner());
+  if (logCleanPromise) {
+    void logCleanPromise.then(ctrl => ctrl.hideLogCleanBanner()).catch((error: unknown) => {
+      console.warn('[app] lazy feature load failed:', error);
+    });
+  }
 };
 setRuntimeService('hideLogCleanBanner', hideLogCleanBannerAction);
 registerAction('hideLogCleanBanner', hideLogCleanBannerAction);
 registerAction('applyLogClean', () => {
-  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.applyLogClean());
+  if (logCleanPromise) {
+    void logCleanPromise.then(ctrl => ctrl.applyLogClean()).catch((error: unknown) => {
+      console.warn('[app] lazy feature load failed:', error);
+    });
+  }
 });
 registerAction('aiCompressLog', () => {
-  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.aiCompressLog());
+  if (logCleanPromise) {
+    void logCleanPromise.then(ctrl => ctrl.aiCompressLog()).catch((error: unknown) => {
+      console.warn('[app] lazy feature load failed:', error);
+    });
+  }
 });
 registerAction('previewLogClean', () => {
-  if (logCleanPromise) void logCleanPromise.then(ctrl => ctrl.previewLogClean());
+  if (logCleanPromise) {
+    void logCleanPromise.then(ctrl => ctrl.previewLogClean()).catch((error: unknown) => {
+      console.warn('[app] lazy feature load failed:', error);
+    });
+  }
 });
 /* Artifacts panel lazy runtime: loaded on demand when a conversation has
  * artifacts or the user opens an artifact/library view. */
@@ -374,8 +431,18 @@ const dispatchAppAction = (name: string, ...args: unknown[]): void => {
   if (typeof fn === 'function') (fn as (...a: unknown[]) => unknown)(...args);
 };
 let commandPalettePromise: Promise<typeof import('./surfaces/command-palette')> | null = null;
+const loadCommandPalette = () => {
+  if (!commandPalettePromise) {
+    const pending = import('./surfaces/command-palette').catch((error: unknown) => {
+      if (commandPalettePromise === pending) commandPalettePromise = null;
+      throw error;
+    });
+    commandPalettePromise = pending;
+  }
+  return commandPalettePromise;
+};
 const openCommandPaletteAction = (): void => {
-  void (commandPalettePromise ??= import('./surfaces/command-palette'))
+  void loadCommandPalette()
     .then((m) => m.openCommandPalette({ lang: () => _i18nLang, invokeAction: dispatchAppAction }))
     .catch((error: unknown) => console.warn('[command-palette] load failed', error));
 };
@@ -383,8 +450,18 @@ setRuntimeService('openCommandPalette', openCommandPaletteAction);
 registerAction('openCommandPalette', openCommandPaletteAction);
 
 let shortcutsHelpPromise: Promise<typeof import('./surfaces/shortcuts-help')> | null = null;
+const loadShortcutsHelp = () => {
+  if (!shortcutsHelpPromise) {
+    const pending = import('./surfaces/shortcuts-help').catch((error: unknown) => {
+      if (shortcutsHelpPromise === pending) shortcutsHelpPromise = null;
+      throw error;
+    });
+    shortcutsHelpPromise = pending;
+  }
+  return shortcutsHelpPromise;
+};
 const openShortcutsHelpAction = (): void => {
-  void (shortcutsHelpPromise ??= import('./surfaces/shortcuts-help'))
+  void loadShortcutsHelp()
     .then((m) => m.openShortcutsHelp({
       lang: () => _i18nLang,
       onOpenCommandPalette: openCommandPaletteAction,

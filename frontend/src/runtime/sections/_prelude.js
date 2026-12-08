@@ -1189,8 +1189,7 @@ const swarmPushRuntime = createSwarmPushRuntime({
     conversations.find((item) => item?.id === conversationId) || null
   ),
   readTurnState: (conversationId) => (
-    runtimeScope.ConversationTurnStore
-      ?.ensureRuntimeStore?.(conversationId)?.getState?.() || null
+    runtimeScope.ConversationTurnStore?.readRuntimeState?.(conversationId) || null
   ),
   readOverlay: (conversationId, turnId) => (
     runtimeScope.ConversationTransientTurns?.get?.(

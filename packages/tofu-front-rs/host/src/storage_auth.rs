@@ -25,6 +25,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_storage_client::StorageV2Client;
+use tokio::sync::Semaphore;
 
 const TOKEN_PREFIXES: [&str; 2] = ["tofu_live_", "tofu_admin_"];
 
@@ -41,6 +42,10 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 const TOUCH_CACHE_MAX: usize = 2048;
+const MAX_CONCURRENT_TOUCHES: usize = 16;
+
+/// Deferred best-effort audit touch produced during credential validation.
+pub type DeferredTouch = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthError {
@@ -67,6 +72,16 @@ impl std::fmt::Display for AuthError {
 /// [`StorageAuth`]; tests provide a deterministic fake.
 pub trait CredentialValidator: Send + Sync {
     fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError>;
+
+    /// Validate a credential and optionally return a deferred best-effort
+    /// audit touch so async callers can dispatch `credential.touch` off the
+    /// request and WebSocket handshake critical path.
+    fn validate_with_deferred_touch(
+        &self,
+        token: &str,
+    ) -> Result<(Option<AuthContext>, Option<DeferredTouch>), AuthError> {
+        self.validate(token).map(|context| (context, None))
+    }
 }
 
 /// The two storage operations the auth owner needs. The production
@@ -170,28 +185,37 @@ impl StorageAuth {
         self.owner_id
     }
 
-    fn validate_sync(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
+    fn validate_only_sync(
+        &self,
+        token: &str,
+    ) -> Result<(Option<AuthContext>, Option<Map<String, Value>>), AuthError> {
         let normalized = token.trim();
         if !TOKEN_PREFIXES
             .iter()
             .any(|prefix| normalized.starts_with(prefix))
         {
-            return Ok(None);
+            return Ok((None, None));
         }
         let now = unix_seconds();
         let row = self.store.validate(&sha256_hex(normalized), now)?;
         let Some(row) = row else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let context = context_from_row(&row)?;
-        self.touch_audit(&row, now);
-        Ok(Some(context))
+        let touch_payload = self.prepare_touch_payload(&row, now);
+        Ok((Some(context), touch_payload))
     }
 
-    fn touch_audit(&self, row: &Value, now: f64) {
-        let Some(credential_id) = row.get("id").and_then(Value::as_str) else {
-            return;
-        };
+    fn validate_sync(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
+        let (context, touch_payload) = self.validate_only_sync(token)?;
+        if let Some(payload) = touch_payload {
+            let _ = self.store.touch(&payload);
+        }
+        Ok(context)
+    }
+
+    fn prepare_touch_payload(&self, row: &Value, now: f64) -> Option<Map<String, Value>> {
+        let credential_id = row.get("id").and_then(Value::as_str)?;
         let last_used = row.get("last_used_at").and_then(Value::as_f64);
         let now_instant = Instant::now();
         {
@@ -201,13 +225,13 @@ impl StorageAuth {
                 .unwrap_or_else(|error| error.into_inner());
             if let Some(next) = touches.get(credential_id) {
                 if *next > now_instant {
-                    return;
+                    return None;
                 }
             }
             if let Some(last_used) = last_used {
                 if now - last_used < TOUCH_INTERVAL.as_secs_f64() {
                     touches.insert(credential_id.to_string(), now_instant + TOUCH_INTERVAL);
-                    return;
+                    return None;
                 }
             }
             touches.insert(credential_id.to_string(), now_instant + TOUCH_INTERVAL);
@@ -218,7 +242,7 @@ impl StorageAuth {
                 touches.remove(&first);
             }
         }
-        let payload = Map::from_iter([
+        Some(Map::from_iter([
             (
                 "credential_id".to_string(),
                 Value::String(credential_id.to_string()),
@@ -239,14 +263,27 @@ impl StorageAuth {
                 "touch_if_before".to_string(),
                 Value::from((now - TOUCH_INTERVAL.as_secs_f64()).max(0.0)),
             ),
-        ]);
-        let _ = self.store.touch(&payload);
+        ]))
     }
 }
 
 impl CredentialValidator for StorageAuth {
     fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
         self.validate_sync(token)
+    }
+
+    fn validate_with_deferred_touch(
+        &self,
+        token: &str,
+    ) -> Result<(Option<AuthContext>, Option<DeferredTouch>), AuthError> {
+        let (context, touch_payload) = self.validate_only_sync(token)?;
+        let touch = touch_payload.map(|payload| {
+            let store = Arc::clone(&self.store);
+            Box::new(move || {
+                let _ = store.touch(&payload);
+            }) as DeferredTouch
+        });
+        Ok((context, touch))
     }
 }
 
@@ -306,6 +343,9 @@ pub struct AuthGate {
     /// One-shot capability handed by the native desktop launcher to its own
     /// server child. It is accepted only at the desktop poll boundary.
     process_agent_token: Option<String>,
+    /// Bounded concurrency budget for background best-effort `credential.touch`
+    /// RPCs; excess touches are dropped rather than stalling requests.
+    touch_permits: Arc<Semaphore>,
 }
 
 impl AuthGate {
@@ -315,6 +355,7 @@ impl AuthGate {
             mode: AuthMode::current(),
             open_allow_remote: open_mode_allows_remote(),
             process_agent_token: None,
+            touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
         }
     }
 
@@ -328,6 +369,7 @@ impl AuthGate {
             mode,
             open_allow_remote,
             process_agent_token: None,
+            touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
         }
     }
 
@@ -374,21 +416,28 @@ impl AuthGate {
         {
             return GateDecision::Allow(Some(process_agent_context()));
         }
-        let validator = Arc::clone(&self.validator);
-        let token = secret.to_string();
-        match tokio::task::spawn_blocking(move || validator.validate(&token)).await {
-            Ok(Ok(Some(context)))
+        match self.validate_credential(secret.to_string()).await {
+            Ok(Some(context))
                 if context.scopes.contains("agents:bridge") && context.owner_user_id.is_some() =>
             {
                 decide_scopes(method, path, &context)
             }
-            Ok(Ok(_)) => GateDecision::Unauthorized,
-            Ok(Err(AuthError::Storage(code))) => GateDecision::Unavailable { code },
-            Ok(Err(_)) => GateDecision::Unauthorized,
-            Err(_) => GateDecision::Unavailable {
-                code: "validator_task_failed".to_string(),
-            },
+            Ok(_) => GateDecision::Unauthorized,
+            Err(refusal) => refusal,
         }
+    }
+
+    fn spawn_best_effort_touch(&self, touch: DeferredTouch) {
+        let Ok(permit) = Arc::clone(&self.touch_permits).try_acquire_owned() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                touch();
+            })
+            .await;
+        });
     }
 
     async fn validate_credential(
@@ -396,8 +445,15 @@ impl AuthGate {
         token: String,
     ) -> Result<Option<AuthContext>, GateDecision> {
         let validator = Arc::clone(&self.validator);
-        match tokio::task::spawn_blocking(move || validator.validate(&token)).await {
-            Ok(Ok(context)) => Ok(context),
+        match tokio::task::spawn_blocking(move || validator.validate_with_deferred_touch(&token))
+            .await
+        {
+            Ok(Ok((context, touch))) => {
+                if let Some(touch) = touch {
+                    self.spawn_best_effort_touch(touch);
+                }
+                Ok(context)
+            }
             Ok(Err(AuthError::Storage(code))) => Err(GateDecision::Unavailable { code }),
             Ok(Err(_)) => Ok(None),
             Err(_) => Err(GateDecision::Unavailable {
@@ -467,16 +523,10 @@ impl AuthGate {
             let candidate = select_credential(headers, query);
             let has_token = candidate.source != Source::None && !candidate.token.is_empty();
             if has_token {
-                let validator = Arc::clone(&self.validator);
-                let token = candidate.token.clone();
-                return match tokio::task::spawn_blocking(move || validator.validate(&token)).await {
-                    Ok(Ok(Some(context))) => GateDecision::Allow(Some(context)),
-                    Ok(Ok(None)) => GateDecision::Unauthorized,
-                    Ok(Err(AuthError::Storage(code))) => GateDecision::Unavailable { code },
-                    Ok(Err(_)) => GateDecision::Unauthorized,
-                    Err(_) => GateDecision::Unavailable {
-                        code: "validator_task_failed".to_string(),
-                    },
+                return match self.validate_credential(candidate.token).await {
+                    Ok(Some(context)) => GateDecision::Allow(Some(context)),
+                    Ok(None) => GateDecision::Unauthorized,
+                    Err(refusal) => refusal,
                 };
             }
             if self.mode == AuthMode::Open && (self.open_allow_remote || address_is_loopback(peer))
@@ -1125,6 +1175,63 @@ mod credential_store_tests {
             touches: Mutex::new(Vec::new()),
         });
         assert!(auth.validate("tofu_live_abc").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn authorize_push_does_not_block_on_slow_audit_touch() {
+        struct BlockingTouchStore {
+            row: Value,
+            started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl CredentialStore for BlockingTouchStore {
+            fn validate(&self, _secret_hash: &str, _now: f64) -> Result<Option<Value>, AuthError> {
+                Ok(Some(self.row.clone()))
+            }
+
+            fn touch(&self, _payload: &Map<String, Value>) -> Result<(), AuthError> {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.release.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                Ok(())
+            }
+        }
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(BlockingTouchStore {
+            row: row(),
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let gate = AuthGate::with_policy(
+            Arc::new(StorageAuth::with_store(store, 1)),
+            AuthMode::Private,
+            false,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            http::header::HeaderValue::from_static("Bearer tofu_live_abc"),
+        );
+        let decision = gate
+            .authorize_push(
+                &headers,
+                SocketAddr::from(([127, 0, 0, 1], 50000)),
+                "front",
+            )
+            .await;
+        assert!(matches!(decision, GateDecision::Allow(Some(_))));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), started_rx).await,
+            Ok(Ok(()))
+        ));
+        let _ = release_tx.send(());
     }
 }
 

@@ -93,7 +93,12 @@ function resolveValue(
 
   const decode = /^decodeURIComponent\(([\s\S]*)\)$/.exec(value);
   if (decode) {
-    return decodeURIComponent(String(resolveValue(decode[1], event, element, resolve) ?? ''));
+    const raw = String(resolveValue(decode[1], event, element, resolve) ?? '');
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
   }
   const integer = /^parseInt\(([\s\S]+),\s*(\d+)\)$/.exec(value);
   if (integer) {

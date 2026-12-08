@@ -782,3 +782,96 @@ it('clears permanent and backoff suppression when revalidate is called with forc
     warn.mockRestore();
   }
 });
+
+it('survives private-mode localStorage throws and non-Element event targets without crashing', async () => {
+  const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+    throw new DOMException('Blocked', 'SecurityError');
+  });
+  const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new DOMException('Quota exceeded', 'QuotaExceededError');
+  });
+  try {
+    const f = sidebar({ pinned: 'current' });
+    expect(() => f.refresh()).not.toThrow();
+    const toggle = document.querySelector<HTMLButtonElement>('.coordinator-conversations-toggle')!;
+    expect(() => toggle.click()).not.toThrow();
+    await vi.waitFor(() => expect(document.querySelectorAll('.conv-item').length).toBeGreaterThan(0));
+
+    // Dispatch click/keydown directly on Text nodes (non-Element targets)
+    const workerItem = document.querySelector<HTMLElement>('.coordinator-conversations-body .conv-item')!;
+    const workerText = document.createTextNode('label');
+    workerItem.append(workerText);
+    expect(() => workerText.dispatchEvent(new MouseEvent('click', { bubbles: true }))).not.toThrow();
+
+    const historyRow = document.querySelector<HTMLElement>('.coordinator-history-entry')!;
+    const historyText = document.createTextNode('history');
+    historyRow.append(historyText);
+    expect(() => historyText.dispatchEvent(new MouseEvent('click', { bubbles: true }))).not.toThrow();
+    expect(() => historyText.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))).not.toThrow();
+    f.groups.destroy();
+  } finally {
+    getSpy.mockRestore();
+    setSpy.mockRestore();
+  }
+});
+
+it('re-observes via unobserve+observe on true->true paging and skips if sentinel disconnects before RAF', async () => {
+  const host = document.createElement('div');
+  document.body.replaceChildren(host);
+  const rows: CoordinatorConversationRow[] = Array.from({ length: 6 }, (_, index) => ({
+    id: `worker-${index}`, title: `Work ${index}`, _coordinatorSource: 'coordinator-1', updatedAt: 100 - index,
+  }));
+  const rafQueue: FrameRequestCallback[] = [];
+  const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(cb => {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  });
+  class TrackingObserver {
+    static last: TrackingObserver | null = null;
+    readonly observed: Element[] = [];
+    readonly unobserved: Element[] = [];
+    readonly callback: (entries: Pick<IntersectionObserverEntry, 'isIntersecting'>[]) => void;
+    constructor(callback: TrackingObserver['callback']) {
+      this.callback = callback;
+      TrackingObserver.last = this;
+    }
+    observe(node: Element) { this.observed.push(node); }
+    unobserve(node: Element) { this.unobserved.push(node); }
+    disconnect() {}
+  }
+  const view = window as unknown as { IntersectionObserver?: unknown };
+  view.IntersectionObserver = TrackingObserver;
+  try {
+    const group = createCoordinatorConversationGroup({
+      host, rows: () => rows,
+      readPage: async () => ({ conversations: [], nextCursor: null, coverage: 'complete' as const }),
+      open: vi.fn(),
+      renderRow: row => `<div class="conv-item" data-conv-id="${row.id}">${row.id}</div>`,
+      activeConversationId: () => '',
+      readExpanded: () => true, writeExpanded: vi.fn(), pageSize: 2,
+    });
+    group.update('coordinator-1');
+    await vi.waitFor(() => expect(host.querySelectorAll('.conv-item')).toHaveLength(2));
+
+    // First intersection advances 2 -> 4; sentinel remains connected, RAF should unobserve + observe it.
+    TrackingObserver.last!.callback([{ isIntersecting: true }]);
+    expect(host.querySelectorAll('.conv-item')).toHaveLength(4);
+    expect(rafQueue).toHaveLength(1);
+    const sentinelBefore = host.querySelector('.conv-window-sentinel')!;
+    rafQueue.shift()!(0);
+    expect(TrackingObserver.last!.unobserved).toContain(sentinelBefore);
+    expect(TrackingObserver.last!.observed.at(-1)).toBe(sentinelBefore);
+
+    // Queue another RAF, then destroy before it fires -> must not throw or call observe(null).
+    const obsCountBefore = TrackingObserver.last!.observed.length;
+    rows.push({ id: 'worker-6', title: 'Work 6', _coordinatorSource: 'coordinator-1', updatedAt: 1 });
+    TrackingObserver.last!.callback([{ isIntersecting: true }]);
+    expect(rafQueue).toHaveLength(1);
+    group.destroy();
+    expect(() => rafQueue.shift()!(0)).not.toThrow();
+    expect(TrackingObserver.last!.observed).toHaveLength(obsCountBefore);
+  } finally {
+    delete view.IntersectionObserver;
+    rafSpy.mockRestore();
+  }
+});

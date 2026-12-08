@@ -179,9 +179,17 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
     const bp = selectedBlueprint;
     if (!bp) { renderBlueprints(); return; }
     body.replaceChildren();
-    if (errorText) {
-      body.append(createAlert({ variant: 'error', title: errorText }).el);
-    }
+    let errorBanner: HTMLElement | null = null;
+    const syncError = () => {
+      errorBanner?.remove();
+      errorBanner = null;
+      if (!errorText) return;
+      const alert = createAlert({ variant: 'error', title: errorText }).el;
+      alert.classList.add('rh-modal-error');
+      body.prepend(alert);
+      errorBanner = alert;
+    };
+    syncError();
     const form = el('form', 'rh-form');
     const grid = el('div', 'rh-form__grid');
 
@@ -313,6 +321,7 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
       if (submitting) return;
       submitting = true;
       errorText = '';
+      syncError();
       submitBtn.disabled = true;
       const modeVal = accessSelect.value as '' | HubAccessMode;
       const base = {
@@ -342,7 +351,8 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
       } catch (err) {
         errorText = err instanceof Error ? err.message : String(err);
         submitting = false;
-        renderForm();
+        submitBtn.disabled = false;
+        syncError();
       }
     });
 

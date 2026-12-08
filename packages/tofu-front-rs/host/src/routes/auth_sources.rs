@@ -360,7 +360,11 @@ fn parse_cookie_header(raw: &str, domain: &str) -> Vec<Value> {
         return Vec::new();
     }
     let dom = normalize_domain(domain);
-    let body = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("cookie:") {
+    let body = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"cookie:"))
+    {
         trimmed[7..].trim()
     } else {
         trimmed
@@ -1217,4 +1221,20 @@ pub async fn handle(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cookie_header_handles_multibyte_chinese_text() {
+        assert!(parse_cookie_header("测试测试", "example.com").is_empty());
+        let parsed = parse_cookie_header("Cookie: sid=测试值; theme=暗黑", "example.com");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["name"], "sid");
+        assert_eq!(parsed[0]["value"], "测试值");
+        assert_eq!(parsed[1]["name"], "theme");
+        assert_eq!(parsed[1]["value"], "暗黑");
+    }
 }

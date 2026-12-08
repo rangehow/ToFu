@@ -31,8 +31,20 @@ async function previewPendingPdfText(i) {
   // An archive chip has no extracted-text body to preview — its value is the
   // on-disk tree. Open the project browser at the extracted folder instead.
   if (pdf._archive) {
-    if (pdf._path && typeof browseDirectory === 'function') {
-      try { browseDirectory(pdf._path); } catch (_e) { /* best-effort */ }
+    if (pdf._path) {
+      try {
+        if (typeof runtimeScope.browseDirectory !== 'function'
+            && typeof window !== 'undefined'
+            && typeof window.TofuModules?.prepareFeature === 'function') {
+          await window.TofuModules.prepareFeature('openProjectModal');
+        }
+        if (typeof runtimeScope.openProjectModal === 'function') {
+          runtimeScope.openProjectModal();
+        }
+        if (typeof runtimeScope.browseDirectory === 'function') {
+          runtimeScope.browseDirectory(pdf._path);
+        }
+      } catch (_e) { /* best-effort */ }
     }
     return;
   }
@@ -172,6 +184,7 @@ function closePreview() {
 
 // Event delegation for ptool-truncated "show all" bars (static render path)
 document.addEventListener('click', function(e) {
+  if (!(e.target instanceof Element)) return;
   const trunc = e.target.closest('.ptool-truncated');
   if (!trunc) return;
   const body = trunc.closest('.ptool-panel-body');
@@ -181,7 +194,7 @@ document.addEventListener('click', function(e) {
   if (turnEl) {
     const conv = getActiveConv();
     const state = conv && runtimeScope.ConversationTurnStore
-      ?.ensureRuntimeStore?.(conv.id)?.getState?.();
+      ?.readRuntimeState?.(conv.id);
     const turn = state?.turnsById?.[turnEl.dataset.turnId];
     if (turn) {
       const allRounds = turn.projection?.toolRounds || [];

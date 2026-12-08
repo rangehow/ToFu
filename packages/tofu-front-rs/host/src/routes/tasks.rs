@@ -31,8 +31,9 @@ use crate::auth::AuthContext;
 use crate::routes::http_client::sse_channel_response;
 use crate::routes::{
     parse_json_body, percent_decode_segment, query_param, require_owner_id, v4_bad_request,
-    v4_conditional_read_response, v4_forbidden, v4_json_response, v4_native_runtime_unavailable,
-    v4_not_found, v4_problem, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response,
+    v4_native_runtime_unavailable, v4_not_found, v4_problem, v4_storage_problem, v4_unauthorized,
+    NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -438,15 +439,26 @@ pub(crate) async fn handle(
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
             if let Some(execution) = routes.task_execution() {
-                let body_value = Value::Object(parsed.clone());
-                return Some(match execution.start_task(owner_id, &body_value) {
-                    Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
-                    Err(error) => v4_problem(
+                let execution = Arc::clone(execution);
+                let body_value = Value::Object(parsed);
+                let started = tokio::task::spawn_blocking(move || {
+                    execution.start_task(owner_id, &body_value)
+                })
+                .await;
+                return Some(match started {
+                    Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+                    Ok(Err(error)) => v4_problem(
                         method,
                         error.status,
                         &error.code,
                         &error.title,
                         &error.detail,
+                        path,
+                        request_id,
+                    ),
+                    Err(_) => v4_internal_error(
+                        method,
+                        "Task start execution failed",
                         path,
                         request_id,
                     ),
@@ -502,11 +514,23 @@ pub(crate) async fn handle(
             let Some(owner_id) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
             };
-            let mut rows = routes
-                .task_execution()
-                .map(|port| port.snapshot_tasks(owner_id))
-                .and_then(|value| value.as_array().cloned())
-                .unwrap_or_default();
+            let mut rows = if let Some(execution) = routes.task_execution() {
+                let execution = Arc::clone(execution);
+                match tokio::task::spawn_blocking(move || execution.snapshot_tasks(owner_id)).await
+                {
+                    Ok(value) => value.as_array().cloned().unwrap_or_default(),
+                    Err(_) => {
+                        return Some(v4_internal_error(
+                            method,
+                            "Task snapshot lookup failed",
+                            path,
+                            request_id,
+                        ));
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             let kind = query_param(query, "kind").unwrap_or_default();
             let status = query_param(query, "status").unwrap_or_default();
             if !kind.is_empty() {
@@ -596,9 +620,14 @@ pub(crate) async fn handle(
                 let Some(execution) = routes.task_execution() else {
                     return Some(v4_not_found(method, "Task not found", path, request_id));
                 };
-                Some(match execution.remove_task(owner_id, &task_id) {
-                    Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
-                    Err(error) => v4_problem(
+                let execution = Arc::clone(execution);
+                let removed = tokio::task::spawn_blocking(move || {
+                    execution.remove_task(owner_id, &task_id)
+                })
+                .await;
+                Some(match removed {
+                    Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
+                    Ok(Err(error)) => v4_problem(
                         method,
                         error.status,
                         &error.code,
@@ -607,6 +636,9 @@ pub(crate) async fn handle(
                         path,
                         request_id,
                     ),
+                    Err(_) => {
+                        v4_internal_error(method, "Task removal failed", path, request_id)
+                    }
                 })
             }
             _ => None,
@@ -669,18 +701,32 @@ pub(crate) async fn handle(
                 let Some(owner_id) = require_owner_id(principal) else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };
-                match execution.abort_task(owner_id, &task_id) {
-                    Ok(data) => {
+                let execution = Arc::clone(execution);
+                let abort_task_id = task_id.clone();
+                let aborted = tokio::task::spawn_blocking(move || {
+                    execution.abort_task(owner_id, &abort_task_id)
+                })
+                .await;
+                match aborted {
+                    Ok(Ok(data)) => {
                         return Some(v4_json_response(method, StatusCode::OK, &data, request_id))
                     }
-                    Err(error) if error.status == StatusCode::NOT_FOUND => {}
-                    Err(error) => {
+                    Ok(Err(error)) if error.status == StatusCode::NOT_FOUND => {}
+                    Ok(Err(error)) => {
                         return Some(v4_problem(
                             method,
                             error.status,
                             &error.code,
                             &error.title,
                             &error.detail,
+                            path,
+                            request_id,
+                        ))
+                    }
+                    Err(_) => {
+                        return Some(v4_internal_error(
+                            method,
+                            "Task abort execution failed",
                             path,
                             request_id,
                         ))
@@ -725,7 +771,7 @@ pub(crate) async fn handle(
                     path,
                     request_id,
                 ),
-                Err(_) => crate::routes::v4_internal_error(
+                Err(_) => v4_internal_error(
                     method,
                     "Client tool result delivery failed",
                     path,

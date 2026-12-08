@@ -132,8 +132,9 @@ pub(super) fn append(
     file.write_all(output.as_bytes())?;
     file.sync_all()?;
     directory.sync_all()?;
-    let parent = log_dir_parent(log_dir)?;
-    File::open(parent)?.sync_all()?;
+    if let Ok(parent) = log_dir_parent(log_dir) {
+        let _ = File::open(parent).and_then(|d| d.sync_all());
+    }
     Ok((relayed, dropped))
 }
 

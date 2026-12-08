@@ -428,8 +428,10 @@ pub(crate) fn extract_arxiv_id(input: &str) -> Option<String> {
             && arch
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-            && num.len() >= 7
-            && num[..7].bytes().all(|b| b.is_ascii_digit())
+            && num
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.iter().all(u8::is_ascii_digit))
         {
             return Some(candidate.to_owned());
         }
@@ -2161,5 +2163,23 @@ pub(crate) async fn handle(
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_arxiv_id_handles_multibyte_chinese_text() {
+        assert_eq!(extract_arxiv_id("hep-th/中文测试123"), None);
+        assert_eq!(
+            extract_arxiv_id("hep-th/9901001"),
+            Some("hep-th/9901001".to_owned())
+        );
+        assert_eq!(
+            extract_arxiv_id("2401.12345v2"),
+            Some("2401.12345v2".to_owned())
+        );
     }
 }

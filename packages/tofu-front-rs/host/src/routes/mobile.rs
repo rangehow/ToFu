@@ -843,7 +843,7 @@ fn has_embedded_userinfo(s: &str) -> bool {
     while i < b.len() {
         let mut after_prefix = None;
         for scheme in ["https:", "http:", "wss:", "ws:", "ftp:"] {
-            if lower[i..].starts_with(scheme) {
+            if b[i..].starts_with(scheme.as_bytes()) {
                 let mut j = i + scheme.len();
                 while j < b.len() && b[j] == b'/' {
                     j += 1;
@@ -852,7 +852,7 @@ fn has_embedded_userinfo(s: &str) -> bool {
                 break;
             }
         }
-        if after_prefix.is_none() && lower[i..].starts_with("//") {
+        if after_prefix.is_none() && b[i..].starts_with(b"//") {
             let mut j = i + 2;
             while j < b.len() && b[j] == b'/' {
                 j += 1;
@@ -1632,5 +1632,15 @@ mod qr_tests {
         )
         .unwrap();
         assert!(uri.starts_with("data:image/png;base64,iVBORw0KGgo"));
+    }
+
+    #[test]
+    fn has_embedded_userinfo_handles_multibyte_chinese_text() {
+        assert!(has_embedded_userinfo(
+            "测试https://user:pass@example.com/路径"
+        ));
+        assert!(has_embedded_userinfo("中文//user@example.com/路径"));
+        assert!(!has_embedded_userinfo("中文测试普通消息"));
+        assert!(!has_embedded_userinfo("测试https://example.com/路径"));
     }
 }

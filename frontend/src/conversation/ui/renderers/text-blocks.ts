@@ -381,12 +381,20 @@ function ensureWaitTickTimer(): void {
   waitTickTimer = setInterval(() => {
     /* The WeakMap is not iterable; scan live nodes each second. There is at
      * most one live-status block per active turn, so this stays trivial. */
-    for (const node of Array.from(
-      document.querySelectorAll<HTMLElement>('.conversation-block--live-status'),
-    )) {
+    const nodes = document.querySelectorAll<HTMLElement>('.conversation-block--live-status');
+    if (nodes.length === 0) {
+      if (waitTickTimer != null) {
+        clearInterval(waitTickTimer);
+        waitTickTimer = null;
+      }
+      return;
+    }
+    let anyActiveTick = false;
+    for (const node of Array.from(nodes)) {
       const startedAt = elapsedTickStates.get(node);
       const clock = startedAt == null ? null : node.querySelector<HTMLElement>('.stream-phase-elapsed');
       if (clock && startedAt != null) {
+        anyActiveTick = true;
         const elapsed = elapsedSince(startedAt);
         if (clock.textContent !== elapsed) clock.textContent = elapsed;
       }
@@ -394,9 +402,14 @@ function ensureWaitTickTimer(): void {
       if (!state) continue;
       const target = node.querySelector<HTMLElement>('.stream-phase-text');
       if (!target) continue;
+      anyActiveTick = true;
       const elapsed = state.anchor + Math.floor((Date.now() - state.at) / 1000);
       const next = state.prefix + elapsed + state.suffix;
       if (target.textContent !== next) target.textContent = next;
+    }
+    if (!anyActiveTick && waitTickTimer != null) {
+      clearInterval(waitTickTimer);
+      waitTickTimer = null;
     }
   }, 1000);
   /* Do not keep the event loop alive just for the tick (browser no-op). */

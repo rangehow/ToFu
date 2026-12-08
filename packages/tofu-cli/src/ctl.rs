@@ -1330,14 +1330,14 @@ fn inspect_api(origin: &str, options: &InspectOptions) -> Result<(Value, i32), S
         headers.push(("Authorization", format!("Bearer {token}")));
     }
     let conversation_path = format!("/api/v4/conversations/{}", percent_encode(&options.conv_id));
-    let conversation = http_client::request_json_with_headers(
+    let conversation = http_client::request_json_with_headers_unbounded(
         &host,
         port,
         "GET",
         &conversation_path,
         None,
         &headers,
-        30.0,
+        60.0,
     )
     .map_err(|error| format!("application API read failed: {error}"))?;
     if conversation.status == 404 {
@@ -1357,14 +1357,14 @@ fn inspect_api(origin: &str, options: &InspectOptions) -> Result<(Value, i32), S
             conversation.raw_body.trim()
         ));
     }
-    let compactions = http_client::request_json_with_headers(
+    let compactions = http_client::request_json_with_headers_unbounded(
         &host,
         port,
         "GET",
         &format!("{conversation_path}/compactions"),
         None,
         &headers,
-        30.0,
+        60.0,
     )
     .ok()
     .filter(|reply| (200..300).contains(&reply.status))

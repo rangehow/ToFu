@@ -1079,3 +1079,62 @@ fn user_multimodal_attachments_survive_l0_and_drop_on_l1() {
         "L1 degradation drops video attachments"
     );
 }
+
+#[test]
+fn cold_horizon_reclaims_tool_and_assistant_raw_blobs_and_recall_falls_back_to_l1_preview() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    execute(
+        &mut database,
+        &append(
+            0,
+            vec![
+                user("keep user prompt verbatim"),
+                assistant("assistant raw body marker_asst_9911"),
+                tool_result("read_file", r#"{"path":"a.rs"}"#, "tool raw body marker_tool_9922", false),
+            ],
+            100_000,
+        ),
+    )
+    .unwrap();
+
+    // Simulate Cold Horizon sliding past seq 3 and invoke reclamation directly.
+    let mut transaction = database.begin(TENANT, OWNER).unwrap();
+    let mut meta = load_meta(&database, &mut transaction, &owner(0)).unwrap();
+    meta.evicted_era_upto = 1;
+    meta.evicted_seq_upto = 3;
+    let reclaimed =
+        reclaim_cold_horizon_span_blobs(&database, &mut transaction, &owner(0), &mut meta).unwrap();
+    assert_eq!(reclaimed, 2, "assistant and tool_result raw blobs reclaimed");
+    assert_eq!(meta.reclaimed_blob_seq_upto, 3);
+    store_meta(&database, &mut transaction, &owner(0), &meta, 5_000).unwrap();
+    database.commit(transaction).unwrap();
+
+    // Verify User raw span survives intact while Assistant/ToolResult raw blobs are gone.
+    let mut verify_tx = database.begin(TENANT, OWNER).unwrap();
+    assert!(read_span(&database, &mut verify_tx, &owner(0), 1).unwrap().is_some());
+    assert!(read_span(&database, &mut verify_tx, &owner(0), 2).unwrap().is_none());
+    assert!(read_span(&database, &mut verify_tx, &owner(0), 3).unwrap().is_none());
+    drop(verify_tx);
+
+    // `recall_span` over reclaimed range transparently falls back to inline L1 preview.
+    let recalled = read(
+        &mut database,
+        &LedgerOp::RecallSpan(RecallSpanRequest {
+            owner: owner(0),
+            caller_frame_id: None,
+            seq_start: 1,
+            seq_end: 3,
+            byte_offset: 0,
+            keyword_filter: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(reclaimed, 2);
+    assert_eq!(recalled["reclaimed_cold_horizon"], true);
+    assert_eq!(recalled["span_count"], 3);
+    let page = recalled["page_text"].as_str().unwrap();
+    assert!(page.contains("keep user prompt verbatim"));
+    assert!(page.contains("marker_asst_9911"));
+    assert!(page.contains("marker_tool_9922"));
+}

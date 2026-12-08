@@ -23,6 +23,7 @@ mod metadata_read;
 mod metadata_summary;
 pub(crate) mod model_context;
 pub(crate) mod projection_page;
+pub(crate) mod projection_slim;
 pub(crate) mod reconcile_watermarks;
 mod recovery_index;
 pub(crate) mod span_ledger;

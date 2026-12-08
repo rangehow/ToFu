@@ -263,24 +263,30 @@ pub(super) async fn handle_coordination_conversations(
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let Some(page_obj) = page_raw.as_object() else {
-        return Some(v4_internal_error(
-            method,
-            "Malformed conversation list response",
-            path,
-            request_id,
-        ));
+    let (items, has_more) = match page_raw {
+        Value::Object(page_obj) => {
+            let items = page_obj
+                .get("items")
+                .or_else(|| page_obj.get("conversations"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let has_more = page_obj
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (items, has_more)
+        }
+        Value::Array(items) => (items, false),
+        _ => {
+            return Some(v4_internal_error(
+                method,
+                "Malformed conversation list response",
+                path,
+                request_id,
+            ));
+        }
     };
-    let items = page_obj
-        .get("items")
-        .or_else(|| page_obj.get("conversations"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let has_more = page_obj
-        .get("has_more")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
 
     // Fetch live busy conversation IDs from worker_job.active.list.
     let mut busy_ids: HashSet<String> = HashSet::new();

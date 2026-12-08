@@ -56,7 +56,7 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
-fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, HttpError> {
+fn decode_chunked(mut body: &[u8], max_response_bytes: Option<usize>) -> Result<Vec<u8>, HttpError> {
     let mut out = Vec::new();
     loop {
         let line_end = body
@@ -73,10 +73,12 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, HttpError> {
         if body.len() < size {
             return Err(HttpError::Protocol("truncated chunked body".into()));
         }
-        if out.len().saturating_add(size) > MAX_RESPONSE_BYTES {
-            return Err(HttpError::Protocol(format!(
-                "response exceeds {MAX_RESPONSE_BYTES} bytes"
-            )));
+        if let Some(limit) = max_response_bytes {
+            if out.len().saturating_add(size) > limit {
+                return Err(HttpError::Protocol(format!(
+                    "response exceeds {limit} bytes"
+                )));
+            }
         }
         out.extend_from_slice(&body[..size]);
         body = body.get(size + 2..).unwrap_or(&[]);
@@ -127,6 +129,45 @@ pub fn request_json_with_headers(
     body: Option<&Value>,
     headers: &[(&str, String)],
     timeout_secs: f64,
+) -> Result<HttpResponse, HttpError> {
+    request_json_with_headers_and_limit(
+        host,
+        port,
+        method,
+        path,
+        body,
+        headers,
+        timeout_secs,
+        Some(MAX_RESPONSE_BYTES),
+    )
+}
+
+/// Unbounded variant of [`request_json_with_headers`] for operator inspection
+/// endpoints (such as `tofu inspect-conversation`) whose legitimate loopback
+/// transcript responses may exceed the 4 MiB health/control probe cap.
+#[allow(clippy::too_many_arguments)]
+pub fn request_json_with_headers_unbounded(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    headers: &[(&str, String)],
+    timeout_secs: f64,
+) -> Result<HttpResponse, HttpError> {
+    request_json_with_headers_and_limit(host, port, method, path, body, headers, timeout_secs, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_json_with_headers_and_limit(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    headers: &[(&str, String)],
+    timeout_secs: f64,
+    max_response_bytes: Option<usize>,
 ) -> Result<HttpResponse, HttpError> {
     let duration = Duration::from_secs_f64(timeout_secs.clamp(0.05, 3600.0));
     let mut stream = connect_host(host, port, duration)?;
@@ -186,10 +227,12 @@ pub fn request_json_with_headers(
             Ok(0) => break,
             Ok(read) => {
                 raw.extend_from_slice(&buf[..read]);
-                if raw.len() > MAX_RESPONSE_BYTES + MAX_HEADER_OVERHEAD {
-                    return Err(HttpError::Protocol(format!(
-                        "response exceeds {MAX_RESPONSE_BYTES} bytes"
-                    )));
+                if let Some(limit) = max_response_bytes {
+                    if raw.len() > limit + MAX_HEADER_OVERHEAD {
+                        return Err(HttpError::Protocol(format!(
+                            "response exceeds {limit} bytes"
+                        )));
+                    }
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
@@ -227,16 +270,18 @@ pub fn request_json_with_headers(
 
     let mut body_bytes = raw[header_end + 4..].to_vec();
     if chunked {
-        body_bytes = decode_chunked(&body_bytes)?;
+        body_bytes = decode_chunked(&body_bytes, max_response_bytes)?;
     } else if let Some(expected_len) = content_length {
         if body_bytes.len() > expected_len {
             body_bytes.truncate(expected_len);
         }
     }
-    if body_bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(HttpError::Protocol(format!(
-            "response body exceeds {MAX_RESPONSE_BYTES} bytes"
-        )));
+    if let Some(limit) = max_response_bytes {
+        if body_bytes.len() > limit {
+            return Err(HttpError::Protocol(format!(
+                "response body exceeds {limit} bytes"
+            )));
+        }
     }
 
     let raw_body = String::from_utf8_lossy(&body_bytes).into_owned();
@@ -371,7 +416,7 @@ pub fn get_raw(
 
     let mut body_bytes = raw[header_end + 4..].to_vec();
     if chunked {
-        body_bytes = decode_chunked(&body_bytes)?;
+        body_bytes = decode_chunked(&body_bytes, Some(MAX_RESPONSE_BYTES))?;
     } else if let Some(expected_len) = content_length {
         if body_bytes.len() > expected_len {
             body_bytes.truncate(expected_len);
@@ -436,5 +481,33 @@ mod tests {
         assert_eq!(resp.json["ok"], json!(false));
         assert_eq!(resp.json["httpStatus"], json!(403));
         assert_eq!(resp.json["error"], json!("projectPath not in allow-list"));
+    }
+
+    #[test]
+    fn unbounded_request_accepts_payloads_larger_than_probe_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let big = "a".repeat(MAX_RESPONSE_BYTES + 65_536);
+        let body = format!(r#"{{"ok":true,"payload":"{big}"}}"#);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let resp =
+            request_json_with_headers_unbounded("127.0.0.1", port, "GET", "/inspect", None, &[], 5.0)
+                .unwrap();
+        handle.join().unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.json["ok"], json!(true));
+        assert_eq!(
+            resp.json["payload"].as_str().unwrap().len(),
+            MAX_RESPONSE_BYTES + 65_536
+        );
     }
 }

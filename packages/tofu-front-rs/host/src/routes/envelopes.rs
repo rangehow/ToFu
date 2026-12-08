@@ -512,13 +512,18 @@ pub(crate) fn v4_storage_problem(
     db_safe: bool,
 ) -> Response<BoxBody> {
     let status = error.http_status();
-    if db_safe && status == StatusCode::CONFLICT {
+    if status == StatusCode::CONFLICT {
+        let detail = if db_safe {
+            error.code.as_str()
+        } else {
+            "The resource changed concurrently; retry the request."
+        };
         return v4_problem(
             method,
             status,
             "conflict",
             "Conflict",
-            &error.code,
+            detail,
             instance,
             request_id,
         );
@@ -994,5 +999,62 @@ mod tests {
         )
         .expect("positive owner principal");
         assert_eq!(ok.owner_user_id, Some(7));
+    }
+
+    #[tokio::test]
+    async fn v4_storage_problem_maps_conflict_without_tripping_storage_unavailable() {
+        use http_body_util::BodyExt as _;
+
+        let conflict = RouteStorageError::new(
+            "database_conflict",
+            "Conversation changed while reading deliverables",
+            true,
+            None,
+            Some("turn.sync.page".to_owned()),
+        );
+        let resp = v4_storage_problem(
+            &Method::GET,
+            &conflict,
+            "/api/v4/project/coordination/deliverables",
+            "req-conflict",
+            false,
+        );
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "conflict");
+        assert_ne!(body["code"], "storage_unavailable");
+
+        let db_safe_resp = v4_storage_problem(
+            &Method::GET,
+            &conflict,
+            "/api/v4/conversations/c1",
+            "req-conflict-safe",
+            true,
+        );
+        assert_eq!(db_safe_resp.status(), StatusCode::CONFLICT);
+        let bytes = db_safe_resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "conflict");
+        assert_eq!(body["detail"], "database_conflict");
+
+        let outage = RouteStorageError::new(
+            "database_unavailable",
+            "storage host disconnected",
+            true,
+            None,
+            Some("turn.sync.page".to_owned()),
+        );
+        let outage_resp = v4_storage_problem(
+            &Method::GET,
+            &outage,
+            "/api/v4/project/coordination/deliverables",
+            "req-outage",
+            false,
+        );
+        assert_eq!(outage_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = outage_resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "storage_unavailable");
     }
 }

@@ -161,7 +161,7 @@ export function blockFromSegment(
     source: segment,
     toolCallId: segment.id,
     name: segment.name,
-    input: segment.input,
+    input: segment.input ?? richRound?.toolArgs,
     result: segment.result,
     ...(richRound ? { round: richRound } : {}),
   };

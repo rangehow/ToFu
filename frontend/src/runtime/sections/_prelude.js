@@ -27,6 +27,7 @@ import { refreshTimerCountdowns, toggleTimerWatcher, toggleTimerInstruction, tog
 // Temporary multimedia receipt port; remove with retained tool dispatch.
 import { renderProjectReceipt } from '../conversation/ui/project-receipt';
 import { renderMotionCard } from '../conversation/ui/motion-card';
+import { createCinemaDirectorController } from '../conversation/ui/cinema-director/controller';
 import { createWorkUnitTracker } from '../conversation/ui/work-unit/tracker';
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
 import { observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';

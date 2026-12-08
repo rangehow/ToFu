@@ -426,6 +426,7 @@ pub(super) fn ordinary_config(
         "autoApply",
         "langCorrectionEnabled",
         "humanGuidanceEnabled",
+        "cinemaMode",
         "uiLang",
     ] {
         if let Some(value) = setting(key) {
@@ -964,6 +965,7 @@ pub(super) async fn submit(
         "autoApply",
         "langCorrectionEnabled",
         "humanGuidanceEnabled",
+        "cinemaMode",
         "uiLang",
     ]
     .into_iter()

@@ -81964,6 +81964,420 @@ paths:
         documented: true
         owner: routes/api_v1/motion.py
         handler: set_subtitle_style_route
+  /api/v4/motion/cinema/file:
+    get:
+      operationId: api_v1_motion_v4_cinema_file_get
+      tags:
+      - motion
+      summary: Serve an owner-confined Cinema Director media artifact
+      description: Serves workspace-confined image, video, or audio artifacts belonging to an owned conversation with conditional ETag and HTTP Range support.
+      parameters:
+      - name: conv_id
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: path
+        in: query
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+            video/mp4:
+              schema:
+                type: string
+                format: binary
+            audio/wav:
+              schema:
+                type: string
+                format: binary
+            audio/mpeg:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Partial content
+          content:
+            video/mp4:
+              schema:
+                type: string
+                format: binary
+            audio/wav:
+              schema:
+                type: string
+                format: binary
+            audio/mpeg:
+              schema:
+                type: string
+                format: binary
+        '304':
+          description: Not modified
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '416':
+          description: Range not satisfiable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-raw-success-response: true
+      x-tofu-route:
+        rule: /api/v4/motion/cinema/file
+        transport: http
+        responseContract: tofu.api/v4
+        rawSuccess: true
+        summary: Serve an owner-confined Cinema Director media artifact
+        tags:
+        - motion
+        scope: ''
+        public: false
+        requiredScopes: null
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs
+        handler: cinema_file
+  /api/v4/motion/cinema/workspace:
+    get:
+      operationId: api_v1_motion_v4_cinema_workspace_get
+      tags:
+      - motion
+      summary: Inspect Cinema Director workspace state, stages, spend and artifacts
+      description: Returns the live 6-stage pipeline progress, spend ledger total, approved quotes, taste summary, cut versions, and media artifacts for an owned conversation.
+      parameters:
+      - name: conv_id
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: project_dir
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/motion/cinema/workspace
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Inspect Cinema Director workspace state, stages, spend and artifacts
+        tags:
+        - motion
+        scope: ''
+        public: false
+        requiredScopes: null
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs
+        handler: cinema_workspace
+  /api/v4/motion/cinema/approve-quote:
+    post:
+      operationId: api_v1_motion_v4_cinema_approve_quote_post
+      tags:
+      - motion
+      summary: Sign and persist owner approval for a Cinema Director cost quote
+      description: Issues an owner-bound cryptographic ApprovalToken for quote_hash and persists it to approvals.json inside the conversation workspace.
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/motion/cinema/approve-quote
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Sign and persist owner approval for a Cinema Director cost quote
+        tags:
+        - motion
+        scope: ''
+        public: false
+        requiredScopes: null
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs
+        handler: cinema_approve_quote
+  /api/v4/motion/cinema/taste:
+    post:
+      operationId: api_v1_motion_v4_cinema_taste_post
+      tags:
+      - motion
+      summary: Persist Cinema Director candidate ratings and compute taste summary
+      description: Saves human candidate plate ratings and writes taste_summary.json for director guidance.
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/motion/cinema/taste
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Persist Cinema Director candidate ratings and compute taste summary
+        tags:
+        - motion
+        scope: ''
+        public: false
+        requiredScopes: null
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs
+        handler: cinema_taste
   /api/v4/slides/{task_id}/file:
     get:
       operationId: api_v1_slides_v4_serve_deck_file_0_get

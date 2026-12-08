@@ -1,0 +1,463 @@
+/** Single-owner interactive controller for Cinema Director UX:
+ * - Delegated click handling on pure `motion-card/cinema.ts` cards (`zoom` lightbox,
+ *   one-click `approve-quote`, `use-cheaper`, visual candidate tasting grid, `quick-prompt`)
+ * - Live Cinema Director Toolbar (`#cinemaModeToolbar`) 6-stage pipeline progress,
+ *   cumulative spend badge, starter prompt chips, and collapsible Workspace Artifacts drawer.
+ */
+import { escapeHtml } from "../../../html-safety";
+
+export interface CinemaApiFacade {
+  cinemaFileUrl(convId: string, filePath: string): string;
+  cinemaWorkspace(convId: string, projectDir?: string): Promise<unknown>;
+  cinemaApproveQuote(body: Record<string, unknown>): Promise<unknown>;
+  cinemaSubmitTaste(body: Record<string, unknown>): Promise<unknown>;
+}
+
+export interface CinemaDirectorPorts {
+  getConvId(): string;
+  isCinemaMode(): boolean;
+  getApi(): CinemaApiFacade | null;
+  sendPrompt(text: string): void;
+  fillPrompt(text: string): void;
+  showToast?(message: string, type?: string): void;
+}
+
+interface WorkspaceStage {
+  id?: string;
+  status?: string;
+}
+
+interface WorkspaceArtifact {
+  name?: string;
+  path?: string;
+  kind?: string;
+  size_bytes?: number;
+}
+
+interface WorkspaceSnapshot {
+  conv_id?: string;
+  workspace_exists?: boolean;
+  project_dir?: string;
+  stages?: WorkspaceStage[];
+  cut_versions?: number[];
+  latest_video?: string | null;
+  latest_audio?: string | null;
+  lock_sheet?: string | null;
+  spend?: {
+    total_usd?: number;
+    entries?: number;
+    approved_quotes?: { quote_hash?: string; max_usd?: number }[];
+  };
+  artifacts?: WorkspaceArtifact[];
+}
+
+const STAGE_LABELS: Readonly<Record<string, string>> = {
+  forensics: "① 拉片",
+  plates: "② 选图",
+  lock: "③ 锁锚",
+  motion: "④ 动态",
+  score: "⑤ 配乐",
+  final: "⑥ 成片",
+};
+
+const STARTER_PROMPTS: Readonly<Record<string, string>> = {
+  forensics:
+    "请先检查本机视频制作环境（motion_video_env_check），我想先拉片拆解一条参考短片并制定我们的电影级分镜方案。请告诉我需要我提供什么素材或参考视频链接/路径。",
+  scratch:
+    "我想从零策划并制作一条 15 秒电影级短片。请先检查环境，给我一版 6 镜头的分镜与视觉锚点设计方案，并通过 cinema_cost_quote 给出分项预算报价，等我在卡片上点击批准后再开始生成素材。",
+  score:
+    "请检查工作区里已有的视频剪辑与音频分轨，帮我规划单乐器分轨卡点配乐方案，先通过 cinema_cost_quote 报价，批准后再生成分轨并渲染 motion-audio-v2 卡点母带。",
+};
+
+function unwrapData<T>(resp: unknown): T | null {
+  if (!resp || typeof resp !== "object") return null;
+  const rec = resp as Record<string, unknown>;
+  if (rec.data && typeof rec.data === "object") return rec.data as T;
+  return rec as T;
+}
+
+export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
+  let installed = false;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let drawerOpen = false;
+  let lastSnapshot: WorkspaceSnapshot | null = null;
+  let approvedHashes = new Set<string>();
+
+  function closeLightbox(doc: Document): void {
+    const lb = doc.getElementById("cinemaLightbox");
+    if (lb) lb.remove();
+  }
+
+  function openLightbox(doc: Document, src: string, caption: string): void {
+    if (!src) return;
+    closeLightbox(doc);
+    const overlay = doc.createElement("div");
+    overlay.id = "cinemaLightbox";
+    overlay.className = "cinema-lightbox";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", caption || "Media Preview");
+    overlay.innerHTML =
+      `<div class="cinema-lightbox-backdrop" data-cinema-action="close-lightbox"></div>`
+      + `<div class="cinema-lightbox-sheet">`
+      + `<div class="cinema-lightbox-header">`
+      + `<span class="cinema-lightbox-caption">${escapeHtml(caption || "预览")}</span>`
+      + `<div class="cinema-lightbox-tools">`
+      + `<a class="cinema-btn cinema-btn-secondary" href="${escapeHtml(src)}" download>下载原图</a>`
+      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-cinema-action="close-lightbox">关闭 (Esc)</button>`
+      + `</div></div>`
+      + `<div class="cinema-lightbox-body"><img class="cinema-lightbox-img" src="${escapeHtml(src)}" alt="${escapeHtml(caption)}" /></div>`
+      + `</div>`;
+    doc.body.appendChild(overlay);
+  }
+
+  function syncApprovedQuoteBars(doc: Document): void {
+    if (!approvedHashes.size) return;
+    doc.querySelectorAll<HTMLElement>("[data-cinema-quote-bar]").forEach((bar) => {
+      const hash = bar.dataset.quoteHash || "";
+      if (!hash || !approvedHashes.has(hash)) return;
+      bar.classList.add("cinema-approved");
+      const approveBtn = bar.querySelector<HTMLButtonElement>('[data-cinema-action="approve-quote"]');
+      if (approveBtn) {
+        approveBtn.disabled = true;
+        approveBtn.textContent = "✓ 已批准";
+      }
+      const status = bar.querySelector<HTMLElement>("[data-cinema-status]");
+      if (status && !status.textContent) {
+        status.textContent = "预算已签署并生效";
+      }
+    });
+  }
+
+  function renderToolbarSnapshot(doc: Document, snap: WorkspaceSnapshot | null): void {
+    const stepper = doc.getElementById("cinemaStageStepper");
+    const spendEl = doc.getElementById("cinemaSpendPill");
+    const countEl = doc.getElementById("cinemaArtifactsCount");
+    const starters = doc.getElementById("cinemaStarterChips");
+    const drawer = doc.getElementById("cinemaArtifactsDrawer");
+
+    const stages = Array.isArray(snap?.stages) && snap.stages.length
+      ? snap.stages
+      : Object.keys(STAGE_LABELS).map((id, idx) => ({ id, status: idx === 0 ? "active" : "pending" }));
+    if (stepper) {
+      stepper.innerHTML = stages
+        .map((st) => {
+          const id = String(st.id || "");
+          const status = String(st.status || "pending");
+          const label = STAGE_LABELS[id] || id;
+          return `<span class="cinema-stage-pill cinema-stage-${escapeHtml(status)}" data-stage="${escapeHtml(id)}">${escapeHtml(label)}</span>`;
+        })
+        .join("");
+    }
+
+    const totalUsd = typeof snap?.spend?.total_usd === "number" ? snap.spend.total_usd : 0;
+    if (spendEl) {
+      spendEl.textContent = `$${totalUsd.toFixed(2)}`;
+      spendEl.title = `本项目累计生成花费 $${totalUsd.toFixed(4)} USD`;
+    }
+
+    approvedHashes = new Set(
+      (snap?.spend?.approved_quotes || [])
+        .map((q) => String(q.quote_hash || ""))
+        .filter(Boolean),
+    );
+    syncApprovedQuoteBars(doc);
+
+    const artifacts = Array.isArray(snap?.artifacts) ? snap.artifacts : [];
+    if (countEl) {
+      countEl.textContent = String(artifacts.length);
+    }
+    if (starters) {
+      starters.style.display = artifacts.length === 0 ? "flex" : "none";
+    }
+    if (drawer) {
+      drawer.classList.toggle("open", drawerOpen);
+      if (drawerOpen) {
+        renderArtifactsDrawer(drawer, snap);
+      }
+    }
+  }
+
+  function renderArtifactsDrawer(drawer: HTMLElement, snap: WorkspaceSnapshot | null): void {
+    const api = ports.getApi();
+    const convId = snap?.conv_id || ports.getConvId();
+    const artifacts = Array.isArray(snap?.artifacts) ? snap.artifacts : [];
+    if (!artifacts.length || !api || !convId) {
+      drawer.innerHTML = `<div class="cinema-drawer-empty">工作区暂无素材。点击下方快捷起手式或直接描述你想拍的短片即可开始。</div>`;
+      return;
+    }
+    const itemsHtml = artifacts
+      .map((art) => {
+        const p = String(art.path || "");
+        const name = String(art.name || p);
+        const kind = String(art.kind || "");
+        const url = api.cinemaFileUrl(convId, p);
+        if (kind === "image") {
+          return `<button type="button" class="cinema-drawer-item cinema-drawer-img-item" data-cinema-action="zoom"`
+            + ` data-cinema-src="${escapeHtml(url)}" data-cinema-caption="${escapeHtml(p)}">`
+            + `<img src="${escapeHtml(url)}" alt="${escapeHtml(name)}" loading="lazy" />`
+            + `<span class="cinema-drawer-name">${escapeHtml(name)}</span>`
+            + `</button>`;
+        }
+        if (kind === "video") {
+          return `<div class="cinema-drawer-item cinema-drawer-media-item">`
+            + `<video src="${escapeHtml(url)}" controls playsinline preload="metadata"></video>`
+            + `<span class="cinema-drawer-name">${escapeHtml(name)}</span>`
+            + `</div>`;
+        }
+        return `<div class="cinema-drawer-item cinema-drawer-media-item">`
+          + `<audio src="${escapeHtml(url)}" controls preload="metadata"></audio>`
+          + `<span class="cinema-drawer-name">${escapeHtml(name)}</span>`
+          + `</div>`;
+      })
+      .join("");
+    drawer.innerHTML = `<div class="cinema-drawer-strip">${itemsHtml}</div>`;
+  }
+
+  async function refresh(explicitConvId?: string): Promise<void> {
+    if (typeof document === "undefined") return;
+    const convId = (explicitConvId || ports.getConvId() || "").trim();
+    const api = ports.getApi();
+    if (!convId || !api) {
+      lastSnapshot = null;
+      renderToolbarSnapshot(document, null);
+      return;
+    }
+    try {
+      const resp = await api.cinemaWorkspace(convId);
+      const snap = unwrapData<WorkspaceSnapshot>(resp);
+      lastSnapshot = snap;
+      renderToolbarSnapshot(document, snap);
+    } catch {
+      // Non-fatal: toolbar degrades gracefully to default 6-stage pills.
+      renderToolbarSnapshot(document, lastSnapshot);
+    }
+  }
+
+  function scheduleRefresh(): void {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      if (ports.isCinemaMode() || document.querySelector("[data-cinema-quote-bar], .ptool-cinema-block")) {
+        void refresh();
+      }
+    }, 350);
+  }
+
+  async function handleApproveQuote(btn: HTMLButtonElement): Promise<void> {
+    const bar = btn.closest<HTMLElement>("[data-cinema-quote-bar]");
+    const quoteHash = btn.dataset.quoteHash || bar?.dataset.quoteHash || "";
+    const convId = bar?.dataset.convId || ports.getConvId() || "";
+    const projectDir = btn.dataset.projectDir || bar?.dataset.projectDir || "";
+    const capInput = bar?.querySelector<HTMLInputElement>("[data-cinema-cap]");
+    const statusEl = bar?.querySelector<HTMLElement>("[data-cinema-status]");
+    const api = ports.getApi();
+    if (!quoteHash || !convId || !api) {
+      ports.showToast?.("请先发送一条消息创建会话后再批准预算", "warning");
+      return;
+    }
+    const maxUsd = Number(capInput?.value || btn.dataset.baseUsd || "1");
+    if (!Number.isFinite(maxUsd) || maxUsd <= 0) {
+      ports.showToast?.("请输入有效的预算上限（美元）", "error");
+      return;
+    }
+    btn.disabled = true;
+    const prevLabel = btn.textContent || "";
+    btn.textContent = "签署中…";
+    try {
+      const body: Record<string, unknown> = {
+        conv_id: convId,
+        quote_hash: quoteHash,
+        max_usd: maxUsd,
+      };
+      if (projectDir) body.project_dir = projectDir;
+      await api.cinemaApproveQuote(body);
+      approvedHashes.add(quoteHash);
+      bar?.classList.add("cinema-approved");
+      btn.textContent = `✓ 已批准 ($${maxUsd.toFixed(2)})`;
+      if (statusEl) statusEl.textContent = "服务端已签名并落盘 approvals.json";
+      ports.showToast?.(`预算上限 $${maxUsd.toFixed(2)} 已批准，导演将继续生成`, "success");
+      void refresh(convId);
+      ports.sendPrompt(
+        `我已在界面点击批准本次预算报价（quote_hash: ${quoteHash}，批准上限 $${maxUsd.toFixed(2)} USD）。请直接使用该 quote_hash 继续执行生成步骤。`,
+      );
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (statusEl) statusEl.textContent = `批准失败：${msg}`;
+      ports.showToast?.(`批准预算失败：${msg}`, "error");
+    }
+  }
+
+  async function handleSubmitTaste(btn: HTMLButtonElement): Promise<void> {
+    const panel = btn.closest<HTMLElement>("[data-cinema-taste-form]");
+    const convId = panel?.dataset.convId || ports.getConvId() || "";
+    const projectDir = panel?.dataset.projectDir || "";
+    const statusEl = panel?.querySelector<HTMLElement>("[data-cinema-taste-status]");
+    const api = ports.getApi();
+    if (!panel || !convId || !api) return;
+
+    const ratings: Record<string, unknown>[] = [];
+    const likedNames: string[] = [];
+    const rejectedNames: string[] = [];
+    panel.querySelectorAll<HTMLElement>("[data-cinema-plate]").forEach((card) => {
+      const plateId = card.dataset.cinemaPlate || "";
+      if (!plateId) return;
+      const activeVerdictBtn = card.querySelector<HTMLButtonElement>('[data-cinema-action="rate-plate"].active');
+      const verdict = activeVerdictBtn?.dataset.verdict || "";
+      const tags: string[] = [];
+      card.querySelectorAll<HTMLButtonElement>('[data-cinema-action="toggle-tag"].active').forEach((chip) => {
+        if (chip.dataset.tag) tags.push(chip.dataset.tag);
+      });
+      if (!verdict && !tags.length) return;
+      if (verdict === "like") likedNames.push(plateId);
+      if (verdict === "reject") rejectedNames.push(plateId);
+      ratings.push({
+        candidate_id: plateId,
+        shot_id: plateId,
+        modality: "image",
+        moving: tags.includes("moving"),
+        verdict: verdict || "neutral",
+        tags,
+      });
+    });
+
+    if (!ratings.length) {
+      ports.showToast?.("请先为至少一张候选图点选 👍 留用 / 👎 淘汰 或特征标签", "warning");
+      return;
+    }
+
+    btn.disabled = true;
+    const prevLabel = btn.textContent || "";
+    btn.textContent = "提交中…";
+    try {
+      const body: Record<string, unknown> = { conv_id: convId, ratings };
+      if (projectDir) body.project_dir = projectDir;
+      await api.cinemaSubmitTaste(body);
+      btn.textContent = "✓ 品鉴已同步";
+      if (statusEl) statusEl.textContent = `已保存 ${ratings.length} 条品鉴至 taste_summary.json`;
+      void refresh(convId);
+      const summaryParts = [
+        likedNames.length ? `留用：${likedNames.join("、")}` : "",
+        rejectedNames.length ? `淘汰：${rejectedNames.join("、")}` : "",
+      ].filter(Boolean);
+      ports.sendPrompt(
+        `我已完成候选画面品鉴并写入 taste_summary.json（${summaryParts.join("；") || `共 ${ratings.length} 项评分`}）。请读取 taste_summary.json，按我的审美偏好锁定最终锚点或重绘淘汰镜头。`,
+      );
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (statusEl) statusEl.textContent = `提交失败：${msg}`;
+      ports.showToast?.(`提交品鉴失败：${msg}`, "error");
+    }
+  }
+
+  function install(doc: Document): void {
+    if (installed || !doc) return;
+    installed = true;
+
+    doc.addEventListener("click", (ev) => {
+      const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>("[data-cinema-action]");
+      if (!target) return;
+      const action = target.dataset.cinemaAction || "";
+      if (!action) return;
+
+      if (action === "zoom") {
+        ev.preventDefault();
+        openLightbox(doc, target.dataset.cinemaSrc || "", target.dataset.cinemaCaption || "");
+        return;
+      }
+      if (action === "close-lightbox") {
+        ev.preventDefault();
+        closeLightbox(doc);
+        return;
+      }
+      if (action === "approve-quote") {
+        ev.preventDefault();
+        void handleApproveQuote(target as HTMLButtonElement);
+        return;
+      }
+      if (action === "use-cheaper") {
+        ev.preventDefault();
+        const qh = target.dataset.quoteHash || "";
+        ports.sendPrompt(
+          `请将刚才报价（${qh.slice(0, 12)}）切换为更便宜的官方认证模型档位，重新调用 cinema_cost_quote 给出新报价后再等我批准。`,
+        );
+        return;
+      }
+      if (action === "rate-plate") {
+        ev.preventDefault();
+        const card = target.closest<HTMLElement>("[data-cinema-plate]");
+        const wasActive = target.classList.contains("active");
+        card?.querySelectorAll<HTMLButtonElement>('[data-cinema-action="rate-plate"]').forEach((b) => {
+          b.classList.remove("active");
+          b.setAttribute("aria-pressed", "false");
+        });
+        if (!wasActive) {
+          target.classList.add("active");
+          target.setAttribute("aria-pressed", "true");
+        }
+        return;
+      }
+      if (action === "toggle-tag") {
+        ev.preventDefault();
+        const active = target.classList.toggle("active");
+        target.setAttribute("aria-pressed", active ? "true" : "false");
+        return;
+      }
+      if (action === "submit-taste") {
+        ev.preventDefault();
+        void handleSubmitTaste(target as HTMLButtonElement);
+        return;
+      }
+      if (action === "quick-prompt") {
+        ev.preventDefault();
+        const prompt = target.dataset.cinemaPrompt || "";
+        if (prompt) ports.sendPrompt(prompt);
+        return;
+      }
+      if (action === "starter") {
+        ev.preventDefault();
+        const key = target.dataset.cinemaStarter || "";
+        const prompt = STARTER_PROMPTS[key] || "";
+        if (prompt) ports.fillPrompt(prompt);
+        return;
+      }
+      if (action === "toggle-drawer") {
+        ev.preventDefault();
+        drawerOpen = !drawerOpen;
+        const btn = doc.getElementById("cinemaDrawerToggleBtn");
+        btn?.classList.toggle("active", drawerOpen);
+        const drawer = doc.getElementById("cinemaArtifactsDrawer");
+        if (drawer) {
+          drawer.classList.toggle("open", drawerOpen);
+          if (drawerOpen) {
+            renderArtifactsDrawer(drawer, lastSnapshot);
+            void refresh();
+          }
+        }
+      }
+    });
+
+    doc.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        closeLightbox(doc);
+      }
+    });
+  }
+
+  return Object.freeze({
+    install,
+    refresh,
+    scheduleRefresh,
+    closeDrawer() {
+      drawerOpen = false;
+      if (typeof document !== "undefined") {
+        document.getElementById("cinemaArtifactsDrawer")?.classList.remove("open");
+        document.getElementById("cinemaDrawerToggleBtn")?.classList.remove("active");
+      }
+    },
+  });
+}

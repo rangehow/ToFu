@@ -6557,6 +6557,71 @@
       "handler": "motion_audio_contract"
     },
     {
+      "method": "POST",
+      "path": "/api/v4/motion/cinema/approve-quote",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Sign and persist owner approval for a Cinema Director cost quote",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_approve_quote"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/motion/cinema/file",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "rawSuccess": true,
+      "summary": "Serve an owner-confined Cinema Director media artifact",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_file"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/motion/cinema/taste",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Persist Cinema Director candidate ratings and compute taste summary",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_taste"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/motion/cinema/workspace",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Inspect Cinema Director workspace state, stages, spend and artifacts",
+      "tags": [
+        "motion"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
+      "handler": "cinema_workspace"
+    },
+    {
       "method": "GET",
       "path": "/api/v4/motion/shot-recipes",
       "transport": "http",

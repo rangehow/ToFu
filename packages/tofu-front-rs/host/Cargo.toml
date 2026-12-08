@@ -39,6 +39,7 @@ tofu-oauth = { path = "../../tofu-oauth" }
 tofu-agent-runtime = { path = "../../tofu-agent-runtime" }
 tofu-core-utils = { path = "../../tofu-core-utils" }
 tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
+tofu-media-studio = { path = "../../tofu-media-studio" }
 tofu-search-native = { path = "../../tofu-search/rust" }
 flate2 = "1"
 tar = "0.4"

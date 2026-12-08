@@ -96,6 +96,7 @@ function newChat() {
     prevConv.activeFlow = activeFlow || '';
     prevConv.imageGenEnabled = !!imageGenEnabled;
     prevConv.imageGenMode = !!imageGenMode;
+    prevConv.cinemaMode = typeof cinemaMode !== 'undefined' ? !!cinemaMode : false;
     if (imageGenMode) {
       prevConv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
       prevConv.imageGenProviderId = _igSelectedProviderId || '';
@@ -212,6 +213,9 @@ function loadConversation(id, options = {}) {
       humanGuidanceEnabled: !!humanGuidanceEnabled,
       disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
     };
+    if (typeof cinemaMode !== 'undefined' && Boolean(prevConv.cinemaMode) !== !!cinemaMode) {
+      outgoingSettings.cinemaMode = !!cinemaMode;
+    }
     if (imageGenMode) {
       outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
       outgoingSettings.imageGenProviderId = _igSelectedProviderId || '';
@@ -255,6 +259,7 @@ function loadConversation(id, options = {}) {
   runtimeScope.PaperPreviewPresentation?.activateConversation(id);
   runtimeScope.Artifacts?.refreshConversationFiles?.();
   runtimeScope.activateTurnCtxConversation?.(id);
+  if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.refresh?.(id);
   /* If loading a conv that doesn't belong to the active folder view, exit it */
   if (typeof getActiveFolderId === 'function' && getActiveFolderId()) {
     const _loadedConv = conversations.find(c => c.id === id);
@@ -813,6 +818,7 @@ function _buildToolbarOverrides() {
     browserEnabled,
     imageGenEnabled,
     imageGenMode,
+    cinemaMode: typeof cinemaMode !== 'undefined' ? !!cinemaMode : false,
     imageGenModel: _igSelectedModel,
     imageGenProviderId: _igSelectedProviderId,
     imageGenCount: _igSelectedCount,

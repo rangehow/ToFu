@@ -1292,20 +1292,44 @@ fn execute_conversation_attempt(
     }
     let disabled_tools = super::super::tools::surface::disabled_tool_set(&attempt_config);
     let caller_supplied_tools = attempt["config"].get("tools").is_some();
+    let cinema_mode = attempt_config
+        .get("cinemaMode")
+        .or_else(|| attempt_config.get("cinema_mode"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let explicit_workspace_path = attempt_config
+        .get("workspace")
+        .or_else(|| attempt_config.get("projectPath"))
+        .or_else(|| attempt_config.get("workingDir"))
+        .or_else(|| attempt_config.get("working_dir"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let auto_cinema_workspace =
+        if cinema_mode && response_publication.is_none() && explicit_workspace_path.is_none() {
+            let slug: String = conversation_id
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(96)
+                .collect();
+            if slug.is_empty() {
+                None
+            } else {
+                let dir = ctx.data_root.join("cinema_projects").join(slug);
+                let _ = std::fs::create_dir_all(&dir);
+                Some(dir)
+            }
+        } else {
+            None
+        };
     let workspace_preview = response_publication
         .as_ref()
         .map(|publication| publication.path.clone())
-        .unwrap_or_else(|| {
-            attempt_config
-                .get("workspace")
-                .or_else(|| attempt_config.get("projectPath"))
-                .or_else(|| attempt_config.get("workingDir"))
-                .or_else(|| attempt_config.get("working_dir"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| ctx.data_root.clone())
-        });
+        .or_else(|| explicit_workspace_path.clone())
+        .or_else(|| auto_cinema_workspace.clone())
+        .unwrap_or_else(|| ctx.data_root.clone());
     let canonical_data_root = ctx
         .data_root
         .canonicalize()
@@ -1325,7 +1349,8 @@ fn execute_conversation_attempt(
         || attempt_config
             .get("projectPath")
             .and_then(Value::as_str)
-            .is_some_and(is_external_project_path);
+            .is_some_and(is_external_project_path)
+        || auto_cinema_workspace.is_some();
     let has_git_workspace = workspace_preview.join(".git").exists();
     let is_ledger_cold_resume = has_resume_source
         || matches!(
@@ -1605,17 +1630,9 @@ fn execute_conversation_attempt(
     let workspace_dir = response_publication
         .as_ref()
         .map(|publication| publication.path.clone())
-        .unwrap_or_else(|| {
-            attempt_config
-                .get("workspace")
-                .or_else(|| attempt_config.get("projectPath"))
-                .or_else(|| attempt_config.get("workingDir"))
-                .or_else(|| attempt_config.get("working_dir"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| ctx.data_root.clone())
-        });
+        .or(explicit_workspace_path)
+        .or(auto_cinema_workspace)
+        .unwrap_or_else(|| ctx.data_root.clone());
     let extra_workspace_roots: Vec<PathBuf> = attempt_config
         .get("projectPaths")
         .and_then(Value::as_array)
@@ -1644,6 +1661,24 @@ fn execute_conversation_attempt(
         .or_else(|| attempt_config.get("frame_id"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let media_config_dir = if ctx.data_root.join("config").is_dir() {
+        ctx.data_root.join("config")
+    } else {
+        ctx.data_root.clone()
+    };
+    let media_tenant_id = attempt_config
+        .get("tenantId")
+        .or_else(|| attempt_config.get("tenant_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let media_provider = super::super::tools::media_provider_exec::build_storage_media_provider(
+        Arc::clone(&ctx.client),
+        media_config_dir,
+        Some(Arc::clone(&ctx.oauth_manager)),
+        media_tenant_id,
+        turn_web_cfg.clone(),
+    );
     let mut tools = ProductionToolPort::new(
         workspace_dir,
         ctx.owner_user_id,
@@ -1654,6 +1689,7 @@ fn execute_conversation_attempt(
     .with_storage(Arc::clone(&ctx.client), conversation_id)
     .with_frame_id(frame_id)
     .with_web(turn_web_cfg)
+    .with_media_provider(media_provider)
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_session_role(session_role)
     .with_data_root(ctx.data_root.clone())

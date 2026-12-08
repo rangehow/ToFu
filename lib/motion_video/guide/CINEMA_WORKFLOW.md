@@ -17,9 +17,18 @@
    on any workspace asset.
 2. **Never spend before quoting.** Paid generation (`generate_image`, `generate_video`,
    `generate_audio_stem`) is hard-gated at the tool boundary. Always call
-   `cinema_cost_quote`, show the itemised cost, `1.5×` retry ceiling, and cheaper
-   verified alternatives to the user, and obtain an explicit `approval_token` before
-   calling any paid media generator.
+   `cinema_cost_quote` (with `project_dir: ".tofu_cinema"`), present the quote card to
+   the user, and STOP until the user clicks **「✓ 批准预算并继续」** in the UI (which
+   server-signs and persists `<project_dir>/approvals.json`). Once approved, pass the
+   approved `quote_hash` and `estimated_cost_usd` directly — no need to transcribe any
+   64-char signature.
+3. **First-class Cinema Director Mode (`cinemaMode`).** In the ToFu browser composer,
+   click `...` → **「导演模式」** to activate an isolated per-conversation workspace
+   (`<data_root>/cinema_projects/<conv_id>/` when no external project is attached),
+   auto-inject the Cinema Director system prompt, surface the live 6-stage progress bar +
+   cumulative `$USD` spend badge + Workspace Artifacts drawer, and unlock inline image
+   lightbox, `<video>` / `<audio>` players, one-click budget approval, and the visual
+   candidate tasting grid directly inside chat cards.
 3. **Immutable cuts, reversible iteration.** Never overwrite `cut_vN.json`. Every edit
    writes `cut_v(N+1).json` via `cinema_render_cutlist(save_version_dir=...)`, records
    a structured diff in `changelog.jsonl`, and can be compared vertically against `vN`

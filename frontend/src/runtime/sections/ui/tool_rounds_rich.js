@@ -49,7 +49,18 @@ function _renderConvMetaBlock(round, svg, q, badgeHtml) {
 const _motionCardPorts = Object.freeze({
   text: (key, fallback) => typeof t === 'function' ? t(key, fallback) : fallback,
   scanWorkUnits: () => { if (typeof _wuScanSoon === 'function') _wuScanSoon(); },
+  convId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
+  resolveCinemaFileUrl: (convId, filePath) => (
+    typeof Api !== 'undefined' && Api?.motion?.cinemaFileUrl
+      ? Api.motion.cinemaFileUrl(convId, filePath)
+      : `/api/v4/motion/cinema/file?conv_id=${encodeURIComponent(convId)}&path=${encodeURIComponent(filePath)}`
+  ),
 });
 function _renderMotionVideoBlock(round, svg, q, badgeHtml) {
+  const tn = round?.toolName || '';
+  if (tn.startsWith('cinema_') || tn === 'generate_image' || tn === 'generate_video'
+      || tn === 'generate_audio_stem' || tn === 'inspect_image' || tn === 'inspect_video') {
+    if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.scheduleRefresh();
+  }
   return renderMotionCard(round, svg, badgeHtml, _motionCardPorts);
 }

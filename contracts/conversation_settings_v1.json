@@ -34,6 +34,7 @@
     "activeFlow": {"author": "composer", "adopt": true, "cache": true},
     "imageGenEnabled": {"author": "composer", "adopt": true, "cache": true},
     "imageGenMode": {"author": "composer", "adopt": true, "cache": true},
+    "cinemaMode": {"author": "composer", "adopt": true, "cache": true},
     "imageGenModel": {"author": "composer", "adopt": true, "cache": true},
     "imageGenProviderId": {"author": "composer", "adopt": true, "cache": true},
     "imageGenCount": {"author": "composer", "adopt": true, "cache": true},

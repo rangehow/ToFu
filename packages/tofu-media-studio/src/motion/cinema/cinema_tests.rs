@@ -9,7 +9,8 @@ use super::anchor_lock::{
     detect_anchor, lock_plates_batch, screen_arc_y, solve_framing, AnchorMode,
 };
 use super::budget::{
-    build_cost_quote, issue_approval_token, read_ledger_total_usd, record_spend_and_check_budget,
+    build_cost_quote, issue_approval_token, list_approval_records, load_approval_record,
+    read_ledger_total_usd, record_spend_and_check_budget, save_approval_record,
     verify_approval_token, CostQuoteItem, CostQuoteRequest, LedgerEntry, MediaSpendKind,
 };
 use super::cadence::{analyze_frames_cadence, CadenceStatus};
@@ -666,10 +667,19 @@ fn budget_quote_approval_token_and_ledger_gate_enforce_caps() {
     assert_eq!(quote["exceeds_budget_cap"], false);
     let qhash = quote["quote_hash"].as_str().unwrap();
 
-    let token = issue_approval_token(qhash, "owner-1", 0.50);
+    let token = issue_approval_token(qhash, "user:1", 0.50);
     assert!(verify_approval_token(&token, qhash, 0.35).is_ok());
     assert!(verify_approval_token(&token, qhash, 0.75).is_err());
     assert!(verify_approval_token(&token, "wrong-hash", 0.10).is_err());
+
+    // Durable approval persistence round-trip
+    let approval_path = save_approval_record(&dir, &token).unwrap();
+    assert!(approval_path.is_file());
+    let loaded = load_approval_record(&dir, qhash).unwrap().unwrap();
+    assert_eq!(loaded.signature, token.signature);
+    assert_eq!(loaded.approved_by, "user:1");
+    assert_eq!(list_approval_records(&dir).unwrap().len(), 1);
+    assert!(load_approval_record(&dir, "nonexistent").unwrap().is_none());
 
     let entry1 = LedgerEntry {
         timestamp_ms: 1,

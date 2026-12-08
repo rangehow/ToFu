@@ -3,7 +3,12 @@
  */
 import type { I18nKey } from '../../../i18n';
 export type MotionText = (key: I18nKey, fallback: string) => string;
-export interface MotionCardPorts { text: MotionText; scanWorkUnits?(): void }
+export interface MotionCardPorts {
+  text: MotionText;
+  scanWorkUnits?(): void;
+  convId?: string | (() => string);
+  resolveCinemaFileUrl?(convId: string, filePath: string): string;
+}
 export interface MotionRound {
   toolName?: string; query?: string; roundNum?: string | number; toolContent?: unknown;
   results?: { snippet?: unknown; workUnitRef?: { taskId?: unknown; kind?: unknown } }[];

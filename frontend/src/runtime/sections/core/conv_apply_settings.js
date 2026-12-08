@@ -39,6 +39,7 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
     if (settings[key] !== undefined) conv[key] = settings[key];
   }
   if (settings.planMode !== undefined) conv.planMode = settings.planMode === true;
+  if (settings.cinemaMode !== undefined) conv.cinemaMode = settings.cinemaMode === true;
   if (settings.delegateMode !== undefined) conv.delegateMode = settings.delegateMode === true;
   if (settings.disabledTools !== undefined) {
     conv.disabledTools = Array.isArray(settings.disabledTools)

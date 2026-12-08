@@ -44,7 +44,7 @@ export function renderMotionCard(round: MotionRound, svg: string, badgeHtml: str
     ? `<div class="ptool-convmeta-why">${escapeValue(purpose)}</div>` : "";
   const p = readMotionPayload(round);
   const bodyFn = BODY_RENDERERS[tn];
-  const bodyInner = bodyFn ? bodyFn(p, text) : (cinemaMeta ? renderCinemaReceipt(tn, p) : "");
+  const bodyInner = bodyFn ? bodyFn(p, text) : (cinemaMeta ? renderCinemaReceipt(tn, p, ports) : "");
   /* The call line ("Render scene-001 → scene-001.mp4 (draft)") is kept as the
    * last detail row — it's the model-facing label, still useful verbatim. */
   const callLine = (typeof round.query === "string" && round.query && round.query !== tn)
@@ -72,7 +72,8 @@ export function renderMotionCard(round: MotionRound, svg: string, badgeHtml: str
     return renderWorkUnitShell(wuTaskId, String(wuRef?.kind || ''), title, srcLabel, text,
       { icon: svg, details: bodyHtml, round: round.roundNum });
   }
-  return `<details class="ptool-convmeta-block ptool-motion-block" data-rn="${escapeValue(String(round.roundNum))}">
+  const openAttr = cinemaMeta ? " open" : "";
+  return `<details class="ptool-convmeta-block ptool-motion-block${cinemaMeta ? " ptool-cinema-block" : ""}" data-rn="${escapeValue(String(round.roundNum))}"${openAttr}>
        <summary class="ptool-line ptool-convmeta-header">
          <span class="ptool-icon">${svg}</span>
          <span class="ptool-text">${escapeValue(headLabel)}</span>

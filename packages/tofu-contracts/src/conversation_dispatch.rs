@@ -79,6 +79,7 @@ pub fn protected(conversation_id: &str, settings: &Map<String, Value>) -> bool {
         "autopilot",
         "delegateMode",
         "imageGenMode",
+        "cinemaMode",
         "planMode",
     ]
     .iter()

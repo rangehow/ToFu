@@ -3445,6 +3445,7 @@ dependencies = [
  "tofu-conversation-sync",
  "tofu-core-utils",
  "tofu-knowledge-studio",
+ "tofu-media-studio",
  "tofu-memory",
  "tofu-model-routing",
  "tofu-oauth",

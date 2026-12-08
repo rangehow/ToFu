@@ -27,6 +27,19 @@ export function createMotionEndpoints(ports: EndpointPorts) {
                (part ? '?part=' + encodeURIComponent(part) : '')),
     sceneFileUrl: (taskId: string, sceneId: string)   =>
       _resolve(`/api/v4/motion/videos/${encodeURIComponent(taskId)}/scenes/${encodeURIComponent(sceneId)}/file`),
+    // Interactive Cinema Director endpoints (owner-scoped & workspace-confined).
+    cinemaFileUrl: (convId: string, filePath: string) =>
+      _resolve(`/api/v4/motion/cinema/file?conv_id=${encodeURIComponent(convId)}&path=${encodeURIComponent(filePath)}`),
+    cinemaWorkspace: (convId: string, projectDir?: string) =>
+      request('/api/v4/motion/cinema/workspace', {
+        method: 'GET',
+        query: projectDir ? { conv_id: convId, project_dir: projectDir } : { conv_id: convId },
+        onError: 'null',
+      }),
+    cinemaApproveQuote: (body: JsonObject) =>
+      post('/api/v4/motion/cinema/approve-quote', body),
+    cinemaSubmitTaste: (body: JsonObject) =>
+      post('/api/v4/motion/cinema/taste', body),
   };
   return motion;
 }

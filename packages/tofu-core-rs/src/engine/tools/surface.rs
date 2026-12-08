@@ -118,6 +118,18 @@ pub fn bool_toggle(config: &Map<String, Value>, camel: &str, snake: &str, defaul
         .unwrap_or(default)
 }
 
+const CINEMA_DIRECTOR_SYSTEM_ADDENDUM: &str = "\
+# Cinema Director Mode (ToFu Pure-Rust Film Pipeline)
+You are directing a cinema-grade short film inside an isolated conversation workspace. Follow this exact verifiable discipline:
+1. Reference forensics first: if a reference video is given, run `cinema_analyze_reference` (write `derived_rules.json` + `lines_sheet.jpg`) before designing shots. If starting from scratch, verify tools with `motion_video_env_check` and propose a concise shot plan.
+2. Pre-spend budget gate (MANDATORY): BEFORE calling `generate_image`, `generate_video`, or `generate_audio_stem`, ALWAYS call `cinema_cost_quote` (with `project_dir: \".tofu_cinema\"`), present the quote to the user, and STOP so the user can click 'Approve Budget' on the card. After user approval, pass the approved `quote_hash` and `estimated_cost_usd` directly (no need to copy signatures).
+3. Visual inspection loop: NEVER judge plates, contact sheets, or renders blindly — call `inspect_image` / `inspect_video` and inspect what you actually see.
+4. Anchor lock before motion: run `cinema_lock_anchor` across candidate plates (saving `lock.json` and `lock_sheet.jpg`) and run `cinema_prepare_first_frame` (binding SHA-256) before `generate_video` I2V.
+5. Cadence self-check: run `cinema_check_clip` on EVERY generated video clip; if `drop_frame_judder` or `speed_drift` appears, run `cinema_retime_clip` immediately and verify even cadence.
+6. Cut-synced solo-stem score: generate solo-instrument stems (`generate_audio_stem`), analyze peaks/cuts (`cinema_audio_analyze`), and render declarative `motion-audio-v2` scores (`cinema_score_render`).
+7. Immutable versioned cuts & A/B comparison: render with `cinema_render_cutlist` (`save_version_dir: \".tofu_cinema\"`) and compare v2+ against the previous cut with `cinema_compare_versions`.
+8. Always save outputs to clean workspace-relative paths (`plates/`, `clips/`, `score/`, `renders/`) so the UI renders inline image, video, and audio players directly in chat.";
+
 /// Assemble the authoritative system prompt for a Turn, combining role policy,
 /// custom `systemPrompt` / `systemPromptMode`, and optional owner memories.
 pub fn compose_system_prompt(
@@ -196,6 +208,10 @@ pub fn compose_system_prompt(
         }
     } else if let Some(c) = custom {
         sections.push(c.to_owned());
+    }
+
+    if bool_toggle(config, "cinemaMode", "cinema_mode", false) && role != SessionRole::Watchdog {
+        sections.push(CINEMA_DIRECTOR_SYSTEM_ADDENDUM.to_owned());
     }
 
     if !owner_memories.is_empty()
@@ -1502,10 +1518,10 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "generate_image",
-        "Budget-gated image generation (T2I/I2I via configured provider: Volcengine Ark Seedream, Google Gemini Image, OpenAI GPT Image). Requires quote_hash + approval_token from cinema_cost_quote.",
+        "Budget-gated image generation (T2I/I2I via configured provider: Volcengine Ark Seedream, Google Gemini Image, OpenAI GPT Image). Requires quote_hash from cinema_cost_quote approved via UI button (or inline approval_token).",
         json!({
             "type": "object",
-            "required": ["prompt", "output_path", "quote_hash", "approval_token", "estimated_cost_usd"],
+            "required": ["prompt", "output_path", "quote_hash", "estimated_cost_usd"],
             "properties": {
                 "prompt": {"type": "string"},
                 "output_path": {"type": "string"},
@@ -1524,10 +1540,10 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "generate_video",
-        "Budget-gated video generation (I2V with locked first_frame_path or T2V via Volcengine Ark Seedance, Google Veo/Omni, OpenAI). Requires quote_hash + approval_token from cinema_cost_quote.",
+        "Budget-gated video generation (I2V with locked first_frame_path or T2V via Volcengine Ark Seedance, Google Veo/Omni, OpenAI). Requires quote_hash from cinema_cost_quote approved via UI button (or inline approval_token).",
         json!({
             "type": "object",
-            "required": ["prompt", "output_path", "quote_hash", "approval_token", "estimated_cost_usd"],
+            "required": ["prompt", "output_path", "quote_hash", "estimated_cost_usd"],
             "properties": {
                 "prompt": {"type": "string"},
                 "output_path": {"type": "string"},
@@ -1549,10 +1565,10 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "generate_audio_stem",
-        "Budget-gated solo-instrument music/stem generation (Google Lyria / OpenRouter Lyria). Requires quote_hash + approval_token from cinema_cost_quote.",
+        "Budget-gated solo-instrument music/stem generation (Google Lyria / OpenRouter Lyria). Requires quote_hash from cinema_cost_quote approved via UI button (or inline approval_token).",
         json!({
             "type": "object",
-            "required": ["prompt", "output_path", "quote_hash", "approval_token", "estimated_cost_usd"],
+            "required": ["prompt", "output_path", "quote_hash", "estimated_cost_usd"],
             "properties": {
                 "prompt": {"type": "string"},
                 "output_path": {"type": "string"},
@@ -1823,9 +1839,11 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
         }
         SessionRole::Unspecified => {
             // Only expose filesystem, git, and shell execution tools when the
-            // conversation is bound to an explicit project workspace; plain
-            // unattached chats never receive write/shell access into `data_root`.
-            if opts.has_project_workspace {
+            // conversation is bound to an explicit project workspace (or auto-provisioned
+            // Cinema Director workspace); plain unattached chats never receive write/shell
+            // access into `data_root`.
+            let cinema_mode = bool_toggle(opts.config, "cinemaMode", "cinema_mode", false);
+            if opts.has_project_workspace || cinema_mode {
                 push_unique(
                     specs,
                     &catalog,
@@ -2577,5 +2595,37 @@ mod tests {
         assert!(router_prompt.contains("route_to_project"));
         let wd_prompt = compose_system_prompt(SessionRole::Watchdog, &cfg, None, &[]).unwrap();
         assert!(wd_prompt.contains("watchdog_snapshot"));
+
+        // Cinema Mode injects the director addendum and advertises cinema tools even
+        // without an external git project attached, while plain unattached chat does not.
+        let mut cinema_cfg = Map::new();
+        cinema_cfg.insert("cinemaMode".into(), json!(true));
+        let cinema_prompt =
+            compose_system_prompt(SessionRole::Unspecified, &cinema_cfg, None, &[]).unwrap();
+        assert!(cinema_prompt.contains("Cinema Director Mode"));
+        assert!(cinema_prompt.contains("cinema_cost_quote"));
+
+        let mut cinema_specs = Vec::new();
+        advertise_role_tools(
+            &mut cinema_specs,
+            &ToolSurfaceOptions {
+                role: SessionRole::Unspecified,
+                config: &cinema_cfg,
+                ledger_active: false,
+                can_write_worker: false,
+                has_git_workspace: false,
+                conversation_input_allowed: true,
+                has_project_workspace: false,
+                mcp_tools: &[],
+            },
+        );
+        let c_names: HashSet<&str> = cinema_specs
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert!(c_names.contains("cinema_cost_quote"));
+        assert!(c_names.contains("cinema_lock_anchor"));
+        assert!(c_names.contains("generate_video"));
+        assert!(c_names.contains("inspect_image"));
     }
 }

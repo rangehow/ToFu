@@ -640,6 +640,159 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         Ok(None)
     }
 
+    /// Resolve the highest-ranked authorized endpoint for an owner-scoped media
+    /// capability (`"image_gen"`, `"image"`, `"video_gen"`, `"audio_gen"`),
+    /// optionally preferring a specific `requested_model` and/or
+    /// `preferred_provider_id`.
+    pub fn resolve_media_capability(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        capability: &str,
+        requested_model: Option<&str>,
+        preferred_provider_id: Option<&str>,
+    ) -> Result<ResolvedProviderRoute, RouteResolveError> {
+        if owner_user_id == 0 {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::OwnerScopeMismatch,
+                "owner_user_id must be positive",
+            ));
+        }
+        let row = self
+            .store
+            .get_authority(owner_user_id, tenant_id)?
+            .ok_or_else(|| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::AuthorityMissing,
+                    "no model-routing authority configured for owner",
+                )
+            })?;
+        let document = row
+            .get("document")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::AuthorityCorrupt,
+                    "model-routing row missing document object",
+                )
+            })?;
+
+        let cap_want = capability.trim().to_ascii_lowercase();
+        let req_model = requested_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let pref_provider = preferred_provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let offerings = collect_objects(document.get("offerings"));
+        let models = collect_objects(document.get("models"));
+        let accesses = index_by_id(document.get("provider_accesses"), "provider_access_id");
+
+        let has_cap = |caps: Option<&Value>| -> bool {
+            caps.and_then(Value::as_array).is_some_and(|arr| {
+                arr.iter().any(|v| {
+                    v.as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&cap_want))
+                })
+            })
+        };
+        let model_has_cap = |creator_id: &str, model_id: &str| -> bool {
+            models.iter().any(|m| {
+                m.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                    && m.get("model_id").and_then(Value::as_str) == Some(model_id)
+                    && has_cap(m.get("capabilities"))
+            })
+        };
+
+        let mut ranked: Vec<(u8, u8, u64, String, String)> = Vec::new();
+        for offering in offerings {
+            if offering.get("enabled").and_then(Value::as_bool) == Some(false)
+                || offering.get("stale").and_then(Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            let Some(offering_id) = offering.get("offering_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(model_obj) = offering.get("model").and_then(Value::as_object) else {
+                continue;
+            };
+            let creator_id = model_obj
+                .get("creator_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(model_id) = model_obj.get("model_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let cap_match =
+                has_cap(offering.get("capabilities")) || model_has_cap(creator_id, model_id);
+            let full_id = format!("{creator_id}/{model_id}").to_ascii_lowercase();
+            let model_l = model_id.to_ascii_lowercase();
+            let model_match = req_model.as_deref().is_some_and(|want| {
+                model_l == want || full_id == want || want.ends_with(&format!("/{model_l}"))
+            });
+            if !cap_match && !model_match {
+                continue;
+            }
+            let access_provider = offering
+                .get("provider_access_id")
+                .and_then(Value::as_str)
+                .and_then(|aid| accesses.get(aid))
+                .and_then(|a| a.get("provider_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let provider_match = pref_provider.as_deref().is_some_and(|want| {
+                access_provider.eq_ignore_ascii_case(want) || creator_id.eq_ignore_ascii_case(want)
+            });
+            let priority = offering
+                .get("priority")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX);
+            ranked.push((
+                if model_match { 0 } else { 1 },
+                if provider_match { 0 } else { 1 },
+                priority,
+                offering_id.to_owned(),
+                model_id.to_owned(),
+            ));
+        }
+
+        ranked.sort_by_key(|(mm, pm, prio, oid, _)| (*mm, *pm, *prio, oid.clone()));
+
+        let mut last_err: Option<RouteResolveError> = None;
+        for (_, _, _, offering_id, model_id) in ranked {
+            let lookup = RouteLookup {
+                tenant_id: tenant_id.to_owned(),
+                offering_id: Some(offering_id),
+                preferred_provider_id: preferred_provider_id.map(str::to_owned),
+                ..RouteLookup::for_model(owner_user_id, model_id)
+            };
+            match self.resolve(&lookup) {
+                Ok(route) => return Ok(route),
+                Err(err) => last_err = Some(err),
+            }
+        }
+
+        if let Some(model) = requested_model.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut lookup = RouteLookup::for_model(owner_user_id, model);
+            lookup.tenant_id = tenant_id.to_owned();
+            lookup.preferred_provider_id = preferred_provider_id.map(str::to_owned);
+            if let Ok(route) = self.resolve(&lookup) {
+                return Ok(route);
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            RouteResolveError::new(
+                RouteResolveErrorKind::NoAuthorizedRoute,
+                format!("no enabled provider offering supports capability '{capability}'"),
+            )
+        }))
+    }
+
     /// Resolve ALL runnable authorized endpoints for a Turn's model selection
     /// in deterministic rank order so callers can perform bounded failover on
     /// transient 429/5xx upstream failures.

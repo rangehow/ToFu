@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use tofu_media_studio::motion::{
     cinema::{
         budget::{
-            record_spend_and_check_budget, verify_approval_token, ApprovalToken, LedgerEntry,
-            MediaSpendKind,
+            load_approval_record, record_spend_and_check_budget, verify_approval_token,
+            ApprovalToken, LedgerEntry, MediaSpendKind,
         },
         dispatch_cinema_op, resolve_binary,
     },
@@ -75,7 +75,7 @@ pub fn run_cinema_tool(
     tool_name: &str,
     args: &Value,
 ) -> Result<(String, Option<(String, MessageImage)>), String> {
-    let resolved_args = resolve_payload_paths(
+    let mut resolved_args = resolve_payload_paths(
         workspace,
         args,
         &[
@@ -105,6 +105,24 @@ pub fn run_cinema_tool(
             "base_dir",
         ],
     )?;
+
+    // Ensure cinema_cost_quote always records quotes under a deterministic project_dir
+    // inside the workspace so one-click UI approvals bind cleanly to the same directory.
+    if tool_name == "cinema_cost_quote" {
+        if let Some(obj) = resolved_args.as_object_mut() {
+            let needs_default = obj
+                .get("project_dir")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            if needs_default {
+                obj.insert(
+                    "project_dir".into(),
+                    json!(workspace.join(".tofu_cinema").to_string_lossy()),
+                );
+            }
+        }
+    }
 
     let mut result = dispatch_cinema_op(tool_name, &resolved_args)?;
 
@@ -230,22 +248,19 @@ pub fn run_paid_media_generation(
     };
 
     // 1. Pre-spend approval token & budget cap enforcement (hard gate).
+    let project_dir: PathBuf = match args.get("project_dir").and_then(Value::as_str) {
+        Some(dir) if !dir.trim().is_empty() => resolve_confined_path(workspace, dir)?,
+        _ => workspace.join(".tofu_cinema"),
+    };
     let quote_hash = args
         .get("quote_hash")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             format!(
-                "budget gate refused {tool_name}: missing 'quote_hash'. Call cinema_cost_quote first, present the itemised cost and retry ceiling to the user, and pass the approved quote_hash + approval_token."
+                "budget gate refused {tool_name}: missing 'quote_hash'. Call cinema_cost_quote first, present the itemised cost and retry ceiling to the user, wait for user approval in the UI card, and then pass the approved quote_hash."
             )
         })?;
-    let approval_val = args.get("approval_token").ok_or_else(|| {
-        format!(
-            "budget gate refused {tool_name}: missing 'approval_token'. Obtain explicit user approval for quote_hash '{quote_hash}' before calling paid media generation."
-        )
-    })?;
-    let token: ApprovalToken = serde_json::from_value(approval_val.clone())
-        .map_err(|e| format!("budget gate refused {tool_name}: invalid approval_token: {e}"))?;
     let estimated_cost_usd = args
         .get("estimated_cost_usd")
         .and_then(Value::as_f64)
@@ -254,13 +269,30 @@ pub fn run_paid_media_generation(
                 "budget gate refused {tool_name}: missing numeric 'estimated_cost_usd' from cinema_cost_quote"
             )
         })?;
+    let token: ApprovalToken = if let Some(approval_val) =
+        args.get("approval_token").filter(|v| !v.is_null())
+    {
+        serde_json::from_value(approval_val.clone())
+            .map_err(|e| format!("budget gate refused {tool_name}: invalid approval_token: {e}"))?
+    } else {
+        let persisted = load_approval_record(&project_dir, quote_hash)
+            .map_err(|e| format!("budget gate refused {tool_name}: failed reading approvals.json: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "budget gate refused {tool_name}: quote_hash '{quote_hash}' has not been approved yet. Ask the user to click 'Approve Budget' on the quote card (or provide a signed approval_token) before calling paid media generation."
+                )
+            })?;
+        let expected_owner = format!("user:{owner_user_id}");
+        if persisted.approved_by != expected_owner {
+            return Err(format!(
+                "budget gate refused {tool_name}: persisted approval for '{quote_hash}' belongs to a different owner"
+            ));
+        }
+        persisted
+    };
     verify_approval_token(&token, quote_hash, estimated_cost_usd)
         .map_err(|e| format!("budget gate refused {tool_name}: {e}"))?;
 
-    let project_dir: PathBuf = match args.get("project_dir").and_then(Value::as_str) {
-        Some(dir) if !dir.trim().is_empty() => resolve_confined_path(workspace, dir)?,
-        _ => workspace.join(".tofu_cinema"),
-    };
     let budget_cap_usd = args
         .get("budget_cap_usd")
         .and_then(Value::as_f64)
@@ -663,6 +695,63 @@ mod tests {
                 assert_eq!(v["liked"], 1);
             }
             other => panic!("unexpected domain cli run: {other:?}"),
+        }
+
+        // 5. Durable approvals.json unlocks generation with ONLY quote_hash for matching owner,
+        // and refuses cross-owner persisted approvals fail-closed!
+        let persisted_dir = ws.join("persisted_proj");
+        let owner_token = issue_approval_token(qhash, "user:7", 0.25);
+        tofu_media_studio::motion::cinema::budget::save_approval_record(
+            &persisted_dir,
+            &owner_token,
+        )
+        .unwrap();
+        let disk_approved_call = ToolCall {
+            id: "c_gen_disk".into(),
+            name: "generate_image".into(),
+            arguments: json!({
+                "prompt": "clean porcelain arch disk approval",
+                "output_path": "gen_disk.png",
+                "quote_hash": qhash,
+                "estimated_cost_usd": 0.05,
+                "project_dir": "persisted_proj"
+            })
+            .to_string(),
+        };
+        match port.run(&disk_approved_call, &CancelToken::new()) {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "disk-approved generate_image failed: {output}");
+                let v: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(v["ledger"]["cumulative_usd"], 0.05);
+            }
+            other => panic!("unexpected disk-approved run: {other:?}"),
+        }
+        // Foreign owner's approval record MUST be refused fail-closed
+        let foreign_dir = ws.join("foreign_proj");
+        let foreign_token = issue_approval_token(qhash, "user:99", 0.25);
+        tofu_media_studio::motion::cinema::budget::save_approval_record(
+            &foreign_dir,
+            &foreign_token,
+        )
+        .unwrap();
+        let foreign_call = ToolCall {
+            id: "c_gen_foreign".into(),
+            name: "generate_image".into(),
+            arguments: json!({
+                "prompt": "should be refused",
+                "output_path": "gen_foreign.png",
+                "quote_hash": qhash,
+                "estimated_cost_usd": 0.05,
+                "project_dir": "foreign_proj"
+            })
+            .to_string(),
+        };
+        match port.run(&foreign_call, &CancelToken::new()) {
+            ToolRun::Finished { output, is_error } => {
+                assert!(is_error);
+                assert!(output.contains("different owner"), "got: {output}");
+            }
+            other => panic!("unexpected foreign run: {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&ws);

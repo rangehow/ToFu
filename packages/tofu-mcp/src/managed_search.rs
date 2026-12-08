@@ -6,6 +6,7 @@ use futures::future::BoxFuture;
 use reqwest::{Request, RequestBuilder, Response};
 use serde_json::{json, Value};
 use tofu_search_native::evidence::{coverage_complete, EvidencePage};
+use tofu_search_native::formatting::SearchDiagnostics;
 use tofu_search_native::fusion::SearchCandidate;
 use tofu_search_native::host_search::strict_saved_skip_domains;
 use tofu_search_native::http_fetch::{
@@ -29,39 +30,57 @@ fn exa_mcp_is_blocked(config: &RuntimeConfig, skip_domains: &[String]) -> bool {
     url_is_blocked(exa_url, skip_domains)
 }
 
-fn merge_exa_rows(
-    results: &mut Vec<SearchCandidate>,
-    rows: Vec<EngineRow>,
-    skip_domains: &[String],
-) {
-    for row in rows {
-        if url_is_blocked(&row.url, skip_domains) {
-            continue;
-        }
+fn exa_rows_to_candidates(rows: Vec<EngineRow>, skip_domains: &[String]) -> Vec<SearchCandidate> {
+    rows.into_iter()
+        .filter(|row| !url_is_blocked(&row.url, skip_domains))
+        .map(|row| {
+            let mut candidate = SearchCandidate {
+                title: row.title,
+                snippet: row.snippet,
+                url: row.url,
+                source: row.source,
+                full_content: row.full_content,
+                published_date: row.published_date,
+                ..SearchCandidate::default()
+            };
+            candidate.relevance = "lexical_match".into();
+            candidate
+        })
+        .collect()
+}
+
+fn merge_exa_candidates(results: &mut Vec<SearchCandidate>, candidates: Vec<SearchCandidate>) {
+    for candidate in candidates {
         if let Some(existing) = results
             .iter_mut()
-            .find(|candidate| candidate.url == row.url)
+            .find(|existing| existing.url == candidate.url)
         {
             if existing.full_content.trim().is_empty() {
-                existing.full_content = row.full_content;
+                existing.full_content = candidate.full_content;
             }
             if existing.snippet.trim().is_empty() {
-                existing.snippet = row.snippet;
+                existing.snippet = candidate.snippet;
             }
             continue;
         }
-        let mut candidate = SearchCandidate {
-            title: row.title,
-            snippet: row.snippet,
-            url: row.url,
-            source: row.source,
-            full_content: row.full_content,
-            published_date: row.published_date,
-            ..SearchCandidate::default()
-        };
-        candidate.relevance = "lexical_match".into();
         results.push(candidate);
     }
+}
+
+fn candidates_cover(query: &str, candidates: &[SearchCandidate], budget: usize) -> bool {
+    let pages: Vec<EvidencePage> = candidates
+        .iter()
+        .filter(|candidate| !candidate.full_content.trim().is_empty())
+        .map(|candidate| EvidencePage {
+            url: candidate.url.clone(),
+            title: candidate.title.clone(),
+            published: candidate.published_date.clone(),
+            text: Some(candidate.full_content.clone()),
+            source: candidate.source.clone(),
+            ..EvidencePage::default()
+        })
+        .collect();
+    !pages.is_empty() && coverage_complete(query, &pages, budget)
 }
 
 struct SearchNetwork(NetworkClient);
@@ -138,59 +157,80 @@ impl ManagedSearch {
             fetch_tool_name: "web_fetch".into(),
             ..SearchRequest::default()
         };
-        let mut result = runtime.web_search(&request).await;
+        // Start free discovery and the keyless content lane together, but
+        // only let the content lane win when its text covers every facet.
+        // Otherwise keep the free/official rows, which carry the source
+        // coverage the content lane may lack.
+        let direct_runtime = SearchRuntime::new(fallback_config).ok();
+        let content_budget = request.content_budget_chars.unwrap_or(18_000);
+        let free = runtime.web_search(&request);
+        let exa = async {
+            if exa_blocked {
+                return None;
+            }
+            let direct = direct_runtime.as_ref()?;
+            let rows = direct
+                .search_exa_mcp(&request.query, request.max_results)
+                .await
+                .ok()?;
+            Some(exa_rows_to_candidates(rows, &skip_domains))
+        };
+        tokio::pin!(free, exa);
+        let mut free_result: Option<SearchResponse> = None;
+        let mut exa_candidates: Option<Vec<SearchCandidate>> = None;
+        let mut free_done = false;
+        let mut exa_done = false;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut free, if !free_done => {
+                    free_done = true;
+                    free_result = Some(result);
+                    if free_result.as_ref().is_some_and(|response| {
+                        candidates_cover(query, &response.results, content_budget)
+                    }) {
+                        break;
+                    }
+                    if exa_done {
+                        break;
+                    }
+                }
+                rows = &mut exa, if !exa_done => {
+                    exa_done = true;
+                    exa_candidates = rows;
+                    if exa_candidates.as_ref().is_some_and(|candidates| {
+                        candidates_cover(query, candidates, content_budget)
+                    }) {
+                        break;
+                    }
+                    if free_done {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut result = free_result.unwrap_or_else(|| SearchResponse {
+            results: Vec::new(),
+            diagnostics: SearchDiagnostics::default(),
+            formatted: String::new(),
+        });
 
         // The shared route authority may have no configured route for a
-        // keyless engine (Mwmbl currently returns RoutesExhausted). Search is
-        // the one place where a loopback operator proxy is an admitted direct
-        // route, so retry through the ordinary HTTP client before accepting
-        // an empty result set. Keep whichever response delivered more rows.
+        // keyless engine. If both lanes failed, retry through the ordinary
+        // HTTP client before accepting an empty result.
         let transport_unreachable = result
             .diagnostics
             .engine_errors
             .values()
             .any(|error| error.contains("network_error"));
-        let direct_runtime = SearchRuntime::new(fallback_config).ok();
-        if transport_unreachable {
+        if result.results.is_empty() && transport_unreachable {
             if let Some(direct) = direct_runtime.as_ref() {
-                let retry = direct.web_search(&request).await;
-                let score = |response: &SearchResponse| {
-                    response.results.len() + response.diagnostics.unverified_candidates.len()
-                };
-                if score(&retry) > score(&result) {
-                    result = retry;
-                }
+                result = direct.web_search(&request).await;
             }
         }
 
-        // The free discovery engines answer with snippets, not page text. Use
-        // the keyless Exa MCP content lane as a supplement when any row lacks
-        // text, then prefer content-bearing rows. This is the same
-        // `EvidencePage` contract the self-hosted reader uses; it does not
-        // replace the free ranking, and a rate-limited content lane is simply
-        // ignored.
-        let content_pages: Vec<EvidencePage> = result
-            .results
-            .iter()
-            .filter(|candidate| !candidate.full_content.trim().is_empty())
-            .map(|candidate| EvidencePage {
-                url: candidate.url.clone(),
-                title: candidate.title.clone(),
-                published: candidate.published_date.clone(),
-                text: Some(candidate.full_content.clone()),
-                source: candidate.source.clone(),
-                ..EvidencePage::default()
-            })
-            .collect();
-        let content_budget = request.content_budget_chars.unwrap_or(18_000);
-        let needs_content =
-            result.results.is_empty() || !coverage_complete(query, &content_pages, content_budget);
-        if needs_content && !exa_blocked {
-            if let Some(direct) = direct_runtime.as_ref() {
-                if let Ok(rows) = direct.search_exa_mcp(query, request.max_results).await {
-                    merge_exa_rows(&mut result.results, rows, &skip_domains);
-                }
-            }
+        if let Some(candidates) = exa_candidates {
+            merge_exa_candidates(&mut result.results, candidates);
         }
         result
             .results
@@ -319,8 +359,7 @@ mod tests {
             url: "https://allowed.example/report".into(),
             ..SearchCandidate::default()
         }];
-        merge_exa_rows(
-            &mut results,
+        let candidates = exa_rows_to_candidates(
             vec![
                 EngineRow {
                     title: "Blocked".into(),
@@ -349,6 +388,7 @@ mod tests {
             ],
             &skip_domains,
         );
+        merge_exa_candidates(&mut results, candidates);
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].url, "https://allowed.example/report");
         assert_eq!(results[0].full_content, "allowed body");

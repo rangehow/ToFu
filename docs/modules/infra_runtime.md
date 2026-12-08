@@ -15,6 +15,7 @@ process composes the domain crates documented in
 | Concern | Owner |
 |---|---|
 | Lifecycle manager, supervisor HTTP, restart commit point | `packages/tofu-manager/src/manager/`, `restart_preparation.rs`, `resident.rs` |
+| One committed runtime generation for API, engine and SQL authority | `packages/tofu-manager/src/runtime_binaries.rs` |
 | Operator CLI, `tofu ctl`, `doctor`, `healthcheck`, bootstrap | `packages/tofu-cli/src/` |
 | Server composition and boot report | `packages/tofu-server/src/composition.rs`, `server.rs`, `lifecycle.rs` |
 | HTTP, auth, static, SSE and native routes | `packages/tofu-front-rs/host/` |
@@ -85,17 +86,28 @@ record. Preparation leaves the current server available.
 
 For a Git source installation, the manager selects the committed revision when
 the restart begins. A private Git index materializes that revision under
-`target/tofu-managed-server`; Cargo prepares a release executable with the
-committed lockfile. Source preparation, build and executable validation run
-before the shutdown commit point. A refusal stays visible in the restart record
-while the old process serves. The launch plan carries the executable digest and
-source revision. Once the new PID is ready and runs that digest, one recovery
+`target/tofu-managed-server`; one Cargo invocation prepares the complete
+long-lived runtime generation — `tofu-server`, `tofu-engine`, and
+`tofu-sql-authority` — with the committed lockfile. The storage engine keeps
+its own certification gate but receives the same committed snapshot as its
+source-identity root. Every resident plan therefore carries an executable
+digest and, where the engine gate records one, the same source revision. A new
+API can never start against a resident left over from another revision.
+
+Source preparation, build and executable validation run before the shutdown
+commit point. A refusal stays visible in the restart record while the old
+process serves. Once the new PID is ready and runs that digest, one recovery
 executable is retained for automatic restarts. Explicit `TOFU_SERVER_BINARY`
 pins and installed packages use their selected executable without invoking
-Cargo.
+Cargo. The supervisor's automatic pin to `data/releases/current/tofu-server`
+is treated as a published release, not as an operator pin: the release is
+reused only when its manifest names the committed revision; otherwise the
+restart builds that revision so a pulled update is actually applied to every
+component.
 
 Restart preparation reports one `restart preparation:` log line with the
-seconds spent in server preparation, storage preflight, frontend preflight,
+seconds spent in runtime generation preparation (the `server` phase now builds
+the server, engine and SQL authority), storage preflight, frontend preflight,
 resident preparation, storage probe, executable verify and state persistence,
 plus one `restart drain:` line for worker shutdown. These are the authoritative
 stage timings when a restart is slow. Binary SHA-256 values are cached in
@@ -104,14 +116,22 @@ file identity; any replacement invalidates the entry.
 
 ## Published server releases
 
-A checkout build output is a development artifact. The manager resolves a
-published release first:
+A checkout build output is a development artifact. For the serving binary the
+manager resolves:
 
-1. explicit `TOFU_SERVER_BINARY`;
-2. `<project>/data/releases/current/tofu-server`;
+1. an explicit `TOFU_SERVER_BINARY` that is not the canonical release path;
+2. `<project>/data/releases/current/tofu-server` when its `manifest.json`
+   names the committed revision;
 3. the retained ready build at `target/tofu-managed-server/current`;
 4. checkout release/debug outputs;
 5. `PATH`.
+
+The published release and the resident generation are paired, never mixed: a
+release at the current revision supplies the API executable while
+`tofu-engine` (and `tofu-sql-authority`) are built from the same committed
+snapshot; a release from another revision is ignored for a source restart and
+the complete generation is rebuilt from HEAD. A packaged installation without
+a checkout uses its selected release and discovered companions unchanged.
 
 `scripts/release_server.sh` publishes one immutable directory per executable
 digest under `data/releases/<sha256>/`, records `manifest.json`, switches

@@ -604,3 +604,34 @@ async fn renew<'a>(
         grant_id,
     })
 }
+
+/// Non-blocking owner Colab state summary used by the Unified Resource Hub.
+/// Reads local configuration and stored grant metadata without invoking external
+/// OAuth/Colab network endpoints.
+#[derive(Debug, Clone)]
+pub(super) struct ColabHubSummary {
+    pub configured: bool,
+    pub connected: bool,
+    pub pending: bool,
+    pub transport_available: bool,
+}
+
+pub(super) async fn hub_summary(
+    routes: &NativeRoutes,
+    owner: i64,
+) -> Result<ColabHubSummary, RouteStorageError> {
+    let configured = configured_client(routes).await.ok().flatten().is_some();
+    let (auth, _) = load(routes, owner).await?;
+    let connected = auth.grant.is_some();
+    let now_s = now_millis().div_euclid(1000);
+    let pending = auth
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.expires_at > now_s);
+    Ok(ColabHubSummary {
+        configured,
+        connected,
+        pending,
+        transport_available: routes.colab_transport.is_some(),
+    })
+}

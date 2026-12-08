@@ -33,13 +33,14 @@ const DEFAULT_SCENES = [
   'harness-execution',
   'command-palette',
   'shortcuts-help',
+  'resource-hub',
   'settings',
   'onboarding',
   'modals-parity',
   'paper-empty',
   'world-empty',
 ];
-const MOBILE_SCENES = new Set(['shell-welcome', 'shell-active', 'agent-harness', 'harness-execution', 'settings', 'onboarding']);
+const MOBILE_SCENES = new Set(['shell-welcome', 'shell-active', 'agent-harness', 'harness-execution', 'resource-hub', 'settings', 'onboarding']);
 const DEFAULT_THEMES = ['tofu', 'dark', 'light'];
 
 const CONTENT_TYPES = {

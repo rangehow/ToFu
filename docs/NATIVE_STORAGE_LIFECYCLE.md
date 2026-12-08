@@ -979,7 +979,11 @@ must not become certification inputs.
   the exact next commands. Unknown contract identity is incompatibility (owner
   decision 2026-11-12: no Git-derived guess). Each decision is also one
   `TOFU_ENGINE_DECISION {json}` line, which the manager returns as
-  `engineDecision` and `serverctl restart` prints.
+  `engineDecision` and `serverctl restart` prints. A source restart passes the
+  manager's committed runtime snapshot (`TOFU_ENGINE_SOURCE_ROOT`) as the
+  identity root, so a dirty working tree cannot pair an engine built from
+  uncommitted bytes with a server built from HEAD. The candidate build also
+  runs in that snapshot.
 - **Admission** (`native_engine.verify_admissible`) applies the same keep rule,
   so the kept engine starts; exact identity remains required for isolated
   certification (`--prepare-only`).

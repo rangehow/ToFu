@@ -148,7 +148,7 @@ and session correctness:
 - **Single-authority runtime & process-wide pool:** `StorageLedgerPort` and
   `ResidentCompactionWorker` live once in
   `packages/tofu-core-rs/src/engine/ledger_runtime.rs` (re-exported by
-  `tofu-execution-host::compaction_worker`) and are wired into both
+  `tofu-server/src/execution_host/compaction_worker`) and are wired into both
   `NativeEnginePortsFactory` and `tofu-engine serve` strictly when
   `client.backend() == StorageBackend::TofuDb`. One lazily initialized 2-thread
   pool per process serves all tasks via non-blocking `ScopedCompactionHandle`s,
@@ -162,7 +162,7 @@ and session correctness:
 
 **Alternatives rejected:** adding a separate read-time cache layer or tuning
 knobs (violates write/read separation and Design Principle 5), keeping two
-independent compaction workers in `tofu-execution-host` and `tofu-core-rs`
+independent compaction workers in `tofu-server/src/execution_host/` and `tofu-core-rs`
 (violates Design Principle 4), or porting the ledger to SQLite (SQLite remains
 explicitly native-only declared in `NATIVE_ONLY_OPERATIONS`).
 

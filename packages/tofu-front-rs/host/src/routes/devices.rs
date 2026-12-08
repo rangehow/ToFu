@@ -51,7 +51,7 @@ use tofu_resource_fabric::network::public_page::PEER_PAGE_PATH;
 
 mod distribution;
 mod dispatch;
-mod fabric;
+pub(in crate::routes) mod fabric;
 mod poll;
 mod wake;
 pub(crate) mod pairing_redeem;

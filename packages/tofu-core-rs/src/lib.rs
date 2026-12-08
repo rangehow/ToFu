@@ -1,9 +1,9 @@
 //! Resident agent execution core.
 //!
 //! `src/engine/` owns model rounds, tool effects, settlement, fallback,
-//! checkpoints and compaction admission. `packages/tofu-execution-host` owns
-//! the production start/steer/abort boundary; `packages/tofu-server` composes
-//! both for the public API.
+//! checkpoints and compaction admission.
+//! `packages/tofu-server/src/execution_host/` owns the production
+//! start/steer/abort boundary; the resident `tofu-engine` runs this loop.
 //!
 //! The standalone binary and the wire/replay modules (`canonical`, `reasoning`,
 //! `route`, `schema`, `tool_wire`, `call_ids`, `wire`) retain provider and

@@ -14,6 +14,10 @@ import type {
 } from './model';
 
 import type { ColabInventory } from './colab';
+import {
+  isValidHubSnapshot, type CustomResourceCreatePayload, type CustomResourcePatchPayload,
+  type HubProbeSnapshot, type HubResourceItem, type HubSnapshot,
+} from './hub-model';
 
 export type Request = <T = unknown>(path: string, options?: RequestOptions) => Promise<T>;
 
@@ -34,6 +38,11 @@ export interface DevicesClient {
   waits(signal: AbortSignal): Promise<Source<WireWait[]>>;
   home(signal: AbortSignal): Promise<Source<HomeFacts>>;
   fabric?(signal: AbortSignal): Promise<Source<FabricSnapshot>>;
+  resourceHub?(signal: AbortSignal): Promise<Source<HubSnapshot>>;
+  createHubItem?(payload: CustomResourceCreatePayload): Promise<{ item: HubResourceItem }>;
+  updateHubItem?(id: string, payload: CustomResourcePatchPayload): Promise<{ item: HubResourceItem }>;
+  deleteHubItem?(id: string): Promise<{ deleted: boolean; id: string }>;
+  probeHubItem?(id: string): Promise<{ item: HubResourceItem; probe: HubProbeSnapshot }>;
   resourceNetworkRoute?(scope: ResourceNetworkRouteScope, signal: AbortSignal): Promise<ResourceNetworkRouteAdvice>;
   resourceWorkspaceMove?(scope: ResourceWorkspaceMoveScope, signal: AbortSignal): Promise<ResourceWorkspaceMoveAdvice>;
   recheckWorkspaceMove?(scope: WorkspaceMoveRecheck, signal: AbortSignal): Promise<ResourceWorkspaceMoveAdvice>;
@@ -122,6 +131,17 @@ export function createDevicesClient(request: Request = transportRequest): Device
       };
     }),
     fabric: signal => read(async () => get<FabricSnapshot>('/api/v4/devices/fabric', signal)),
+    resourceHub: signal => read(async () => {
+      const value = await get<unknown>('/api/v4/resources/hub', signal);
+      if (!isValidHubSnapshot(value)) {
+        throw new ApiError('Resource hub snapshot not served', { status: 404, code: 'resource_hub_absent' });
+      }
+      return value;
+    }),
+    createHubItem: payload => send<{ item: HubResourceItem }>('/api/v4/resources/hub/items', 'POST', payload),
+    updateHubItem: (id, payload) => send<{ item: HubResourceItem }>(`/api/v4/resources/hub/items/${path(id)}`, 'PATCH', payload),
+    deleteHubItem: id => request<{ deleted: boolean; id: string }>(`/api/v4/resources/hub/items/${path(id)}`, { method: 'DELETE', onError: 'throw' }),
+    probeHubItem: id => send<{ item: HubResourceItem; probe: HubProbeSnapshot }>(`/api/v4/resources/hub/items/${path(id)}/probe`, 'POST', {}),
     resourceObservations: (scope, signal) => get('/api/v4/resources/observations', signal, scope),
     resourceNetworkRoute: (scope, signal) => get('/api/v4/resources/network-route', signal, { ...scope }),
     resourceWorkspaceMove: (scope, signal) => get('/api/v4/resources/workspace-move', signal, { ...scope }),

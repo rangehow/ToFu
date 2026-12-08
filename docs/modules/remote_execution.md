@@ -572,11 +572,11 @@ the platform of the visitor whose poll started the refresh first.
 Problem: the managed composition runs an `api` host that terminates node polls
 (`packages/tofu-front-rs/host/src/routes/`) and a resident `execution` host that runs desktop tools,
 the environment device listing, `await_device`, desktop egress and the task
-liveness judge. The registry, queue and streams live in the `tofu-desktop`
-Rust `DesktopEngine` reached through the API process's
-`tofu-desktop-cli jsonl` daemon, so the execution host saw no nodes: desktop
-tools were not even offered (`is_desktop_agent_connected` was false there)
-while Settings showed the node online.
+liveness judge. The registry, queue and streams now live in the front host's
+in-process `desktop_domain::DesktopEngine`, so the execution host saw no
+nodes: desktop tools were not even offered
+(`is_desktop_agent_connected` was false there) while Settings showed the node
+online.
 
 Decision: as for the [browser bridge](browser_automation.md#bridge-owner-across-the-apiexecution-split),
 the API host stays the single owner. At background-service start it publishes

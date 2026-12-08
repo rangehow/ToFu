@@ -191,6 +191,8 @@ pub struct Prepared {
     pub storage_plan: Option<Value>,
     pub execution_plan: Option<Value>,
     pub server: Option<server_binary::PreparedServer>,
+    /// One committed generation for every long-lived native process.
+    pub runtime: Option<crate::runtime_binaries::PreparedRuntime>,
 }
 
 enum SpawnError {

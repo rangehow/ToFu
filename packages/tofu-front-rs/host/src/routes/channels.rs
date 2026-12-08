@@ -46,6 +46,7 @@ mod outbox_approval;
 #[cfg(unix)]
 mod registered_workspace;
 pub mod wechat;
+pub mod wechat_bridge;
 
 const CHANNELS_NAMESPACE: &str = "channels.v1";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
@@ -2848,6 +2849,9 @@ async fn handle_bot_account_update(
         );
         return Some(v4_storage_problem(method, &error, path, request_id, false));
     };
+    if channel == "wechat" {
+        routes.wechat_bridge_wake().notify_one();
+    }
 
     if let (Some(cu), Some(prev)) = (&cred_update, current_cred) {
         let prev_managed = prev

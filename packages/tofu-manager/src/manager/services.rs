@@ -40,8 +40,15 @@ impl LifecycleManager {
         environment: &Env,
         execution_enabled: bool,
         retain_storage: bool,
+        runtime: Option<&crate::runtime_binaries::PreparedRuntime>,
     ) -> Result<Prepared, String> {
-        let mut env = environment.clone();
+        let runtime = match runtime {
+            Some(runtime) => runtime.clone(),
+            None => {
+                crate::runtime_binaries::prepare(&self.project, &self.source_root, environment)?
+            }
+        };
+        let mut env = runtime.apply(environment);
         env.remove(RETAINED_ENGINE_ENVIRONMENT);
         let storage_plan = if retain_storage {
             let plan = self
@@ -81,7 +88,8 @@ impl LifecycleManager {
             environment: env,
             storage_plan,
             execution_plan,
-            server: None,
+            server: Some(runtime.server.clone()),
+            runtime: Some(runtime),
         })
     }
 

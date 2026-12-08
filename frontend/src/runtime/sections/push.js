@@ -60,6 +60,10 @@ const _push = (() => {
   }
   let _pingTimer = null;
   let _pingTimeoutTimer = null;    // per-ping watchdog emits before the next tick
+  // A hidden tab releases its WebSocket so several open Tofu tabs cannot
+  // exhaust the browser's per-origin connection pool for foreground requests.
+  // Resuming reconnects and replays subscriptions; the server owns the work.
+  let _suspendedForHidden = false;
   // A socket that never opens is as dead as a silent open one: a client-side
   // forwarder can accept TCP while its tunnel carries no bytes, leaving the
   // browser's WebSocket in CONNECTING forever with no open/error/close event.
@@ -211,6 +215,7 @@ const _push = (() => {
   }
 
   function _sendPing() {
+    if (_suspendedForHidden) return;
     if (!_socketIsOpen()) return;
     // A still-outstanding ping older than the timeout means the pong never
     // came back AND no other frame arrived either (any inbound frame resets
@@ -271,9 +276,10 @@ const _push = (() => {
       _reconnectAttempt = 0;
     }
     if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-    _downReason = _policyRefused ? 'refused'
-      : latencyState === 'timeout' ? 'timeout'
-        : _connected ? 'dropped' : 'handshake';
+    _downReason = _suspendedForHidden ? 'suspended'
+      : _policyRefused ? 'refused'
+        : latencyState === 'timeout' ? 'timeout'
+          : _connected ? 'dropped' : 'handshake';
     _connected = false;
     _connectedAt = 0;
     _ws = null;
@@ -318,7 +324,29 @@ const _push = (() => {
     _pingTimer = setInterval(_sendPing, _pingIntervalMs());
   }
 
+  function _suspendForHidden() {
+    if (_suspendedForHidden) return;
+    _suspendedForHidden = true;
+    if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
+    const socket = _ws;
+    if (!socket) { _stopPinging(); return; }
+    _retireSocket(socket);
+    try { socket.close(); }
+    catch (e) { console.debug('[Push] hidden-tab close failed:', e); }
+  }
+
+  function _resumeFromHidden() {
+    if (!_suspendedForHidden) return;
+    _suspendedForHidden = false;
+    connect();
+  }
+
   function _refreshPingCadence() {
+    if (_pageHidden()) {
+      _suspendForHidden();
+      return;
+    }
+    _resumeFromHidden();
     if (!_connected) {
       // Activation is fresh demand even after a clean proxy close. Consume a
       // throttled retry now; connect() coalesces repeated browser wake signals.
@@ -430,6 +458,11 @@ const _push = (() => {
   }
 
   function connect() {
+    if (_pageHidden()) {
+      _suspendForHidden();
+      return;
+    }
+    if (_suspendedForHidden) return;
     if (_ws && (_ws.readyState === WebSocket.OPEN || _ws.readyState === WebSocket.CONNECTING)) {
       // Already connected/connecting. If the socket is OPEN, onopen has
       // already fired (and won't fire again), so a late caller — e.g. the
@@ -601,7 +634,7 @@ const _push = (() => {
   }
 
   function _scheduleReconnect() {
-    if (_reconnectTimer) return;
+    if (_suspendedForHidden || _reconnectTimer) return;
     // Full jitter (decorrelated): pick a random delay in [0, base], where
     // base grows exponentially up to 30 s. Jitter is essential when many
     // tabs / windows reconnect after the server bounces — without it they

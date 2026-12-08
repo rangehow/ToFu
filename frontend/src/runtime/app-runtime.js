@@ -73,6 +73,7 @@ import { showAttachmentPreview, closeAttachmentPreview } from '../attachment-pre
 import { installMarkdownPolicy } from '../markdown-policy';
 import { createMarkdownRenderer } from '../markdown';
 import { createStorageAvailabilityMonitor } from '../storage-availability-monitor';
+import { installRestartBundleReload } from '../features/settings/restart-bundle-reload';
 import {
   createErrorEnvelopePresentation,
   distillFallbackDetail,
@@ -798,6 +799,23 @@ nativeVisibility.subscribe(() => {
     console.warn('[native-bridge] visibilitychange relay failed:', error);
   }
 });
+window.__tofuEffectiveHidden = () => nativeVisibility.isEffectivelyHidden();
+// A verified restart changes the main bundle, which only a navigation can
+// load. This owner refuses while the composer owns a draft/attachment (or the
+// tab is hidden), so the explicit reload offer remains the fallback.
+const restartBundleReload = installRestartBundleReload({
+  hasComposerDraft: () => (
+    typeof _hasProjectComposerDraft === 'function'
+      ? _hasProjectComposerDraft()
+      : true
+  ),
+  isVisible: () => !nativeVisibility.isEffectivelyHidden(),
+  readValue: (key) => window.sessionStorage.getItem(key),
+  writeValue: (key, value) => window.sessionStorage.setItem(key, value),
+  reload: () => window.location.reload(),
+  log: console,
+});
+window.__tofuRestartBundleReload = (bootId) => restartBundleReload.maybeReload(bootId);
 const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
   document,
   browserEvents: window,
@@ -859,9 +877,12 @@ const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
 // scope to the typed monitor or duplicate its liveness state.
 const backendAvailabilityRestartScope = Object.freeze({
   begin: () => {
-    setBootSendBlocked('restart', true);
     backendAvailabilityMonitor.beginPlannedInterruption();
   },
+  // The old process keeps serving (and accepting sends) for the whole
+  // preparation window. Close the send gate only when the cutover actually
+  // removes it.
+  cutover: () => setBootSendBlocked('restart', true),
   end: (backendReachable) => {
     setBootSendBlocked('restart', false);
     backendAvailabilityMonitor.endPlannedInterruption(backendReachable);
@@ -1903,7 +1924,10 @@ if (typeof window !== "undefined") {
     }
     var msg = parts.join(' ');
     if (!msg) return;
-    if (msg.indexOf('/api/v4/logs/client') >= 0) return;   // recursion guard
+    // Recursion guard: transport.ts logs onError:'null' failures without the URL,
+    // so filter both the endpoint path and the server's relay failure message.
+    if (msg.indexOf('/api/v4/logs/client') >= 0
+        || msg.indexOf('browser log batch could not be durably stored') >= 0) return;
     if (msg.length > MAX_MSG) msg = msg.slice(0, MAX_MSG) + '…';
     var last = buf[buf.length - 1];
     if (last && last.lv === lv && last.msg === msg) {      // spam fold
@@ -3457,6 +3481,10 @@ const _push = (() => {
   }
   let _pingTimer = null;
   let _pingTimeoutTimer = null;    // per-ping watchdog emits before the next tick
+  // A hidden tab releases its WebSocket so several open Tofu tabs cannot
+  // exhaust the browser's per-origin connection pool for foreground requests.
+  // Resuming reconnects and replays subscriptions; the server owns the work.
+  let _suspendedForHidden = false;
   // A socket that never opens is as dead as a silent open one: a client-side
   // forwarder can accept TCP while its tunnel carries no bytes, leaving the
   // browser's WebSocket in CONNECTING forever with no open/error/close event.
@@ -3608,6 +3636,7 @@ const _push = (() => {
   }
 
   function _sendPing() {
+    if (_suspendedForHidden) return;
     if (!_socketIsOpen()) return;
     // A still-outstanding ping older than the timeout means the pong never
     // came back AND no other frame arrived either (any inbound frame resets
@@ -3668,9 +3697,10 @@ const _push = (() => {
       _reconnectAttempt = 0;
     }
     if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-    _downReason = _policyRefused ? 'refused'
-      : latencyState === 'timeout' ? 'timeout'
-        : _connected ? 'dropped' : 'handshake';
+    _downReason = _suspendedForHidden ? 'suspended'
+      : _policyRefused ? 'refused'
+        : latencyState === 'timeout' ? 'timeout'
+          : _connected ? 'dropped' : 'handshake';
     _connected = false;
     _connectedAt = 0;
     _ws = null;
@@ -3715,7 +3745,29 @@ const _push = (() => {
     _pingTimer = setInterval(_sendPing, _pingIntervalMs());
   }
 
+  function _suspendForHidden() {
+    if (_suspendedForHidden) return;
+    _suspendedForHidden = true;
+    if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
+    const socket = _ws;
+    if (!socket) { _stopPinging(); return; }
+    _retireSocket(socket);
+    try { socket.close(); }
+    catch (e) { console.debug('[Push] hidden-tab close failed:', e); }
+  }
+
+  function _resumeFromHidden() {
+    if (!_suspendedForHidden) return;
+    _suspendedForHidden = false;
+    connect();
+  }
+
   function _refreshPingCadence() {
+    if (_pageHidden()) {
+      _suspendForHidden();
+      return;
+    }
+    _resumeFromHidden();
     if (!_connected) {
       // Activation is fresh demand even after a clean proxy close. Consume a
       // throttled retry now; connect() coalesces repeated browser wake signals.
@@ -3827,6 +3879,11 @@ const _push = (() => {
   }
 
   function connect() {
+    if (_pageHidden()) {
+      _suspendForHidden();
+      return;
+    }
+    if (_suspendedForHidden) return;
     if (_ws && (_ws.readyState === WebSocket.OPEN || _ws.readyState === WebSocket.CONNECTING)) {
       // Already connected/connecting. If the socket is OPEN, onopen has
       // already fired (and won't fire again), so a late caller — e.g. the
@@ -3998,7 +4055,7 @@ const _push = (() => {
   }
 
   function _scheduleReconnect() {
-    if (_reconnectTimer) return;
+    if (_suspendedForHidden || _reconnectTimer) return;
     // Full jitter (decorrelated): pick a random delay in [0, base], where
     // base grows exponentially up to 30 s. Jitter is essential when many
     // tabs / windows reconnect after the server bounces — without it they
@@ -17775,11 +17832,14 @@ function _startBuildWatch() {
   /* Conversation Sync v3 owns resume and periodic revalidation in
    * core/conversation_invalidation.js. */
   // ── Tab visibility: resume pending translations when user switches back ──
+  let _translateResumeTimer = null;
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible'
         && runtimeScope.nativeVisibility?.isHidden() !== true && activeConvId) {
-      // Small delay to let the page settle after tab switch
-      setTimeout(() => {
+      // Small delay to let the page settle after tab switch; coalesce repeated wakes.
+      if (_translateResumeTimer) clearTimeout(_translateResumeTimer);
+      _translateResumeTimer = setTimeout(() => {
+        _translateResumeTimer = null;
         if (activeConvId) {
           console.log(`%c[Translate] 👁 Tab visible — checking pending translations for conv=${activeConvId.slice(0,8)}`, 'color:#8b5cf6');
           _resumePendingTranslations(activeConvId);
@@ -17839,7 +17899,7 @@ function _startBuildWatch() {
       return;
     }
     if (conversations.length > 0) {
-      const input = document.getElementById('messageInput');
+      const input = document.getElementById('userInput');
       const hasInput = input && input.value.trim().length > 0;
       if (!hasInput) loadConversation(conversations[0].id, { restore: true });
     }

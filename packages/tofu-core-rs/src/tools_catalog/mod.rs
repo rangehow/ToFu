@@ -17,4 +17,5 @@ pub mod retained_agents;
 pub mod todo;
 pub mod tool_catalog;
 pub mod tool_catalog_data;
+pub mod tool_lifecycle;
 pub mod wire_schema;

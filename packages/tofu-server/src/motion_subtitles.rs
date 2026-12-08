@@ -658,16 +658,28 @@ impl SubtitleTaskPort for MotionSubtitles {
                 let runtime = async_runtime
                     .as_ref()
                     .ok_or_else(|| io::Error::other("motion asset client unavailable"))?;
+                let (frame_w, frame_h) = std::fs::read(workdir.join("job.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .map(|m| {
+                        (
+                            m["width"].as_i64().unwrap_or(0),
+                            m["height"].as_i64().unwrap_or(0),
+                        )
+                    })
+                    .unwrap_or((0, 0));
                 let media = block_on_provider(
                     runtime,
                     worker_task,
-                    tofu_front_host::routes::motion::resolve_replacement_media(
+                    tofu_front_host::routes::motion::resolve_replacement_media_for_aspect(
                         speech_routes.as_deref(),
                         worker_task.owner,
                         &worker_task.tenant,
                         query,
                         kind,
                         target.video,
+                        frame_w,
+                        frame_h,
                     ),
                 )?
                 .ok_or_else(|| io::Error::other("no verified replacement media was returned"))?;

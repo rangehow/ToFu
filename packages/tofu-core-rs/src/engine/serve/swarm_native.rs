@@ -320,6 +320,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         trace_id: task_id.into(),
         sleep_fn: None,
         circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
+        wire_extras: None,
     };
     let provider = SingleRound {
         inner: &provider,

@@ -63,6 +63,7 @@ pub(crate) fn invoke(
         trace_id,
         sleep_fn: None,
         circuit_breaker: None,
+        wire_extras: None,
     };
     let (outcome, evidence) = provider.stream_metered_chat_with_evidence(
         &ProviderRequest {

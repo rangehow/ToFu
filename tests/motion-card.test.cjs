@@ -107,3 +107,40 @@ test('WorkUnit demand is emitted only for a durable handle, never from a guessed
   const html = renderMotionCard({ ...round, results: [] }, '', '', ports);
   assert.doesNotMatch(html, /data-wu-task|ptool-wu-live/); assert.equal(scans, 1);
 });
+
+test('cinema director, vision inspection, tasting and budget-quote receipts render metrics and escape untrusted text', () => {
+  const quote = text(render('cinema_cost_quote', {
+    ok: true,
+    base_total_usd: 0.28,
+    retry_ceiling_usd: 0.42,
+    retry_multiplier: 1.5,
+    budget_cap_usd: 1.0,
+    quote_hash: 'abcdef1234567890fedcba',
+    cheaper_alternatives: [{ for_model: 'openai/gpt-image-2', alternative: { creator_id: 'openai', model_id: 'gpt-image-1-mini', unit_price_usd: 0.011, unit: 'per_image' } }],
+  }));
+  for (const token of ['$0.2800 USD', '$0.4200 USD', 'abcdef1234567890', 'gpt-image-1-mini']) {
+    assert.ok(quote.includes(token), token);
+  }
+  const tasteHtml = render('cinema_taste_summary', {
+    ok: true,
+    liked: 4,
+    rejected: 2,
+    neutral: 1,
+    moving_like_rate: 0.85,
+    static_like_rate: 0.25,
+    liked_tags: [{ tag: 'clean_sky', count: 4 }],
+    rejected_tags: [{ tag: '<script>clutter</script>', count: 2 }],
+    director_guidance: ['Favor internal motion over static zoom stills.'],
+  });
+  assert.doesNotMatch(tasteHtml, /<script>clutter/);
+  const taste = text(tasteHtml);
+  for (const token of ['4 liked', 'moving 85%', 'clean_sky (4)', 'Favor internal motion']) {
+    assert.ok(taste.includes(token), token);
+  }
+  const lock = text(render('cinema_lock_anchor', { ok: true, count: 6, raw_crest_iqr_pct: 4.2, locked_crest_iqr_pct: 0.0, low_confidence_plates: ['s04'] }));
+  for (const token of ['6', '4.20%', '0.00%', 's04']) assert.ok(lock.includes(token), token);
+  const clip = text(render('cinema_check_clip', { cadence: { status: 'drop_frame_judder', max_phase_ratio: 1.85, jump_frame_mod4: 2 }, max_crest_drift_pct: 0.4 }));
+  for (const token of ['drop_frame_judder', '1.850', '0.40%']) assert.ok(clip.includes(token), token);
+  const inspect = text(render('inspect_image', { source_width: 1920, source_height: 1080, output_width: 960, output_height: 540, anchor_y: 0.505, attached_for_vision: true }));
+  for (const token of ['1920×1080', '960×540', '50.5%', 'attached to model context']) assert.ok(inspect.includes(token), token);
+});

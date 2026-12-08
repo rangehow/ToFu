@@ -411,8 +411,10 @@ impl LifecycleManager {
             if self.closed.load(Ordering::SeqCst) {
                 break;
             }
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.reconcile()));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.reconcile();
+                self.prewarm_if_needed();
+            }));
             match outcome {
                 Ok(()) => {
                     let mut s = self.lock();

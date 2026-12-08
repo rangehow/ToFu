@@ -1003,4 +1003,37 @@ describe('terminal 404/410 not-found halt', () => {
     expect(sources).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('backs off on consecutive heartbeat bootId mismatches instead of tight-looping', async () => {
+    const { coordinator, api, sources } = fixture();
+    await coordinator.resume();
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(1);
+
+    // First mismatch recovers immediately (normal server restart).
+    sources[0].emit('sync.heartbeat', {
+      cursor: 'cursor-1',
+      serverBootId: 'different-boot-id',
+      degraded: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.snapshot).toHaveBeenCalledTimes(2);
+    expect(sources).toHaveLength(2);
+
+    // Second consecutive mismatch schedules backoff instead of immediate 0ms recover.
+    sources[1].emit('sync.heartbeat', {
+      cursor: 'cursor-1',
+      serverBootId: 'different-boot-id',
+      degraded: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.snapshot).toHaveBeenCalledTimes(2);
+    expect(sources).toHaveLength(2);
+    expect(sources[1].closed).toBe(true);
+
+    // After backoff expires, a single retry fires.
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(api.snapshot).toHaveBeenCalledTimes(3);
+    expect(sources).toHaveLength(3);
+  });
 });

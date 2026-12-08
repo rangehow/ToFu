@@ -584,7 +584,7 @@ pub fn mq_repair_text(
         };
         lines.push(format!("The merged result regressed tests: {desc}."));
         lines.push(format!(
-            "Fix the branch in your lane, verify the affected tests, commit, and run `python3 scripts/git_land.py {branch}` again."
+            "Fix the branch in your lane, verify the affected tests, commit, and run `tofu-project-cli land {branch}` again."
         ));
     } else {
         let desc = if paths.is_empty() {
@@ -594,7 +594,7 @@ pub fn mq_repair_text(
         };
         lines.push(format!("It conflicts with the shared branch at: {desc}."));
         lines.push(format!(
-            "In your lane, run `git merge {trunk_branch}`, resolve the conflicts, run your verification, commit, then run `python3 scripts/git_land.py {branch}` again."
+            "In your lane, run `git merge {trunk_branch}`, resolve the conflicts, run your verification, commit, then run `tofu-project-cli land {branch}` again."
         ));
     }
     lines.push(
@@ -617,7 +617,7 @@ pub fn lane_format_lanes(rows: &[Value], bound: &str) -> Vec<String> {
         let branch = row.get("branch").and_then(Value::as_str).unwrap_or("");
         let co_raw = row.get("checkout").and_then(Value::as_str).unwrap_or("");
         let checkout = if co_raw.is_empty() {
-            format!("(saved only; lane.py restore {branch})")
+            format!("(saved only; tofu-project-cli lanes-restore {branch})")
         } else {
             co_raw.to_owned()
         };
@@ -689,7 +689,7 @@ pub fn lane_format_cleanup(result: &Value) -> Vec<String> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("?");
             lines.push(format!(
-                "{} {branch} at {wip} ({where_str}){kept}; restore with `lane.py restore {branch}`",
+                "{} {branch} at {wip} ({where_str}){kept}; restore with `tofu-project-cli lanes-restore {branch}`",
                 if dry { "would save" } else { "saved" }
             ));
         }

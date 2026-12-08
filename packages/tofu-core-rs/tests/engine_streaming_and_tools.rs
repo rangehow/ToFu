@@ -272,6 +272,7 @@ fn make_resilient_provider(
         trace_id: "trace-w6b".into(),
         sleep_fn,
         circuit_breaker: None,
+        wire_extras: None,
     }
 }
 

@@ -103,6 +103,17 @@ fn to_chat(body: &Msg, route: &RouteSpec<'_>) -> Result<Msg> {
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
     let preserve_text_parts = honors_cache_markers(model, route.inference_profile, "openai");
     let mut projected = public_fields(body);
+    // OpenAI Responses-style `allowed_tools` tool_choice is rejected by many
+    // OpenAI-compatible Chat Completions gateways; omit it cleanly on Chat wire
+    // while keeping soft-revocation + `<tool_catalog_delta>` active.
+    if projected
+        .get("tool_choice")
+        .and_then(|tc| tc.get("type"))
+        .and_then(Value::as_str)
+        == Some("allowed_tools")
+    {
+        projected.shift_remove("tool_choice");
+    }
     let wire: Vec<Value> = messages
         .iter()
         .map(|message| {
@@ -276,10 +287,101 @@ fn object_arguments(arguments: Option<&Value>) -> Result<Value> {
     }
 }
 
+fn convert_anthropic_tool_choice(choice: &Value) -> Option<Value> {
+    if let Some(s) = choice.as_str() {
+        return match s {
+            "auto" => Some(json!({"type": "auto"})),
+            "none" => Some(json!({"type": "none"})),
+            "required" | "any" => Some(json!({"type": "any"})),
+            _ => None,
+        };
+    }
+    let obj = choice.as_object()?;
+    match obj.get("type").and_then(Value::as_str) {
+        Some("function") => {
+            let name = obj
+                .get("function")
+                .and_then(Value::as_object)
+                .and_then(|f| f.get("name"))
+                .or_else(|| obj.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            Some(json!({"type": "tool", "name": name}))
+        }
+        Some("auto" | "any" | "none" | "tool") => Some(choice.clone()),
+        // OpenAI Responses `allowed_tools` has no Anthropic native equivalent;
+        // omit so Anthropic relies on soft-revocation + `<tool_catalog_delta>`.
+        Some("allowed_tools") => None,
+        _ => None,
+    }
+}
+
+fn convert_responses_tool_choice(choice: &Value) -> Result<Value> {
+    if let Some(s) = choice.as_str() {
+        return Ok(Value::String(if s == "any" {
+            "required".to_owned()
+        } else {
+            s.to_owned()
+        }));
+    }
+    if let Some(obj) = choice.as_object() {
+        match obj.get("type").and_then(Value::as_str) {
+            Some("function") => {
+                let name = obj
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|f| f.get("name"))
+                    .or_else(|| obj.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if name.chars().count() > 64 {
+                    return unsupported("tool-name aliasing");
+                }
+                return Ok(json!({
+                    "type": "function",
+                    "name": name,
+                }));
+            }
+            Some("allowed_tools") => {
+                let mode = obj.get("mode").and_then(Value::as_str).unwrap_or("auto");
+                let mut converted_tools = Vec::new();
+                if let Some(arr) = obj.get("tools").and_then(Value::as_array) {
+                    for entry in arr {
+                        let Some(eobj) = entry.as_object() else {
+                            continue;
+                        };
+                        let name = eobj.get("name").and_then(Value::as_str).unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if name.chars().count() > 64 {
+                            return unsupported("tool-name aliasing");
+                        }
+                        let kind = eobj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("function");
+                        converted_tools.push(json!({
+                            "type": kind,
+                            "name": name,
+                        }));
+                    }
+                }
+                return Ok(json!({
+                    "type": "allowed_tools",
+                    "mode": mode,
+                    "tools": converted_tools,
+                }));
+            }
+            _ => {}
+        }
+    }
+    Ok(choice.clone())
+}
+
 fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
     let messages = body["messages"].as_array().expect("canonical messages");
     for key in [
-        "tool_choice",
         "parallel_tool_calls",
         "response_format",
         "output_config",
@@ -300,6 +402,11 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
     );
     if truthy(body.get("stream")) {
         out.insert("stream".to_owned(), json!(true));
+    }
+    if let Some(choice) = body.get("tool_choice") {
+        if let Some(converted) = convert_anthropic_tool_choice(choice) {
+            out.insert("tool_choice".to_owned(), converted);
+        }
     }
     for key in [
         "temperature",
@@ -520,7 +627,6 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
     )
     .unwrap_or(false);
     for key in [
-        "tool_choice",
         "response_format",
         "text",
         "reasoning",
@@ -540,6 +646,12 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
     out.insert("store".to_owned(), json!(false));
     out.insert("stream".to_owned(), json!(true));
     out.insert("parallel_tool_calls".to_owned(), json!(true));
+    if let Some(choice) = body.get("tool_choice") {
+        out.insert(
+            "tool_choice".to_owned(),
+            convert_responses_tool_choice(choice)?,
+        );
+    }
     for key in ["temperature", "top_p"] {
         if let Some(value) = body.get(key) {
             out.insert(key.to_owned(), value.clone());

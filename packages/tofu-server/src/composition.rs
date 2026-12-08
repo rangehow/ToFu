@@ -232,6 +232,7 @@ pub fn compose_with_resident(
             .with_dispatch_effects(Arc::clone(&dispatch_effects)),
     };
     let routes = routes.with_project_root(crate::config::project_root());
+    tofu_front_host::routes::update::capture_source_identity(&crate::config::project_root());
     #[cfg(unix)]
     let (routes, knowledge_enrichment) = if let Some(client) = storage.client.as_ref() {
         let owner = i64::try_from(client.owner_id())
@@ -336,6 +337,48 @@ pub fn compose_with_resident(
                         ),
                     )
                     .map_err(|error| error.message())
+            }))
+        }));
+        let media_routes = Arc::downgrade(&routes);
+        let media_runtime = runtime.clone();
+        model_factory.install_media_provider(Arc::new(move |task| {
+            let tenant = task
+                .context
+                .pointer("/_conversationExecutionIdentity/principal/tenant_id")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                .to_owned();
+            let routes = media_routes.clone();
+            let runtime = media_runtime.clone();
+            Some(Arc::new(move |tool_name, owner_id, args| {
+                let routes = routes
+                    .upgrade()
+                    .ok_or("Media provider routes unavailable")?;
+                let owner = i64::try_from(owner_id)
+                    .map_err(|_| "invalid owner_user_id for media provider".to_string())?;
+                runtime.block_on(async {
+                    match tool_name {
+                        "generate_image" => {
+                            tofu_front_host::routes::motion::generate_image_owned(
+                                &routes, owner, &tenant, args,
+                            )
+                            .await
+                        }
+                        "generate_video" => {
+                            tofu_front_host::routes::motion::generate_video_owned(
+                                &routes, owner, &tenant, args,
+                            )
+                            .await
+                        }
+                        "generate_audio_stem" => {
+                            tofu_front_host::routes::motion::generate_audio_stem_owned(
+                                &routes, owner, &tenant, args,
+                            )
+                            .await
+                        }
+                        other => Err(format!("unsupported media generation tool '{other}'")),
+                    }
+                })
             }))
         }));
         let routes = Arc::downgrade(&routes);

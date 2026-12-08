@@ -7644,5 +7644,15 @@
   "devicesPage.hub.inspector.agentGeneric": "「{name}」はリソースハブに統合され、エージェントから自動検出できます。",
   "devicesPage.hub.inspector.detailsTitle": "接続とアクセス詳細",
   "devicesPage.hub.inspector.location": "場所",
-  "devicesPage.hub.inspector.lastProbe": "最新の疎通チェック"
+  "devicesPage.hub.inspector.lastProbe": "最新の疎通チェック",
+  "update.applyBlocked": "The update cannot be applied automatically: the checkout cannot fast-forward to the update source.",
+  "update.behindCommits": "The running process is {n} commit(s) behind the update source.",
+  "update.commitChanged": "Commit {old} → {new}",
+  "update.commitPair": "Running {running} · update source {latest}",
+  "update.commitPending": "Running {running} · checked out {checkout}",
+  "update.diverged": "Local commits have diverged from the update source; merge them on the host before updating.",
+  "update.restartToLoad": "A newer checkout is on disk but not loaded. Restart to load it.",
+  "update.prewarmPending": "The new runtime is being prepared in the background; the first restart may still need to build.",
+  "update.prewarmReady": "The new runtime is already prepared; restarting should take about a minute.",
+  "update.prewarmFailed": "Background preparation failed: {error}. The next restart will rebuild."
 }

@@ -1360,6 +1360,13 @@ fn execute_conversation_attempt(
         && (session_role != super::super::tools::SessionRole::Unspecified
             || attempt_config.contains_key("_conversationExecutionIdentity")
             || has_project_workspace);
+    let mut lifecycle_projection: Option<super::super::tools::surface::LifecycleSurfaceProjection> =
+        None;
+    let mut initial_disclosed_tools: Vec<String> = Vec::new();
+    let baseline_ns = "tool_wire_baseline_v1";
+    let disclosure_ns = "tool_disclosure_state_v1";
+    let baseline_key = format!("u{}:{conversation_id}", ctx.owner_user_id);
+
     if should_advertise_role_surface {
         let owner_mcp_tools = if session_role == super::super::tools::SessionRole::Unspecified {
             ctx.mcp_client
@@ -1386,7 +1393,70 @@ fn execute_conversation_attempt(
                 mcp_tools: &owner_mcp_tools,
             },
         );
-        attempt_config.insert("tools".into(), Value::Array(specs));
+        let stored_baseline_row = if !conversation_id.is_empty() {
+            let get_p = json!({"namespace": baseline_ns, "key": baseline_key});
+            ctx.client
+                .query("record.get", get_p.as_object(), None, None)
+                .ok()
+                .filter(|v| !v.is_null())
+        } else {
+            None
+        };
+        let prev_baseline = stored_baseline_row
+            .as_ref()
+            .and_then(|row| row.get("value"))
+            .or_else(|| attempt_config.get("_toolWireBaseline"));
+        if !conversation_id.is_empty() {
+            let disc_p = json!({"namespace": disclosure_ns, "key": baseline_key});
+            if let Ok(row) = ctx
+                .client
+                .query("record.get", disc_p.as_object(), None, None)
+            {
+                if let Some(arr) = row.pointer("/value/names").and_then(Value::as_array) {
+                    initial_disclosed_tools = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
+        }
+        let compaction_epoch = attempt_config
+            .get("_compactionEpoch")
+            .or_else(|| attempt_config.get("compactionEpoch"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let projection = super::super::tools::surface::reconcile_turn_tool_surface(
+            specs,
+            &attempt_config,
+            ctx.owner_user_id,
+            conversation_id,
+            compaction_epoch,
+            prev_baseline,
+            &initial_disclosed_tools,
+        );
+        if !conversation_id.is_empty() {
+            let expected_ver = stored_baseline_row
+                .as_ref()
+                .and_then(|r| r.get("version"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let put_p = json!({
+                "namespace": baseline_ns,
+                "key": baseline_key,
+                "value": projection.next_baseline,
+                "expected_version": expected_ver,
+            });
+            let cmd_id = format!("tool-baseline:{attempt_id}");
+            let _ = ctx
+                .client
+                .command("record.put", put_p.as_object(), Some(&cmd_id), None);
+        }
+        attempt_config.insert("tools".into(), Value::Array(projection.wire_tools.clone()));
+        for (k, v) in &projection.wire_extras {
+            attempt_config.insert(k.clone(), v.clone());
+        }
+        lifecycle_projection = Some(projection);
     } else if !disabled_tools.is_empty()
         || session_role != super::super::tools::SessionRole::Unspecified
     {
@@ -1593,6 +1663,18 @@ fn execute_conversation_attempt(
     .with_data_root(ctx.data_root.clone())
     .with_disabled_tools(disabled_tools.clone())
     .with_workspace_roots(extra_workspace_roots, read_only_roots);
+    if let Some(ref proj) = lifecycle_projection {
+        tools = tools.with_lifecycle_projection(proj, &initial_disclosed_tools);
+    }
+    if has_project_workspace
+        && matches!(
+            session_role,
+            super::super::tools::SessionRole::Unspecified
+                | super::super::tools::SessionRole::TaskWorkerL2
+        )
+    {
+        tools = tools.with_read_before_edit(true);
+    }
     if session_role == super::super::tools::SessionRole::TaskWorkerL2 && worker_read_only {
         tools = tools.with_dag_read_only();
     }
@@ -2157,6 +2239,37 @@ fn execute_conversation_attempt(
                                 messages.insert(end, Message::text(Role::System, res_ctx));
                             }
                         }
+                        if !planner
+                            && !restricted_project
+                            && consultation.is_none()
+                            && file_worker.is_none()
+                            && !staged_automation_agent
+                        {
+                            let mut tail_notes: Vec<String> = Vec::new();
+                            if let Some(ref proj) = lifecycle_projection {
+                                if let Some(ref delta) = proj.catalog_delta_content {
+                                    tail_notes.push(delta.clone());
+                                }
+                            }
+                            if !initial_disclosed_tools.is_empty() {
+                                tail_notes.push(format!(
+                                    "<disclosed_tools>\nPreviously disclosed tools available via `execute`: {}\n</disclosed_tools>",
+                                    initial_disclosed_tools.join(", ")
+                                ));
+                            }
+                            if !tail_notes.is_empty() {
+                                let mut note_msg =
+                                    Message::text(Role::User, tail_notes.join("\n\n"));
+                                note_msg.is_meta = true;
+                                // Insert right before the current final user message
+                                // (Layer 4 tail) so Layer 1–3 KV prefix stays 100% intact.
+                                let insert_at = messages
+                                    .iter()
+                                    .rposition(|m| m.role == Role::User)
+                                    .unwrap_or(messages.len());
+                                messages.insert(insert_at, note_msg);
+                            }
+                        }
                         let planner_turn =
                             planner && turn["actor"] == "planner" && turn["kind"] == "plan";
                         let projection = Arc::new(
@@ -2219,6 +2332,7 @@ fn execute_conversation_attempt(
                                             ),
                                             sleep_fn: None,
                                             circuit_breaker: provider.circuit_breaker.clone(),
+                                            wire_extras: None,
                                         })
                                     });
                                 let scheduled_scope = working_view.as_ref().and_then(|view| {
@@ -2397,6 +2511,28 @@ fn execute_conversation_attempt(
                     &ctx.data_root,
                 );
             }
+        }
+    }
+    if !conversation_id.is_empty() {
+        let final_disclosed = tools.disclosed_tool_names();
+        if final_disclosed != initial_disclosed_tools && !final_disclosed.is_empty() {
+            let get_p = json!({"namespace": disclosure_ns, "key": baseline_key});
+            let ver = ctx
+                .client
+                .query("record.get", get_p.as_object(), None, None)
+                .ok()
+                .and_then(|r| r.get("version").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let put_p = json!({
+                "namespace": disclosure_ns,
+                "key": baseline_key,
+                "value": {"names": final_disclosed},
+                "expected_version": ver,
+            });
+            let cmd_id = format!("tool-disclosure:{attempt_id}");
+            let _ = ctx
+                .client
+                .command("record.put", put_p.as_object(), Some(&cmd_id), None);
         }
     }
     #[cfg(target_os = "linux")]

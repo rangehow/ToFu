@@ -73,6 +73,7 @@ import { showAttachmentPreview, closeAttachmentPreview } from '../attachment-pre
 import { installMarkdownPolicy } from '../markdown-policy';
 import { createMarkdownRenderer } from '../markdown';
 import { createStorageAvailabilityMonitor } from '../storage-availability-monitor';
+import { installRestartBundleReload } from '../features/settings/restart-bundle-reload';
 import {
   createErrorEnvelopePresentation,
   distillFallbackDetail,
@@ -798,6 +799,23 @@ nativeVisibility.subscribe(() => {
     console.warn('[native-bridge] visibilitychange relay failed:', error);
   }
 });
+window.__tofuEffectiveHidden = () => nativeVisibility.isEffectivelyHidden();
+// A verified restart changes the main bundle, which only a navigation can
+// load. This owner refuses while the composer owns a draft/attachment (or the
+// tab is hidden), so the explicit reload offer remains the fallback.
+const restartBundleReload = installRestartBundleReload({
+  hasComposerDraft: () => (
+    typeof _hasProjectComposerDraft === 'function'
+      ? _hasProjectComposerDraft()
+      : true
+  ),
+  isVisible: () => !nativeVisibility.isEffectivelyHidden(),
+  readValue: (key) => window.sessionStorage.getItem(key),
+  writeValue: (key, value) => window.sessionStorage.setItem(key, value),
+  reload: () => window.location.reload(),
+  log: console,
+});
+window.__tofuRestartBundleReload = (bootId) => restartBundleReload.maybeReload(bootId);
 const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
   document,
   browserEvents: window,
@@ -859,9 +877,12 @@ const backendAvailabilityMonitor = createBackendAvailabilityMonitor({
 // scope to the typed monitor or duplicate its liveness state.
 const backendAvailabilityRestartScope = Object.freeze({
   begin: () => {
-    setBootSendBlocked('restart', true);
     backendAvailabilityMonitor.beginPlannedInterruption();
   },
+  // The old process keeps serving (and accepting sends) for the whole
+  // preparation window. Close the send gate only when the cutover actually
+  // removes it.
+  cutover: () => setBootSendBlocked('restart', true),
   end: (backendReachable) => {
     setBootSendBlocked('restart', false);
     backendAvailabilityMonitor.endPlannedInterruption(backendReachable);

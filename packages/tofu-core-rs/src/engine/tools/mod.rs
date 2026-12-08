@@ -40,11 +40,17 @@ pub(super) mod device_wait;
 pub mod domain_cli;
 pub mod fs_ops;
 mod human_guidance;
+pub mod lsp;
 pub mod mcp;
+pub mod media_inspect;
+pub mod media_studio_tools;
+pub mod os_sandbox;
 pub(crate) mod paper_build;
 #[cfg(unix)]
 pub(crate) mod project_files;
+pub mod ptc_runtime;
 pub mod registry;
+pub mod repo_map;
 pub(super) mod research_discovery;
 pub(crate) mod resource_download;
 mod resource_tools;
@@ -113,6 +119,8 @@ pub use web::{
 
 /// Production `ToolPort` wired into `tofu-engine serve`.
 pub type RouterProjectTool = dyn Fn(&Value) -> Result<Value, String> + Send + Sync;
+/// Owner-scoped paid media generation hook (`tool_name`, `owner_user_id`, `args`) -> JSON receipt.
+pub type MediaGenTool = dyn Fn(&str, u64, &Value) -> Result<Value, String> + Send + Sync;
 
 pub struct ProductionToolPort {
     pub workspace: PathBuf,
@@ -122,6 +130,7 @@ pub struct ProductionToolPort {
     /// Context-ledger execution frame of this tool host.
     pub frame_id: u64,
     pending_subframe_folds: Mutex<Vec<(u64, String)>>,
+    pending_tool_images: Mutex<Vec<(String, super::types::MessageImage)>>,
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
@@ -167,9 +176,18 @@ pub struct ProductionToolPort {
     /// the composition root that owns both the harness and dispatch storage.
     pub dag_pulse: Option<Arc<dyn DagPulseSink>>,
     router_project: Option<Arc<RouterProjectTool>>,
+    media_provider: Option<Arc<MediaGenTool>>,
     dag_read_only: bool,
     pub data_root: Option<PathBuf>,
     pub disabled_tools: std::collections::HashSet<String>,
+    pub disabled_rules: Vec<String>,
+    pub plan_mode_soft_revoked: std::collections::HashSet<String>,
+    pub executable_catalog: Vec<Value>,
+    pub wire_visible_names: std::collections::HashSet<String>,
+    pub disclosed_tools: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub ptc_enabled: bool,
+    pub enforce_read_before_edit: bool,
+    read_files_seen: Mutex<std::collections::HashSet<PathBuf>>,
     pub extra_workspace_roots: Vec<PathBuf>,
     pub read_only_roots: Vec<PathBuf>,
     scratch: Option<ScratchBinding>,
@@ -193,6 +211,7 @@ impl ProductionToolPort {
             conversation_id: String::new(),
             frame_id: 0,
             pending_subframe_folds: Mutex::new(Vec::new()),
+            pending_tool_images: Mutex::new(Vec::new()),
             registry,
             human_gates: None,
             native_swarm: None,
@@ -230,9 +249,18 @@ impl ProductionToolPort {
             session_role: SessionRole::Unspecified,
             dag_pulse: None,
             router_project: None,
+            media_provider: None,
             dag_read_only: false,
             data_root: None,
             disabled_tools: std::collections::HashSet::new(),
+            disabled_rules: Vec::new(),
+            plan_mode_soft_revoked: std::collections::HashSet::new(),
+            executable_catalog: Vec::new(),
+            wire_visible_names: std::collections::HashSet::new(),
+            disclosed_tools: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            ptc_enabled: true,
+            enforce_read_before_edit: false,
+            read_files_seen: Mutex::new(std::collections::HashSet::new()),
             extra_workspace_roots: Vec::new(),
             read_only_roots: Vec::new(),
             scratch: None,
@@ -262,6 +290,21 @@ impl ProductionToolPort {
         self
     }
 
+    /// Bind an owner-scoped media generation adapter (`generate_image`, `generate_video`,
+    /// `generate_audio_stem`) backed by ToFu's shared network & provider routing authority.
+    pub fn with_media_provider(mut self, provider: Arc<MediaGenTool>) -> Self {
+        self.media_provider = Some(provider);
+        self
+    }
+
+    pub fn stage_tool_image(&self, caption: String, image: super::types::MessageImage) {
+        let mut guard = self
+            .pending_tool_images
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.push((caption, image));
+    }
+
     pub fn with_dag_read_only(mut self) -> Self {
         self.dag_read_only = true;
         self
@@ -273,8 +316,48 @@ impl ProductionToolPort {
     }
 
     pub fn with_disabled_tools(mut self, disabled: std::collections::HashSet<String>) -> Self {
+        self.disabled_rules = disabled.iter().cloned().collect();
         self.disabled_tools = disabled;
         self
+    }
+
+    /// Bind prefix-preserving tool lifecycle projection (`executable_catalog`,
+    /// `wire_visible_names`, `disabled_rules`, `plan_mode_soft_revoked`, PTC).
+    pub fn with_lifecycle_projection(
+        mut self,
+        projection: &surface::LifecycleSurfaceProjection,
+        initial_disclosed: &[String],
+    ) -> Self {
+        self.disabled_rules = projection.disabled_rules.clone();
+        self.disabled_tools = projection.disabled_rules.iter().cloned().collect();
+        self.plan_mode_soft_revoked = projection.plan_mode_soft_revoked.clone();
+        self.executable_catalog = projection.executable_catalog.clone();
+        self.wire_visible_names = projection.wire_visible_names.clone();
+        self.ptc_enabled = projection.ptc_enabled;
+        if let Ok(mut guard) = self.disclosed_tools.lock() {
+            for name in initial_disclosed {
+                guard.insert(name.clone());
+            }
+        }
+        self
+    }
+
+    /// Enable or disable read-before-edit enforcement for local workspace edits.
+    pub fn with_read_before_edit(mut self, enforce: bool) -> Self {
+        self.enforce_read_before_edit = enforce;
+        self
+    }
+
+    /// Snapshot all tool names disclosed via `search_tools` during this task.
+    pub fn disclosed_tool_names(&self) -> Vec<String> {
+        self.disclosed_tools
+            .lock()
+            .map(|g| {
+                let mut v: Vec<String> = g.iter().cloned().collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default()
     }
 
     pub fn with_workspace_roots(
@@ -875,6 +958,14 @@ impl ToolPort for ProductionToolPort {
             .unwrap_or_else(|poison| poison.into_inner());
         std::mem::take(&mut *guard)
     }
+
+    fn drain_pending_tool_images(&self) -> Vec<(String, super::types::MessageImage)> {
+        let mut guard = self
+            .pending_tool_images
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        std::mem::take(&mut *guard)
+    }
 }
 
 impl ProductionToolPort {
@@ -963,9 +1054,44 @@ impl ProductionToolPort {
         if cancel.is_cancelled() {
             return ToolRun::Cancelled { entered: false };
         }
+        if self.plan_mode_soft_revoked.contains(&call.name) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: json!({
+                    "code": "plan_mode_soft_revoked",
+                    "tool": call.name,
+                    "message": format!("Tool {:?} is revoked while Plan Mode is active; inspect read-only files and present a plan instead.", call.name),
+                })
+                .to_string(),
+            };
+        }
+        let tool_ns = if let Some(rest) = call.name.strip_prefix("mcp__") {
+            rest.split_once("__").map(|(s, _)| s).unwrap_or("mcp")
+        } else {
+            ""
+        };
+        if let Some(rule) = crate::tools_catalog::tool_lifecycle::matching_disabled_rule(
+            &call.name,
+            tool_ns,
+            &self.disabled_rules,
+        ) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: json!({
+                    "code": "disabled_by_user",
+                    "tool": call.name,
+                    "rule": rule,
+                    "message": format!("Tool {:?} is disabled for this conversation (matched rule {:?}).", call.name, rule),
+                })
+                .to_string(),
+            };
+        }
         if self.disabled_tools.contains(&call.name) {
             return ToolRun::RefusedBeforeEntry {
-                reason: format!("tool {:?} is disabled for this Turn", call.name),
+                reason: json!({
+                    "code": "disabled_by_user",
+                    "tool": call.name,
+                    "message": format!("tool {:?} is disabled for this Turn", call.name),
+                })
+                .to_string(),
             };
         }
         if self.session_role.is_coordination_role() && surface::is_direct_execution_tool(&call.name)
@@ -1031,6 +1157,115 @@ impl ProductionToolPort {
 
         match route {
             ToolRoute::Native => match call.name.as_str() {
+                "inspect_image" => {
+                    match media_inspect::run_inspect_image(
+                        &self.workspace,
+                        &self.extra_workspace_roots,
+                        &self.read_only_roots,
+                        &args,
+                    ) {
+                        Ok((output, image, caption)) => {
+                            self.stage_tool_image(caption, image);
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "inspect_video" => {
+                    match media_inspect::run_inspect_video(
+                        &self.workspace,
+                        &self.extra_workspace_roots,
+                        &self.read_only_roots,
+                        &args,
+                    ) {
+                        Ok((output, image, caption)) => {
+                            self.stage_tool_image(caption, image);
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "cinema_analyze_reference"
+                | "cinema_lock_anchor"
+                | "cinema_prepare_first_frame"
+                | "cinema_check_clip"
+                | "cinema_retime_clip"
+                | "cinema_render_cutlist"
+                | "cinema_compare_versions"
+                | "cinema_audio_analyze"
+                | "cinema_score_render"
+                | "cinema_cost_quote"
+                | "cinema_taste_summary"
+                | "cinema_blender_render" => {
+                    match media_studio_tools::run_cinema_tool(&self.workspace, &call.name, &args) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "motion_video_env_check"
+                | "motion_video_storyboard_check"
+                | "motion_video_check" => {
+                    match media_studio_tools::run_motion_video_tool(
+                        &self.workspace,
+                        &call.name,
+                        &args,
+                    ) {
+                        Ok(output) => ToolRun::Finished {
+                            output,
+                            is_error: false,
+                        },
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
+                "generate_image" | "generate_video" | "generate_audio_stem" => {
+                    match media_studio_tools::run_paid_media_generation(
+                        &self.workspace,
+                        self.owner_user_id,
+                        &call.name,
+                        &args,
+                        self.media_provider.as_deref(),
+                    ) {
+                        Ok((output, staged)) => {
+                            if let Some((caption, img)) = staged {
+                                self.stage_tool_image(caption, img);
+                            }
+                            ToolRun::Finished {
+                                output,
+                                is_error: false,
+                            }
+                        }
+                        Err(output) => ToolRun::Finished {
+                            output,
+                            is_error: true,
+                        },
+                    }
+                }
                 "paper_build" => self.run_paper_build(call, &args, cancel),
                 "read_file" | "read_files" => {
                     if args["bind_sources"] == true {
@@ -1043,15 +1278,44 @@ impl ProductionToolPort {
                         fs_ops::tool_read_file_with(root, &args, |uri, max_bytes| {
                             self.read_workspace_file(uri, max_bytes, cancel)
                         });
+                    if !is_error {
+                        let paths = fs_ops::collect_read_paths(root, &args);
+                        if let Ok(mut seen) = self.read_files_seen.lock() {
+                            for p in paths {
+                                seen.insert(p);
+                            }
+                        }
+                    }
                     ToolRun::Finished { output, is_error }
                 }
                 "write_file" => {
                     if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
                         return ToolRun::RefusedBeforeEntry { reason };
                     }
-                    fs_ops::tool_write_file(&self.workspace, &self.file_mutex, &args, |request| {
+                    let run = fs_ops::tool_write_file(&self.workspace, &self.file_mutex, &args, |request| {
                         self.mutate_workspace_file(request, cancel)
-                    })
+                    });
+                    if let ToolRun::Finished { mut output, is_error: false } = run {
+                        if let Some(rel) = args
+                            .get("path")
+                            .or_else(|| args.get("Path"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX))
+                        {
+                            if let Ok(resolved) = fs_ops::resolve_confined_path(&self.workspace, rel) {
+                                if let Ok(mut seen) = self.read_files_seen.lock() {
+                                    seen.insert(resolved.clone());
+                                }
+                                if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, &resolved) {
+                                    output.push('\n');
+                                    output.push_str(&diag);
+                                }
+                            }
+                        }
+                        ToolRun::Finished { output, is_error: false }
+                    } else {
+                        run
+                    }
                 }
                 "edit_file" | "multi_edit" => {
                     if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
@@ -1064,9 +1328,37 @@ impl ProductionToolPort {
                             }
                         }
                     }
-                    fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, &args, |request| {
+                    let edit_paths = fs_ops::collect_edit_paths(&self.workspace, &args);
+                    if self.enforce_read_before_edit && !edit_paths.is_empty() {
+                        let seen = self
+                            .read_files_seen
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for (rel, resolved) in &edit_paths {
+                            if !seen.contains(resolved) {
+                                return ToolRun::Finished {
+                                    output: format!(
+                                        "Error editing {rel}: read {rel} with read_file/read_files before editing it so your target matches current file contents."
+                                    ),
+                                    is_error: true,
+                                };
+                            }
+                        }
+                    }
+                    let run = fs_ops::tool_edit_file(&self.workspace, &self.file_mutex, &args, |request| {
                         self.mutate_workspace_file(request, cancel)
-                    })
+                    });
+                    if let ToolRun::Finished { mut output, is_error: false } = run {
+                        for (_, resolved) in &edit_paths {
+                            if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, resolved) {
+                                output.push('\n');
+                                output.push_str(&diag);
+                            }
+                        }
+                        ToolRun::Finished { output, is_error: false }
+                    } else {
+                        run
+                    }
                 }
                 "delete_file" => {
                     if let Some(reason) = self.read_only_write_refusal(args.get("path").and_then(Value::as_str)) {
@@ -1146,7 +1438,7 @@ impl ProductionToolPort {
                     );
                     ToolRun::Finished { output, is_error }
                 }
-                "glob" => {
+                "glob" | "find_files" => {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
                     let (output, is_error) = search::tool_glob(root, &args);
                     ToolRun::Finished { output, is_error }
@@ -1155,6 +1447,20 @@ impl ProductionToolPort {
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
                     let (output, is_error) = search::tool_grep_search(root, &args);
                     ToolRun::Finished { output, is_error }
+                }
+                "repo_map" => {
+                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
+                    let (output, is_error) = repo_map::tool_repo_map(root, &args);
+                    ToolRun::Finished { output, is_error }
+                }
+                "code_symbols" => {
+                    let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
+                    let (output, is_error) = lsp::tool_code_symbols(root, &args);
+                    ToolRun::Finished { output, is_error }
+                }
+                "search_tools" => self.run_search_tools(&args),
+                "execute" | "execute_tools" | "execute_program" => {
+                    self.run_execute_gateway(&call.name, &args, cancel)
                 }
                 "run_command" if args.get("workspace").is_some() || args.get("workspace_candidates").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
                     path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
@@ -1188,6 +1494,7 @@ impl ProductionToolPort {
                         cancel,
                         background,
                         self.exposes_resource_reviews(),
+                        &self.extra_workspace_roots,
                     )
                 }
                 "kill" | "kill_background_command" => command_background::kill(self, &args, cancel),
@@ -1216,29 +1523,35 @@ impl ProductionToolPort {
                     reason: format!("unhandled native tool {other:?}"),
                 },
             },
-            ToolRoute::Web => match call.name.as_str() {
-                "web_fetch" | "fetch_url" => web::tool_web_fetch(
-                    &self.web_config, &args, cancel, self.exposes_resource_reviews(),
-                ),
-                resource_download::NAME => self.download_file(&args, cancel),
-                "web_search" => {
-                    let managed_search = self
-                        .managed_search_host
-                        .as_deref()
-                        .or(self.mcp_client.as_deref())
-                        .filter(|host| host.has_native_network(self.owner_user_id))
-                        .map(|host| (host, self.owner_user_id));
-                    web::tool_web_search(
+            ToolRoute::Web => {
+                let run = match call.name.as_str() {
+                    "web_fetch" | "fetch_url" => web::tool_web_fetch(
                         &self.web_config,
-                        managed_search,
                         &args,
                         cancel,
-                    )
-                }
-                other => ToolRun::RefusedBeforeEntry {
-                    reason: format!("unhandled web tool {other:?}"),
-                },
-            },
+                        self.exposes_resource_reviews(),
+                    ),
+                    resource_download::NAME => self.download_file(&args, cancel),
+                    "web_search" => {
+                        let managed_search = self
+                            .managed_search_host
+                            .as_deref()
+                            .or(self.mcp_client.as_deref())
+                            .filter(|host| host.has_native_network(self.owner_user_id))
+                            .map(|host| (host, self.owner_user_id));
+                        web::tool_web_search(
+                            &self.web_config,
+                            managed_search,
+                            &args,
+                            cancel,
+                        )
+                    }
+                    other => ToolRun::RefusedBeforeEntry {
+                        reason: format!("unhandled web tool {other:?}"),
+                    },
+                };
+                sanitize_external_tool_run(&call.name, run)
+            }
             ToolRoute::Storage => match call.name.as_str() {
                 #[cfg(unix)]
                 file_effect_inspection::NAME => match &self.managed_file_write {
@@ -1513,16 +1826,24 @@ impl ProductionToolPort {
                     reason: format!("unhandled storage tool {other:?}"),
                 },
             },
-            ToolRoute::Mcp => mcp::tool_mcp_call(
-                self.mcp_client.as_ref(),
-                self.owner_user_id,
-                &call.name,
-                &args,
-                cancel,
-            ),
+            ToolRoute::Mcp => {
+                let run = mcp::tool_mcp_call(
+                    self.mcp_client.as_ref(),
+                    self.owner_user_id,
+                    &call.name,
+                    &args,
+                    cancel,
+                );
+                sanitize_external_tool_run(&call.name, run)
+            }
             ToolRoute::Browser => match &self.browser {
-                Some(browser) => browser.run(self.owner_user_id, &call.name, &args, cancel),
-                None => ToolRun::RefusedBeforeEntry { reason: "Browser tools are unavailable for this Turn.".into() },
+                Some(browser) => {
+                    let run = browser.run(self.owner_user_id, &call.name, &args, cancel);
+                    sanitize_external_tool_run(&call.name, run)
+                }
+                None => ToolRun::RefusedBeforeEntry {
+                    reason: "Browser tools are unavailable for this Turn.".into(),
+                },
             },
             ToolRoute::Interactive => self.run_interactive(call, &args, cancel),
             ToolRoute::DomainCli { domain, op } => {
@@ -1565,6 +1886,371 @@ impl ProductionToolPort {
                 reason: format!("tool {:?} is unavailable: {reason}", call.name),
             },
         }
+    }
+
+    fn effective_search_catalog(&self) -> Vec<Value> {
+        if !self.executable_catalog.is_empty() {
+            return self.executable_catalog.clone();
+        }
+        let mut catalog: Vec<Value> = surface::all_tool_specifications().into_values().collect();
+        if let Some(mcp) = &self.mcp_client {
+            catalog.extend(mcp.openai_tool_defs(self.owner_user_id));
+        }
+        catalog.retain(|spec| {
+            let name = spec["function"]["name"].as_str().unwrap_or("");
+            !name.is_empty()
+                && !self.disabled_tools.contains(name)
+                && !self.plan_mode_soft_revoked.contains(name)
+                && crate::tools_catalog::tool_lifecycle::matching_disabled_rule(
+                    name,
+                    "",
+                    &self.disabled_rules,
+                )
+                .is_none()
+        });
+        catalog
+    }
+
+    fn search_tools_value(&self, args: &Value) -> Value {
+        use crate::tools_catalog::{gateway_schema, gateway_search, tool_lifecycle};
+
+        let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+        let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
+        let limit = args.get("limit").and_then(Value::as_i64);
+        let cursor = args.get("cursor").and_then(Value::as_str).unwrap_or("");
+
+        let catalog = self.effective_search_catalog();
+        let mut namespace_by_name = Map::new();
+        for spec in &catalog {
+            if let Some(name) = spec["function"]["name"].as_str() {
+                let ns = if let Some(rest) = name.strip_prefix("mcp__") {
+                    rest.split_once("__")
+                        .map(|(s, _)| s.to_lowercase())
+                        .unwrap_or_else(|| "mcp".into())
+                } else if name.starts_with("browser_") {
+                    "browser".into()
+                } else if name.starts_with("git_") {
+                    "git".into()
+                } else {
+                    "core".into()
+                };
+                namespace_by_name.insert(name.to_owned(), Value::String(ns));
+            }
+        }
+        let empty_map = Map::new();
+        let disclosed_snapshot = self
+            .disclosed_tools
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let mut res = gateway_search::search_executable_catalog(&gateway_search::SearchRequest {
+            catalog: &catalog,
+            query,
+            namespace,
+            limit,
+            cursor,
+            namespace_by_name: &namespace_by_name,
+            search_text_by_name: &empty_map,
+            contract_documents_by_name: &empty_map,
+            visible_names: &self.wire_visible_names,
+            disclosed_names: &disclosed_snapshot,
+            execution_gateway: gateway_schema::EXECUTE_NAME,
+            pre_resolved_alias: None,
+        });
+
+        // Surface explicit availability note if user disabled the queried tool.
+        if !self.disabled_rules.is_empty() {
+            let ns_hashmap: HashMap<String, String> = namespace_by_name
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect();
+            let avail = tool_lifecycle::disabled_tool_search_availability(
+                query,
+                namespace,
+                &self.disabled_rules,
+                &self.disabled_rules,
+                &ns_hashmap,
+            );
+            if !avail.is_empty() {
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("capability_availability".into(), Value::Array(avail));
+                }
+            }
+        }
+
+        // Record disclosed tools into per-task `_toolDisclosureState`.
+        if let Some(items) = res.get("items").and_then(Value::as_array) {
+            if let Ok(mut guard) = self.disclosed_tools.lock() {
+                for item in items {
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        guard.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        res
+    }
+
+    fn run_search_tools(&self, args: &Value) -> ToolRun {
+        let res = self.search_tools_value(args);
+        let is_error = res.get("status").and_then(Value::as_str) == Some("error");
+        ToolRun::Finished {
+            output: res.to_string(),
+            is_error,
+        }
+    }
+
+    fn invoke_gateway_child(
+        &self,
+        name: &str,
+        args: &Value,
+        call_index: usize,
+        cancel: &CancelToken,
+    ) -> ptc_runtime::PtcChildOutcome {
+        let call_id = format!("gw_{}_{call_index}", self.task_id);
+        let read_only = self.effect_class(name) == EffectClass::ReadOnly;
+        if crate::tools_catalog::gateway_schema::is_gateway_tool_name(name) {
+            return ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output: format!(
+                    "Error: nested gateway call '{name}' is not permitted inside execute"
+                ),
+                is_error: true,
+                read_only: true,
+            };
+        }
+        let child_call = ToolCall {
+            id: call_id.clone(),
+            name: name.to_owned(),
+            arguments: args.to_string(),
+        };
+        match self.run_inner(&child_call, cancel) {
+            ToolRun::Finished { output, is_error } => ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output,
+                is_error,
+                read_only,
+            },
+            ToolRun::RefusedBeforeEntry { reason } => ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output: format!("Refused: {reason}"),
+                is_error: true,
+                read_only,
+            },
+            ToolRun::Cancelled { .. } => ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output: "Cancelled".into(),
+                is_error: true,
+                read_only,
+            },
+            ToolRun::LostAfterEntry { detail } => ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output: format!("Lost after entry: {detail}"),
+                is_error: true,
+                read_only,
+            },
+            ToolRun::Raised {
+                class,
+                type_name,
+                detail,
+            } => ptc_runtime::PtcChildOutcome {
+                call_id,
+                name: name.to_owned(),
+                output: format!("Raised {class:?} ({type_name}): {detail}"),
+                is_error: true,
+                read_only,
+            },
+        }
+    }
+
+    fn run_execute_gateway(
+        &self,
+        gateway_name: &str,
+        args: &Value,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        use crate::tools_catalog::{gateway_schema, gateway_search};
+
+        let normalized = match gateway_name {
+            gateway_schema::EXECUTE_PROGRAM_NAME => {
+                let Some(code) = args
+                    .get("code")
+                    .or_else(|| args.get("program"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return ToolRun::Finished {
+                        output: "Error: execute_program requires non-empty code".into(),
+                        is_error: true,
+                    };
+                };
+                json!({"program": code})
+            }
+            gateway_schema::EXECUTE_TOOLS_NAME => {
+                if let Some(prog) = args
+                    .get("program")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    json!({"program": prog})
+                } else {
+                    match gateway_search::normalize_unified_execute_payload(args) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return ToolRun::Finished {
+                                output: format!("Error: {err}"),
+                                is_error: true,
+                            }
+                        }
+                    }
+                }
+            }
+            _ => match gateway_search::normalize_unified_execute_payload(args) {
+                Ok(v) => v,
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Error: {err}"),
+                        is_error: true,
+                    }
+                }
+            },
+        };
+
+        // Programmatic Tool Calling (async JS sandbox)
+        if let Some(program) = normalized.get("program").and_then(Value::as_str) {
+            if !self.ptc_enabled {
+                return ToolRun::Finished {
+                    output: "Error: programmatic JavaScript execution is disabled for this Turn; submit a JSON calls batch instead.".into(),
+                    is_error: true,
+                };
+            }
+            struct PortPtcBridge<'a> {
+                port: &'a ProductionToolPort,
+                cancel: &'a CancelToken,
+            }
+            impl ptc_runtime::PtcHostBridge for PortPtcBridge<'_> {
+                fn is_read_only(&self, tool_name: &str) -> bool {
+                    self.port.effect_class(tool_name) == EffectClass::ReadOnly
+                }
+                fn invoke_tool(
+                    &self,
+                    tool_name: &str,
+                    args: &Value,
+                    call_index: usize,
+                ) -> ptc_runtime::PtcChildOutcome {
+                    self.port
+                        .invoke_gateway_child(tool_name, args, call_index, self.cancel)
+                }
+                fn search_catalog(&self, args: &Value) -> Value {
+                    self.port.search_tools_value(args)
+                }
+            }
+            let bridge = PortPtcBridge { port: self, cancel };
+            let outcome = ptc_runtime::execute_ptc_program(program, &bridge);
+            let is_error = outcome.status == "error";
+            return ToolRun::Finished {
+                output: outcome.to_json().to_string(),
+                is_error,
+            };
+        }
+
+        // JSON `calls` batch execution (parallel scoped threads when all calls are ReadOnly)
+        let Some(calls) = normalized.get("calls").and_then(Value::as_array) else {
+            return ToolRun::Finished {
+                output: "Error: execute requires calls array or program".into(),
+                is_error: true,
+            };
+        };
+        let execution = normalized
+            .get("execution")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        let parsed_calls: Vec<(String, Value, Option<String>)> = calls
+            .iter()
+            .map(|c| {
+                (
+                    c["name"].as_str().unwrap_or("").to_owned(),
+                    c.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                    c.get("call_id").and_then(Value::as_str).map(str::to_owned),
+                )
+            })
+            .collect();
+        let all_readonly = parsed_calls
+            .iter()
+            .all(|(name, _, _)| self.effect_class(name) == EffectClass::ReadOnly);
+        let run_parallel = execution != "sequential" && all_readonly && parsed_calls.len() > 1;
+
+        let outcomes: Vec<ptc_runtime::PtcChildOutcome> = if run_parallel {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = parsed_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (name, call_args, _))| {
+                        s.spawn(move || self.invoke_gateway_child(name, call_args, idx, cancel))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("gateway parallel call panicked"))
+                    .collect()
+            })
+        } else {
+            let mut out = Vec::with_capacity(parsed_calls.len());
+            for (idx, (name, call_args, _)) in parsed_calls.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                out.push(self.invoke_gateway_child(name, call_args, idx, cancel));
+            }
+            out
+        };
+
+        let mut any_error = false;
+        let results: Vec<Value> = outcomes
+            .into_iter()
+            .zip(parsed_calls.iter())
+            .map(|(res, (_, _, supplied_id))| {
+                if res.is_error {
+                    any_error = true;
+                }
+                json!({
+                    "call_id": supplied_id.clone().unwrap_or(res.call_id),
+                    "name": res.name,
+                    "status": if res.is_error { "error" } else { "ok" },
+                    "is_error": res.is_error,
+                    "output": res.output,
+                })
+            })
+            .collect();
+        ToolRun::Finished {
+            output: json!({
+                "status": if any_error { "partial_error" } else { "ok" },
+                "execution": if run_parallel { "parallel" } else { "sequential" },
+                "results": results,
+            })
+            .to_string(),
+            is_error: false,
+        }
+    }
+}
+
+fn sanitize_external_tool_run(source: &str, run: ToolRun) -> ToolRun {
+    match run {
+        ToolRun::Finished { output, is_error } => {
+            let (sanitized, _findings) =
+                tofu_core_utils::untrusted_fence::sanitize_external_tool_output(source, &output);
+            ToolRun::Finished {
+                output: sanitized,
+                is_error,
+            }
+        }
+        other => other,
     }
 }
 

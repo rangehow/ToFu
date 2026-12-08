@@ -93,20 +93,20 @@ pub fn resolve_reasoning_config(config: &Map<String, Value>) -> Option<Value> {
     }
 }
 
-/// Collect `disabledTools` / `disabled_tools` into a lookup set.
-pub fn disabled_tool_set(config: &Map<String, Value>) -> HashSet<String> {
-    config
+/// Collect `disabledTools` / `disabled_tools` normalized through
+/// `tool_lifecycle::normalize_disabled_tools` (exact, `mcp__<server>__*`,
+/// `namespace:<ns>`, protecting internal discovery/execution gateways).
+pub fn disabled_tool_rules(config: &Map<String, Value>) -> Vec<String> {
+    let raw = config
         .get("disabledTools")
         .or_else(|| config.get("disabled_tools"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
+        .unwrap_or(&Value::Null);
+    crate::tools_catalog::tool_lifecycle::normalize_disabled_tools(raw)
+}
+
+/// Collect `disabledTools` / `disabled_tools` into a lookup set.
+pub fn disabled_tool_set(config: &Map<String, Value>) -> HashSet<String> {
+    disabled_tool_rules(config).into_iter().collect()
 }
 
 /// Return whether a composer boolean toggle is enabled (defaults to `default`).
@@ -233,21 +233,28 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
         specs.insert(name.to_owned(), fn_spec(name, description, parameters));
     };
 
-    // ── Core filesystem, search, patch, shell, git ───────────────────────────
+    // ── Core filesystem, search, patch, shell, git, LSP, repo_map, PTC ───────
+    let read_file_params = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "start_line": {"type": "integer", "minimum": 1},
+            "end_line": {"type": "integer", "minimum": 1},
+            "limit": {"type": "integer", "minimum": 1},
+            "max_bytes": {"type": "integer", "minimum": 1},
+            "paths": {"type": "array", "items": {"type": "string"}},
+            "reads": {"type": "array", "items": {"type": "object"}}
+        }
+    });
     add(
         "read_file",
-        "Read a workspace file (or tofu://workspace/ URI) with optional 1-based line range.",
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "start_line": {"type": "integer", "minimum": 1},
-                "end_line": {"type": "integer", "minimum": 1},
-                "limit": {"type": "integer", "minimum": 1},
-                "max_bytes": {"type": "integer", "minimum": 1}
-            },
-            "required": ["path"]
-        }),
+        "Read workspace file(s) with optional 1-based line ranges (path, paths, or reads).",
+        read_file_params.clone(),
+    );
+    add(
+        "read_files",
+        "Batch-read one or more workspace files with optional per-file 1-based line ranges.",
+        read_file_params,
     );
     add(
         "write_file",
@@ -265,7 +272,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "edit_file",
-        "Apply exact target/replacement text edit(s) to an existing workspace file.",
+        "Apply drift-tolerant target/replacement text edit(s) to existing workspace files (supports multi-edit atomic batches).",
         json!({
             "type": "object",
             "properties": {
@@ -273,6 +280,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
                 "target": {"type": "string"},
                 "replacement": {"type": "string"},
                 "replace_all": {"type": "boolean"},
+                "atomic": {"type": "boolean"},
                 "edits": {
                     "type": "array",
                     "items": {
@@ -336,33 +344,60 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "glob",
-        "Find workspace files matching a glob pattern.",
-        json!({
-            "type": "object",
-            "properties": {
-                "pattern": {"type": "string"},
-                "path": {"type": "string"},
-                "include_ignored": {"type": "boolean"},
-                "max_results": {"type": "integer", "minimum": 1}
-            },
-            "required": ["pattern"]
-        }),
+        "Find workspace files by glob pattern or searches[] batch.",
+        super::search::find_files_schema(),
+    );
+    add(
+        "find_files",
+        "Find workspace files by glob pattern or searches[] batch.",
+        super::search::find_files_schema(),
     );
     add(
         "grep_search",
-        "Search text across workspace files and return file paths, line numbers, and matches.",
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "path": {"type": "string"},
-                "glob": {"type": "string"},
-                "case_insensitive": {"type": "boolean"},
-                "max_results": {"type": "integer", "minimum": 1}
-            },
-            "required": ["query"]
-        }),
+        "Search regex/text across workspace files (supports searches[] batch).",
+        super::search::search_files_schema(),
     );
+    add(
+        "search_files",
+        "Search regex/text across workspace files (supports searches[] batch).",
+        super::search::search_files_schema(),
+    );
+    add(
+        "repo_map",
+        "Return a PageRank-ranked structural outline of workspace definitions (signatures + 1-based line numbers, no bodies).",
+        super::repo_map::repo_map_schema(),
+    );
+    add(
+        "code_symbols",
+        "Navigate definitions, references, hover types, document/workspace symbols, and LSP diagnostics.",
+        super::lsp::code_symbols_schema(),
+    );
+    let gateway_specs = [
+        (
+            "search_tools",
+            crate::tools_catalog::gateway_schema::search_tools_schema(),
+        ),
+        (
+            "execute",
+            crate::tools_catalog::gateway_schema::execute_schema(true),
+        ),
+        (
+            "execute_tools",
+            crate::tools_catalog::gateway_schema::execute_tools_schema(true),
+        ),
+        (
+            "execute_program",
+            crate::tools_catalog::gateway_schema::execute_program_schema(),
+        ),
+    ];
+    for (gname, gspec) in gateway_specs {
+        let desc = gspec["function"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let params = gspec["function"]["parameters"].clone();
+        add(gname, &desc, params);
+    }
     add(
         "list_files",
         "List files and directories in the workspace or a registered tofu://workspace/ directory.",
@@ -1170,6 +1205,317 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
         json!({"type": "object", "properties": {"memo_id": {"type": "string"}, "reason": {"type": "string"}}}),
     );
 
+    // ── Visual inspection & Cinema Director tools ────────────────────────────
+    add(
+        "inspect_image",
+        "Inspect a workspace image with optional crop [x0,y0,x1,y1], zoom, rotate_deg, coordinate grid, and horizontal anchor_y line; attaches the image directly to vision context.",
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string"},
+                "crop": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                "zoom": {"type": "number"},
+                "rotate_deg": {"type": "integer"},
+                "grid": {"type": "boolean"},
+                "anchor_y": {"type": "number"}
+            }
+        }),
+    );
+    add(
+        "inspect_video",
+        "Inspect a workspace video or frame directory by sampling frames into an annotated contact sheet + cadence report; attaches the contact sheet directly to vision context.",
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string"},
+                "samples": {"type": "integer"},
+                "fps": {"type": "number"},
+                "start_s": {"type": "number"},
+                "end_s": {"type": "number"},
+                "anchor_y": {"type": "number"}
+            }
+        }),
+    );
+    add(
+        "cinema_analyze_reference",
+        "Quantitatively analyze a reference or rendered video: auto-detect shots, camera/subject motion, anchor crest IQR, upper-frame clutter, Lab cut polarity flips, saliency jump, glitches, derived film rules JSON, and lines contact sheet.",
+        json!({
+            "type": "object",
+            "required": ["video_path"],
+            "properties": {
+                "video_path": {"type": "string"},
+                "fps": {"type": "number"},
+                "anchor_mode": {"type": "string", "enum": ["convex_arc", "horizon_line", "focal_point"]},
+                "target_y": {"type": "number"},
+                "rules_out": {"type": "string"},
+                "lines_sheet_out": {"type": "string"},
+                "attach_sheet": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_lock_anchor",
+        "Detect geometric anchor (convex_arc/horizon_line/focal_point) across candidate plates, solve subpixel framing to lock crest/horizon across cuts, write lock.json and annotated lock_sheet.jpg.",
+        json!({
+            "type": "object",
+            "required": ["plates", "lock_json_out"],
+            "properties": {
+                "plates": {"type": "array", "items": {"type": "object", "required": ["name", "path"], "properties": {"name": {"type": "string"}, "path": {"type": "string"}}}},
+                "anchor_mode": {"type": "string", "enum": ["convex_arc", "horizon_line", "focal_point"]},
+                "canvas_w": {"type": "integer"},
+                "canvas_h": {"type": "integer"},
+                "target_x": {"type": "number"},
+                "target_y": {"type": "number"},
+                "sag_target": {"type": "number"},
+                "max_scale": {"type": "number"},
+                "hints": {"type": "object"},
+                "lock_json_out": {"type": "string"},
+                "sheet_out": {"type": "string"},
+                "attach_sheet": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_prepare_first_frame",
+        "Warp a plate using lock.json into an exact target-locked first-frame PNG (optionally shift_only for wide architectural plates) and return its SHA-256 framing binding digest before calling I2V.",
+        json!({
+            "type": "object",
+            "required": ["plate_path", "lock_json_path", "plate_name", "out_path"],
+            "properties": {
+                "plate_path": {"type": "string"},
+                "lock_json_path": {"type": "string"},
+                "plate_name": {"type": "string"},
+                "out_path": {"type": "string"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "shift_only": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_check_clip",
+        "Check a video clip or frame directory for 30->24 drop-frame judder (exact jump_frame_mod4), speed drift, and anchor-crest drift, writing an 8-tile annotated clip_sheet.jpg.",
+        json!({
+            "type": "object",
+            "required": ["clip_path"],
+            "properties": {
+                "clip_path": {"type": "string"},
+                "anchor_mode": {"type": "string", "enum": ["convex_arc", "horizon_line", "focal_point"]},
+                "target_y": {"type": "number"},
+                "crest_window": {"type": "array", "items": {"type": "number"}},
+                "sheet_out": {"type": "string"},
+                "attach_sheet": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_retime_clip",
+        "Retime a video clip using dense optical flow (drop_frame, even_speed, or fill_gaps with forward-backward consistency mask) into numbered PNGs and self-verify even cadence.",
+        json!({
+            "type": "object",
+            "required": ["video_path", "out_dir", "mode"],
+            "properties": {
+                "video_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "mode": {"type": "string", "enum": ["drop_frame", "even_speed", "fill_gaps"]},
+                "first_frame": {"type": "integer"},
+                "count": {"type": "integer"},
+                "jump_frame_mod4": {"type": "integer"},
+                "band": {"type": "array", "items": {"type": "number"}},
+                "speed_px_per_frame": {"type": "number"},
+                "output_width": {"type": "integer"},
+                "output_height": {"type": "integer"},
+                "apply_grade": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_render_cutlist",
+        "Render an immutable versioned motion-cutlist-v1 (still/video/frames/html_motion/procedural_vfx + unified print grade + curved anchor-following title) to MP4 and/or annotated contact sheet.",
+        json!({
+            "type": "object",
+            "properties": {
+                "cutlist_path": {"type": "string"},
+                "cutlist": {"type": "object"},
+                "lock_json_path": {"type": "string"},
+                "save_version_dir": {"type": "string"},
+                "change_reason": {"type": "string"},
+                "out_mp4": {"type": "string"},
+                "sheet_out": {"type": "string"},
+                "sheet_only": {"type": "boolean"},
+                "crf": {"type": "integer"},
+                "attach_sheet": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "cinema_compare_versions",
+        "Render a stacked vertical A/B comparison MP4 (prev top vs curr bottom) with live orange/gray motion activity bars and white cut markers.",
+        json!({
+            "type": "object",
+            "required": ["prev_video", "curr_video", "out_mp4"],
+            "properties": {
+                "prev_video": {"type": "string"},
+                "curr_video": {"type": "string"},
+                "out_mp4": {"type": "string"},
+                "prev_label": {"type": "string"},
+                "curr_label": {"type": "string"},
+                "width": {"type": "integer"},
+                "height": {"type": "integer"},
+                "fps": {"type": "number"}
+            }
+        }),
+    );
+    add(
+        "cinema_audio_analyze",
+        "Analyze an audio stem or mix in pure Rust (pick=RMS/key/BPM, strokes=onset/ring/glide/instrument, notes=YIN pitch tracker, cuts=cut-to-onset sync ms, arc=build & 10ms 5-band drop).",
+        json!({
+            "type": "object",
+            "required": ["audio_path", "mode"],
+            "properties": {
+                "audio_path": {"type": "string"},
+                "mode": {"type": "string", "enum": ["pick", "strokes", "notes", "cuts", "arc"]},
+                "cut_timestamps_s": {"type": "array", "items": {"type": "number"}},
+                "fps": {"type": "number"},
+                "title_drop_s": {"type": "number"}
+            }
+        }),
+    );
+    add(
+        "cinema_score_render",
+        "Render a declarative multi-bus tempo-ramped motion-audio-v2 score (slices with attack alignment & semitone shift, loop beds, sub drone/drop, EQ, FFT reverb, 4x soft-clip, EBU R128 loudnorm) + automatic cut/arc sync verification.",
+        json!({
+            "type": "object",
+            "required": ["out_wav"],
+            "properties": {
+                "spec_path": {"type": "string"},
+                "spec": {"type": "object"},
+                "out_wav": {"type": "string"},
+                "stems_dir": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "cinema_cost_quote",
+        "Compute an itemised pre-spend cost quote, retry ceiling, cheaper verified model options, and quote_hash from official media_model_facts.json before invoking paid generation.",
+        json!({
+            "type": "object",
+            "required": ["items"],
+            "properties": {
+                "items": {"type": "array", "items": {"type": "object"}},
+                "retry_multiplier": {"type": "number"},
+                "budget_cap_usd": {"type": "number"},
+                "project_dir": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "cinema_taste_summary",
+        "Correlate liked vs rejected candidate ratings by modality, motion, and tags into taste_summary.json.",
+        json!({
+            "type": "object",
+            "required": ["ratings"],
+            "properties": {
+                "ratings": {"type": "array", "items": {"type": "object"}},
+                "out_path": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "cinema_blender_render",
+        "Run headless Blender (blender -b --factory-startup --python <script>) to render deterministic 3D PNG frame sequences into output_dir.",
+        json!({
+            "type": "object",
+            "required": ["script_path", "output_dir"],
+            "properties": {
+                "script_path": {"type": "string"},
+                "output_dir": {"type": "string"},
+                "blend_file": {"type": "string"},
+                "extra_args": {"type": "array", "items": {"type": "string"}}
+            }
+        }),
+    );
+    add(
+        "motion_video_env_check",
+        "Check local FFmpeg, FFprobe, Blender, and Node availability for video production.",
+        json!({"type": "object", "properties": {}}),
+    );
+    add(
+        "motion_video_storyboard_check",
+        "Validate a motion video storyboard JSON against pacing, duration, and shot recipe contracts.",
+        json!({"type": "object", "properties": {"path": {"type": "string"}, "storyboard": {"type": "object"}}}),
+    );
+    add(
+        "generate_image",
+        "Budget-gated image generation (T2I/I2I via configured provider: Volcengine Ark Seedream, Google Gemini Image, OpenAI GPT Image). Requires quote_hash + approval_token from cinema_cost_quote.",
+        json!({
+            "type": "object",
+            "required": ["prompt", "output_path", "quote_hash", "approval_token", "estimated_cost_usd"],
+            "properties": {
+                "prompt": {"type": "string"},
+                "output_path": {"type": "string"},
+                "size": {"type": "string"},
+                "reference_images": {"type": "array", "items": {"type": "string"}},
+                "creator_id": {"type": "string"},
+                "model_id": {"type": "string"},
+                "quote_hash": {"type": "string"},
+                "approval_token": {"type": "object"},
+                "estimated_cost_usd": {"type": "number"},
+                "budget_cap_usd": {"type": "number"},
+                "project_dir": {"type": "string"},
+                "attach_result": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "generate_video",
+        "Budget-gated video generation (I2V with locked first_frame_path or T2V via Volcengine Ark Seedance, Google Veo/Omni, OpenAI). Requires quote_hash + approval_token from cinema_cost_quote.",
+        json!({
+            "type": "object",
+            "required": ["prompt", "output_path", "quote_hash", "approval_token", "estimated_cost_usd"],
+            "properties": {
+                "prompt": {"type": "string"},
+                "output_path": {"type": "string"},
+                "first_frame_path": {"type": "string"},
+                "last_frame_path": {"type": "string"},
+                "expected_first_frame_sha256": {"type": "string"},
+                "duration_s": {"type": "number"},
+                "resolution": {"type": "string"},
+                "ratio": {"type": "string"},
+                "creator_id": {"type": "string"},
+                "model_id": {"type": "string"},
+                "quote_hash": {"type": "string"},
+                "approval_token": {"type": "object"},
+                "estimated_cost_usd": {"type": "number"},
+                "budget_cap_usd": {"type": "number"},
+                "project_dir": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "generate_audio_stem",
+        "Budget-gated solo-instrument music/stem generation (Google Lyria / OpenRouter Lyria). Requires quote_hash + approval_token from cinema_cost_quote.",
+        json!({
+            "type": "object",
+            "required": ["prompt", "output_path", "quote_hash", "approval_token", "estimated_cost_usd"],
+            "properties": {
+                "prompt": {"type": "string"},
+                "output_path": {"type": "string"},
+                "seed": {"type": "integer"},
+                "format": {"type": "string"},
+                "creator_id": {"type": "string"},
+                "model_id": {"type": "string"},
+                "quote_hash": {"type": "string"},
+                "approval_token": {"type": "object"},
+                "estimated_cost_usd": {"type": "number"},
+                "budget_cap_usd": {"type": "number"},
+                "project_dir": {"type": "string"}
+            }
+        }),
+    );
+
     specs
 }
 
@@ -1369,7 +1715,10 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "read_file",
                     "list_files",
                     "glob",
+                    "find_files",
                     "grep_search",
+                    "repo_map",
+                    "code_symbols",
                     "git_status",
                     "git_diff",
                     "git_log",
@@ -1379,6 +1728,10 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "read_artifact",
                     "list_artifacts",
                     "search_memories",
+                    "inspect_image",
+                    "inspect_video",
+                    "motion_video_env_check",
+                    "motion_video_storyboard_check",
                 ],
             );
             if opts.can_write_worker {
@@ -1393,6 +1746,21 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "move_file",
                         "apply_patch",
                         "run_command",
+                        "cinema_analyze_reference",
+                        "cinema_lock_anchor",
+                        "cinema_prepare_first_frame",
+                        "cinema_check_clip",
+                        "cinema_retime_clip",
+                        "cinema_render_cutlist",
+                        "cinema_compare_versions",
+                        "cinema_audio_analyze",
+                        "cinema_score_render",
+                        "cinema_cost_quote",
+                        "cinema_taste_summary",
+                        "cinema_blender_render",
+                        "generate_image",
+                        "generate_video",
+                        "generate_audio_stem",
                     ],
                 );
                 if opts.has_git_workspace {
@@ -1417,7 +1785,10 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "move_file",
                         "apply_patch",
                         "glob",
+                        "find_files",
                         "grep_search",
+                        "repo_map",
+                        "code_symbols",
                         "list_files",
                         "git_status",
                         "git_diff",
@@ -1427,6 +1798,25 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "store_artifact",
                         "read_artifact",
                         "list_artifacts",
+                        "inspect_image",
+                        "inspect_video",
+                        "cinema_analyze_reference",
+                        "cinema_lock_anchor",
+                        "cinema_prepare_first_frame",
+                        "cinema_check_clip",
+                        "cinema_retime_clip",
+                        "cinema_render_cutlist",
+                        "cinema_compare_versions",
+                        "cinema_audio_analyze",
+                        "cinema_score_render",
+                        "cinema_cost_quote",
+                        "cinema_taste_summary",
+                        "cinema_blender_render",
+                        "motion_video_env_check",
+                        "motion_video_storyboard_check",
+                        "generate_image",
+                        "generate_video",
+                        "generate_audio_stem",
                     ],
                 );
                 if code_exec {
@@ -1492,11 +1882,14 @@ pub fn apply_final_tool_filters(
     let deny_human = human_gate_refusal(role).is_some();
     let dispatch_only = role.is_coordination_role();
 
+    let disabled_rules: Vec<String> = disabled.iter().cloned().collect();
     specs.retain(|spec| {
         let Some(name) = spec["function"]["name"].as_str() else {
             return false;
         };
-        if disabled.contains(name) {
+        if disabled.contains(name)
+            || crate::tools_catalog::tool_lifecycle::is_tool_disabled(name, "", &disabled_rules)
+        {
             return false;
         }
         if deny_human && HUMAN_GATE_TOOLS.contains(&name) {
@@ -1520,6 +1913,341 @@ pub fn apply_final_tool_filters(
         }
         true
     });
+}
+
+/// Result of prefix-preserving tool lifecycle reconciliation for one Turn.
+#[derive(Debug, Clone)]
+pub struct LifecycleSurfaceProjection {
+    pub wire_tools: Vec<Value>,
+    pub executable_catalog: Vec<Value>,
+    pub wire_visible_names: HashSet<String>,
+    pub disabled_rules: Vec<String>,
+    pub plan_mode_soft_revoked: HashSet<String>,
+    pub soft_revoked_wire_names: Vec<String>,
+    pub search_gateway_active: bool,
+    pub ptc_enabled: bool,
+    pub wire_extras: Map<String, Value>,
+    pub catalog_delta_content: Option<String>,
+    pub catalog_delta_provenance: Option<Value>,
+    pub next_baseline: Value,
+}
+
+/// Plan-Mode banned write/exec tools (frozen on wire when Plan Mode toggles
+/// mid-conversation, hard-refused at execution time with `plan_mode_soft_revoked`).
+const PLAN_MODE_BANNED_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "multi_edit",
+    "delete_file",
+    "move_file",
+    "apply_patch",
+    "run_command",
+    "kill",
+    "kill_background_command",
+    "integration_checkpoint",
+];
+
+fn tool_namespace_for_name(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        if let Some((server, _)) = rest.split_once("__") {
+            return server.to_lowercase();
+        }
+        return "mcp".into();
+    }
+    if name.starts_with("browser_") {
+        return "browser".into();
+    }
+    if name.starts_with("git_") {
+        return "git".into();
+    }
+    if name.starts_with("schedule_") || name.starts_with("timer_") {
+        return "scheduler".into();
+    }
+    if name.contains("memory") || name.contains("memories") {
+        return "memory".into();
+    }
+    if name.contains("artifact") {
+        return "artifact".into();
+    }
+    if name.starts_with("watchdog_") {
+        return "watchdog".into();
+    }
+    if name.starts_with("channel_") || name.starts_with("channels_") {
+        return "channels".into();
+    }
+    if name.starts_with("router_") || name.contains("project") || name.starts_with("pd_dag_") {
+        return "project".into();
+    }
+    "core".into()
+}
+
+/// Reconcile authority tools + MCP tools through `tool_lifecycle` so:
+/// - MCP tools NEVER flood top-level `wire_tools` when Tool Search is active;
+/// - Turn-2+ disabled/Plan-Mode/added tools NEVER invalidate the KV cache prefix;
+/// - OpenAI Responses receives `tool_choice: {type: "allowed_tools", ...}` on
+///   soft revocation while all providers receive tail `<tool_catalog_delta>`.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_turn_tool_surface(
+    authority_specs: Vec<Value>,
+    config: &Map<String, Value>,
+    owner_user_id: u64,
+    conversation_id: &str,
+    compaction_epoch: i64,
+    previous_baseline: Option<&Value>,
+    disclosed_names: &[String],
+) -> LifecycleSurfaceProjection {
+    use crate::tools_catalog::{gateway_schema, tool_lifecycle};
+
+    let disabled_rules = disabled_tool_rules(config);
+    let plan_mode = bool_toggle(config, "planMode", "plan_mode", false);
+    let tool_search_mode = config
+        .get("toolSearchMode")
+        .or_else(|| config.get("tool_search_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("local");
+    let ptc_mode = config
+        .get("programmaticToolCalling")
+        .or_else(|| config.get("programmatic_tool_calling"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let ptc_enabled = !ptc_mode.eq_ignore_ascii_case("off");
+
+    let compaction_boundary = compaction_epoch.to_string();
+    let valid_prev_baseline = previous_baseline.and_then(|raw| {
+        tool_lifecycle::validate_tool_wire_baseline(
+            raw,
+            owner_user_id as i64,
+            conversation_id,
+            &compaction_boundary,
+        )
+    });
+    let prev_wire_names: Option<Vec<String>> = valid_prev_baseline.as_ref().and_then(|b| {
+        b.get("wireNames").and_then(Value::as_array).map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+    });
+    let prev_has_gateway = prev_wire_names.as_ref().is_some_and(|names| {
+        names.iter().any(|n| n == gateway_schema::SEARCH_TOOLS_NAME)
+            && names.iter().any(|n| {
+                n == gateway_schema::EXECUTE_NAME || n == gateway_schema::EXECUTE_TOOLS_NAME
+            })
+    });
+
+    let has_mcp = authority_specs.iter().any(|s| {
+        s["function"]["name"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("mcp__"))
+    });
+    let search_gateway_active = !tool_search_mode.eq_ignore_ascii_case("off")
+        && (has_mcp
+            || authority_specs.len() >= gateway_schema::LOCAL_TOOL_SEARCH_MIN_FUNCTIONS
+            || prev_has_gateway);
+
+    let mut namespace_by_name = Map::new();
+    let mut discovery_policy_by_name = Map::new();
+    let mut candidate_wire_tools = Vec::new();
+    for spec in &authority_specs {
+        let Some(name) = spec["function"]["name"].as_str() else {
+            continue;
+        };
+        namespace_by_name.insert(
+            name.to_owned(),
+            Value::String(tool_namespace_for_name(name)),
+        );
+        if name.starts_with("mcp__") {
+            discovery_policy_by_name.insert(name.to_owned(), Value::String("searchable".into()));
+        } else {
+            discovery_policy_by_name.insert(name.to_owned(), Value::String("eager".into()));
+            candidate_wire_tools.push(spec.clone());
+        }
+    }
+
+    let reconcile_in = json!({
+        "authority_catalog": authority_specs,
+        "candidate_wire_tools": candidate_wire_tools,
+        "namespace_by_name": namespace_by_name,
+        "discovery_policy_by_name": discovery_policy_by_name,
+        "disabled_tools": disabled_rules,
+        "plan_mode": plan_mode,
+        "plan_mode_banned_names": PLAN_MODE_BANNED_TOOLS,
+        "search_gateway_active": search_gateway_active,
+        "previous_wire_names": prev_wire_names,
+        "previous_wire_has_gateway": prev_has_gateway,
+    });
+    let reconciled = tool_lifecycle::reconcile_tool_lifecycle(&reconcile_in);
+
+    let executable_catalog = reconciled
+        .get("executable_catalog")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut wire_tools = reconciled
+        .get("wire_tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let soft_revoked_wire_names: Vec<String> = reconciled
+        .get("soft_revoked_wire_names")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let disabled_catalog_names: Vec<String> = reconciled
+        .get("disabled_catalog_names")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let plan_blocked_names: Vec<String> = reconciled
+        .get("plan_blocked_names")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let prefix_preserved = reconciled
+        .get("prefix_preserved")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let updated_policy = reconciled
+        .get("discovery_policy_by_name")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+
+    // Ensure `search_tools` and `execute` are present on wire when gateway is active.
+    if search_gateway_active {
+        let existing_wire: HashSet<String> = wire_tools
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        if !existing_wire.contains(gateway_schema::SEARCH_TOOLS_NAME) {
+            wire_tools.push(gateway_schema::search_tools_schema());
+        }
+        if !existing_wire.contains(gateway_schema::EXECUTE_NAME) {
+            wire_tools.push(gateway_schema::execute_schema(ptc_enabled));
+        }
+    }
+
+    let wire_visible_names: HashSet<String> = wire_tools
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+        .collect();
+    let current_wire_names: Vec<String> = wire_tools
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+        .collect();
+    let current_executable_names: Vec<String> = executable_catalog
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+        .collect();
+
+    // Compute `<tool_catalog_delta>` tail note on Turn 2+ transitions.
+    let delta_out = tool_lifecycle::compute_tool_catalog_delta(&json!({
+        "previous_baseline": valid_prev_baseline,
+        "current_executable_names": current_executable_names,
+        "current_wire_names": current_wire_names,
+        "current_disabled_tools": disabled_rules,
+        "current_plan_mode": plan_mode,
+        "disabled_catalog_names": disabled_catalog_names,
+        "plan_blocked_names": plan_blocked_names,
+        "disclosed_names": disclosed_names,
+        "soft_revoked_wire_names": soft_revoked_wire_names,
+        "prefix_preserved": prefix_preserved,
+        "gateway": gateway_schema::EXECUTE_NAME,
+    }));
+    let catalog_delta_content = delta_out
+        .get("has_delta")
+        .and_then(Value::as_bool)
+        .filter(|&has| has)
+        .and_then(|_| delta_out.get("content").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let catalog_delta_provenance = catalog_delta_content
+        .as_ref()
+        .and_then(|_| delta_out.get("provenance").cloned());
+
+    // Build provider wire-projection extras so `tool_wire::project_tool_wire`
+    // enforces MCP search-only withholding, local Tool Search, and PTC.
+    let mut wire_extras = Map::new();
+    if search_gateway_active {
+        wire_extras.insert(
+            "_executable_tool_catalog".into(),
+            Value::Array(executable_catalog.clone()),
+        );
+        wire_extras.insert(
+            "_tool_wire_catalog".into(),
+            Value::Array(wire_tools.clone()),
+        );
+        wire_extras.insert("_tool_search_mode".into(), json!("local"));
+        wire_extras.insert("_tool_discovery_policy_by_name".into(), updated_policy);
+        if ptc_enabled {
+            wire_extras.insert("_programmatic_tool_calling".into(), json!("auto"));
+            wire_extras.insert("_force_local_programmatic".into(), json!(true));
+        }
+    }
+    if prefix_preserved && !soft_revoked_wire_names.is_empty() {
+        let soft_set: HashSet<&str> = soft_revoked_wire_names.iter().map(String::as_str).collect();
+        let allowed: Vec<Value> = current_wire_names
+            .iter()
+            .filter(|n| !soft_set.contains(n.as_str()))
+            .map(|n| json!({"type": "function", "name": n}))
+            .collect();
+        if !allowed.is_empty() {
+            wire_extras.insert(
+                "tool_choice".into(),
+                json!({
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": allowed,
+                }),
+            );
+        }
+    }
+
+    let next_baseline = tool_lifecycle::build_tool_wire_baseline(
+        owner_user_id as i64,
+        conversation_id,
+        &compaction_boundary,
+        &current_wire_names,
+        &current_executable_names,
+        &disabled_rules,
+        plan_mode,
+    );
+
+    let plan_mode_soft_revoked: HashSet<String> = if plan_mode {
+        plan_blocked_names.into_iter().collect()
+    } else {
+        HashSet::new()
+    };
+
+    LifecycleSurfaceProjection {
+        wire_tools,
+        executable_catalog,
+        wire_visible_names,
+        disabled_rules,
+        plan_mode_soft_revoked,
+        soft_revoked_wire_names,
+        search_gateway_active,
+        ptc_enabled,
+        wire_extras,
+        catalog_delta_content,
+        catalog_delta_provenance,
+        next_baseline,
+    }
 }
 
 /// Tools prohibited for dispatch-only coordination roles (`GlobalRouterL0`,

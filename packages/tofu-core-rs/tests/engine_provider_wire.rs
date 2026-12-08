@@ -665,6 +665,7 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
             trace_id: "metered-chat".into(),
             sleep_fn: None,
             circuit_breaker: None,
+            wire_extras: None,
         };
         let mut wallet_entries = 0;
         let port: &dyn ProviderPort = &provider;

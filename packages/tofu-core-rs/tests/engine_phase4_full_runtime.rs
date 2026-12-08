@@ -316,6 +316,7 @@ fn make_resilient(
         trace_id: "phase4-trace".into(),
         sleep_fn: Some(Arc::new(|_, _| true)),
         circuit_breaker: breaker,
+        wire_extras: None,
     }
 }
 

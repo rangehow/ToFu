@@ -117,6 +117,90 @@ stage timings when a restart is slow. Binary SHA-256 values are cached in
 `data/manager-binary-fingerprints.json`, keyed by canonical path and complete
 file identity; any replacement invalidates the entry.
 
+## Self-update identity and the generated working tree
+
+**Problem.** The running server is built from one committed revision, while
+`/api/v4/update/check` originally compared the checkout's current `HEAD` and its
+`VERSION`. After a merge that did not bump `VERSION`, the UI reported "up to
+date" even though the process served older code; after a frontend build rewrote
+the tracked `static/vite/` graph, the same check reported a dirty source tree
+and refused every automatic update. Both answers described the checkout, not
+the process.
+
+**Decision.** The manager passes `TOFU_SERVER_SOURCE_REVISION` into the private
+runtime build, so the serving binary embeds the exact committed revision it was
+built from (a runtime `TOFU_RUNTIME_SOURCE_REVISION` covers manager launches
+without the compile-time value). `/update/check` compares that running revision
+against the upstream commit, so `update_available`/`behind_count` are commit
+answers even when `VERSION` is unchanged. `code_pending` compares the checkout
+`HEAD` with the running revision; a manually built binary without an embedded
+revision falls back to a boot-frozen `HEAD + git diff HEAD` digest. The check
+reads the local tracking ref immediately and refreshes the network fetch in the
+background; `?force=1` fetches synchronously. Applying runs an explicit
+`fetch` then `merge --ff-only`, and only restores the generated tracked paths
+that the incoming revision also changes, so a live frontend build does not
+block an update or get discarded wholesale.
+
+`tofu_core_utils::runtime_layout` owns the boundary: runtime state
+(`.tofu*`, `data/`, `logs/`, `uploads/`, `outputs/`, caches), generated output
+(`static/vite/`, `.vite-build-*` staging), and tracked source. The same
+classification drives the dirty check, the apply overlap restore, and overlay
+skips. A clean source tree is still required: generated output is tolerated
+because it is reproducible, never because it is disposable user data.
+
+The old process keeps serving — and the composer keeps accepting sends —
+through the whole preparation window. The browser closes its send gate only
+when the health probe confirms the old process is gone (or a new boot is
+booting), so a slow engine/build preparation is not presented as downtime.
+Generated-output publication therefore never blocks the update check, and the
+restart observer's explicit gate remains tied to the real cutover.
+
+## Background runtime prewarm
+
+**Problem.** A source checkout moves by commits while the old worker keeps
+serving. The restart path had to build the committed server, engine and SQL
+authority and certify the storage generation before the swap; on this
+workspace that is minutes of `cargo`. The operator clicked restart and waited
+through work that could have happened earlier.
+
+**Decision.** `packages/tofu-manager/src/manager/prewarm.rs` observes the committed `HEAD` from
+the existing monitor loop and, once per revision, runs the same committed
+runtime-generation preparation plus the storage-engine preflight on a named
+background thread while the current worker serves. It deliberately does not
+publish the frontend graph or start resident services, so the serving UI keeps
+matching the serving API until the real restart. The manager serializes prewarm
+and restart with the existing `restart_preparation` lock, skips a stopped
+worker, the already-serving revision, an already-attempted revision and an
+in-flight restart, and records `prewarm: {status, revision, startedAt,
+finishedAt, durationS, generation, error}` in manager state. A checkout that
+moves during a build is marked `superseded`; the next monitor tick schedules
+the new revision. A restart sets the shared cancellation flag before waiting
+for the preparation lock, and the bounded child runner stops the prewarm
+process group, so a stale background build cannot delay the restart that needs
+the current revision. `/api/v4/update/check` reads
+`target/tofu-managed-server/generation.json` and exposes `runtime_prepared` so
+the UI can say whether restarting is already warm. Frontend preflight, resident
+preparation, drain and the actual swap remain the restart path's responsibility.
+
+## Non-blocking storage health
+
+**Problem.** `/api/health` must answer inside the browser's probe deadline even
+while the storage authority is busy or a GC epoch holds it. The route had
+hard-coded `storage.ready=true`, which kept liveness responsive but made the
+storage banner depend only on observed API errors.
+
+**Decision.** `NativeRoutes` keeps the last exact storage outcome observed by
+any route call (`storage_health` plus a lock-free `storage_ready` fast path)
+and `/api/health` projects it without issuing an authority RPC. A successful
+call clears the warning; `database_unavailable`, `database_timeout`,
+`database_busy` and `database_protocol_error` stamp `unavailable_since` and
+`last_error` on first observation. `storage-availability-monitor.ts` already
+reads exactly these fields, so the storage banner and recovery poll now see the
+truthful state while liveness stays bounded. Readiness (`/api/ready`) is
+unchanged: a transient storage outage must not make the manager replace a
+healthy worker.
+
+
 ## Published server releases
 
 A checkout build output is a development artifact. For the serving binary the

@@ -73,8 +73,12 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "list_dir"
         | "list_files"
         | "glob"
+        | "find_files"
         | "grep_search"
         | "search_files"
+        | "repo_map"
+        | "code_symbols"
+        | "search_tools"
         // Background execution snapshots
         | "poll"
         | "check_background_command"
@@ -144,6 +148,17 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "swarm_status"
         | "desktop_status"
         | "node_status"
+        // Visual inspection & read-only cinema forensics/quoting
+        | "inspect_image"
+        | "inspect_video"
+        | "cinema_analyze_reference"
+        | "cinema_check_clip"
+        | "cinema_audio_analyze"
+        | "cinema_cost_quote"
+        | "cinema_taste_summary"
+        | "motion_video_env_check"
+        | "motion_video_storyboard_check"
+        | "motion_video_check"
         // Retired document extraction tools (retained read-only classification
         // for replay of legacy transcripts).
         | "pdf_extract"
@@ -163,10 +178,34 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
 pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
     match name {
         super::file_effect_inspection::NAME => Some(ToolRoute::Storage),
-        // ── Native filesystem, search, shell, patch, git ──────────────────────
+        // ── Native visual inspection, Cinema Director & budget-gated media gen ─
+        "inspect_image"
+        | "inspect_video"
+        | "cinema_analyze_reference"
+        | "cinema_lock_anchor"
+        | "cinema_prepare_first_frame"
+        | "cinema_check_clip"
+        | "cinema_retime_clip"
+        | "cinema_render_cutlist"
+        | "cinema_compare_versions"
+        | "cinema_audio_analyze"
+        | "cinema_score_render"
+        | "cinema_cost_quote"
+        | "cinema_taste_summary"
+        | "cinema_blender_render"
+        | "motion_video_env_check"
+        | "motion_video_storyboard_check"
+        | "motion_video_check"
+        | "generate_image"
+        | "generate_video"
+        | "generate_audio_stem" => Some(ToolRoute::Native),
+
+        // ── Native filesystem, search, shell, patch, git, LSP, repo_map, PTC gateway ──
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
-        | "move_file" | "apply_patch" | "list_dir" | "list_files" | "glob" | "grep_search"
-        | "search_files" | "run_command" | "poll" | "check_background_command" | "kill" | "kill_background_command"
+        | "move_file" | "apply_patch" | "list_dir" | "list_files" | "glob" | "find_files"
+        | "grep_search" | "search_files" | "repo_map" | "code_symbols"
+        | "search_tools" | "execute" | "execute_tools" | "execute_program"
+        | "run_command" | "poll" | "check_background_command" | "kill" | "kill_background_command"
         | "git_status" | "git_diff" | "git_log"
         | "integration_checkpoint" => {
             Some(ToolRoute::Native)
@@ -462,21 +501,59 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     for (name, spec) in super::browser::specifications() {
         map.insert(name.to_owned(), spec["function"]["parameters"].clone());
     }
-    map.insert(
-        "read_file".into(),
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Project-relative path or a tofu://workspace/ address from resource_query with the relative file path appended."},
-                "start_line": {"type": "integer"},
-                "end_line": {"type": "integer"},
-                "limit": {"type": "integer"},
-                "max_bytes": {"type": "integer"}
-            },
-            "required": ["path"]
-        }),
-    );
+    let read_file_params = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Project-relative path or a tofu://workspace/ address from resource_query with the relative file path appended."},
+            "start_line": {"type": "integer"},
+            "end_line": {"type": "integer"},
+            "limit": {"type": "integer"},
+            "max_bytes": {"type": "integer"},
+            "paths": {"type": "array", "items": {"type": "string"}, "description": "Batch list of file paths to read in one call."},
+            "reads": {
+                "type": "array",
+                "description": "Batch list of {path, start_line?, end_line?, limit?, max_bytes?} entries.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                        "limit": {"type": "integer"},
+                        "max_bytes": {"type": "integer"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }
+    });
+    map.insert("read_file".into(), read_file_params.clone());
+    map.insert("read_files".into(), read_file_params);
     map.insert("list_files".into(), super::search::list_files_schema());
+    map.insert("glob".into(), super::search::find_files_schema());
+    map.insert("find_files".into(), super::search::find_files_schema());
+    map.insert("repo_map".into(), super::repo_map::repo_map_schema());
+    map.insert("code_symbols".into(), super::lsp::code_symbols_schema());
+    map.insert(
+        "search_tools".into(),
+        crate::tools_catalog::gateway_schema::search_tools_schema()["function"]["parameters"]
+            .clone(),
+    );
+    map.insert(
+        "execute".into(),
+        crate::tools_catalog::gateway_schema::execute_schema(true)["function"]["parameters"]
+            .clone(),
+    );
+    map.insert(
+        "execute_tools".into(),
+        crate::tools_catalog::gateway_schema::execute_tools_schema(true)["function"]["parameters"]
+            .clone(),
+    );
+    map.insert(
+        "execute_program".into(),
+        crate::tools_catalog::gateway_schema::execute_program_schema()["function"]["parameters"]
+            .clone(),
+    );
     map.insert(
         "write_file".into(),
         json!({
@@ -579,19 +656,8 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     for name in ["kill", "kill_background_command"] {
         map.insert(name.into(), stop["function"]["parameters"].clone());
     }
-    map.insert(
-        "grep_search".into(),
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "path": {"type": "string"},
-                "case_insensitive": {"type": "boolean"},
-                "max_results": {"type": "integer"}
-            },
-            "required": ["query"]
-        }),
-    );
+    map.insert("grep_search".into(), super::search::search_files_schema());
+    map.insert("search_files".into(), super::search::search_files_schema());
     map.insert(
         "recall_span".into(),
         json!({

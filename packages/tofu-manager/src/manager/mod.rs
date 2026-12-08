@@ -12,6 +12,7 @@
 mod exit_accounting;
 mod identity;
 mod lifecycle_ops;
+mod prewarm;
 mod readiness_and_leases;
 mod reconcile;
 mod recovery;
@@ -233,6 +234,7 @@ pub struct LifecycleManager {
     pub max_failures: i64,
     inner: Mutex<Inner>,
     restart_preparation: Mutex<()>,
+    prewarm_active: AtomicBool,
     closed: AtomicBool,
     /// `(closed, monitor_running)` synchronized with `close()` so the monitor
     /// thread wakes immediately and finishes any in-flight subprocess (`ss`)
@@ -300,6 +302,7 @@ impl LifecycleManager {
             }),
             closed: AtomicBool::new(false),
             restart_preparation: Mutex::new(()),
+            prewarm_active: AtomicBool::new(false),
             monitor_sync: (Mutex::new((false, false)), Condvar::new()),
             project,
         };
@@ -309,6 +312,16 @@ impl LifecycleManager {
             let loaded = read_object(&manager.state_path);
             s.had_state = loaded.i64_of("version") == Some(STATE_VERSION);
             s.state = manager.load_state(&mut s, loaded);
+            let mut prewarm = s.state.obj_of("prewarm");
+            if prewarm.str_of("status") == "building" {
+                prewarm.insert("status".into(), json!("interrupted"));
+                prewarm.insert(
+                    "error".into(),
+                    json!("the manager restarted before the prewarm finished"),
+                );
+                s.state.insert("prewarm".into(), Value::Object(prewarm));
+                s.state_needs_save = true;
+            }
             if s.state_needs_save {
                 manager.save(&mut s)?;
             }

@@ -19,6 +19,9 @@ use tofu_front_host::routes::resource_endpoint_probe::{
 };
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 
+#[path = "support/strict_storage.rs"]
+mod strict_storage;
+
 #[derive(Default)]
 struct HubMockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
@@ -30,6 +33,7 @@ impl ApiStoragePort for HubMockStore {
         operation: &str,
         payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
+        strict_storage::assert_query_operation(operation);
         match operation {
             "record.get" => {
                 let ns = payload
@@ -77,6 +81,7 @@ impl ApiStoragePort for HubMockStore {
         payload: &Map<String, Value>,
         _command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
+        strict_storage::assert_command_operation(operation);
         match operation {
             "record.put" => {
                 let ns = payload

@@ -1110,6 +1110,52 @@ fn licensing_routes_are_authenticated_and_reach_the_native_handlers() {
 }
 
 #[test]
+fn core_read_routes_are_storage_wired_on_a_fresh_authority() {
+    let root = scratch("core-read-contract");
+    let authority = fake_authority_for_project(Some(root.join("authority")));
+    let server = start_server_in(root, authority.port, |_, _| {});
+    // Every core read must reach the real storage authority and return a
+    // typed result. A 5xx here means a route still addresses an operation or
+    // response shape the authority does not serve.
+    for path in [
+        "/api/v4/boot",
+        "/api/v4/users/me",
+        "/api/v4/users",
+        "/api/v4/conversations",
+        "/api/v4/automations/definitions",
+        "/api/v4/automations/projects",
+        "/api/v4/billing/wallet",
+        "/api/v4/billing/ledger",
+        "/api/v4/knowledge",
+        "/api/v4/paper/library",
+        "/api/v4/scheduler/tasks",
+        "/api/v4/orchestrations",
+        "/api/v4/resources/hub/items",
+        "/api/v4/router/instructions",
+        "/api/v4/desktop/device-waits",
+        "/api/v4/desktop/nodes",
+        "/api/v4/desktop/devices",
+        "/api/v4/myday/requests",
+        "/api/v4/research/list",
+        "/api/v4/artifacts",
+        "/api/v4/keys",
+        "/api/v4/timer/list",
+    ] {
+        let response = get(server.address, path);
+        let status = response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(0);
+        eprintln!("{status} GET {path}");
+        assert_eq!(
+            status, 200,
+            "GET {path} must be storage-wired on a fresh authority: {response}"
+        );
+    }
+}
+
+#[test]
 fn scheduler_manual_trigger_reaches_the_authority_through_the_standalone_server() {
     let authority = fake_authority();
     let server = start_server("scheduler-trigger", authority.port);

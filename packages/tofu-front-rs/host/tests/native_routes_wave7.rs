@@ -25,6 +25,8 @@ mod desktop_presence;
 #[cfg(target_os = "linux")]
 #[path = "native_routes_wave7/public_page.rs"]
 mod public_page;
+#[path = "support/strict_storage.rs"]
+mod strict_storage;
 #[cfg(target_os = "linux")]
 #[path = "native_routes_wave7/tcp_forward.rs"]
 mod tcp_forward;
@@ -62,6 +64,7 @@ impl ApiStoragePort for Wave7MockStore {
         operation: &str,
         payload: &Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
+        strict_storage::assert_query_operation(operation);
         let owner = payload
             .get("user_id")
             .or_else(|| payload.get("owner_user_id"))
@@ -122,7 +125,7 @@ impl ApiStoragePort for Wave7MockStore {
                 ) {
                     return Ok(json!(items));
                 }
-                Ok(json!({ "items": items, "next_cursor": null }))
+                Ok(json!(items))
             }
             "model_routing.get" => Ok(self
                 .model_routing
@@ -135,7 +138,13 @@ impl ApiStoragePort for Wave7MockStore {
                 .cloned()
                 .unwrap_or(Value::Null)),
             "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
-            "tenant_user.list" => Ok(json!({ "users": [] })),
+            "tenant_user.list" => Ok(json!([])),
+            "tenant.user.list" => Ok(json!([])),
+            "tenant.user.get" => Ok(Value::Null),
+            "event.bounds" => Ok(json!({
+                "retained_count": 0, "base_cursor": 0, "next_cursor": 0
+            })),
+            "event.list" => Ok(json!([])),
             "billing.wallet.get" => Ok(json!({
                 "user_id": payload["user_id"],
                 "balance_micro": 5_000,
@@ -153,7 +162,11 @@ impl ApiStoragePort for Wave7MockStore {
                     .filter(|((o, _), _)| *o == owner)
                     .map(|(_, v)| v.clone())
                     .collect();
-                Ok(json!({ "conversations": rows }))
+                Ok(json!({
+                    "items": rows,
+                    "total_count": rows.len(),
+                    "has_more": false
+                }))
             }
             "conversation.get" => {
                 let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
@@ -188,8 +201,18 @@ impl ApiStoragePort for Wave7MockStore {
             "task_results.cost_experiment_scan" => Ok(json!({
                 "records": [], "invalid": 0, "scanned": 0, "capped": false, "exhausted": true, "next_cursor": "",
             })),
+            "research.directions.list" => Ok(json!([])),
+            "turn.sync.snapshot" => Ok(json!({
+                "syncSequence": 0,
+                "authorityEpoch": "0000000000000000",
+                "headDigest": null,
+                "turns": []
+            })),
+            "system.health" => Ok(json!({ "ready": true })),
+            "system.metrics" => Ok(json!({})),
+            "system.schema_version" => Ok(json!({ "version": 71 })),
             "log_aggregate.query" => Ok(json!({ "rows": [], "total": 0 })),
-            _ => Ok(json!({})),
+            other => Ok(strict_storage::known_query_fallback(other)),
         }
     }
 
@@ -199,6 +222,7 @@ impl ApiStoragePort for Wave7MockStore {
         payload: &Map<String, Value>,
         command_id: Option<&str>,
     ) -> Result<Value, RouteStorageError> {
+        strict_storage::assert_command_operation(operation);
         let owner = payload
             .get("user_id")
             .or_else(|| payload.get("owner_user_id"))
@@ -252,6 +276,11 @@ impl ApiStoragePort for Wave7MockStore {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                if ns == tofu_contracts::desktop_pairing::RECORDS
+                    && payload.contains_key(tofu_contracts::desktop_pairing::DETACH)
+                {
+                    return Ok(json!({ "revoked": false }));
+                }
                 let key = payload
                     .get("key")
                     .and_then(Value::as_str)
@@ -419,7 +448,10 @@ impl ApiStoragePort for Wave7MockStore {
                 }))
             }
             "system.backup" => Ok(json!({ "ok": true, "path": payload.get("destination_dir") })),
-            _ => Ok(json!({ "ok": true })),
+            "system.reclaim" => Ok(json!({ "ok": true })),
+            "timer.cancel" => Ok(json!({ "changed": true })),
+            "paper.library.put" => Ok(json!({ "saved": true })),
+            other => Ok(strict_storage::known_command_fallback(other)),
         }
     }
 }
@@ -651,7 +683,7 @@ async fn audit_mock_lists_desktop_waits_in_the_native_array_shape() {
         store
             .query("record.list", generic.as_object().unwrap())
             .unwrap(),
-        json!({"items":[],"next_cursor":null})
+        json!([])
     );
     let routes = NativeRoutes::with_store(store);
     let admin = make_principal(1, "audit-key", &["admin"], false);
@@ -801,10 +833,15 @@ async fn audit_endpoint_coverage_inventory() {
     let mut streamed_reads = 0usize;
     let mut observed_statuses = BTreeMap::<u16, usize>::new();
     let mut server_error_responses = Vec::new();
+    let mut accepted_unavailable = 0usize;
     let mut record_status = |method: &str, path: &str, status: u16| {
         *observed_statuses.entry(status).or_default() += 1;
         if (500..600).contains(&status) {
-            server_error_responses.push((method.to_owned(), path.to_owned(), status));
+            if strict_storage::expected_environment_refusal(status, path) {
+                accepted_unavailable += 1;
+            } else {
+                server_error_responses.push((method.to_owned(), path.to_owned(), status));
+            }
         }
     };
     let mut unmigrated_by_owner: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
@@ -894,14 +931,18 @@ async fn audit_endpoint_coverage_inventory() {
         "\n=== AUDIT: total_v4={total_v4} | native={native_total} ({native_reads}R, {native_writes}W) | claimed_none={claimed_only_writes} | unmigrated={} ===",
         total_v4 - native_total
     );
-    eprintln!("  Mocked response statuses: {observed_statuses:?}; separately mounted streams: {streamed_reads}");
+    eprintln!("  Mocked response statuses: {observed_statuses:?}; separately mounted streams: {streamed_reads}; accepted environment refusals: {accepted_unavailable}");
     assert!(
         !audit_store.records.is_poisoned() && !audit_store.resource_receipts.is_poisoned(),
         "Route response counts are invalid after a mock storage panic",
     );
-    for (method, path, status) in server_error_responses {
+    for (method, path, status) in &server_error_responses {
         eprintln!("    {method:6} {path} [{status} with the inventory fixture]");
     }
+    assert!(
+        server_error_responses.is_empty(),
+        "endpoint registration must not answer 5xx with the inventory fixture"
+    );
     assert_eq!(
         observed_statuses.values().sum::<usize>() + streamed_reads,
         native_total
@@ -2346,25 +2387,26 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{applied}");
     assert_eq!(applied["data"]["state"], "applied");
-    let records = store.records.lock().unwrap();
-    let config = &records[&("resource_fabric_config".into(), "1".into())].0;
-    assert_eq!(
-        config["home_roots"][0]["resource_id"],
-        preview["resource_id"]
-    );
-    assert_eq!(config["home_roots"][0]["read_only"], false);
-    assert_eq!(config["workspaces"][0]["id"], preview["workspace_id"]);
-    assert_eq!(config["workspaces"][0]["bindings"][0]["mode"], "read_write");
-    assert_eq!(
-        config["grants"][0]["capabilities"],
-        json!(["workspace.read", "workspace.search", "workspace.write"])
-    );
-    let bytes = records[&("resource_fabric.change.v1".into(), format!("1:{id}"))]
-        .0
-        .to_string()
-        .len();
+    let bytes = {
+        let records = store.records.lock().unwrap();
+        let config = &records[&("resource_fabric_config".into(), "1".into())].0;
+        assert_eq!(
+            config["home_roots"][0]["resource_id"],
+            preview["resource_id"]
+        );
+        assert_eq!(config["home_roots"][0]["read_only"], false);
+        assert_eq!(config["workspaces"][0]["id"], preview["workspace_id"]);
+        assert_eq!(config["workspaces"][0]["bindings"][0]["mode"], "read_write");
+        assert_eq!(
+            config["grants"][0]["capabilities"],
+            json!(["workspace.read", "workspace.search", "workspace.write"])
+        );
+        records[&("resource_fabric.change.v1".into(), format!("1:{id}"))]
+            .0
+            .to_string()
+            .len()
+    };
     eprintln!("Settled Home workspace registration: {bytes} JSON bytes");
-    drop(records);
 
     #[cfg(target_os = "linux")]
     {

@@ -867,7 +867,7 @@ async fn cached_latest_version(
     Ok(latest)
 }
 
-fn prepared_runtime(project_root: &Path, checkout_head: &str) -> Value {
+fn prepared_runtime(project_root: &Path, checkout_head: &str, running_head: &str) -> Value {
     let path = project_root
         .join("target/tofu-managed-server")
         .join("generation.json");
@@ -876,11 +876,20 @@ fn prepared_runtime(project_root: &Path, checkout_head: &str) -> Value {
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|state| state.get("prewarm").cloned())
         .unwrap_or(Value::Null);
+    let serving = !running_head.is_empty() && running_head == checkout_head;
     let Ok(text) = std::fs::read_to_string(path) else {
-        return json!({"ready": false, "revision": Value::Null, "prewarm": prewarm});
+        return json!({
+            "ready": serving,
+            "revision": Value::Null,
+            "prewarm": prewarm,
+        });
     };
     let Ok(manifest) = serde_json::from_str::<Value>(&text) else {
-        return json!({"ready": false, "revision": Value::Null, "prewarm": prewarm});
+        return json!({
+            "ready": serving,
+            "revision": Value::Null,
+            "prewarm": prewarm,
+        });
     };
     let revision = manifest
         .get("sourceRevision")
@@ -891,7 +900,7 @@ fn prepared_runtime(project_root: &Path, checkout_head: &str) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("");
     json!({
-        "ready": !checkout_head.is_empty() && revision == checkout_head,
+        "ready": serving || (!checkout_head.is_empty() && revision == checkout_head),
         "revision": if revision.is_empty() { Value::Null } else { json!(revision) },
         "generation": if generation.is_empty() { Value::Null } else { json!(generation) },
         "prewarm": prewarm,
@@ -1282,7 +1291,12 @@ pub(crate) async fn handle(
                 }
                 None => UpstreamRelation::default(),
             };
-            let prepared = prepared_runtime(&project_root, &state.head);
+            let running_head = loaded
+                .revision
+                .as_deref()
+                .or(loaded.head.as_deref())
+                .unwrap_or("");
+            let prepared = prepared_runtime(&project_root, &state.head, running_head);
             let mut payload = build_check_payload(
                 &version,
                 &state,
@@ -1835,12 +1849,17 @@ mod tests {
             r#"{"sourceRevision":"aaaaaaaaaaaa","generation":"gen-a"}"#,
         )
         .unwrap();
-        let ready = prepared_runtime(root, "aaaaaaaaaaaa");
+        let ready = prepared_runtime(root, "aaaaaaaaaaaa", "000000000000");
         assert_eq!(ready["ready"], true);
         assert_eq!(ready["generation"], "gen-a");
-        let stale = prepared_runtime(root, "bbbbbbbbbbbb");
+        let stale = prepared_runtime(root, "bbbbbbbbbbbb", "000000000000");
         assert_eq!(stale["ready"], false);
         assert_eq!(stale["revision"], "aaaaaaaaaaaa");
+        let serving = prepared_runtime(root, "bbbbbbbbbbbb", "bbbbbbbbbbbb");
+        assert_eq!(
+            serving["ready"], true,
+            "the serving revision needs no restart"
+        );
     }
 
     #[test]

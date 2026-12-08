@@ -335,6 +335,25 @@ async fn handle_message(
     else {
         return true;
     };
+    let context = reply
+        .get("contextToken")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !context.is_empty() {
+        let ack_id = format!(
+            "tofu-{}",
+            sha256_hex(format!("{owner}\n{thread}\n{message_id}\nack").as_bytes())
+        );
+        let _ = send_text(
+            &configured_base(),
+            token,
+            peer,
+            context,
+            "收到，总负责人正在处理。",
+            &ack_id,
+        )
+        .await;
+    }
     let Some((status, content)) = wait_for_turn(routes, owner, &router, turn_id).await else {
         return true;
     };

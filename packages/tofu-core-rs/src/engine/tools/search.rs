@@ -909,6 +909,10 @@ fn try_rg_search(
     if include_ignored {
         cmd.args(["--no-ignore", "--hidden"]);
     } else {
+        // The fallback walker applies .gitignore patterns unconditionally;
+        // without this flag rg only respects them inside a git repository,
+        // which would make results depend on whether the host has `rg`.
+        cmd.arg("--no-require-git");
         for d in [".git", "target", "node_modules", ".venv", "__pycache__"] {
             cmd.args(["-g", &format!("!{d}/")]);
         }

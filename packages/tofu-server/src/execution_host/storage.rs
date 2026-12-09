@@ -760,12 +760,24 @@ impl NativeEnginePortsFactory {
             turn_id: task.identity.turn_id.clone(),
             attempt_id: task.identity.attempt_id.clone(),
         };
+        let initial_thinking = task
+            .context
+            .get("initialThinking")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let initial_tool_rounds = task
+            .context
+            .get("initialToolRounds")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let projection = Arc::new(LiveProjection::new(
             task.base_revision,
             1,
             task.content.clone(),
-            String::new(),
-            Vec::new(),
+            initial_thinking,
+            initial_tool_rounds,
         ));
         let store = StorageV2DurableStore::new(
             Arc::clone(client),

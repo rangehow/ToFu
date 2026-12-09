@@ -55,6 +55,14 @@ impl LiveProjection {
 }
 
 impl LiveProjection {
+    pub fn current_content(&self) -> String {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .content
+            .clone()
+    }
+
     pub(super) fn with_planner(mut self, planner: bool) -> Self {
         self.planner = planner;
         self
@@ -139,28 +147,268 @@ impl StorageProjection for LiveProjection {
                     guard.thinking.push_str(chunk);
                 }
             }
-            Some("delta_reset" | "retry_reset") => {
+            Some("delta_reset") => {
+                let discard = event
+                    .get("discard")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !discard
+                    && (!guard.content.trim().is_empty() || !guard.thinking.trim().is_empty())
+                {
+                    let target_llm_round = event
+                        .get("roundNum")
+                        .and_then(Value::as_i64)
+                        .map(|r| r.saturating_sub(1));
+                    let target_round_num = event.get("roundNum").and_then(Value::as_i64);
+                    let target_idx = guard
+                        .tool_rounds
+                        .iter()
+                        .position(|row| {
+                            row.get("_programSynthetic") != Some(&Value::Bool(true))
+                                && target_llm_round.is_some()
+                                && row.get("llmRound").and_then(Value::as_i64) == target_llm_round
+                        })
+                        .or_else(|| {
+                            guard.tool_rounds.iter().position(|row| {
+                                row.get("_programSynthetic") != Some(&Value::Bool(true))
+                                    && target_round_num.is_some()
+                                    && row.get("roundNum").and_then(Value::as_i64)
+                                        == target_round_num
+                            })
+                        });
+                    if let Some(idx) = target_idx {
+                        let content_snapshot = guard.content.clone();
+                        let thinking_snapshot = guard.thinking.clone();
+                        if let Some(obj) = guard.tool_rounds[idx].as_object_mut() {
+                            if !content_snapshot.trim().is_empty()
+                                && obj
+                                    .get("assistantContent")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|s| s.trim().is_empty())
+                            {
+                                obj.insert("assistantContent".into(), json!(content_snapshot));
+                            }
+                            if !thinking_snapshot.trim().is_empty()
+                                && obj
+                                    .get("thinking")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|s| s.trim().is_empty())
+                            {
+                                obj.insert("thinking".into(), json!(thinking_snapshot));
+                            }
+                        }
+                    }
+                }
                 guard.content.clear();
                 guard.thinking.clear();
             }
-            Some("stdin_request") => {
-                let round = json!({
-                    "roundNum": event["roundNum"],
-                    "toolCallId": event["toolCallId"],
-                    "toolName": "run_command",
-                    "status": "awaiting_stdin",
-                    "stdinId": event["stdinId"],
-                    "stdinPrompt": event["prompt"],
-                });
-                if let Some(previous) = guard.tool_rounds.iter_mut().rev().find(|previous| {
-                    previous["toolCallId"] == event["toolCallId"]
-                        && previous["roundNum"] == event["roundNum"]
-                        && previous["stdinId"].is_string()
-                }) {
-                    *previous = round;
-                } else {
-                    guard.tool_rounds.push(round);
+            Some("retry_reset") => {
+                guard.content.clear();
+                guard.thinking.clear();
+            }
+            Some("tool_start") => {
+                let cid = non_empty_str(event, "toolCallId");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
+                copy_non_null_fields(
+                    row,
+                    event,
+                    &[
+                        "roundNum",
+                        "llmRound",
+                        "toolCallId",
+                        "toolName",
+                        "query",
+                        "toolArgs",
+                        "tStart",
+                        "attentionKind",
+                        "source",
+                        "parentToolCallId",
+                        "programCallId",
+                        "_programCallId",
+                        "_toolRoot",
+                        "_hiddenToolAdapter",
+                        "_repaired",
+                        "_batchQueries",
+                        "_batchUrls",
+                        "_mcpLinks",
+                        "_serverDownload",
+                        "_swarm",
+                        "assistantContent",
+                        "thinking",
+                        "rejection",
+                        "_rejected",
+                    ],
+                );
+                if let Some(pid) = non_empty_str(event, "programCallId") {
+                    row.entry("_programCallId".to_owned())
+                        .or_insert_with(|| json!(pid));
                 }
+                if !identity.task_id.is_empty() {
+                    row.entry("taskId".to_owned())
+                        .or_insert_with(|| json!(identity.task_id));
+                }
+                if !identity.attempt_id.is_empty() {
+                    row.entry("attemptId".to_owned())
+                        .or_insert_with(|| json!(identity.attempt_id));
+                }
+                let status = non_empty_str(event, "status").unwrap_or("searching");
+                row.insert("status".into(), json!(status));
+            }
+            Some("tool_progress") => {
+                let cid = non_empty_str(event, "toolCallId");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                if let Some(idx) = find_tool_round_idx(&guard.tool_rounds, cid, rn, None) {
+                    if let Some(row) = guard.tool_rounds[idx].as_object_mut() {
+                        copy_non_null_fields(
+                            row,
+                            event,
+                            &[
+                                "status",
+                                "query",
+                                "toolArgs",
+                                "_repaired",
+                                "tStart",
+                                "execStartTs",
+                                "deadlineTs",
+                            ],
+                        );
+                    }
+                }
+            }
+            Some("tool_result") => {
+                let cid = non_empty_str(event, "toolCallId");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                if event.get("_providerAttemptDiscarded") == Some(&Value::Bool(true)) {
+                    if let Some(idx) = find_tool_round_idx(&guard.tool_rounds, cid, rn, None) {
+                        let is_unexecuted = matches!(
+                            guard.tool_rounds[idx].get("status").and_then(Value::as_str),
+                            None | Some("searching" | "queued")
+                        );
+                        if is_unexecuted {
+                            guard.tool_rounds.remove(idx);
+                        }
+                    }
+                } else {
+                    let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
+                    copy_non_null_fields(
+                        row,
+                        event,
+                        &[
+                            "roundNum",
+                            "llmRound",
+                            "toolCallId",
+                            "toolName",
+                            "results",
+                            "query",
+                            "status",
+                            "tStart",
+                            "tEnd",
+                            "toolSearchTotal",
+                            "toolSearchFailOpen",
+                            "engineBreakdown",
+                            "vertical",
+                            "verticals",
+                            "searchDiag",
+                            "searchDiags",
+                            "rejection",
+                            "_rejected",
+                            "_repaired",
+                            "_batchQueries",
+                        ],
+                    );
+                    if let Some(cursor) = event.get("toolSearchNextCursor") {
+                        row.insert("toolSearchNextCursor".into(), cursor.clone());
+                    }
+                }
+            }
+            Some("tool_complete") => {
+                let cid = non_empty_str(event, "toolCallId");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
+                copy_non_null_fields(
+                    row,
+                    event,
+                    &[
+                        "roundNum",
+                        "llmRound",
+                        "toolCallId",
+                        "toolName",
+                        "toolArgs",
+                        "query",
+                        "toolContent",
+                        "results",
+                        "tStart",
+                        "tEnd",
+                        "toolTokens",
+                        "rawToolTokens",
+                        "compactionLayer",
+                        "compactedFromChars",
+                        "compactedToChars",
+                        "toolSearchTotal",
+                        "toolSearchFailOpen",
+                        "rejection",
+                        "_rejected",
+                        "isError",
+                    ],
+                );
+                if let Some(cursor) = event.get("toolSearchNextCursor") {
+                    row.insert("toolSearchNextCursor".into(), cursor.clone());
+                }
+                if !identity.task_id.is_empty() {
+                    row.entry("taskId".to_owned())
+                        .or_insert_with(|| json!(identity.task_id));
+                }
+                if !identity.attempt_id.is_empty() {
+                    row.entry("attemptId".to_owned())
+                        .or_insert_with(|| json!(identity.attempt_id));
+                }
+                let explicit_status = non_empty_str(event, "status");
+                let existing_status = row.get("status").and_then(Value::as_str).unwrap_or("");
+                let final_status = if let Some(st) = explicit_status {
+                    st.to_owned()
+                } else if event.get("isError") == Some(&Value::Bool(true)) {
+                    "error".to_owned()
+                } else if matches!(existing_status, "rejected" | "aborted" | "error") {
+                    existing_status.to_owned()
+                } else {
+                    "done".to_owned()
+                };
+                row.insert("status".into(), json!(final_status));
+            }
+            Some("tool_compacted") => {
+                let cid = non_empty_str(event, "toolCallId");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                if let Some(idx) = find_tool_round_idx(&guard.tool_rounds, cid, rn, None) {
+                    if let Some(row) = guard.tool_rounds[idx].as_object_mut() {
+                        copy_non_null_fields(
+                            row,
+                            event,
+                            &[
+                                "compactionLayer",
+                                "compactedFromChars",
+                                "compactedToChars",
+                                "toolTokens",
+                            ],
+                        );
+                        if let Some(compacted) =
+                            event.get("compactedContent").filter(|v| !v.is_null())
+                        {
+                            row.insert("toolContent".into(), compacted.clone());
+                        }
+                    }
+                }
+            }
+            Some("stdin_request") => {
+                let cid = non_empty_str(event, "toolCallId");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
+                copy_non_null_fields(row, event, &["roundNum", "toolCallId"]);
+                row.entry("toolName".to_owned())
+                    .or_insert_with(|| json!("run_command"));
+                row.insert("status".into(), json!("awaiting_stdin"));
+                row.insert("stdinId".into(), event["stdinId"].clone());
+                row.insert("stdinPrompt".into(), event["prompt"].clone());
             }
             Some("stdin_resolved") => {
                 if let Some(waiting) = guard.tool_rounds.iter_mut().find(|round| {
@@ -169,52 +417,89 @@ impl StorageProjection for LiveProjection {
                     waiting["status"] = json!("running");
                 }
             }
-            Some("human_guidance_request")
-                if event["guidanceId"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("hg_")) =>
-            {
-                guard.tool_rounds.push(json!({
-                    "roundNum": event["roundNum"],
-                    "toolCallId": event["toolCallId"],
-                    "toolName": "ask_human",
-                    "status": "awaiting_human",
-                    "guidanceId": event["guidanceId"],
-                    "guidanceType": event["responseType"],
-                    "guidanceQuestion": event["question"],
-                    "guidanceOptions": event["options"],
-                }));
+            Some("human_guidance_request") => {
+                let gid = non_empty_str(event, "guidanceId").unwrap_or("");
+                let cid = non_empty_str(event, "toolCallId");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                if gid.starts_with("hg_") {
+                    let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
+                    copy_non_null_fields(row, event, &["roundNum", "toolCallId"]);
+                    row.entry("toolName".to_owned())
+                        .or_insert_with(|| json!("ask_human"));
+                    row.insert("status".into(), json!("awaiting_human"));
+                    row.insert("guidanceId".into(), json!(gid));
+                    row.insert("guidanceType".into(), event["responseType"].clone());
+                    row.insert("guidanceQuestion".into(), event["question"].clone());
+                    row.insert("guidanceOptions".into(), event["options"].clone());
+                } else if gid.starts_with("approve:") {
+                    let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, None);
+                    copy_non_null_fields(row, event, &["roundNum", "toolCallId"]);
+                    row.insert("status".into(), json!("pending_approval"));
+                    row.insert("approvalId".into(), json!(gid));
+                    row.insert("guidanceId".into(), json!(gid));
+                    row.insert("guidanceType".into(), event["responseType"].clone());
+                    row.insert("guidanceQuestion".into(), event["question"].clone());
+                    row.insert("guidanceOptions".into(), event["options"].clone());
+                }
             }
             Some("tool_effect") => {
                 let effect = &event["executionEffect"];
                 let state = effect["state"].as_str().unwrap_or("");
                 let reference = &effect["reconciliation"];
+                let cid = non_empty_str(event, "toolCallId");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                let op_id = effect
+                    .get("operationId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
                 let file_tool = event["toolName"]
                     .as_str()
                     .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement);
                 let journaled = file_tool && reference["kind"] == "project_file_write";
                 if effect["recovery"] != "read_only" {
-                    let operation = effect["operationId"].as_str().filter(|id| !id.is_empty());
                     if !file_tool
-                        || operation.is_none()
+                        || op_id.is_none()
                         || guard
                             .file_undo_operation
                             .as_deref()
-                            .is_some_and(|known| Some(known) != operation)
+                            .is_some_and(|known| Some(known) != op_id)
                     {
                         guard.file_undo_exclusive = false;
-                    } else if let Some(operation) = operation {
+                    } else if let Some(operation) = op_id {
                         guard
                             .file_undo_operation
                             .get_or_insert_with(|| operation.to_owned());
                     }
                 }
                 if journaled && state == "entered" {
-                    guard.tool_rounds.push(json!({
-                        "roundNum":event["roundNum"],"toolCallId":event["toolCallId"],"toolName":event["toolName"],
-                        "taskId":reference["taskId"],"attemptId":identity.attempt_id,
-                        "executionEffect":effect,"status":"running",
-                    }));
+                    let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, op_id);
+                    copy_non_null_fields(
+                        row,
+                        event,
+                        &[
+                            "roundNum",
+                            "llmRound",
+                            "toolCallId",
+                            "toolName",
+                            "toolArgs",
+                            "query",
+                        ],
+                    );
+                    row.insert("taskId".into(), reference["taskId"].clone());
+                    row.insert("attemptId".into(), json!(identity.attempt_id));
+                    row.insert("executionEffect".into(), effect.clone());
+                    row.insert("status".into(), json!("running"));
+                } else if state == "entered" {
+                    if let Some(idx) = find_tool_round_idx(&guard.tool_rounds, cid, rn, op_id) {
+                        if let Some(row) = guard.tool_rounds[idx].as_object_mut() {
+                            row.insert("executionEffect".into(), effect.clone());
+                            copy_missing_non_null_fields(
+                                row,
+                                event,
+                                &["roundNum", "llmRound", "toolArgs", "query"],
+                            );
+                        }
+                    }
                 }
                 if journaled && state == "returned" && event["isError"] == false {
                     if let (Some(path), Some(task)) =
@@ -245,37 +530,119 @@ impl StorageProjection for LiveProjection {
                     }
                 }
                 if matches!(state, "returned" | "not_started" | "unknown") {
-                    let finished = json!({
-                        "toolCallId": event["toolCallId"],
-                        "toolName": event["toolName"],
-                        "executionEffect": event["executionEffect"],
-                        "toolContent": event["toolContent"],
-                        "status": if event["isError"] == true { "error" } else { "done" },
-                    });
-                    if let Some(prompt) = guard.tool_rounds.iter_mut().rev().find(|round| {
-                        (journaled
-                            && round["executionEffect"]["operationId"] == effect["operationId"])
-                            || (round["toolCallId"] == event["toolCallId"]
-                                && (round["status"] == "awaiting_human"
-                                    || (round["stdinId"].is_string()
-                                        && matches!(
-                                            round["status"].as_str(),
-                                            Some("awaiting_stdin" | "running")
-                                        ))))
-                    }) {
-                        prompt
-                            .as_object_mut()
-                            .expect("guidance round is an object")
-                            .extend(
-                                finished
-                                    .as_object()
-                                    .expect("finished round is an object")
-                                    .clone(),
-                            );
-                    } else {
-                        guard.tool_rounds.push(finished);
-                    }
+                    let row = find_or_insert_tool_round(&mut guard.tool_rounds, cid, rn, op_id);
+                    copy_non_null_fields(
+                        row,
+                        event,
+                        &[
+                            "roundNum",
+                            "llmRound",
+                            "toolCallId",
+                            "toolName",
+                            "toolArgs",
+                            "query",
+                            "executionEffect",
+                            "toolContent",
+                        ],
+                    );
+                    row.insert(
+                        "status".into(),
+                        json!(if event["isError"] == true {
+                            "error"
+                        } else {
+                            "done"
+                        }),
+                    );
                 }
+            }
+            Some("program_start") => {
+                let pid = non_empty_str(event, "programCallId").unwrap_or("");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                let row = find_or_insert_program_round(&mut guard.tool_rounds, pid, rn);
+                copy_non_null_fields(row, event, &["roundNum", "llmRound", "tStart"]);
+                if !identity.task_id.is_empty() {
+                    row.entry("taskId".to_owned())
+                        .or_insert_with(|| json!(identity.task_id));
+                }
+                if !identity.attempt_id.is_empty() {
+                    row.entry("attemptId".to_owned())
+                        .or_insert_with(|| json!(identity.attempt_id));
+                }
+                row.insert("status".into(), json!("searching"));
+                row.insert("attentionKind".into(), json!("important"));
+                row.insert("_programSynthetic".into(), Value::Bool(true));
+                row.insert("_programCallId".into(), json!(pid));
+                if let Some(code) = event.get("code").filter(|v| !v.is_null()) {
+                    row.insert("programCode".into(), code.clone());
+                }
+                let pstatus = non_empty_str(event, "status").unwrap_or("running");
+                row.insert("programStatus".into(), json!(pstatus));
+                if let Some(src) = event.get("source").filter(|v| !v.is_null()) {
+                    row.insert("programSource".into(), src.clone());
+                }
+                if let Some(backend) = event.get("backend").filter(|v| !v.is_null()) {
+                    row.insert("programBackend".into(), backend.clone());
+                }
+                if let Some(limits) = event.get("limits").filter(|v| !v.is_null()) {
+                    row.insert("programLimits".into(), limits.clone());
+                }
+                row.entry("childCallIds".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                row.entry("childToolNames".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                merge_dedup_string_list(row, "childCallIds", event.get("childCallIds"));
+                merge_dedup_string_list(row, "childToolNames", event.get("childToolNames"));
+            }
+            Some("program_progress") => {
+                let pid = non_empty_str(event, "programCallId").unwrap_or("");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                let row = find_or_insert_program_round(&mut guard.tool_rounds, pid, rn);
+                copy_missing_non_null_fields(row, event, &["roundNum", "llmRound"]);
+                if let Some(src) = event.get("source").filter(|v| !v.is_null()) {
+                    row.entry("programSource".to_owned())
+                        .or_insert_with(|| src.clone());
+                }
+                if let Some(backend) = event.get("backend").filter(|v| !v.is_null()) {
+                    row.entry("programBackend".to_owned())
+                        .or_insert_with(|| backend.clone());
+                }
+                merge_dedup_string_list(row, "childCallIds", event.get("childCallIds"));
+                merge_dedup_string_list(row, "childToolNames", event.get("childToolNames"));
+            }
+            Some("program_output") => {
+                let pid = non_empty_str(event, "programCallId").unwrap_or("");
+                let rn = event.get("roundNum").and_then(Value::as_i64);
+                let row = find_or_insert_program_round(&mut guard.tool_rounds, pid, rn);
+                copy_missing_non_null_fields(row, event, &["roundNum", "llmRound", "tStart"]);
+                if let Some(t_end) = event.get("tEnd").filter(|v| !v.is_null()) {
+                    row.insert("tEnd".into(), t_end.clone());
+                }
+                let pstatus = non_empty_str(event, "status").unwrap_or("completed");
+                row.insert("programStatus".into(), json!(pstatus));
+                if let Some(res) = event.get("result") {
+                    row.insert("programResult".into(), res.clone());
+                }
+                if let Some(stats) = event.get("stats").filter(|v| !v.is_null()) {
+                    row.insert("programStats".into(), stats.clone());
+                }
+                if let Some(src) = event.get("source").filter(|v| !v.is_null()) {
+                    row.entry("programSource".to_owned())
+                        .or_insert_with(|| src.clone());
+                }
+                if let Some(backend) = event.get("backend").filter(|v| !v.is_null()) {
+                    row.entry("programBackend".to_owned())
+                        .or_insert_with(|| backend.clone());
+                }
+                merge_dedup_string_list(row, "childCallIds", event.get("childCallIds"));
+                merge_dedup_string_list(row, "childToolNames", event.get("childToolNames"));
+                row.insert(
+                    "status".into(),
+                    json!(if pstatus == "completed" {
+                        "done"
+                    } else {
+                        "error"
+                    }),
+                );
             }
             Some("round_usage") => {
                 let round_num = event.get("roundNum").and_then(Value::as_u64).unwrap_or(1) as u32;
@@ -289,11 +656,27 @@ impl StorageProjection for LiveProjection {
         }
         let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
         let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+        let terminal_status =
+            terminal.map(
+                |summary| match summary.get("status").and_then(Value::as_str) {
+                    Some("aborted" | "interrupted") => "interrupted",
+                    Some("error") => "failed",
+                    _ => "completed",
+                },
+            );
+        let effective_status = terminal_status.unwrap_or("running");
         let usage_json = guard.usage.to_projection_json();
+        let segments = build_projection_segments(
+            &guard.tool_rounds,
+            &guard.content,
+            &guard.thinking,
+            effective_status,
+        );
         let mut projection = json!({
             "content": guard.content,
             "thinking": guard.thinking,
             "toolRounds": guard.tool_rounds,
+            "segments": segments,
             "usage": usage_json,
         })
         .as_object()
@@ -458,6 +841,355 @@ impl StorageProjection for LiveProjection {
     }
 }
 
+fn non_empty_str<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
+    event
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn copy_non_null_fields(dst: &mut Map<String, Value>, src: &Value, keys: &[&str]) {
+    for &key in keys {
+        if let Some(val) = src.get(key).filter(|v| !v.is_null()) {
+            dst.insert(key.to_owned(), val.clone());
+        }
+    }
+}
+
+fn copy_missing_non_null_fields(dst: &mut Map<String, Value>, src: &Value, keys: &[&str]) {
+    for &key in keys {
+        if !dst.contains_key(key) {
+            if let Some(val) = src.get(key).filter(|v| !v.is_null()) {
+                dst.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+}
+
+fn find_tool_round_idx(
+    rounds: &[Value],
+    tool_call_id: Option<&str>,
+    round_num: Option<i64>,
+    operation_id: Option<&str>,
+) -> Option<usize> {
+    if let Some(op) = operation_id.filter(|s| !s.is_empty()) {
+        if let Some((idx, _)) = rounds.iter().enumerate().rev().find(|(_, row)| {
+            row.get("_programSynthetic") != Some(&Value::Bool(true))
+                && row
+                    .get("executionEffect")
+                    .and_then(|e| e.get("operationId"))
+                    .and_then(Value::as_str)
+                    == Some(op)
+        }) {
+            return Some(idx);
+        }
+    }
+    if let Some(cid) = tool_call_id.filter(|s| !s.is_empty()) {
+        if let Some((idx, _)) = rounds.iter().enumerate().rev().find(|(_, row)| {
+            row.get("_programSynthetic") != Some(&Value::Bool(true))
+                && row.get("toolCallId").and_then(Value::as_str) == Some(cid)
+                && (round_num.is_none()
+                    || row.get("roundNum").and_then(Value::as_i64).is_none()
+                    || row.get("roundNum").and_then(Value::as_i64) == round_num)
+        }) {
+            return Some(idx);
+        }
+        if let Some((idx, _)) = rounds.iter().enumerate().rev().find(|(_, row)| {
+            row.get("_programSynthetic") != Some(&Value::Bool(true))
+                && row.get("toolCallId").and_then(Value::as_str) == Some(cid)
+        }) {
+            return Some(idx);
+        }
+    } else if let Some(rn) = round_num {
+        if let Some((idx, _)) = rounds.iter().enumerate().rev().find(|(_, row)| {
+            row.get("_programSynthetic") != Some(&Value::Bool(true))
+                && row.get("roundNum").and_then(Value::as_i64) == Some(rn)
+                && non_empty_str(row, "toolCallId").is_none()
+        }) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn find_or_insert_tool_round<'a>(
+    rounds: &'a mut Vec<Value>,
+    tool_call_id: Option<&str>,
+    round_num: Option<i64>,
+    operation_id: Option<&str>,
+) -> &'a mut Map<String, Value> {
+    let idx = if let Some(existing) =
+        find_tool_round_idx(rounds, tool_call_id, round_num, operation_id)
+    {
+        existing
+    } else {
+        rounds.push(Value::Object(Map::new()));
+        rounds.len() - 1
+    };
+    rounds[idx]
+        .as_object_mut()
+        .expect("tool_rounds entries are JSON objects")
+}
+
+fn find_or_insert_program_round<'a>(
+    rounds: &'a mut Vec<Value>,
+    program_call_id: &str,
+    round_num: Option<i64>,
+) -> &'a mut Map<String, Value> {
+    let existing = rounds
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, row)| {
+            row.get("_programSynthetic") == Some(&Value::Bool(true))
+                && row.get("_programCallId").and_then(Value::as_str) == Some(program_call_id)
+                && (round_num.is_none()
+                    || row.get("roundNum").and_then(Value::as_i64).is_none()
+                    || row.get("roundNum").and_then(Value::as_i64) == round_num)
+        })
+        .or_else(|| {
+            rounds.iter().enumerate().rev().find(|(_, row)| {
+                row.get("_programSynthetic") == Some(&Value::Bool(true))
+                    && row.get("_programCallId").and_then(Value::as_str) == Some(program_call_id)
+            })
+        })
+        .map(|(idx, _)| idx);
+    let idx = if let Some(idx) = existing {
+        idx
+    } else {
+        let mut obj = Map::new();
+        obj.insert("_programSynthetic".into(), Value::Bool(true));
+        obj.insert("_programCallId".into(), json!(program_call_id));
+        rounds.push(Value::Object(obj));
+        rounds.len() - 1
+    };
+    rounds[idx]
+        .as_object_mut()
+        .expect("program round entries are JSON objects")
+}
+
+fn merge_dedup_string_list(dst: &mut Map<String, Value>, key: &str, incoming: Option<&Value>) {
+    let Some(incoming_arr) = incoming.and_then(Value::as_array) else {
+        return;
+    };
+    let mut merged: Vec<Value> = dst
+        .get(key)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for item in incoming_arr {
+        if !merged.contains(item) {
+            merged.push(item.clone());
+        }
+    }
+    dst.insert(key.to_owned(), Value::Array(merged));
+}
+
+fn json_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+    }
+}
+
+fn projection_round_is_synthetic(round: &Map<String, Value>) -> bool {
+    [
+        "_inboxInject",
+        "_peerInject",
+        "_userSteerInject",
+        "_stallNudge",
+        "_programSynthetic",
+    ]
+    .iter()
+    .any(|marker| json_truthy(round.get(*marker)))
+}
+
+fn projection_round_llm_round(round: &Map<String, Value>) -> Option<Value> {
+    let val = round.get("llmRound")?;
+    if let Some(n) = val.as_u64() {
+        return Some(json!(n));
+    }
+    if let Some(n) = val.as_i64().filter(|&n| n >= 0) {
+        return Some(json!(n));
+    }
+    None
+}
+
+fn projection_round_identity(round: &Map<String, Value>) -> (String, String) {
+    let attempt_id = round
+        .get("attemptId")
+        .or_else(|| round.get("_attemptId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let task_id = round
+        .get("taskId")
+        .or_else(|| round.get("_taskId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    (attempt_id, task_id)
+}
+
+/// Build the canonical ordered `segments` array matching `tofu-db`'s
+/// `turn_projection_segments` & `visible_stable_segments` contract so live
+/// and terminal full-document projection updates always carry complete,
+/// valid `tool_use`, pre-tool narration, and terminal `thinking`/`text` blocks.
+fn build_projection_segments(
+    tool_rounds: &[Value],
+    content: &str,
+    thinking: &str,
+    status: &str,
+) -> Vec<Value> {
+    const MAX_PUBLIC_ROUND_NUMBER: u64 = 9_007_199_254_740_991;
+    let mut segments = Vec::new();
+    let mut previous_batch: Option<(String, String)> = None;
+
+    for (position, value) in tool_rounds.iter().enumerate() {
+        let Some(round) = value.as_object() else {
+            continue;
+        };
+        if projection_round_is_synthetic(round) {
+            continue;
+        }
+        let (attempt_id, task_id) = projection_round_identity(round);
+        let scope = if attempt_id.is_empty() {
+            task_id.clone()
+        } else {
+            attempt_id.clone()
+        };
+        let llm_round = projection_round_llm_round(round);
+        let suffix = if let Some(lr) = &llm_round {
+            if scope.is_empty() {
+                format!("llm-{lr}")
+            } else {
+                format!("attempt-{scope}:llm-{lr}")
+            }
+        } else if let Some(rn) = round.get("roundNum") {
+            if scope.is_empty() {
+                format!("round-{rn}")
+            } else {
+                format!("attempt-{scope}:round-{rn}")
+            }
+        } else {
+            format!("legacy-{position}")
+        };
+
+        let batch = (
+            scope.clone(),
+            llm_round
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("position-{position}")),
+        );
+        if previous_batch.as_ref() != Some(&batch) {
+            previous_batch = Some(batch);
+            for (field, seg_type) in [("thinking", "thinking"), ("assistantContent", "text")] {
+                if let Some(text) = round
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mut seg = json!({
+                        "type": seg_type,
+                        "text": text,
+                        "blockId": format!("{seg_type}:{suffix}"),
+                        "deliverable": false,
+                        "llmRound": llm_round.clone().unwrap_or(Value::Null),
+                    });
+                    if !scope.is_empty() {
+                        seg["attemptId"] = json!(scope);
+                    }
+                    segments.push(seg);
+                }
+            }
+        }
+
+        let mut result = Map::from_iter([(
+            "content".to_owned(),
+            round.get("toolContent").cloned().unwrap_or(Value::Null),
+        )]);
+        if let Some(Value::String(st)) = round.get("status") {
+            if !st.is_empty() {
+                result.insert("status".to_owned(), json!(st));
+            }
+        }
+        if let Some(model_content) = round.get("toolModelContent").filter(|v| !v.is_null()) {
+            result.insert("modelContent".to_owned(), model_content.clone());
+        }
+        let call_id = round
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let mut tool_seg = Map::from_iter([
+            ("type".to_owned(), json!("tool_use")),
+            (
+                "blockId".to_owned(),
+                json!(if call_id.is_empty() {
+                    format!("tool:{suffix}")
+                } else {
+                    format!("tool:{call_id}")
+                }),
+            ),
+            ("id".to_owned(), json!(call_id)),
+            (
+                "name".to_owned(),
+                round.get("toolName").cloned().unwrap_or_else(|| json!("")),
+            ),
+            (
+                "input".to_owned(),
+                round.get("toolArgs").cloned().unwrap_or_else(|| json!("")),
+            ),
+            ("llmRound".to_owned(), llm_round.unwrap_or(Value::Null)),
+            ("result".to_owned(), Value::Object(result)),
+        ]);
+        if let Some(round_number) = round
+            .get("roundNum")
+            .and_then(Value::as_u64)
+            .filter(|number| *number <= MAX_PUBLIC_ROUND_NUMBER)
+        {
+            tool_seg.insert("roundNum".to_owned(), json!(round_number));
+        }
+        if !attempt_id.is_empty() {
+            tool_seg.insert("attemptId".to_owned(), json!(attempt_id));
+        }
+        if !task_id.is_empty() {
+            tool_seg.insert("taskId".to_owned(), json!(task_id));
+        }
+        segments.push(Value::Object(tool_seg));
+    }
+
+    if !thinking.is_empty() {
+        segments.push(json!({
+            "type": "thinking",
+            "blockId": "thinking:terminal",
+            "text": thinking,
+            "deliverable": false,
+            "terminal": true,
+        }));
+    }
+    let mut terminal_text = json!({
+        "type": "text",
+        "blockId": "text:terminal",
+        "text": content,
+        "deliverable": true,
+        "terminal": true,
+    });
+    if status == "interrupted" {
+        terminal_text["resumable"] = Value::Bool(true);
+    }
+    segments.push(terminal_text);
+    segments
+}
+
 pub(super) struct NoopRequeue;
 
 impl SteerRequeue for NoopRequeue {
@@ -517,7 +1249,12 @@ impl EventSink for ConversationWakeSink {
                 | "human_guidance_request"
                 | "approval_required"
                 | "compaction_done"
+                | "tool_start"
+                | "tool_result"
                 | "tool_complete"
+                | "program_start"
+                | "program_progress"
+                | "program_output"
                 | "round_usage"
         ) {
             return;
@@ -1110,5 +1847,405 @@ mod checkpoint_projection_tests {
         assert_eq!(budget_failed.error["code"], "budget_exceeded");
         assert_eq!(budget_failed.error["kind"], "budget_exceeded");
         assert_eq!(budget_failed.error["detail"], attended_deadline::EXCEEDED);
+    }
+
+    #[test]
+    fn live_projection_folds_readonly_tool_lifecycle_into_one_rich_row() {
+        let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv".into(),
+            task_id: "task-ro".into(),
+            turn_id: "turn".into(),
+            attempt_id: "att-ro".into(),
+        };
+
+        let started = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "tool_start",
+                    "roundNum": 1,
+                    "llmRound": 0,
+                    "toolCallId": "call-search-1",
+                    "toolName": "search_tools",
+                    "query": "Search tools: \"git\"",
+                    "toolArgs": "{\"query\":\"git\"}",
+                    "status": "searching",
+                    "attentionKind": "routine",
+                    "source": "native_direct",
+                    "tStart": 1000.0
+                }),
+                None,
+            )
+            .unwrap();
+        let rounds = started.projection["toolRounds"].as_array().unwrap();
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0]["status"], "searching");
+        assert_eq!(rounds[0]["query"], "Search tools: \"git\"");
+        assert_eq!(rounds[0]["toolArgs"], "{\"query\":\"git\"}");
+        assert_eq!(rounds[0]["llmRound"], 0);
+        assert_eq!(rounds[0]["taskId"], "task-ro");
+        assert_eq!(rounds[0]["attemptId"], "att-ro");
+
+        let patched = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "tool_progress",
+                    "roundNum": 1,
+                    "toolCallId": "call-search-1",
+                    "query": "Search tools: \"git status\"",
+                    "_repaired": {"label": "Auto-repaired arguments", "detail": "alias:q->query", "patterns": ["alias:q->query"]}
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            patched.projection["toolRounds"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            patched.projection["toolRounds"][0]["query"],
+            "Search tools: \"git status\""
+        );
+        assert_eq!(
+            patched.projection["toolRounds"][0]["_repaired"]["label"],
+            "Auto-repaired arguments"
+        );
+
+        let result_ev = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "tool_result",
+                    "roundNum": 1,
+                    "llmRound": 0,
+                    "toolCallId": "call-search-1",
+                    "toolName": "search_tools",
+                    "query": "Search tools: \"git status\"",
+                    "results": [{"type": "tool_catalog_match", "toolName": "git_status"}],
+                    "status": "done",
+                    "toolSearchTotal": 3,
+                    "toolSearchNextCursor": null,
+                    "toolSearchFailOpen": false,
+                    "tStart": 1000.0,
+                    "tEnd": 1050.0
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            result_ev.projection["toolRounds"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(result_ev.projection["toolRounds"][0]["toolSearchTotal"], 3);
+        assert_eq!(
+            result_ev.projection["toolRounds"][0]["toolSearchNextCursor"],
+            Value::Null
+        );
+
+        let completed = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "tool_complete",
+                    "roundNum": 1,
+                    "llmRound": 0,
+                    "toolCallId": "call-search-1",
+                    "toolName": "search_tools",
+                    "toolContent": "{\"items\":[]}",
+                    "isError": false,
+                    "status": "done",
+                    "tStart": 1000.0,
+                    "tEnd": 1055.0
+                }),
+                None,
+            )
+            .unwrap();
+        let final_rounds = completed.projection["toolRounds"].as_array().unwrap();
+        assert_eq!(final_rounds.len(), 1, "must never create duplicate rows");
+        assert_eq!(final_rounds[0]["status"], "done");
+        assert_eq!(final_rounds[0]["toolArgs"], "{\"query\":\"git\"}");
+        assert_eq!(final_rounds[0]["toolSearchTotal"], 3);
+        assert_eq!(final_rounds[0]["results"][0]["toolName"], "git_status");
+        let segs = completed.projection["segments"].as_array().unwrap();
+        assert!(segs
+            .iter()
+            .any(|s| s["type"] == "tool_use" && s["id"] == "call-search-1"));
+    }
+
+    #[test]
+    fn live_projection_folds_mutating_effect_and_guidance_gates_without_duplication() {
+        let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv".into(),
+            task_id: "task-mut".into(),
+            turn_id: "turn".into(),
+            attempt_id: "att-mut".into(),
+        };
+
+        projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "tool_start",
+                    "roundNum": 1,
+                    "llmRound": 0,
+                    "toolCallId": "call-cmd-1",
+                    "toolName": "run_command",
+                    "query": "$ echo hi",
+                    "toolArgs": "{\"command\":\"echo hi\"}",
+                    "status": "searching"
+                }),
+                None,
+            )
+            .unwrap();
+
+        let pending = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "human_guidance_request",
+                    "roundNum": 1,
+                    "toolCallId": "call-cmd-1",
+                    "guidanceId": "approve:att-mut:1:0",
+                    "question": "Approve run_command",
+                    "responseType": "choice",
+                    "options": [{"id": "approve", "label": "Approve"}]
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            pending.projection["toolRounds"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            pending.projection["toolRounds"][0]["status"],
+            "pending_approval"
+        );
+        assert_eq!(
+            pending.projection["toolRounds"][0]["approvalId"],
+            "approve:att-mut:1:0"
+        );
+
+        let settled = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "tool_effect",
+                    "roundNum": 1,
+                    "toolCallId": "call-cmd-1",
+                    "toolName": "run_command",
+                    "executionEffect": {"operationId": "op-1", "state": "returned", "recovery": "reconcile", "scope": "attempt"},
+                    "toolContent": "hi\n",
+                    "isError": false
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            settled.projection["toolRounds"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(settled.projection["toolRounds"][0]["query"], "$ echo hi");
+        assert_eq!(
+            settled.projection["toolRounds"][0]["toolArgs"],
+            "{\"command\":\"echo hi\"}"
+        );
+        assert_eq!(settled.projection["toolRounds"][0]["status"], "done");
+        assert_eq!(settled.projection["toolRounds"][0]["toolContent"], "hi\n");
+
+        let ask = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "human_guidance_request",
+                    "roundNum": 2,
+                    "toolCallId": "call-ask-1",
+                    "guidanceId": "hg_op2",
+                    "question": "Which option?",
+                    "responseType": "free_text",
+                    "options": []
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(ask.projection["toolRounds"].as_array().unwrap().len(), 2);
+        assert_eq!(ask.projection["toolRounds"][1]["status"], "awaiting_human");
+        assert_eq!(ask.projection["toolRounds"][1]["toolName"], "ask_human");
+    }
+
+    #[test]
+    fn live_projection_preserves_narration_on_non_discard_reset_and_folds_programs() {
+        let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv".into(),
+            task_id: "task-prog".into(),
+            turn_id: "turn".into(),
+            attempt_id: "att-prog".into(),
+        };
+
+        projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta", "content": "Let me inspect the files.", "thinking": "Checking README first."}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(projection.current_content(), "Let me inspect the files.");
+
+        projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "tool_start",
+                    "roundNum": 1,
+                    "llmRound": 0,
+                    "toolCallId": "call-exec-1",
+                    "toolName": "execute",
+                    "query": "Run JavaScript program",
+                    "toolArgs": "{\"input\":\"return 1;\"}",
+                    "_hiddenToolAdapter": true
+                }),
+                None,
+            )
+            .unwrap();
+
+        let after_reset = projection
+            .prepare(
+                &identity,
+                &json!({"type": "delta_reset", "roundNum": 1, "discard": false, "contentEpoch": 1}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(projection.current_content(), "");
+        assert_eq!(after_reset.projection["content"], "");
+        assert_eq!(after_reset.projection["thinking"], "");
+        assert_eq!(
+            after_reset.projection["toolRounds"][0]["assistantContent"],
+            "Let me inspect the files."
+        );
+        assert_eq!(
+            after_reset.projection["toolRounds"][0]["thinking"],
+            "Checking README first."
+        );
+
+        projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "program_start",
+                    "roundNum": 8_800_000,
+                    "llmRound": 0,
+                    "programCallId": "call-exec-1",
+                    "code": "const x = await tools.invoke('read_file', {path:'a.txt'}); return x;",
+                    "childCallIds": [],
+                    "childToolNames": [],
+                    "limits": {"maxChildCalls": 16},
+                    "source": "execute_program",
+                    "backend": "local_javascript",
+                    "status": "running",
+                    "tStart": 2000.0
+                }),
+                None,
+            )
+            .unwrap();
+        projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "program_progress",
+                    "roundNum": 8_800_000,
+                    "llmRound": 0,
+                    "programCallId": "call-exec-1",
+                    "childCallIds": ["child-1", "child-1", "child-2"],
+                    "childToolNames": ["read_file", "read_file"],
+                    "source": "execute_program",
+                    "backend": "local_javascript",
+                    "status": "running"
+                }),
+                None,
+            )
+            .unwrap();
+        let finished_prog = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "program_output",
+                    "roundNum": 8_800_000,
+                    "llmRound": 0,
+                    "programCallId": "call-exec-1",
+                    "result": {"kind": "observation", "reason": "need_review", "data": {"n": 2}},
+                    "stats": {"engine": "tofu_ptc_rust", "outcome": "needs_model", "tool_calls": 2},
+                    "status": "completed",
+                    "childCallIds": ["child-1", "child-2"],
+                    "childToolNames": ["read_file"],
+                    "source": "execute_program",
+                    "backend": "local_javascript",
+                    "tStart": 2000.0,
+                    "tEnd": 2040.0
+                }),
+                None,
+            )
+            .unwrap();
+        let rounds = finished_prog.projection["toolRounds"].as_array().unwrap();
+        assert_eq!(
+            rounds.len(),
+            2,
+            "outer execute row + one synthetic program row"
+        );
+        assert_eq!(rounds[0]["toolCallId"], "call-exec-1");
+        assert_eq!(rounds[0]["_hiddenToolAdapter"], true);
+        assert_eq!(rounds[1]["_programSynthetic"], true);
+        assert_eq!(rounds[1]["_programCallId"], "call-exec-1");
+        assert_eq!(rounds[1]["programStatus"], "completed");
+        assert_eq!(rounds[1]["status"], "done");
+        assert_eq!(rounds[1]["childCallIds"], json!(["child-1", "child-2"]));
+        assert_eq!(rounds[1]["childToolNames"], json!(["read_file"]));
+        assert_eq!(rounds[1]["programStats"]["outcome"], "needs_model");
+        assert_eq!(rounds[1]["programResult"]["kind"], "observation");
+
+        // Orphaned early-announced row is removed cleanly when marked discarded.
+        projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "tool_start",
+                    "roundNum": 2,
+                    "llmRound": 1,
+                    "toolCallId": "call-orphan",
+                    "toolName": "read_file",
+                    "query": "Read orphan.txt",
+                    "status": "searching"
+                }),
+                None,
+            )
+            .unwrap();
+        let cleaned = projection
+            .prepare(
+                &identity,
+                &json!({
+                    "type": "tool_result",
+                    "roundNum": 2,
+                    "llmRound": 1,
+                    "toolCallId": "call-orphan",
+                    "toolName": "read_file",
+                    "query": "Read orphan.txt",
+                    "results": [],
+                    "status": "aborted",
+                    "_providerAttemptDiscarded": true
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            cleaned.projection["toolRounds"].as_array().unwrap().len(),
+            2,
+            "discarded early-announced tool_start must be dropped"
+        );
     }
 }

@@ -51,6 +51,7 @@ const EXACT_CONTEXT_RULES: &[(&str, i64, &str)] = &[
     ("qwen3.8-omni-flash", 1_000_000, "vendor_official"),
     ("qwen3.8-27b", 1_000_000, "vendor_official"),
     ("mimo-v2.6", 1_000_000, "vendor_official"),
+    ("minimax-m4", 1_000_000, "vendor_official"),
     ("muse-spark-1.3", 1_048_576, "vendor_official"),
     ("muse-ember-1.0", 1_048_576, "vendor_official"),
     ("inkling-2-small", 1_048_576, "vendor_official"),
@@ -180,6 +181,7 @@ const RELEASE_RULES: &[(&str, &str)] = &[
     ("text-embedding-v4", "2025-10"),
     // MiniMax / Xiaomi
     ("mimo-v2-6", "2026-09-22"),
+    ("minimax-m4", "2026-12-03"),
     ("minimax-m3-1-flash", "2026-10-19"),
     ("minimax-m3-1", "2026-10"),
     ("minimax-m3", "2026-06"),

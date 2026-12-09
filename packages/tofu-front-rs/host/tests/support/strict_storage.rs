@@ -86,5 +86,6 @@ pub fn expected_environment_refusal(status: u16, path: &str) -> bool {
         (503, p) if p.starts_with("/api/v4/auth-sources/")
             || p == "/api/v4/browser/test"
             || p.starts_with("/api/v4/resources/colab/")
+            || p.starts_with("/api/v4/resources/remote-access/")
     ) || matches!((status, path), (502, p) if p.starts_with("/api/v4/trading/"))
 }

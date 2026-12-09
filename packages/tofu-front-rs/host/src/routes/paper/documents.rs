@@ -95,7 +95,7 @@ pub(super) fn storage_build_failure_response(
         "database_not_found" => StatusCode::NOT_FOUND,
         "database_forbidden" => StatusCode::FORBIDDEN,
         "database_conflict" => StatusCode::CONFLICT,
-        "database_validation" => StatusCode::BAD_REQUEST,
+        "database_validation" | "database_invalid_payload" => StatusCode::BAD_REQUEST,
         "database_busy"
         | "database_timeout"
         | "database_unavailable"

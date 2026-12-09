@@ -1177,6 +1177,10 @@ fn fill_census_path_params(template: &str) -> String {
             }
         } else if param.starts_with("path:") {
             out.push_str("nested/resource");
+        } else if param.contains("document_id") || param.contains("build_id") {
+            // Paper document/build identities are 64-char lower-hex hashes;
+            // the real authority rejects any other shape as invalid payload.
+            out.push_str(&"0".repeat(64));
         } else if param.contains("date") {
             out.push_str("2026-12-08");
         } else if param.contains("domain") {
@@ -1291,6 +1295,168 @@ fn every_v4_get_is_storage_wired_on_a_fresh_authority() {
         failures.is_empty(),
         "v4 GET operations not storage-wired on a fresh authority:\n{}",
         failures.join("\n")
+    );
+}
+
+fn census_mutation(address: SocketAddr, method: &str, path: &str) -> (u16, Option<String>) {
+    let mut stream = match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+        Ok(stream) => stream,
+        Err(_) => return (0, None),
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let body = b"{}";
+    if stream
+        .write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .is_err()
+    {
+        return (0, None);
+    }
+    if stream.write_all(body).is_err() {
+        return (0, None);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                if buffer.len() >= 256 * 1024 {
+                    break;
+                }
+            }
+            Err(ref error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&buffer);
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let code = text
+        .split("\"code\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .map(str::to_owned);
+    (status, code)
+}
+
+/// Explicit environment-owned mutation refusals on a fresh authority.
+fn census_mutation_accepted(status: u16, template: &str, code: Option<&str>) -> bool {
+    (status == 502 && template.starts_with("/api/v4/trading/"))
+        || (status == 503 && code == Some("colab_configuration_missing"))
+        || (status == 503
+            && code == Some("unavailable")
+            && template.starts_with("/api/v4/auth-sources/"))
+        // Typed refusals from handlers whose optional runtime port is not
+        // composed in this fixture (resident engine / MCP settings snapshot).
+        // They are explicit service contracts, not storage-wiring failures.
+        || (status == 503 && code == Some("execution_host_unavailable"))
+        || (status == 503 && code == Some("mcp_runtime_unavailable"))
+        // The native execution owner only executes `native-turn`; the retired
+        // starter kinds are refused as unsupported by design.
+        || (status == 501
+            && code == Some("execution_operation_unsupported")
+            && template == "/api/v4/tasks/start")
+}
+
+#[test]
+fn every_v4_mutation_is_storage_wired_on_a_fresh_authority() {
+    let root = scratch("v4-mutation-census");
+    let authority = fake_authority_for_project(Some(root.join("authority")));
+    let server = start_server_in(root, authority.port, |_, _| {});
+    let index: Value = serde_json::from_str(include_str!(
+        "../../../contracts/api_endpoint_index_v1.json"
+    ))
+    .expect("endpoint index");
+    let mut failures = Vec::new();
+    let mut accepted = 0usize;
+    let mut checked = 0usize;
+    for endpoint in index["endpoints"].as_array().expect("endpoints") {
+        if endpoint["transport"].as_str() != Some("http") {
+            continue;
+        }
+        let method = endpoint["method"].as_str().expect("method");
+        if method == "GET" || method == "HEAD" {
+            continue;
+        }
+        let template = endpoint["path"].as_str().expect("path");
+        if !template.starts_with("/api/v4/") {
+            continue;
+        }
+        if template.contains("events")
+            || template.ends_with("/stream")
+            || template.contains("/stream/")
+        {
+            continue;
+        }
+        checked += 1;
+        let concrete = fill_census_path_params(template);
+        let (status, code) = census_mutation(server.address, method, &concrete);
+        if status >= 500 {
+            if census_mutation_accepted(status, template, code.as_deref()) {
+                accepted += 1;
+                eprintln!("accepted {status} {method} {template} code={code:?}");
+            } else {
+                failures.push(format!(
+                    "{method} {template} answered {status} code={code:?}"
+                ));
+            }
+        } else if status == 0 || status == 405 {
+            failures.push(format!("{method} {template} answered {status}"));
+        }
+    }
+    let stderr = server
+        .stderr
+        .lock()
+        .map(|text| {
+            let tail_start = text.len().saturating_sub(3000);
+            text[tail_start..].to_owned()
+        })
+        .unwrap_or_default();
+    eprintln!(
+        "checked {checked} v4 mutation operations, accepted {accepted} environment refusals\nserver stderr tail:\n{stderr}"
+    );
+    assert!(
+        failures.is_empty(),
+        "v4 mutation operations not storage-wired on a fresh authority:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn paper_layout_rejects_malformed_document_id_as_bad_request() {
+    let root = scratch("paper-layout-malformed-id");
+    let authority = fake_authority_for_project(Some(root.join("authority")));
+    let server = start_server_in(root, authority.port, |_, _| {});
+    let (status, code) = census_mutation(
+        server.address,
+        "POST",
+        "/api/v4/paper/builds/test-id-1/test-id-1/layout",
+    );
+    assert_eq!(
+        status, 400,
+        "malformed paper ids must be a client error, got code={code:?}"
     );
 }
 

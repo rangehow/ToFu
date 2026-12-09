@@ -1175,6 +1175,14 @@ pub(super) async fn handle_build_layout(
         Ok(id) => id,
         Err(resp) => return Some(resp),
     };
+    if !is_lower_hex_len(document_id, 64) {
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new("invalid_document_id", "Paper document id is malformed"),
+            path,
+            request_id,
+        ));
+    }
     let mut doc_q = Map::new();
     doc_q.insert("user_id".to_owned(), Value::from(owner_id));
     doc_q.insert(

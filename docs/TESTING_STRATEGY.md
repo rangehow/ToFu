@@ -153,6 +153,12 @@ endpoint and the behavior a production request actually reaches:
   today): no 5xx and no 405 on a fresh authority, apart from explicitly listed
   environment refusals (disconnected browser extension, optional trading
   archive integrity).
+- `storage_backed_route::every_v4_mutation_is_storage_wired_on_a_fresh_authority`
+  extends the same proof to every non-streaming `/api/v4` mutation (455
+  today) with an empty JSON body: validation errors are acceptable, storage
+  wiring failures are not. Typed runtime refusals (execution host, MCP
+  snapshot, retired task starters, Colab configuration, trading archive) are
+  accepted only by explicit code.
 - `frontend_api_inventory` requires the real source scan's computed URLs to
   match an explicit allowlist; a new deferred URL must become a typed route or
   document its non-API owner.

@@ -385,11 +385,11 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
      saved mid-flight with _swarmActive:true but a settled snapshot must read
      as Complete, not tick "Running" toward Stale). Idempotent. */
   if (round._swarmSnapshot && round._swarmSnapshot.settled
-      && (round._swarmActive || round._asyncRunning || round.status === "searching"
+      && (round._swarmActive || round._asyncRunning || swarmRoundStatusIsActive(round.status)
           || !round._swarmEndTime)) {
     round._swarmActive = false;
     round._asyncRunning = false;
-    if (round.status === "searching") round.status = "done";
+    if (swarmRoundStatusIsActive(round.status)) round.status = "done";
     if (!round._swarmEndTime) {
       round._swarmEndTime = round._swarmStartTime || Date.now();
     }

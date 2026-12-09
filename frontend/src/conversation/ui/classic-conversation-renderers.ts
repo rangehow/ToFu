@@ -102,7 +102,7 @@ export function createClassicConversationRenderers(
         disposeGoalRecoveryNotice(node);
       }
       if (block.kind !== 'tool' && block.kind !== 'program') disposeToolEffectNotice(node);
-      if (block.kind !== 'tool') {
+      if (block.kind !== 'tool' && block.kind !== 'program') {
         disposeLazyToolResult(node);
         disposeToolBody(node);
       }

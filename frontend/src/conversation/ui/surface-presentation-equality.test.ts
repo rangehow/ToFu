@@ -5,11 +5,13 @@ import type {
   ConversationTurnViewModel,
 } from '../presentation/conversation-view-model';
 import {
-  sameBlock, samePresentationValue, sameQueueItem, sameTurnFooter,
+  createBlockTurnContext, sameBlock, samePresentationValue, sameQueueItem, sameTurnFooter,
 } from './surface-presentation-equality';
 import type {
+  ProgramBlockViewModel,
   TextBlockViewModel,
   ThinkingBlockViewModel,
+  ToolBlockViewModel,
 } from '../presentation/view-model/types';
 
 describe('presentation repaint decisions', () => {
@@ -102,4 +104,77 @@ it('keeps settled reasoning when only its opaque provider signature differs', ()
     memberBlockIds: ['thinking:llm-0'] };
   expect(sameBlock(thinking, { ...thinking, source: { type: 'thinking', text: 'plan' } })).toBe(true);
   expect(sameBlock(thinking, { ...thinking, markdown: 'new plan' })).toBe(false);
+});
+
+it('tracks turn settlement, guidance resume options, swarm siblings and same-round counts for tool blocks (B5)', () => {
+  const makeTurn = (
+    status: ConversationTurnViewModel['status'],
+    toolRounds: Record<string, unknown>[],
+    resumeOptions?: Array<Record<string, unknown>>,
+  ) => ({
+    status,
+    source: {
+      projection: { toolRounds },
+      settlement: resumeOptions ? { resumeOptions } : {},
+    },
+  }) as unknown as ConversationTurnViewModel;
+
+  const execBlock = {
+    kind: 'tool', blockId: 'tool:exec', identitySource: 'contract', source: { llmRound: 0 },
+    toolCallId: 'exec', name: 'execute', input: { input: 'return 1;' }, result: {},
+    round: { toolCallId: 'exec', toolName: 'execute', llmRound: 0, status: 'pending' },
+  } as unknown as ToolBlockViewModel;
+  const guidanceBlock = {
+    kind: 'tool', blockId: 'tool:hg', identitySource: 'contract', source: { llmRound: 0 },
+    toolCallId: 'hg', name: 'ask_human', input: {}, result: {},
+    round: { toolCallId: 'hg', toolName: 'ask_human', llmRound: 0, guidanceId: 'g1', status: 'awaiting_human' },
+  } as unknown as ToolBlockViewModel;
+  const swarmBlock = {
+    kind: 'tool', blockId: 'tool:sw', identitySource: 'contract', source: { llmRound: 0 },
+    toolCallId: 'sw', name: 'spawn_agents', input: {}, result: {},
+    round: { toolCallId: 'sw', toolName: 'spawn_agents', llmRound: 0, _swarm: true, status: 'done' },
+  } as unknown as ToolBlockViewModel;
+  const programBlock = {
+    kind: 'program', blockId: 'program:p1', identitySource: 'contract', source: {},
+    programCallId: 'p1', round: { _programSynthetic: true, programStatus: 'running' },
+  } as unknown as ProgramBlockViewModel;
+  const textBlock = {
+    kind: 'text', blockId: 'text:terminal', identitySource: 'contract', source: {},
+    markdown: 'hi', displayMarkdown: 'hi', displayMode: 'original',
+    terminal: true, deliverable: false, resumable: false,
+  } as unknown as TextBlockViewModel;
+
+  const runningTurn = makeTurn('running', [execBlock.round!, guidanceBlock.round!, swarmBlock.round!]);
+  const settledTurn = makeTurn('interrupted', [execBlock.round!, guidanceBlock.round!, swarmBlock.round!], [
+    { operation: 'answer_guidance', anchor: { guidanceId: 'g1' } },
+  ]);
+  const withdrawnTurn = makeTurn('interrupted', [execBlock.round!, guidanceBlock.round!, swarmBlock.round!], []);
+
+  const runningCtx = createBlockTurnContext(runningTurn);
+  const settledCtx = createBlockTurnContext(settledTurn);
+  const withdrawnCtx = createBlockTurnContext(withdrawnTurn);
+
+  // Settlement changes context for tool and program blocks, not text blocks.
+  expect(runningCtx(execBlock)).not.toBe(settledCtx(execBlock));
+  expect(runningCtx(programBlock)).not.toBe(settledCtx(programBlock));
+  expect(runningCtx(textBlock)).toBe(settledCtx(textBlock));
+  // Withdrawing answer_guidance invalidates ask_human without invalidating unrelated execBlock.
+  expect(settledCtx(guidanceBlock)).not.toBe(withdrawnCtx(guidanceBlock));
+  expect(settledCtx(execBlock)).toBe(withdrawnCtx(execBlock));
+
+  // Adding a sibling await_agents in llmRound 1 invalidates spawn_agents, NOT llmRound 0 execBlock.
+  const withAwait = makeTurn('running', [
+    execBlock.round!, guidanceBlock.round!, swarmBlock.round!,
+    { toolCallId: 'aw1', toolName: 'await_agents', llmRound: 1, status: 'done', toolContent: '{"ok":true}' },
+  ]);
+  const awaitCtx = createBlockTurnContext(withAwait);
+  expect(runningCtx(swarmBlock)).not.toBe(awaitCtx(swarmBlock));
+  expect(runningCtx(execBlock)).toBe(awaitCtx(execBlock));
+
+  // Adding a sibling in llmRound 0 invalidates llmRound 0 tool blocks (for sibling title discriminators).
+  const withSameRoundSibling = makeTurn('running', [
+    execBlock.round!, guidanceBlock.round!, swarmBlock.round!,
+    { toolCallId: 'other', toolName: 'read_files', llmRound: 0, status: 'done' },
+  ]);
+  expect(runningCtx(execBlock)).not.toBe(createBlockTurnContext(withSameRoundSibling)(execBlock));
 });

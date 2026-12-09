@@ -4,7 +4,7 @@ import { escapeHtml } from '../../../html-safety';
 import { programOwnsGateway } from '../../presentation/program-activity';
 import { isBatchExecutionGateway } from '../../presentation/execution-gateway';
 import { isProgramToolRound, isSwarmToolRound } from '../../presentation/tool-round-presentation';
-import { programChildParentCallId } from '../../presentation/tool-execution-groups';
+import { isActiveToolStatus, programChildParentCallId } from '../../presentation/tool-execution-groups';
 import type { ToolGroupPorts, ToolGroupRound } from './contracts';
 export function renderToolSlot(round: ToolGroupRound, context: readonly ToolGroupRound[], suffix: string,
   ports: ToolGroupPorts, inspector: (round: ToolGroupRound) => string, batched = false): string {
@@ -18,8 +18,10 @@ export function renderToolSlot(round: ToolGroupRound, context: readonly ToolGrou
   /* The debug anchor joins the swarm header-right cluster; the slot no longer
    * renders the solo right-aligned row that used to sit under the panel. */
   const swarmAnchor = isSwarm ? inspector(displayed) : '';
+  const isRunning = isActiveToolStatus(displayed.status)
+    && String(displayed.status ?? '').toLowerCase() !== 'queued';
   const inner = (isSwarm ? ports.renderSwarm(displayed, context, swarmAnchor) : null)
-    ?? ports.renderLine(displayed, displayed.status === 'searching');
+    ?? ports.renderLine(displayed, isRunning);
   const swarmAttr = isSwarm ? ' data-prn-kind="swarm"' : '';
   const parentId = programChildParentCallId(displayed);
   const parentAttr = parentId ? ` class="ptool-parent-child" data-parent-tool-call-id="${escapeHtml(parentId)}"` : '';

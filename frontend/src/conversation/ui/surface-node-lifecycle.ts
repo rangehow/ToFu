@@ -14,7 +14,8 @@ type ManagedNode = ManagedBlockElement & ManagedBlocksContainerElement
   & ManagedTurnElement & ManagedLaneHeaderElement & ManagedQueueElement;
 
 const PRESENTATION_REFERENCES = [
-  '_tofuBlock', '_tofuBlockRenderer', '_tofuRoundOutline', '_tofuBlocksSource',
+  '_tofuBlock', '_tofuBlockTurnContext', '_tofuBlockRenderer', '_tofuRoundOutline',
+  '_tofuBlocksSettlement', '_tofuBlocksSource',
   '_tofuBlocksRenderer', '_tofuTurn', '_tofuTurnAvatarRenderer',
   '_tofuTurnHeaderRenderer', '_tofuTurnActionsRenderer', '_tofuTurnFooterRenderer',
   '_tofuContextBlock', '_tofuTurnContextRailRenderer', '_tofuPlanDecision',

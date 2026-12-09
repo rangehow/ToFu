@@ -199,10 +199,17 @@ export function swarmLaunchSelection(rounds: readonly Row[], frame: Row): SwarmL
   return { kind: 'absent' };
 }
 
+const activeRoundStatuses = new Set(['searching', 'executing', 'running', 'pending', 'queued']);
+
+/** Canonical in-flight tool-round statuses for swarm launch rows. */
+export function swarmRoundStatusIsActive(status: unknown): boolean {
+  return activeRoundStatuses.has(String(status ?? '').toLowerCase());
+}
+
 /** Launch-tool completion is not child completion; UI-only flags may be absent. */
 export function swarmRoundIsActive(round: Row, agents: Row[]): boolean {
   if (swarmLaunchFailure(round) || row(round._swarmSnapshot).settled || round._swarmEndTime) return false;
-  return Boolean(round._swarmActive || round._asyncRunning || round.status === 'searching'
+  return Boolean(round._swarmActive || round._asyncRunning || swarmRoundStatusIsActive(round.status)
     || agents.some(agent => ['running', 'pending'].includes(agentStatus(agent))));
 }
 

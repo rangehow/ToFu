@@ -310,7 +310,7 @@ function _recoveryRoundFallbackTitle(round, td) {
 
 function _renderUnifiedToolLine(round, isSearching) {
   // Protocol-only adapter: its real children render as ordinary tool rows.
-  if (round && round.toolName === "execute_tools") return "";
+  if (isBatchExecutionGateway(round)) return "";
   const svg = toolRoundSvg(round);
   const td = _getToolDisplay(round);
   /* Preserve real newlines in the tool-call title — batch search/fetch
@@ -607,7 +607,8 @@ function _timerRecoveryPresentation(round) {
 }
 function _renderTimerWaitingRow(round, ctx) {
   const { q } = ctx;
-  if (!(round.toolName === "timer_create" && round.status === "searching"
+  if (!(round.toolName === "timer_create"
+      && isActiveToolStatus(round.status) && String(round.status || "").toLowerCase() !== "queued"
       && !_timerRecoveryPresentation(round).polls.length)) return "";
   // Try to recover timer polls from the API if timerId is known
   if (_claimTimerPollRecovery(round._timerTimerId)) {
@@ -1517,7 +1518,7 @@ function _isSupersededOrphanRound(r) { return isSupersededToolOrphan(r); }
 
 function renderToolRoundsHTML(rounds, isStreaming, segments) {
   if (!rounds || rounds.length === 0) return "";
-  rounds = rounds.filter((r) => !(r && r.toolName === "execute_tools"));
+  rounds = rounds.filter((r) => !isBatchExecutionGateway(r));
   if (rounds.length === 0) return "";
   /* Drop superseded orphan rounds (FloorRetry/stream-retry duplicates left
    *   result-less and reconciled) so they never render a misleading

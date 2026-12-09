@@ -17,6 +17,7 @@ import {
 import { mountToolResourceOfferFields } from '../tool-cards';
 import { programExecutionCardHtml } from '../program-execution-card';
 
+import { effectiveGatewayToolArgs } from '../../presentation/execution-gateway';
 import { isNativeProgramGateway } from '../../presentation/program-gateway-presentation';
 
 import { isActiveToolStatus, programChildParentCallId } from '../../presentation/tool-execution-groups';
@@ -68,14 +69,15 @@ function renderToolBlockContent(
 ): void {
   node.className = 'conversation-block conversation-block--tool';
 
-  if (isNativeProgramGateway({ ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs })) {
+  const gatewayArgs = effectiveGatewayToolArgs(block.input, block.round?.toolArgs);
+  if (isNativeProgramGateway({ ...block.round, toolName: block.name, toolArgs: gatewayArgs })) {
     const reference = block.round?._snapshotToolResult;
     const loaded = loadedToolResult(node, reference);
     // A live turn announces the call (and streams its code) before a round
     // exists. A settled Turn's unanswered call is history, never in flight.
     const live = turn.status === 'pending' || turn.status === 'running';
     const status = block.round?.status ?? block.result?.status;
-    const round = { ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs,
+    const round = { ...block.round, toolName: block.name, toolArgs: gatewayArgs,
       status: live ? status ?? 'pending' : isActiveToolStatus(status) ? undefined : status,
       result: block.result };
     if (loaded !== undefined) { delete round._snapshotToolResult; round.toolContent = loaded; }
@@ -240,17 +242,43 @@ function renderProgramBlockContent(
   ports: ClassicConversationRendererPorts,
 ): void {
   node.className = 'conversation-block conversation-block--program';
-  const richHtml = ports.renderToolBlockHtml?.(block, turn) ?? '';
+  const reference = block.round?._snapshotToolResult;
+  const loaded = loadedToolResult(node, reference);
+  let displayedBlock = block;
+  if (loaded !== undefined && block.round) {
+    const round = { ...block.round };
+    delete round._snapshotToolResult;
+    round.toolContent = loaded;
+    if (round._programSynthetic) {
+      let parsed: unknown = loaded;
+      if (loaded.length <= 65_536) {
+        try { parsed = JSON.parse(loaded) as unknown; } catch { /* Plain text stays exact. */ }
+      }
+      round.programResult = parsed;
+    }
+    displayedBlock = { ...block, round };
+  }
+  const richHtml = ports.renderToolBlockHtml?.(displayedBlock, turn) ?? '';
   if (richHtml) {
     node.dataset.rendererMode = 'rich';
     setManagedRichHtml(node, richHtml);
-    return;
+  } else {
+    node.dataset.rendererMode = 'fallback';
+    setManagedRichHtml(node, programExecutionCardHtml(
+      displayedBlock.round, (key, fallback, values) => textFor(ports, key, fallback, values),
+      false, Boolean(ports.debugEnabled?.()),
+    ));
   }
-  node.dataset.rendererMode = 'fallback';
-  setManagedRichHtml(node, programExecutionCardHtml(
-    block.round, (key, fallback, values) => textFor(ports, key, fallback, values),
-    false, Boolean(ports.debugEnabled?.()),
-  ));
+  if (reference) {
+    bindLazyToolResult(node, reference, () => renderProgramBlock(node, block, turn, ports), {
+      loading: () => textFor(ports, 'common.loading', 'Loading…'),
+      retry: () => textFor(ports, 'tool.resultRetry', 'Retry'),
+      failure: stale => textFor(ports, stale ? 'tool.resultStale' : 'tool.resultLoadFailed',
+        stale ? 'This message changed. Reopen the conversation.' : 'Could not load output. Please retry.'),
+    }, ports.loadToolResult);
+  } else {
+    disposeLazyToolResult(node);
+  }
 }
 
 /** Program cards show technical details only in debug mode, so a toggle repaints them like tool cards. */

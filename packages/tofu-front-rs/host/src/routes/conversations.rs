@@ -1397,6 +1397,47 @@ mod tests {
     }
 
     #[test]
+    fn adapt_turn_read_folds_legacy_top_level_initiator_into_origin() {
+        let mut operator_turn = json!({
+            "turnId": "t-op",
+            "actor": "virtual_user",
+            "status": "completed",
+            "projection": {
+                "content": "repair notice",
+                "initiator": "operator",
+                "_fromConv": "conv-root",
+            }
+        });
+        adapt_turn_read(&mut operator_turn);
+        assert!(operator_turn["projection"].get("initiator").is_none());
+        assert_eq!(
+            operator_turn["projection"]["origin"],
+            json!({
+                "blockId": "origin",
+                "initiator": "operator",
+                "sourceConversationId": "conv-root",
+            })
+        );
+
+        let mut existing_origin = json!({
+            "turnId": "t-existing",
+            "actor": "human",
+            "status": "completed",
+            "projection": {
+                "content": "proactive wake",
+                "initiator": "proactive",
+                "origin": {"initiator": "proactive"}
+            }
+        });
+        adapt_turn_read(&mut existing_origin);
+        assert!(existing_origin["projection"].get("initiator").is_none());
+        assert_eq!(
+            existing_origin["projection"]["origin"],
+            json!({"blockId": "origin", "initiator": "proactive"})
+        );
+    }
+
+    #[test]
     fn normalize_public_turn_materializes_terminal_segments_and_preserves_live_turns() {
         let mut settled = json!({
             "turnId": "t1",

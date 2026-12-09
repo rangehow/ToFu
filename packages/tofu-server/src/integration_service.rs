@@ -315,11 +315,61 @@ fn repair_turn(
         ("kind".into(), json!("reply")),
         (
             "input_projection".into(),
-            json!({"content":notice,"initiator":"operator"}),
+            json!({
+                "content": notice,
+                "origin": {"blockId": "origin", "initiator": "operator"},
+            }),
         ),
         ("config".into(), Value::Object(config)),
         ("require_lane_idle".into(), json!(true)),
         ("reject_if_human_queued".into(), json!(true)),
         ("expected_conversation_revision".into(), json!(revision)),
     ])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn repair_turn_writes_canonical_origin_without_top_level_initiator() {
+        let request = json!({
+            "owner": "conv-repair",
+            "ownerUserId": 7,
+            "commandId": "repair-cmd-1",
+            "branch": "fix/branch",
+            "source": "deadbeef",
+            "targetRef": "refs/heads/main",
+            "paths": ["src/lib.rs"],
+            "reason": "merge_conflict",
+        });
+        let metadata = json!({
+            "settings": {
+                "model": "test-model",
+                "planMode": false,
+            }
+        });
+        let payload = repair_turn(
+            &request,
+            &metadata,
+            Path::new("/tmp/ws"),
+            3,
+            &HashMap::new(),
+        )
+        .expect("repair_turn succeeds")
+        .expect("repair_turn emits payload");
+        let input_projection = payload
+            .get("input_projection")
+            .and_then(Value::as_object)
+            .expect("input_projection object");
+        assert!(
+            !input_projection.contains_key("initiator"),
+            "repair_turn must not write undeclared top-level initiator: {input_projection:?}"
+        );
+        assert_eq!(
+            input_projection.get("origin"),
+            Some(&json!({"blockId": "origin", "initiator": "operator"}))
+        );
+    }
 }

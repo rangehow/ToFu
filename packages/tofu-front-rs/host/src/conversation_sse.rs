@@ -57,6 +57,18 @@ const BROWSER_PRIVATE_TOOL_ROUND_FIELDS: [&str; 3] = [
     "thinkingSignature",
 ];
 const BROWSER_PRIVATE_THINKING_SEGMENT_FIELDS: [&str; 1] = ["signature"];
+/// `TurnOrigin.initiator` enum from `contracts/conversation_sync_v3.yaml`.
+const VALID_ORIGIN_INITIATORS: [&str; 9] = [
+    "human",
+    "autopilot",
+    "proactive",
+    "timer",
+    "brain",
+    "peer",
+    "operator",
+    "swarm",
+    "channel",
+];
 
 const HEADER_X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 const HEADER_X_TOFU_TASK_KIND: HeaderName = HeaderName::from_static("x-tofu-task-kind");
@@ -1740,6 +1752,7 @@ fn build_changes_page(
         } else {
             resolve_referenced_evidence(&mut event, user_id, store)?;
         }
+        fold_change_projection_initiator(&mut event);
         if options.provider_replay_none {
             strip_provider_replay(&mut event);
         }
@@ -1943,6 +1956,211 @@ fn strip_payload_provider_replay(payload: &mut Map<String, Value>) {
                 strip_patch_provider_replay(patch);
             }
         }
+    }
+}
+
+/// Defensively fold any legacy top-level `projection.initiator` into
+/// `projection.origin` so neither historical stored rows nor live sync
+/// events can leak an undeclared top-level `initiator` field across the
+/// `ConversationSyncSnapshot` / `ConversationSyncEvent` wire contract.
+pub(crate) fn fold_legacy_projection_initiator(projection: &mut Map<String, Value>) {
+    let Some(raw_initiator) = projection.remove("initiator") else {
+        return;
+    };
+    let declared = raw_initiator
+        .as_str()
+        .map(str::trim)
+        .filter(|value| VALID_ORIGIN_INITIATORS.contains(value));
+    if let Some(origin) = projection.get_mut("origin").and_then(Value::as_object_mut) {
+        if origin
+            .get("blockId")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            origin.insert("blockId".to_owned(), Value::String("origin".to_owned()));
+        }
+        let has_valid_initiator = origin
+            .get("initiator")
+            .and_then(Value::as_str)
+            .is_some_and(|value| VALID_ORIGIN_INITIATORS.contains(&value));
+        if !has_valid_initiator {
+            if let Some(initiator) = declared {
+                origin.insert("initiator".to_owned(), Value::String(initiator.to_owned()));
+            }
+        }
+        return;
+    }
+    if projection.get("origin").is_some() {
+        projection.remove("origin");
+    }
+    let effective = declared.or_else(|| {
+        projection
+            .get("_initiator")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| VALID_ORIGIN_INITIATORS.contains(value))
+    });
+    let Some(initiator) = effective else {
+        return;
+    };
+    let mut origin = Map::from_iter([
+        ("blockId".to_owned(), Value::String("origin".to_owned())),
+        ("initiator".to_owned(), Value::String(initiator.to_owned())),
+    ]);
+    if let Some(source) = projection
+        .get("_fromConv")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        origin.insert(
+            "sourceConversationId".to_owned(),
+            Value::String(source.to_owned()),
+        );
+    }
+    if let Some(Value::Bool(peer_human)) = projection.get("_peerHuman") {
+        origin.insert("peerHuman".to_owned(), Value::Bool(*peer_human));
+    }
+    for (target, legacy) in [
+        ("autopilotRunId", "_autopilotRunId"),
+        ("boardTaskId", "_boardTaskId"),
+        ("scheduledTaskId", "_proactiveTaskId"),
+    ] {
+        if let Some(value) = projection
+            .get(legacy)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            origin.insert(target.to_owned(), Value::String(value.to_owned()));
+        }
+    }
+    if !origin.contains_key("boardTaskId") {
+        if let Some(value) = projection
+            .get("boardTaskId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            origin.insert("boardTaskId".to_owned(), Value::String(value.to_owned()));
+        }
+    }
+    projection.insert("origin".to_owned(), Value::Object(origin));
+}
+
+fn fold_projection_value_initiator(projection: &mut Value) {
+    if let Some(map) = projection.as_object_mut() {
+        fold_legacy_projection_initiator(map);
+    }
+}
+
+fn fold_patch_projection_initiator(patch: &mut Value) {
+    let Some(map) = patch.as_object_mut() else {
+        return;
+    };
+    let Some(ops) = map.get_mut("operations").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut has_origin_op = ops.iter().any(|operation| {
+        let Some(op_obj) = operation.as_object() else {
+            return false;
+        };
+        let Some(path) = op_obj.get("path").and_then(Value::as_array) else {
+            return false;
+        };
+        (path.is_empty() && op_obj.get("op").and_then(Value::as_str) == Some("set"))
+            || (path.first().and_then(Value::as_str) == Some("origin"))
+    });
+    ops.retain_mut(|operation| {
+        let Some(op_obj) = operation.as_object_mut() else {
+            return true;
+        };
+        let op_name = op_obj
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let path_info = op_obj.get("path").and_then(Value::as_array).map(|path| {
+            let first = path.first().and_then(Value::as_str).map(str::to_owned);
+            (path.len(), first)
+        });
+        let Some((len, first)) = path_info else {
+            return true;
+        };
+        if len == 0 && op_name == "set" {
+            if let Some(val) = op_obj.get_mut("value") {
+                fold_projection_value_initiator(val);
+            }
+            return true;
+        }
+        if len == 1 && first.as_deref() == Some("initiator") {
+            if op_name == "set" && !has_origin_op {
+                if let Some(initiator) = op_obj
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| VALID_ORIGIN_INITIATORS.contains(value))
+                    .map(str::to_owned)
+                {
+                    op_obj.insert("path".to_owned(), json!(["origin"]));
+                    op_obj.insert(
+                        "value".to_owned(),
+                        json!({"blockId": "origin", "initiator": initiator}),
+                    );
+                    has_origin_op = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+        true
+    });
+}
+
+fn fold_payload_projection_initiator(payload: &mut Map<String, Value>) {
+    if let Some(projection) = payload.get_mut("projection") {
+        fold_projection_value_initiator(projection);
+    }
+    if let Some(patch) = payload.get_mut("projectionPatch") {
+        fold_patch_projection_initiator(patch);
+    }
+    if let Some(turn) = payload.get_mut("turn").and_then(Value::as_object_mut) {
+        if let Some(projection) = turn.get_mut("projection") {
+            fold_projection_value_initiator(projection);
+        }
+    }
+    if let Some(turns) = payload.get_mut("turns").and_then(Value::as_array_mut) {
+        for turn in turns {
+            if let Some(projection) = turn.as_object_mut().and_then(|t| t.get_mut("projection")) {
+                fold_projection_value_initiator(projection);
+            }
+        }
+    }
+    if let Some(patches) = payload.get_mut("turnPatches").and_then(Value::as_array_mut) {
+        for item in patches {
+            if let Some(patch) = item
+                .as_object_mut()
+                .and_then(|obj| obj.get_mut("projectionPatch"))
+            {
+                fold_patch_projection_initiator(patch);
+            }
+        }
+    }
+}
+
+fn fold_change_projection_initiator(change: &mut Value) {
+    let is_attempt = change
+        .as_object()
+        .and_then(|obj| obj.get("type"))
+        .and_then(Value::as_str)
+        == Some("attempt.event");
+    if is_attempt {
+        if let Some(body) = attempt_event_body_mut(change) {
+            fold_payload_projection_initiator(body);
+        }
+    } else if let Some(payload) = change
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("payload"))
+        .and_then(Value::as_object_mut)
+    {
+        fold_payload_projection_initiator(payload);
     }
 }
 
@@ -2793,5 +3011,110 @@ mod tests {
         assert_eq!(ops.len(), 2);
         assert_eq!(ops[0]["value"], json!({"type": "thinking", "text": "ok"}));
         assert_eq!(ops[1]["value"], json!("keep"));
+    }
+
+    struct EmptySyncStore;
+    impl ConversationSyncStore for EmptySyncStore {
+        fn changes(
+            &self,
+            _request: &ChangesRequest,
+            _cancellation: Option<&Cancellation>,
+        ) -> Result<Option<Value>, SyncStorageError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn build_changes_page_folds_legacy_initiator_in_turn_upsert_and_attempt_events() {
+        let stored = json!({
+            "head": 2,
+            "authorityEpoch": EPOCH,
+            "headDigest": DIGEST,
+            "anchorDigest": Value::Null,
+            "hasMore": false,
+            "changeDigests": [DIGEST, DIGEST],
+            "events": [
+                {
+                    "type": "turn.upsert",
+                    "syncSeq": 1,
+                    "payload": {
+                        "turns": [{
+                            "turnId": "t-1",
+                            "projection": {
+                                "content": "operator notice",
+                                "initiator": "operator"
+                            }
+                        }]
+                    }
+                },
+                {
+                    "type": "attempt.event",
+                    "syncSeq": 2,
+                    "payload": {
+                        "event": {
+                            "payload": {
+                                "projection": {
+                                    "content": "proactive update",
+                                    "initiator": "proactive",
+                                    "_proactiveTaskId": "sched-1"
+                                },
+                                "projectionPatch": {
+                                    "version": 1,
+                                    "baseRevision": 1,
+                                    "targetRevision": 2,
+                                    "operations": [
+                                        {"op": "set", "path": ["initiator"], "value": "operator"},
+                                        {"op": "set", "path": ["content"], "value": "updated"}
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        let page = build_changes_page(
+            "conv-1",
+            7,
+            &ReplayPosition::start(),
+            &stored,
+            PayloadOptions::default(),
+            &EmptySyncStore,
+        )
+        .expect("builds page");
+        let upsert_proj = &page.events[0]["payload"]["turns"][0]["projection"];
+        assert!(
+            upsert_proj.get("initiator").is_none(),
+            "turn.upsert must not emit top-level initiator: {upsert_proj}"
+        );
+        assert_eq!(
+            upsert_proj["origin"],
+            json!({"blockId": "origin", "initiator": "operator"})
+        );
+
+        let attempt_body = &page.events[1]["payload"]["event"]["payload"];
+        assert!(
+            attempt_body["projection"].get("initiator").is_none(),
+            "attempt.event projection must not emit top-level initiator: {}",
+            attempt_body["projection"]
+        );
+        assert_eq!(
+            attempt_body["projection"]["origin"],
+            json!({
+                "blockId": "origin",
+                "initiator": "proactive",
+                "scheduledTaskId": "sched-1"
+            })
+        );
+        let ops = attempt_body["projectionPatch"]["operations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0]["path"], json!(["origin"]));
+        assert_eq!(
+            ops[0]["value"],
+            json!({"blockId": "origin", "initiator": "operator"})
+        );
+        assert_eq!(ops[1]["path"], json!(["content"]));
     }
 }

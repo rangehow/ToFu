@@ -451,16 +451,11 @@ fn record_with_scope(
         next_has_stable_segments = previous_has_stable_segments && !text_changed && status == turn.text("status");
     } else {
         next = as_obj(&projection);
-        let replaces_document = projection_patch
-            .get("operations")
-            .and_then(Value::as_array)
-            .is_some_and(|operations| {
+        let replaces_document =
+            projection_patch.get("operations").and_then(Value::as_array).is_some_and(|operations| {
                 operations.iter().any(|operation| {
                     operation.get("op").and_then(Value::as_str) == Some("set")
-                        && operation
-                            .get("path")
-                            .and_then(Value::as_array)
-                            .is_some_and(|path| path.is_empty())
+                        && operation.get("path").and_then(Value::as_array).is_some_and(|path| path.is_empty())
                 })
             });
         if !segments_stable && !projection_patch.is_null() && replaces_document {
@@ -473,8 +468,7 @@ fn record_with_scope(
             // projection that renders no thinking/tool blocks until the
             // next snapshot.
             let actor = text_or(&turn.get("actor").to_json()?, "assistant");
-            let normalized =
-                projection_with_stable_segments(&Value::Object(next.clone()), &actor, &status)?;
+            let normalized = projection_with_stable_segments(&Value::Object(next.clone()), &actor, &status)?;
             if !py_eq(&Value::Object(normalized.clone()), &Value::Object(next.clone())) {
                 normalization_changed = true;
             }

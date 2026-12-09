@@ -35,7 +35,7 @@ const NOTE_REASON_LIMIT: usize = 160;
 const SYNTHETIC_INBOX_MARKERS: &[&str] =
     &["_inboxInject", "_peerInject", "_userSteerInject", "_stallNudge", "_programSynthetic"];
 const LIVE_ROUND_STATUSES: &[&str] =
-    &["queued", "searching", "executing", "pending_approval", "awaiting_human", "awaiting_stdin"];
+    &["queued", "running", "searching", "executing", "pending_approval", "awaiting_human", "awaiting_stdin"];
 const CONTINUATION_BLOCK_PREFIXES: &[&str] = &["thinking:continuation-", "text:continuation-"];
 const SUPERSEDED_PROVIDER_ATTEMPT_FIELD: &str = "_providerAttemptDiscarded";
 const MAX_EXECUTION_ID_CHARS: usize = 256;
@@ -267,7 +267,7 @@ fn tool_use_segment_from_round(round: &Obj, position: usize) -> Obj {
     let mut segment = Obj::new();
     segment.insert("type".into(), json!("tool_use"));
     segment.insert("blockId".into(), Value::String(block_id));
-    segment.insert("id".into(), round.get("toolCallId").cloned().unwrap_or_else(|| json!("")));
+    segment.insert("id".into(), Value::String(tool_call_id));
     segment.insert("name".into(), round.get("toolName").cloned().unwrap_or_else(|| json!("")));
     segment.insert("input".into(), round.get("toolArgs").cloned().unwrap_or_else(|| json!("")));
     segment.insert("llmRound".into(), execution_llm_round(round).unwrap_or(Value::Null));
@@ -1226,7 +1226,8 @@ pub fn projection_with_stable_segments(raw_projection: &Value, actor: &str, stat
     let tool_rounds = get(&projection, "toolRounds").clone();
     if let Some(mut valid) = segments.take() {
         if segments_missing_tool_round(&valid, &tool_rounds) {
-            if status == "running" {
+            let has_non_note = valid.iter().any(|segment| !is_type(segment, "system_note"));
+            if status == "running" && has_non_note {
                 synchronize_terminal_blocks(&mut valid, &projection, actor, status, false);
                 segments = Some(append_missing_live_tool_segments(valid, &tool_rounds));
             }
@@ -1280,4 +1281,80 @@ pub fn projection_with_stable_segments(raw_projection: &Value, actor: &str, stat
     let segments = drop_narrated_live_terminal_mirror(segments, &projection, status);
     projection.insert("segments".into(), Value::Array(stable_block_ids(segments, &reserved_ids)));
     Ok(projection)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_round_projection_orders_completed_tools_before_terminal_blocks() {
+        let base = json!({
+            "content": "Final answer.",
+            "thinking": "T2",
+            "toolRounds": [{
+                "toolCallId": "  call-1  ",
+                "toolName": "read_file",
+                "toolArgs": "{\"path\":\"a.rs\"}",
+                "toolContent": "file body",
+                "status": "done",
+                "llmRound": 1,
+                "thinking": "T1",
+                "assistantContent": "Let me check.",
+            }],
+        });
+        let mut with_empty = base.clone();
+        with_empty["segments"] = json!([]);
+
+        for (label, input, status) in [
+            ("missing+running", &base, "running"),
+            ("empty+running", &with_empty, "running"),
+            ("missing+completed", &base, "completed"),
+            ("empty+completed", &with_empty, "completed"),
+        ] {
+            let normalized = projection_with_stable_segments(input, "assistant", status).unwrap();
+            let segments = normalized["segments"].as_array().unwrap();
+            let summary: Vec<(&str, &str)> =
+                segments.iter().map(|seg| (seg["type"].as_str().unwrap(), seg["blockId"].as_str().unwrap())).collect();
+            assert_eq!(
+                summary,
+                vec![
+                    ("thinking", "thinking:llm-1"),
+                    ("text", "text:llm-1"),
+                    ("tool_use", "tool:call-1"),
+                    ("thinking", "thinking:terminal"),
+                    ("text", "text:terminal"),
+                ],
+                "{label}: unexpected segment ordering: {segments:?}"
+            );
+            assert_eq!(segments[2]["id"], "call-1", "{label}: toolCallId must be trimmed");
+        }
+    }
+
+    #[test]
+    fn running_tool_round_is_recognized_as_live_status() {
+        assert!(LIVE_ROUND_STATUSES.contains(&"running"));
+        let projection = json!({
+            "content": "Checking files...",
+            "thinking": "T1",
+            "segments": [],
+            "toolRounds": [{
+                "toolCallId": "  call-live  ",
+                "toolName": "read_file",
+                "toolArgs": "{}",
+                "status": "running",
+                "llmRound": 1,
+            }],
+        });
+        let normalized = projection_with_stable_segments(&projection, "assistant", "running").unwrap();
+        let segments = normalized["segments"].as_array().unwrap();
+        let summary: Vec<(&str, &str)> =
+            segments.iter().map(|seg| (seg["type"].as_str().unwrap(), seg["blockId"].as_str().unwrap())).collect();
+        assert_eq!(
+            summary,
+            vec![("thinking", "thinking:terminal"), ("text", "text:terminal"), ("tool_use", "tool:call-live"),],
+            "un-narrated live running tool must keep narration prefix before tool_use: {segments:?}"
+        );
+        assert_eq!(segments[2]["id"], "call-live");
+    }
 }

@@ -195,13 +195,15 @@ use projection::{
     projection_patch_key, public_turn, store_projection_checkpoint, store_projection_head_patch,
     LoadedTurnForAttempt, ProjectionHeadDescriptor,
 };
+pub(crate) use projection::{
+    fold_projection_initiator, visible_tool_segment, AdjacentEventProjection,
+};
 #[cfg(test)]
 use projection::{
     normalize_visible_origin, projection_head_range, projection_head_value,
     retire_event_projection_head, retire_updated_projection_head, terminalize_restored_projection,
     visible_shape,
 };
-pub(crate) use projection::{visible_tool_segment, AdjacentEventProjection};
 use reads::get_public_value;
 pub(crate) use reads::{
     activity_intervals, exists, get, get_with_projection, image_get, legacy_messages, list,

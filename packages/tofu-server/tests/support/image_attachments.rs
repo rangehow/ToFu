@@ -242,7 +242,33 @@ fn assert_resident_image_requests(
             3 => json!("Edited without images"),
             _ => json!([image, image]),
         };
-        assert_eq!(user["content"], expected);
+        // The wire request now prepends a <tool_catalog_delta> text part when
+        // the tool catalog changed since the frozen schemas; the image parts
+        // themselves must still arrive exactly as expected.
+        let mut actual_content = user["content"].clone();
+        if let Some(parts) = actual_content.as_array() {
+            actual_content = Value::Array(
+                parts
+                    .iter()
+                    .filter(|part| {
+                        !part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| text.contains("<tool_catalog_delta>"))
+                    })
+                    .cloned()
+                    .collect(),
+            );
+        } else if let Some(text) = actual_content.as_str() {
+            if let Some(end) = text.find("</tool_catalog_delta>") {
+                actual_content = Value::String(
+                    text[end + "</tool_catalog_delta>".len()..]
+                        .trim_start_matches('\n')
+                        .to_owned(),
+                );
+            }
+        }
+        assert_eq!(actual_content, expected);
         assert!(!request.to_string().contains("file:///forged.png"));
         if index < 3 {
             let previous =

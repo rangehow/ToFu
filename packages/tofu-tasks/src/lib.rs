@@ -12,4 +12,5 @@ pub mod message_builder;
 pub mod mode_identity;
 pub mod segments;
 pub mod snapshot_replay;
+pub mod tool_display;
 pub mod wire_inspector;

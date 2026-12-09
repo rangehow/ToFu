@@ -160,6 +160,7 @@ const EXPLICIT_TOOL_ROUND_DISPLAYS: Readonly<Record<string, ToolRoundDisplay>> =
     search_knowledge: frozenDisplay('Knowledge', '#22c55e'),
     search_tools: frozenDisplay('Tool Search', '#818cf8'),
     fetch_url: frozenDisplay('Fetching', '#34d399'),
+    web_fetch: frozenDisplay('Fetching', '#34d399'),
     spawn_agents: frozenDisplay('Swarm', '#f59e0b'),
     await_agents: frozenDisplay('Awaiting Swarm', '#f59e0b'),
     get_agent_result: frozenDisplay('Agent Result', '#f59e0b'),
@@ -316,6 +317,7 @@ export function isFetchToolRound(round: unknown): boolean {
   const name = toolName(round);
   const query = stringField(round, 'query');
   return name === 'fetch_url'
+    || name === 'web_fetch'
     || query.startsWith('📄')
     || query.startsWith('🌐')
     || query.startsWith('📑');

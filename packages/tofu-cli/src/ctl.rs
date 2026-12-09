@@ -563,7 +563,11 @@ fn ensure_manager_ready(
 ) -> Result<Value, EnsureError> {
     let project = config.canonical_project();
     let project_text = project.to_string_lossy().into_owned();
-    let expected_fp = fingerprint::supervisor_source_fingerprint(&project);
+    let (checkout_fp, expected_fp) = match fingerprint::checkout_source_fingerprint(&project) {
+        Ok(Some(digest)) => (Some(digest.clone()), digest),
+        Ok(None) => (None, fingerprint::installed_source_fingerprint().to_owned()),
+        Err(_) => (None, String::new()),
+    };
     if expected_fp.is_empty() {
         return Err(EnsureError::Unavailable(
             "could not read the native manager source inputs".into(),
@@ -574,10 +578,24 @@ fn ensure_manager_ready(
         if health_matches_generation(&health, &expected_fp) {
             return Ok(health);
         }
+        // In a source checkout, unbuilt edits under `packages/tofu-manager/`
+        // advance `expected_fp` immediately before any new candidate binary
+        // exists on disk. When the live manager is already healthy and no
+        // installed/built candidate matches `expected_fp`, return Ok without
+        // spamming doomed `POST /reload` 409 requests every 60s via `ctl
+        // ensure`, while reloading immediately once a matching binary appears.
+        let reload_target_fp = reload_fingerprint_for_manager(&health, &expected_fp);
+        let is_legacy_protocol_upgrade = reload_target_fp != expected_fp;
+        if checkout_fp.is_some()
+            && !is_legacy_protocol_upgrade
+            && !tofu_manager::http::has_reload_candidate_matching(&project, &expected_fp)
+        {
+            return Ok(health);
+        }
         // Manager is running an older generation: trigger in-place reload and poll.
         let reload_body = json!({
             "projectPath": project_text,
-            "expectedFingerprint": reload_fingerprint_for_manager(&health, &expected_fp),
+            "expectedFingerprint": reload_target_fp,
             "source": config.source,
         });
         let reload_resp = http_client::post_json(

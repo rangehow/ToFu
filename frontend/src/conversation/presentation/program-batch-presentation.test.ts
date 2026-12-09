@@ -34,6 +34,11 @@ it('states each program as its card does, with the owning lifecycle deciding wai
   expect(programBatchStatus(gateway('error'), false)).toBe('failed');
   // Without a known lifecycle the summary repeats the card: queued, not running.
   expect(programBatchStatus(gateway('searching'))).toBe('waiting');
+  // Synthetic programs accept every active tool status, not only searching.
+  for (const status of ['running', 'executing', 'pending', 'searching']) {
+    expect(programBatchStatus(program({ status }), true)).toBe('running');
+    expect(programBatchStatus(program({ status }), false)).toBe('incomplete');
+  }
 });
 
 it('folds two or more sibling programs whose outcomes return to the model', () => {

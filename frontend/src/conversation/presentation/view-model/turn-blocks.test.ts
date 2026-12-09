@@ -227,4 +227,51 @@ describe('slimmed terminal segment hydration', () => {
     expect(tool?.input).toEqual({ path: 'packages/tofu-db/src/lib.rs' });
     expect(tool?.round?.toolContent).toBe('canonical tool output text');
   });
+
+  it('prevents empty {} segment.input from shadowing hydrated unified execute toolArgs (B3)', () => {
+    const jsTurn = {
+      turnId: 'js-shadow', conversationId: 'project', laneId: 'main', actor: 'assistant',
+      status: 'running', projectionRevision: 2,
+      projection: {
+        toolRounds: [{
+          roundNum: 1, llmRound: 0, toolCallId: 'exec_js', toolName: 'execute',
+          toolArgs: { input: 'return await tools.read_files({path:"a.ts"});' }, status: 'running',
+        }],
+        segments: [{
+          type: 'tool_use', blockId: 'tool:exec_js', id: 'exec_js', name: 'execute',
+          llmRound: 0, input: {},
+        }],
+      },
+    } as unknown as TurnRecord;
+    const jsBlocks = selectTurnBlocks(jsTurn);
+    expect(jsBlocks).toHaveLength(1);
+    expect(jsBlocks[0]).toMatchObject({
+      kind: 'tool',
+      toolCallId: 'exec_js',
+      input: { input: 'return await tools.read_files({path:"a.ts"});' },
+    });
+
+    const batchTurn = {
+      turnId: 'batch-shadow', conversationId: 'project', laneId: 'main', actor: 'assistant',
+      status: 'completed', projectionRevision: 2,
+      projection: {
+        toolRounds: [
+          {
+            roundNum: 1, llmRound: 0, toolCallId: 'exec_batch', toolName: 'execute',
+            toolArgs: { calls: [{ name: 'read_files', arguments: { path: 'a.ts' } }] }, status: 'done',
+          },
+          {
+            roundNum: 2, llmRound: 0, toolCallId: 'child_1', toolName: 'read_files',
+            toolArgs: { path: 'a.ts' }, status: 'done',
+          },
+        ],
+        segments: [
+          { type: 'tool_use', blockId: 'tool:exec_batch', id: 'exec_batch', name: 'execute', llmRound: 0, input: {} },
+          { type: 'tool_use', blockId: 'tool:child_1', id: 'child_1', name: 'read_files', llmRound: 0, input: {} },
+        ],
+      },
+    } as unknown as TurnRecord;
+    const batchBlocks = selectTurnBlocks(batchTurn);
+    expect(batchBlocks.map(block => block.blockId)).toEqual(['tool:child_1']);
+  });
 });

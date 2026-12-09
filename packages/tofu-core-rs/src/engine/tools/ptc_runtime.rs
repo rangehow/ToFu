@@ -48,6 +48,83 @@ pub trait PtcHostBridge: Sync {
     fn is_read_only(&self, tool_name: &str) -> bool;
     fn invoke_tool(&self, tool_name: &str, args: &Value, call_index: usize) -> PtcChildOutcome;
     fn search_catalog(&self, args: &Value) -> Value;
+
+    /// Optional live lifecycle hook fired immediately before a child tool executes.
+    fn on_child_start(&self, _tool_name: &str, _args: &Value, _call_index: usize) {}
+
+    /// Optional live lifecycle hook fired immediately after a child tool settles.
+    fn on_child_finish(&self, _outcome: &PtcChildOutcome, _call_index: usize) {}
+
+    /// Optional live lifecycle hook fired after a `catalog.search(...)` completes.
+    fn on_catalog_search(&self, _args: &Value, _result: &Value) {}
+}
+
+/// Structured execution telemetry for one PTC run, serialized to match
+/// `frontend/src/conversation/presentation/program-execution-presentation.ts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtcExecutionStats {
+    pub engine: &'static str,
+    pub outcome: String,
+    pub tool_calls: usize,
+    pub successful_tool_calls: usize,
+    pub call_stages: usize,
+    pub parallel_stages: usize,
+    pub catalog_searches: usize,
+    pub result_reads: usize,
+    pub steps: usize,
+    pub result_bytes: usize,
+    pub output_bytes: usize,
+    pub truncated_results: usize,
+}
+
+impl Default for PtcExecutionStats {
+    fn default() -> Self {
+        Self::new("completed")
+    }
+}
+
+impl PtcExecutionStats {
+    pub fn new(outcome: impl Into<String>) -> Self {
+        Self {
+            engine: "tofu_ptc_rust",
+            outcome: outcome.into(),
+            tool_calls: 0,
+            successful_tool_calls: 0,
+            call_stages: 0,
+            parallel_stages: 0,
+            catalog_searches: 0,
+            result_reads: 0,
+            steps: 0,
+            result_bytes: 0,
+            output_bytes: 0,
+            truncated_results: 0,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "engine": self.engine,
+            "outcome": self.outcome,
+            "tool_calls": self.tool_calls,
+            "successful_tool_calls": self.successful_tool_calls,
+            "call_stages": self.call_stages,
+            "parallel_stages": self.parallel_stages,
+            "catalog_searches": self.catalog_searches,
+            "result_reads": self.result_reads,
+            "steps": self.steps,
+            "result_bytes": self.result_bytes,
+            "result_delivery": {
+                "outputBytes": self.output_bytes,
+                "truncatedResults": self.truncated_results,
+            },
+        })
+    }
+}
+
+impl serde::Serialize for PtcExecutionStats {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
 }
 
 /// Result of executing one PTC JavaScript body.
@@ -59,6 +136,7 @@ pub struct PtcExecutionResult {
     pub kept: Vec<Value>,
     pub child_calls: Vec<Value>,
     pub error: Option<String>,
+    pub stats: PtcExecutionStats,
 }
 
 impl PtcExecutionResult {
@@ -77,7 +155,59 @@ impl PtcExecutionResult {
             obj.insert("kept".into(), Value::Array(self.kept.clone()));
         }
         obj.insert("childCalls".into(), Value::Array(self.child_calls.clone()));
+        obj.insert("stats".into(), self.stats.to_json());
         Value::Object(obj)
+    }
+
+    /// Project the execution outcome into the canonical `(program_status, program_result, program_stats)`
+    /// tuple consumed by `frontend/src/conversation/presentation/program-execution-presentation.ts`.
+    pub fn to_program_output_payload(&self) -> (String, Value, Value) {
+        let mut stats = self.stats.clone();
+        match self.status {
+            "ok" => {
+                stats.outcome = "completed".to_owned();
+                if stats.result_bytes == 0 {
+                    stats.result_bytes = serde_json::to_string(&self.value)
+                        .map(|s| s.len())
+                        .unwrap_or(0);
+                }
+                ("completed".to_owned(), self.value.clone(), stats.to_json())
+            }
+            "observe" => {
+                let reason = self
+                    .observe_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("model_judgment_required")
+                    .to_owned();
+                let payload = json!({
+                    "kind": "observation",
+                    "reason": reason,
+                    "data": self.value.clone(),
+                });
+                stats.outcome = "needs_model".to_owned();
+                if stats.result_bytes == 0 {
+                    stats.result_bytes = serde_json::to_string(&payload)
+                        .map(|s| s.len())
+                        .unwrap_or(0);
+                }
+                ("completed".to_owned(), payload, stats.to_json())
+            }
+            _ => {
+                let message = self
+                    .error
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "PTC execution failed".to_owned());
+                let payload = json!({
+                    "code": "program_error",
+                    "message": message,
+                });
+                stats.outcome = "error".to_owned();
+                ("error".to_owned(), payload, stats.to_json())
+            }
+        }
     }
 }
 
@@ -1702,7 +1832,13 @@ struct Vm<'a> {
     steps: usize,
     depth: usize,
     child_calls_count: AtomicUsize,
+    successful_tool_calls: usize,
+    call_stages: usize,
+    parallel_stages: usize,
     catalog_searches: usize,
+    result_reads: usize,
+    output_bytes: usize,
+    truncated_results: usize,
     child_receipts: Mutex<Vec<Value>>,
     kept: Vec<Value>,
 }
@@ -1729,9 +1865,37 @@ impl<'a> Vm<'a> {
             steps: 0,
             depth: 0,
             child_calls_count: AtomicUsize::new(0),
+            successful_tool_calls: 0,
+            call_stages: 0,
+            parallel_stages: 0,
             catalog_searches: 0,
+            result_reads: 0,
+            output_bytes: 0,
+            truncated_results: 0,
             child_receipts: Mutex::new(Vec::new()),
             kept: Vec::new(),
+        }
+    }
+
+    fn build_stats(
+        &self,
+        outcome: &str,
+        tool_calls: usize,
+        result_bytes: usize,
+    ) -> PtcExecutionStats {
+        PtcExecutionStats {
+            engine: "tofu_ptc_rust",
+            outcome: outcome.to_owned(),
+            tool_calls,
+            successful_tool_calls: self.successful_tool_calls.min(tool_calls),
+            call_stages: self.call_stages,
+            parallel_stages: self.parallel_stages,
+            catalog_searches: self.catalog_searches,
+            result_reads: self.result_reads,
+            steps: self.steps,
+            result_bytes,
+            output_bytes: self.output_bytes,
+            truncated_results: self.truncated_results,
         }
     }
 
@@ -2367,7 +2531,7 @@ impl<'a> Vm<'a> {
     }
 
     fn execute_one_child(
-        &self,
+        &mut self,
         name: &str,
         args: &Value,
         mode: PendingMode,
@@ -2378,7 +2542,17 @@ impl<'a> Vm<'a> {
                 "PTC child call limit exceeded (max {PTC_MAX_CHILD_CALLS} calls per program)"
             )));
         }
+        self.call_stages += 1;
+        self.host.on_child_start(name, args, idx);
         let outcome = self.host.invoke_tool(name, args, idx);
+        self.host.on_child_finish(&outcome, idx);
+        self.output_bytes += outcome.output.len();
+        if !outcome.is_error {
+            self.successful_tool_calls += 1;
+        }
+        if output_is_truncated(&outcome.output) {
+            self.truncated_results += 1;
+        }
         let receipt = json!({
             "call_id": outcome.call_id,
             "name": outcome.name,
@@ -2412,13 +2586,14 @@ impl<'a> Vm<'a> {
     }
 
     fn run_catalog_search(&mut self, args: &Value) -> EvalResult<JsValue> {
-        self.catalog_searches += 1;
-        if self.catalog_searches > PTC_MAX_CATALOG_SEARCHES {
+        if self.catalog_searches >= PTC_MAX_CATALOG_SEARCHES {
             return Err(EvalSignal::Fatal(format!(
                 "PTC catalog.search limit exceeded (max {PTC_MAX_CATALOG_SEARCHES})"
             )));
         }
+        self.catalog_searches += 1;
         let res = self.host.search_catalog(args);
+        self.host.on_catalog_search(args, &res);
         Ok(JsValue::from_serde(&res))
     }
 
@@ -2445,6 +2620,8 @@ impl<'a> Vm<'a> {
                     "PTC child call limit exceeded (max {PTC_MAX_CHILD_CALLS} calls per program)"
                 )));
             }
+            self.call_stages += 1;
+            self.parallel_stages += 1;
             let mut slots: Vec<Option<JsValue>> = vec![None; items.len()];
             let mut work: Vec<(usize, String, Value, PendingMode, usize)> = Vec::new();
             let mut seq = 0usize;
@@ -2462,7 +2639,12 @@ impl<'a> Vm<'a> {
                 let handles: Vec<_> = work
                     .into_iter()
                     .map(|(pos, name, args, mode, call_idx)| {
-                        s.spawn(move || (pos, mode, host.invoke_tool(&name, &args, call_idx)))
+                        s.spawn(move || {
+                            host.on_child_start(&name, &args, call_idx);
+                            let outcome = host.invoke_tool(&name, &args, call_idx);
+                            host.on_child_finish(&outcome, call_idx);
+                            (pos, mode, outcome)
+                        })
                     })
                     .collect();
                 handles
@@ -2470,7 +2652,15 @@ impl<'a> Vm<'a> {
                     .map(|h| h.join().expect("PTC parallel child thread panicked"))
                     .collect()
             });
+            let mut first_invoke_error: Option<String> = None;
             for (pos, mode, outcome) in results {
+                self.output_bytes += outcome.output.len();
+                if !outcome.is_error {
+                    self.successful_tool_calls += 1;
+                }
+                if output_is_truncated(&outcome.output) {
+                    self.truncated_results += 1;
+                }
                 let receipt = json!({
                     "call_id": outcome.call_id,
                     "name": outcome.name,
@@ -2485,14 +2675,20 @@ impl<'a> Vm<'a> {
                     PendingMode::Call => slots[pos] = Some(JsValue::from_serde(&receipt)),
                     PendingMode::Invoke => {
                         if outcome.is_error {
-                            return Err(EvalSignal::Fatal(format!(
-                                "Child tool '{}' failed: {}",
-                                outcome.name, outcome.output
-                            )));
+                            if first_invoke_error.is_none() {
+                                first_invoke_error = Some(format!(
+                                    "Child tool '{}' failed: {}",
+                                    outcome.name, outcome.output
+                                ));
+                            }
+                        } else {
+                            slots[pos] = Some(decode_tool_output_to_js(&outcome.output));
                         }
-                        slots[pos] = Some(decode_tool_output_to_js(&outcome.output));
                     }
                 }
+            }
+            if let Some(err) = first_invoke_error {
+                return Err(EvalSignal::Fatal(err));
             }
             return Ok(JsValue::Array(
                 slots
@@ -3290,6 +3486,7 @@ impl<'a> Vm<'a> {
                 })
             }
             "value" => {
+                self.result_reads += 1;
                 let Some(JsValue::Object(receipt)) = args.first() else {
                     return Err(EvalSignal::Fatal(
                         "tools.value requires a receipt returned by tools.call".into(),
@@ -3407,6 +3604,18 @@ impl<'a> Vm<'a> {
     }
 }
 
+fn output_is_truncated(output: &str) -> bool {
+    let trimmed = output.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            if map.get("truncated").and_then(Value::as_bool) == Some(true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn decode_tool_output_to_js(output: &str) -> JsValue {
     let trimmed = output.trim();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
@@ -3460,6 +3669,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                 "PTC source exceeds {PTC_MAX_SOURCE_BYTES} byte limit ({} bytes)",
                 source.len()
             )),
+            stats: PtcExecutionStats::new("error"),
         };
     }
     let tokens = match tokenize(source) {
@@ -3472,6 +3682,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                 kept: Vec::new(),
                 child_calls: Vec::new(),
                 error: Some(e),
+                stats: PtcExecutionStats::new("error"),
             }
         }
     };
@@ -3486,6 +3697,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                 kept: Vec::new(),
                 child_calls: Vec::new(),
                 error: Some(e),
+                stats: PtcExecutionStats::new("error"),
             }
         }
     };
@@ -3497,22 +3709,31 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let tool_calls = child_calls.len();
 
     match outcome {
-        Ok(()) => PtcExecutionResult {
-            status: "ok",
-            value: Value::Null,
-            observe_reason: None,
-            kept: vm.kept,
-            child_calls,
-            error: None,
-        },
+        Ok(()) => {
+            let result_bytes = serde_json::to_string(&Value::Null)
+                .map(|s| s.len())
+                .unwrap_or(0);
+            let stats = vm.build_stats("completed", tool_calls, result_bytes);
+            PtcExecutionResult {
+                status: "ok",
+                value: Value::Null,
+                observe_reason: None,
+                kept: vm.kept,
+                child_calls,
+                error: None,
+                stats,
+            }
+        }
         Err(EvalSignal::Return(val)) => match val.to_serde() {
             Ok(json_val) => {
                 let encoded_len = serde_json::to_string(&json_val)
                     .map(|s| s.len())
                     .unwrap_or(0);
                 if encoded_len > PTC_MAX_RESULT_BYTES {
+                    let stats = vm.build_stats("error", tool_calls, 0);
                     PtcExecutionResult {
                         status: "error",
                         value: Value::Null,
@@ -3522,8 +3743,10 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                         error: Some(format!(
                             "PTC return value exceeds {PTC_MAX_RESULT_BYTES} byte limit"
                         )),
+                        stats,
                     }
                 } else {
+                    let stats = vm.build_stats("completed", tool_calls, encoded_len);
                     PtcExecutionResult {
                         status: "ok",
                         value: json_val,
@@ -3531,50 +3754,79 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                         kept: vm.kept,
                         child_calls,
                         error: None,
+                        stats,
                     }
                 }
             }
-            Err(err) => PtcExecutionResult {
+            Err(err) => {
+                let stats = vm.build_stats("error", tool_calls, 0);
+                PtcExecutionResult {
+                    status: "error",
+                    value: Value::Null,
+                    observe_reason: None,
+                    kept: vm.kept,
+                    child_calls,
+                    error: Some(err),
+                    stats,
+                }
+            }
+        },
+        Err(EvalSignal::Observe { reason, data }) => {
+            let obs_payload = json!({
+                "kind": "observation",
+                "reason": reason,
+                "data": data,
+            });
+            let result_bytes = serde_json::to_string(&obs_payload)
+                .map(|s| s.len())
+                .unwrap_or(0);
+            let stats = vm.build_stats("needs_model", tool_calls, result_bytes);
+            PtcExecutionResult {
+                status: "observe",
+                value: data,
+                observe_reason: Some(reason),
+                kept: vm.kept,
+                child_calls,
+                error: None,
+                stats,
+            }
+        }
+        Err(EvalSignal::Throw(val)) => {
+            let stats = vm.build_stats("error", tool_calls, 0);
+            PtcExecutionResult {
                 status: "error",
                 value: Value::Null,
                 observe_reason: None,
                 kept: vm.kept,
                 child_calls,
-                error: Some(err),
-            },
-        },
-        Err(EvalSignal::Observe { reason, data }) => PtcExecutionResult {
-            status: "observe",
-            value: data,
-            observe_reason: Some(reason),
-            kept: vm.kept,
-            child_calls,
-            error: None,
-        },
-        Err(EvalSignal::Throw(val)) => PtcExecutionResult {
-            status: "error",
-            value: Value::Null,
-            observe_reason: None,
-            kept: vm.kept,
-            child_calls,
-            error: Some(format!("Uncaught exception: {}", val.to_js_string())),
-        },
-        Err(EvalSignal::Fatal(msg)) => PtcExecutionResult {
-            status: "error",
-            value: Value::Null,
-            observe_reason: None,
-            kept: vm.kept,
-            child_calls,
-            error: Some(msg),
-        },
-        Err(EvalSignal::Break | EvalSignal::Continue) => PtcExecutionResult {
-            status: "error",
-            value: Value::Null,
-            observe_reason: None,
-            kept: vm.kept,
-            child_calls,
-            error: Some("SyntaxError: illegal break/continue outside loop".into()),
-        },
+                error: Some(format!("Uncaught exception: {}", val.to_js_string())),
+                stats,
+            }
+        }
+        Err(EvalSignal::Fatal(msg)) => {
+            let stats = vm.build_stats("error", tool_calls, 0);
+            PtcExecutionResult {
+                status: "error",
+                value: Value::Null,
+                observe_reason: None,
+                kept: vm.kept,
+                child_calls,
+                error: Some(msg),
+                stats,
+            }
+        }
+        Err(EvalSignal::Break | EvalSignal::Continue) => {
+            let stats = vm.build_stats("error", tool_calls, 0);
+            PtcExecutionResult {
+                status: "error",
+                value: Value::Null,
+                observe_reason: None,
+                kept: vm.kept,
+                child_calls,
+                error: Some("SyntaxError: illegal break/continue outside loop".into()),
+                stats,
+            }
+        }
     }
 }
 
@@ -3675,5 +3927,147 @@ mod tests {
         let r2 = execute_ptc_program("let x = 0; while (true) { x++; } return x;", &MockBridge);
         assert_eq!(r2.status, "error");
         assert!(r2.error.unwrap().contains("step ceiling"));
+    }
+
+    #[test]
+    fn ptc_tracks_execution_stats_payload_contract_and_live_hooks() {
+        struct HookBridge {
+            events: Mutex<Vec<String>>,
+        }
+        impl PtcHostBridge for HookBridge {
+            fn is_read_only(&self, tool_name: &str) -> bool {
+                tool_name != "mutate_thing"
+            }
+            fn invoke_tool(
+                &self,
+                tool_name: &str,
+                args: &Value,
+                call_index: usize,
+            ) -> PtcChildOutcome {
+                match tool_name {
+                    "echo_num" => PtcChildOutcome {
+                        call_id: format!("c{call_index}"),
+                        name: tool_name.into(),
+                        output: json!({"v": args["n"].as_i64().unwrap_or(0) * 10}).to_string(),
+                        is_error: false,
+                        read_only: true,
+                    },
+                    "truncated_read" => PtcChildOutcome {
+                        call_id: format!("c{call_index}"),
+                        name: tool_name.into(),
+                        output: json!({"truncated": true, "body": "partial"}).to_string(),
+                        is_error: false,
+                        read_only: true,
+                    },
+                    _ => PtcChildOutcome {
+                        call_id: format!("c{call_index}"),
+                        name: tool_name.into(),
+                        output: "failed".into(),
+                        is_error: true,
+                        read_only: true,
+                    },
+                }
+            }
+            fn search_catalog(&self, args: &Value) -> Value {
+                json!({"status": "ok", "query": args["query"], "items": []})
+            }
+            fn on_child_start(&self, tool_name: &str, _args: &Value, call_index: usize) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("start:{tool_name}:{call_index}"));
+            }
+            fn on_child_finish(&self, outcome: &PtcChildOutcome, call_index: usize) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("finish:{}:{call_index}", outcome.name));
+            }
+            fn on_catalog_search(&self, args: &Value, _result: &Value) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("search:{}", args["query"].as_str().unwrap_or("")));
+            }
+        }
+
+        let bridge = HookBridge {
+            events: Mutex::new(Vec::new()),
+        };
+        let code = r#"
+            const r = await tools.call("truncated_read", {});
+            const decoded = tools.value(r);
+            const [a, b] = await Promise.all([
+                tools.invoke("echo_num", {n: 2}),
+                tools.invoke("echo_num", {n: 3})
+            ]);
+            await catalog.search({query: "files"});
+            return { body: decoded.body, sum: a.v + b.v };
+        "#;
+        let res = execute_ptc_program(code, &bridge);
+        assert_eq!(res.status, "ok", "{:?}", res.error);
+        assert_eq!(res.stats.engine, "tofu_ptc_rust");
+        assert_eq!(res.stats.outcome, "completed");
+        assert_eq!(res.stats.tool_calls, 3);
+        assert_eq!(res.stats.successful_tool_calls, 3);
+        assert_eq!(res.stats.call_stages, 2);
+        assert_eq!(res.stats.parallel_stages, 1);
+        assert_eq!(res.stats.catalog_searches, 1);
+        assert_eq!(res.stats.result_reads, 1);
+        assert_eq!(res.stats.truncated_results, 1);
+        assert!(res.stats.steps > 0);
+        assert!(res.stats.output_bytes > 0);
+        assert!(res.stats.result_bytes > 0);
+
+        let (status, result, stats_json) = res.to_program_output_payload();
+        assert_eq!(status, "completed");
+        assert_eq!(result, json!({"body": "partial", "sum": 50}));
+        assert_eq!(stats_json["engine"], "tofu_ptc_rust");
+        assert_eq!(stats_json["outcome"], "completed");
+        assert_eq!(stats_json["tool_calls"], 3);
+        assert_eq!(stats_json["successful_tool_calls"], 3);
+        assert_eq!(stats_json["call_stages"], 2);
+        assert_eq!(stats_json["parallel_stages"], 1);
+        assert_eq!(stats_json["result_reads"], 1);
+        assert_eq!(
+            stats_json["result_delivery"]["outputBytes"],
+            json!(res.stats.output_bytes)
+        );
+        assert_eq!(stats_json["result_delivery"]["truncatedResults"], json!(1));
+        assert_eq!(serde_json::to_value(&res.stats).unwrap(), stats_json);
+
+        let events = bridge.events.lock().unwrap();
+        assert!(events.iter().any(|e| e == "start:truncated_read:0"));
+        assert!(events.iter().any(|e| e == "finish:truncated_read:0"));
+        assert!(events.iter().any(|e| e == "search:files"));
+        assert_eq!(events.iter().filter(|e| e.starts_with("start:")).count(), 3);
+        assert_eq!(
+            events.iter().filter(|e| e.starts_with("finish:")).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn ptc_observe_and_error_output_payloads_match_frontend_contract() {
+        let obs = execute_ptc_program(
+            r#"tools.observe("tool_not_done", { error: { code: "needs_approval" } });"#,
+            &MockBridge,
+        );
+        let (obs_status, obs_result, obs_stats) = obs.to_program_output_payload();
+        assert_eq!(obs_status, "completed");
+        assert_eq!(obs_stats["outcome"], "needs_model");
+        assert_eq!(obs_result["kind"], "observation");
+        assert_eq!(obs_result["reason"], "tool_not_done");
+        assert_eq!(obs_result["data"]["error"]["code"], "needs_approval");
+
+        let err = execute_ptc_program(r#"throw "boom";"#, &MockBridge);
+        let (err_status, err_result, err_stats) = err.to_program_output_payload();
+        assert_eq!(err_status, "error");
+        assert_eq!(err_stats["outcome"], "error");
+        assert_eq!(err_result["code"], "program_error");
+        assert!(err_result["message"]
+            .as_str()
+            .unwrap()
+            .contains("Uncaught exception: boom"));
     }
 }

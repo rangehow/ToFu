@@ -22,7 +22,7 @@ import {
   recordValue,
   boundedActivityText,
 } from './projection-values';
-import { isBatchGatewayName } from '../execution-gateway';
+import { effectiveGatewayToolArgs, isBatchGatewayName } from '../execution-gateway';
 import { isNativeProgramGateway } from '../program-gateway-presentation';
 
 function legacyGatewayValidationEntries(
@@ -278,7 +278,7 @@ export function visibleActivityEntries(
     // The ordered segment can hold input before its rich round does. Classify
     // the unified gateway using the same occurrence evidence as its card.
     return block.name === 'execute'
-      ? { ...round, toolName: block.name, toolArgs: block.input ?? round.toolArgs } : round;
+      ? { ...round, toolName: block.name, toolArgs: effectiveGatewayToolArgs(block.input, round.toolArgs) } : round;
   };
   /* A failed round likewise owns its terminal error inline (badge + the full
    * tool content), while the timeline's `failed` row repeats a log-policy-

@@ -8,6 +8,7 @@ import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import { commandCardContextHtml, commandCardDescriptionHtml, commandCardFoldChipHtml } from './command-card-chrome';
 import type { ToolCommandExecutionInteraction } from './tool-command-execution-presentation';
+import { isActiveToolStatus } from './tool-execution-groups';
 
 type UnknownRecord = Readonly<Record<string, unknown>>;
 type BoundedText = Readonly<{ value: string; truncated: boolean }>;
@@ -117,7 +118,8 @@ export function createToolBrowserExecutionPresentation(
   ): string {
     if (stringField(round, 'toolName') !== 'browser_execute_js') return '';
     const args = projectArguments(field(round, 'toolArgs'));
-    const running = stringField(round, 'status') === 'searching';
+    const statusText = stringField(round, 'status');
+    const running = isActiveToolStatus(statusText) && statusText.toLowerCase() !== 'queued';
     const error = stringField(round, 'status') === 'error'
       || stringField(metadata, 'badge') === 'error';
     const result = running ? EMPTY_TEXT : boundedText(field(round, 'toolContent'), RESULT_UNITS);

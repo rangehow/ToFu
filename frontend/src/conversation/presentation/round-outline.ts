@@ -14,6 +14,7 @@ import {
   hasAcceptedWorkUnit, isActiveToolStatus, programChildParentCallId, toolExecutionLlmRound,
   toolRoundAttention,
 } from './tool-execution-groups';
+import { effectiveGatewayToolArgs } from './execution-gateway';
 import { isNativeProgramGateway } from './program-gateway-presentation';
 import { summarizeProgramBatch, type ProgramBatchSummary } from './program-batch-presentation';
 
@@ -146,11 +147,13 @@ export interface ProgramBatchSection {
  * flight). Null for every other block. */
 function programCardValue(block: ConversationBlockViewModel, live: boolean): unknown {
   if (block.kind === 'program') return block.round;
-  if (block.kind !== 'tool' || !isNativeProgramGateway({
-    ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs,
+  if (block.kind !== 'tool') return null;
+  const gatewayArgs = effectiveGatewayToolArgs(block.input, block.round?.toolArgs);
+  if (!isNativeProgramGateway({
+    ...block.round, toolName: block.name, toolArgs: gatewayArgs,
   })) return null;
   const status = block.round?.status ?? block.result?.status;
-  return { ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs,
+  return { ...block.round, toolName: block.name, toolArgs: gatewayArgs,
     status: live ? status ?? 'pending' : isActiveToolStatus(status) ? undefined : status,
     result: block.result };
 }

@@ -80,6 +80,7 @@ pub(super) mod working_facts;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -195,6 +196,9 @@ pub struct ProductionToolPort {
     scratch_lease: OnceLock<Result<ScratchLease, String>>,
     #[cfg(unix)]
     working_files: Option<working_fact_files::TaskSources>,
+    gateway_child_round_seq: AtomicU64,
+    program_round_seq: AtomicU64,
+    used_program_call_ids: Mutex<std::collections::HashSet<String>>,
 }
 
 impl ProductionToolPort {
@@ -268,6 +272,9 @@ impl ProductionToolPort {
             scratch_lease: OnceLock::new(),
             #[cfg(unix)]
             working_files: None,
+            gateway_child_round_seq: AtomicU64::new(8_700_000),
+            program_round_seq: AtomicU64::new(8_800_000),
+            used_program_call_ids: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -520,6 +527,25 @@ impl ProductionToolPort {
 
     pub fn with_human_gates(mut self, gates: Arc<PendingHumanGateRegistry>) -> Self {
         self.human_gates = Some(gates);
+        self
+    }
+
+    #[cfg(unix)]
+    pub fn with_managed_file_write(
+        mut self,
+        data_root: PathBuf,
+        turn_id: impl Into<String>,
+        claim: super::storage_v2::WorkerClaim,
+    ) -> Self {
+        self.managed_file_write = Some(managed_file_write::Binding {
+            data_root,
+            turn_id: turn_id.into(),
+            claim,
+        });
+        self.tool_schemas.insert(
+            file_effect_inspection::NAME.into(),
+            file_effect_inspection::specification()["function"]["parameters"].clone(),
+        );
         self
     }
 
@@ -861,6 +887,37 @@ impl ToolPort for ProductionToolPort {
         publish: super::ports::ToolEventPublisher,
         cancel: &CancelToken,
     ) -> ToolRun {
+        self.run_with_live_events_in_llm_round(
+            call,
+            round,
+            round.saturating_sub(1),
+            operation_id,
+            publish,
+            cancel,
+        )
+    }
+
+    fn run_with_live_events_in_llm_round(
+        &self,
+        call: &ToolCall,
+        round: u32,
+        llm_round: u32,
+        operation_id: &str,
+        publish: super::ports::ToolEventPublisher,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        if crate::tools_catalog::gateway_schema::is_execution_gateway_name(&call.name) {
+            let run = self.run_execute_gateway_live(
+                call,
+                round,
+                llm_round,
+                operation_id,
+                Some(publish),
+                cancel,
+            );
+            self.pulse_tool_completion(call, &run);
+            return run;
+        }
         if let Some(tool) = self.client_tools.get(&call.name) {
             let Some(registry) = &self.registry else {
                 return ToolRun::RefusedBeforeEntry {
@@ -914,6 +971,9 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn requires_live_events(&self, name: &str) -> bool {
+        if crate::tools_catalog::gateway_schema::is_execution_gateway_name(name) {
+            return true;
+        }
         #[cfg(unix)]
         if tofu_contracts::project_file_write::supports_managed_replacement(name)
             && self.managed_file_write.is_some()
@@ -924,6 +984,9 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn permits_speculation(&self, call: &ToolCall) -> bool {
+        if crate::tools_catalog::gateway_schema::is_execution_gateway_name(&call.name) {
+            return false;
+        }
         call.name != "read_files"
             || serde_json::from_str::<Value>(&call.arguments)
                 .is_ok_and(|args| args["bind_sources"] != true)
@@ -1082,19 +1145,19 @@ impl ProductionToolPort {
         });
     }
 
-    fn run_inner(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
+    fn check_tool_admission(&self, call: &ToolCall, cancel: &CancelToken) -> Option<ToolRun> {
         if cancel.is_cancelled() {
-            return ToolRun::Cancelled { entered: false };
+            return Some(ToolRun::Cancelled { entered: false });
         }
         if self.plan_mode_soft_revoked.contains(&call.name) {
-            return ToolRun::RefusedBeforeEntry {
+            return Some(ToolRun::RefusedBeforeEntry {
                 reason: json!({
                     "code": "plan_mode_soft_revoked",
                     "tool": call.name,
                     "message": format!("Tool {:?} is revoked while Plan Mode is active; inspect read-only files and present a plan instead.", call.name),
                 })
                 .to_string(),
-            };
+            });
         }
         let tool_ns = if let Some(rest) = call.name.strip_prefix("mcp__") {
             rest.split_once("__").map(|(s, _)| s).unwrap_or("mcp")
@@ -1106,7 +1169,7 @@ impl ProductionToolPort {
             tool_ns,
             &self.disabled_rules,
         ) {
-            return ToolRun::RefusedBeforeEntry {
+            return Some(ToolRun::RefusedBeforeEntry {
                 reason: json!({
                     "code": "disabled_by_user",
                     "tool": call.name,
@@ -1114,31 +1177,38 @@ impl ProductionToolPort {
                     "message": format!("Tool {:?} is disabled for this conversation (matched rule {:?}).", call.name, rule),
                 })
                 .to_string(),
-            };
+            });
         }
         if self.disabled_tools.contains(&call.name) {
-            return ToolRun::RefusedBeforeEntry {
+            return Some(ToolRun::RefusedBeforeEntry {
                 reason: json!({
                     "code": "disabled_by_user",
                     "tool": call.name,
                     "message": format!("tool {:?} is disabled for this Turn", call.name),
                 })
                 .to_string(),
-            };
+            });
         }
         if self.session_role.is_coordination_role() && surface::is_direct_execution_tool(&call.name)
         {
-            return ToolRun::RefusedBeforeEntry {
+            return Some(ToolRun::RefusedBeforeEntry {
                 reason: format!(
                     "Dispatch-only {:?} cannot run {:?} directly; delegate execution to a Worker via delegate_project_work.",
                     self.session_role, call.name
                 ),
-            };
+            });
         }
         if self.dag_read_only && !self::tool_role_policy::dag_worker_tool(&call.name, false) {
-            return ToolRun::RefusedBeforeEntry {
+            return Some(ToolRun::RefusedBeforeEntry {
                 reason: "Read-only project worker tool scope".into(),
-            };
+            });
+        }
+        None
+    }
+
+    fn run_inner(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
+        if let Some(refused) = self.check_tool_admission(call, cancel) {
+            return refused;
         }
         let schema = self.tool_schemas.get(&call.name);
         let args: Value = match serde_json::from_str::<Value>(&call.arguments) {
@@ -1517,7 +1587,7 @@ impl ProductionToolPort {
                 }
                 "search_tools" => self.run_search_tools(&args),
                 "execute" | "execute_tools" | "execute_program" => {
-                    self.run_execute_gateway(&call.name, &args, cancel)
+                    self.run_execute_gateway_live(call, 1, 0, "", None, cancel)
                 }
                 "run_command" if args.get("workspace").is_some() || args.get("workspace_candidates").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
                     path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
@@ -2129,83 +2199,355 @@ impl ProductionToolPort {
         }
     }
 
-    fn invoke_gateway_child(
+    fn emit_live(
+        publish: Option<&super::ports::ToolEventPublisher>,
+        kind: &'static str,
+        fields: Value,
+    ) -> bool {
+        let Some(p) = publish else {
+            return true;
+        };
+        let Some(rx) = p(kind, fields) else {
+            return false;
+        };
+        rx.recv().unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_gateway_child_live(
         &self,
-        name: &str,
-        args: &Value,
+        outer_call_id: &str,
+        outer_operation_id: &str,
+        child_name: &str,
+        child_args: &Value,
+        supplied_call_id: Option<&str>,
         call_index: usize,
+        llm_round: u32,
+        source: &'static str,
+        parent_program_call_id: Option<&str>,
+        publish: Option<&super::ports::ToolEventPublisher>,
         cancel: &CancelToken,
     ) -> ptc_runtime::PtcChildOutcome {
-        let call_id = format!("gw_{}_{call_index}", self.task_id);
-        let read_only = self.effect_class(name) == EffectClass::ReadOnly;
-        if crate::tools_catalog::gateway_schema::is_gateway_tool_name(name) {
+        let child_round_num = self.gateway_child_round_seq.fetch_add(1, Ordering::SeqCst);
+        let child_call_id = supplied_call_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let prefix = if outer_call_id.trim().is_empty() {
+                    format!("gw_{}", self.task_id)
+                } else {
+                    outer_call_id.trim().to_owned()
+                };
+                format!("{prefix}__gw_{child_round_num}_{call_index}")
+            });
+        let effect_class = self.effect_class(child_name);
+        let read_only = effect_class == EffectClass::ReadOnly;
+        if crate::tools_catalog::gateway_schema::is_gateway_tool_name(child_name) {
             return ptc_runtime::PtcChildOutcome {
-                call_id,
-                name: name.to_owned(),
+                call_id: child_call_id,
+                name: child_name.to_owned(),
                 output: format!(
-                    "Error: nested gateway call '{name}' is not permitted inside execute"
+                    "Error: nested gateway call '{child_name}' is not permitted inside execute"
                 ),
                 is_error: true,
                 read_only: true,
             };
         }
+
+        let args_str = serde_json::to_string(child_args).unwrap_or_else(|_| "{}".to_owned());
+        let start_disp = tofu_tasks::tool_display::format_tool_start(child_name, child_args);
+        let t_start = super::serve::now_unix_ms() as f64;
+        let llm_round_i64 = i64::from(llm_round);
+
+        let mut start_obj = Map::new();
+        start_obj.insert("roundNum".into(), json!(child_round_num as i64));
+        start_obj.insert("llmRound".into(), json!(llm_round_i64));
+        start_obj.insert("toolCallId".into(), json!(child_call_id));
+        start_obj.insert("toolName".into(), json!(child_name));
+        start_obj.insert("query".into(), json!(start_disp.query));
+        start_obj.insert("toolArgs".into(), json!(args_str));
+        start_obj.insert("status".into(), json!("searching"));
+        start_obj.insert("attentionKind".into(), json!(start_disp.attention_kind));
+        start_obj.insert("source".into(), json!(source));
+        start_obj.insert("tStart".into(), json!(t_start));
+        for (k, v) in start_disp.extra_fields {
+            start_obj.entry(k).or_insert(v);
+        }
+        if let Some(pid) = parent_program_call_id {
+            start_obj.insert("parentToolCallId".into(), json!(pid));
+            start_obj.insert("programCallId".into(), json!(pid));
+        }
+        let _ = Self::emit_live(publish, "tool_start", Value::Object(start_obj));
+
         let child_call = ToolCall {
-            id: call_id.clone(),
-            name: name.to_owned(),
-            arguments: args.to_string(),
+            id: child_call_id.clone(),
+            name: child_name.to_owned(),
+            arguments: args_str.clone(),
         };
-        match self.run_inner(&child_call, cancel) {
-            ToolRun::Finished { output, is_error } => ptc_runtime::PtcChildOutcome {
-                call_id,
-                name: name.to_owned(),
-                output,
-                is_error,
-                read_only,
-            },
-            ToolRun::RefusedBeforeEntry { reason } => ptc_runtime::PtcChildOutcome {
-                call_id,
-                name: name.to_owned(),
-                output: format!("Refused: {reason}"),
-                is_error: true,
-                read_only,
-            },
-            ToolRun::Cancelled { .. } => ptc_runtime::PtcChildOutcome {
-                call_id,
-                name: name.to_owned(),
-                output: "Cancelled".into(),
-                is_error: true,
-                read_only,
-            },
-            ToolRun::LostAfterEntry { detail } => ptc_runtime::PtcChildOutcome {
-                call_id,
-                name: name.to_owned(),
-                output: format!("Lost after entry: {detail}"),
-                is_error: true,
-                read_only,
-            },
+        let policy = super::tool_effect::RecoveryPolicy::from(effect_class);
+        let child_op_id = {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(
+                format!(
+                    "{}\0{}\0{child_round_num}\0{call_index}\0{child_call_id}",
+                    self.task_id, outer_operation_id
+                )
+                .as_bytes(),
+            );
+            digest[..16]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let planned = super::tool_effect::plan_effect(
+            &child_call,
+            child_round_num as i64,
+            policy,
+            super::tool_effect::EffectScope::Attempt,
+            child_op_id.clone(),
+        );
+        let mut effect = planned.effect;
+        let run = if let Some(mut intent) = planned.intent {
+            if let Some(obj) = intent.as_object_mut() {
+                obj.insert("llmRound".into(), json!(llm_round_i64));
+                obj.insert("toolArgs".into(), json!(args_str));
+                obj.insert("query".into(), json!(start_disp.query));
+            }
+            if !Self::emit_live(publish, "tool_effect", intent) {
+                effect.state = super::tool_effect::EffectState::NotStarted;
+                ToolRun::RefusedBeforeEntry {
+                    reason: super::tool_effect::INTENT_NOT_ACKNOWLEDGED.to_owned(),
+                }
+            } else if cancel.is_cancelled() {
+                effect.state = super::tool_effect::EffectState::NotStarted;
+                ToolRun::RefusedBeforeEntry {
+                    reason: "cancelled before entry".to_owned(),
+                }
+            } else {
+                self.dispatch_gateway_child(
+                    &child_call,
+                    child_round_num,
+                    llm_round_i64,
+                    &child_op_id,
+                    publish,
+                    cancel,
+                )
+            }
+        } else {
+            self.dispatch_gateway_child(
+                &child_call,
+                child_round_num,
+                llm_round_i64,
+                &child_op_id,
+                publish,
+                cancel,
+            )
+        };
+
+        let settled_effect = super::tool_effect::settle_effect(&effect, &run);
+        let (output, is_error, status, is_refused) = match &run {
+            ToolRun::Finished { output, is_error } => (
+                output.clone(),
+                *is_error,
+                if *is_error { "error" } else { "done" },
+                false,
+            ),
+            ToolRun::RefusedBeforeEntry { reason } => {
+                (format!("Refused: {reason}"), true, "rejected", true)
+            }
+            ToolRun::Cancelled { .. } => ("Cancelled".into(), true, "aborted", false),
+            ToolRun::LostAfterEntry { detail } => {
+                (format!("Lost after entry: {detail}"), true, "error", false)
+            }
             ToolRun::Raised {
                 class,
                 type_name,
                 detail,
-            } => ptc_runtime::PtcChildOutcome {
-                call_id,
-                name: name.to_owned(),
-                output: format!("Raised {class:?} ({type_name}): {detail}"),
-                is_error: true,
-                read_only,
-            },
+            } => (
+                format!("Raised {class:?} ({type_name}): {detail}"),
+                true,
+                "error",
+                false,
+            ),
+        };
+
+        let res_disp =
+            tofu_tasks::tool_display::format_tool_result(child_name, child_args, &output, is_error);
+        let effective_query = res_disp.query_override.unwrap_or(start_disp.query);
+
+        if !read_only {
+            let settlement = json!({
+                "type": "tool_effect",
+                "roundNum": child_round_num as i64,
+                "llmRound": llm_round_i64,
+                "toolName": child_name,
+                "toolCallId": child_call_id,
+                "toolArgs": args_str,
+                "query": effective_query,
+                "executionEffect": settled_effect.to_json(),
+                "toolContent": output,
+                "isError": is_error,
+            });
+            let _ = Self::emit_live(publish, "tool_effect", settlement);
+        }
+
+        let t_end = super::serve::now_unix_ms() as f64;
+        let rejection_val = is_refused.then(|| {
+            json!({
+                "kind": "refused_before_entry",
+                "tool": child_name,
+                "attempted": args_str,
+                "reason": output,
+            })
+        });
+
+        if res_disp.results.is_some() || !res_disp.extra_fields.is_empty() || is_refused {
+            let mut res_obj = Map::new();
+            res_obj.insert("roundNum".into(), json!(child_round_num as i64));
+            res_obj.insert("llmRound".into(), json!(llm_round_i64));
+            res_obj.insert("toolCallId".into(), json!(child_call_id));
+            res_obj.insert("toolName".into(), json!(child_name));
+            res_obj.insert("query".into(), json!(effective_query));
+            res_obj.insert(
+                "results".into(),
+                Value::Array(res_disp.results.unwrap_or_default()),
+            );
+            res_obj.insert("status".into(), json!(status));
+            res_obj.insert("tStart".into(), json!(t_start));
+            res_obj.insert("tEnd".into(), json!(t_end));
+            for (k, v) in res_disp.extra_fields {
+                res_obj.entry(k).or_insert(v);
+            }
+            if let Some(ref rej) = rejection_val {
+                res_obj.insert("rejection".into(), rej.clone());
+                res_obj.insert("_rejected".into(), rej.clone());
+            }
+            let _ = Self::emit_live(publish, "tool_result", Value::Object(res_obj));
+        }
+
+        let mut comp_obj = Map::new();
+        comp_obj.insert("roundNum".into(), json!(child_round_num as i64));
+        comp_obj.insert("llmRound".into(), json!(llm_round_i64));
+        comp_obj.insert("toolCallId".into(), json!(child_call_id));
+        comp_obj.insert("toolName".into(), json!(child_name));
+        comp_obj.insert("toolContent".into(), json!(output));
+        comp_obj.insert("isError".into(), json!(is_error));
+        comp_obj.insert("status".into(), json!(status));
+        comp_obj.insert("tStart".into(), json!(t_start));
+        comp_obj.insert("tEnd".into(), json!(t_end));
+        if let Some(ref rej) = rejection_val {
+            comp_obj.insert("rejection".into(), rej.clone());
+            comp_obj.insert("_rejected".into(), rej.clone());
+        }
+        let _ = Self::emit_live(publish, "tool_complete", Value::Object(comp_obj));
+
+        ptc_runtime::PtcChildOutcome {
+            call_id: child_call_id,
+            name: child_name.to_owned(),
+            output,
+            is_error,
+            read_only,
         }
     }
 
-    fn run_execute_gateway(
+    fn dispatch_gateway_child(
         &self,
-        gateway_name: &str,
-        args: &Value,
+        child_call: &ToolCall,
+        child_round_num: u64,
+        llm_round_i64: i64,
+        child_op_id: &str,
+        publish: Option<&super::ports::ToolEventPublisher>,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        let child_publish = publish.map(|outer| {
+            let outer = Arc::clone(outer);
+            let child_call_id = child_call.id.clone();
+            Arc::new(move |kind: &'static str, mut fields: Value| {
+                if let Some(obj) = fields.as_object_mut() {
+                    obj.entry("roundNum".to_owned())
+                        .or_insert_with(|| json!(child_round_num as i64));
+                    obj.entry("toolCallId".to_owned())
+                        .or_insert_with(|| json!(child_call_id));
+                    obj.entry("llmRound".to_owned())
+                        .or_insert_with(|| json!(llm_round_i64));
+                }
+                outer(kind, fields)
+            }) as super::ports::ToolEventPublisher
+        });
+
+        if let Some(tool) = self.client_tools.get(&child_call.name) {
+            let Some(registry) = &self.registry else {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: "Client tool execution has no active Turn owner.".into(),
+                };
+            };
+            let Some(child_pub) = child_publish else {
+                return ToolRun::RefusedBeforeEntry {
+                    reason: "Client tool execution requires a live event publisher.".into(),
+                };
+            };
+            let run = tool.invoke(
+                registry,
+                self.owner_user_id,
+                &self.task_id,
+                child_call,
+                child_pub,
+            );
+            self.pulse_tool_completion(child_call, &run);
+            return run;
+        }
+
+        let _events =
+            self.registry
+                .as_ref()
+                .zip(child_publish)
+                .and_then(|(registry, child_pub)| {
+                    (self.command_stdin && child_call.name == "run_command")
+                        .then(|| {
+                            registry.attach_command_events(
+                                &self.task_id,
+                                &child_call.id,
+                                child_op_id,
+                                child_pub,
+                            )
+                        })
+                        .flatten()
+                });
+        self.run_in_round(child_call, child_round_num as u32, cancel)
+    }
+
+    fn run_execute_gateway_live(
+        &self,
+        call: &ToolCall,
+        _round: u32,
+        llm_round: u32,
+        operation_id: &str,
+        publish: Option<super::ports::ToolEventPublisher>,
         cancel: &CancelToken,
     ) -> ToolRun {
         use crate::tools_catalog::{gateway_schema, gateway_search};
 
-        let normalized = match gateway_name {
+        if let Some(refused) = self.check_tool_admission(call, cancel) {
+            drop(publish);
+            return refused;
+        }
+        let schema = self.tool_schemas.get(&call.name);
+        let args: Value = match serde_json::from_str::<Value>(&call.arguments) {
+            Ok(v) if v.is_object() => v,
+            _ => match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema) {
+                Ok(repaired) => repaired.args,
+                Err(failure) => {
+                    drop(publish);
+                    return ToolRun::Finished {
+                        output: format!("Error: invalid tool arguments JSON: {}", failure.message),
+                        is_error: true,
+                    };
+                }
+            },
+        };
+
+        let normalized = match call.name.as_str() {
             gateway_schema::EXECUTE_PROGRAM_NAME => {
                 let Some(code) = args
                     .get("code")
@@ -2213,6 +2555,7 @@ impl ProductionToolPort {
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                 else {
+                    drop(publish);
                     return ToolRun::Finished {
                         output: "Error: execute_program requires non-empty code".into(),
                         is_error: true,
@@ -2228,24 +2571,26 @@ impl ProductionToolPort {
                 {
                     json!({"program": prog})
                 } else {
-                    match gateway_search::normalize_unified_execute_payload(args) {
+                    match gateway_search::normalize_unified_execute_payload(&args) {
                         Ok(v) => v,
                         Err(err) => {
+                            drop(publish);
                             return ToolRun::Finished {
                                 output: format!("Error: {err}"),
                                 is_error: true,
-                            }
+                            };
                         }
                     }
                 }
             }
-            _ => match gateway_search::normalize_unified_execute_payload(args) {
+            _ => match gateway_search::normalize_unified_execute_payload(&args) {
                 Ok(v) => v,
                 Err(err) => {
+                    drop(publish);
                     return ToolRun::Finished {
                         output: format!("Error: {err}"),
                         is_error: true,
-                    }
+                    };
                 }
             },
         };
@@ -2253,14 +2598,58 @@ impl ProductionToolPort {
         // Programmatic Tool Calling (async JS sandbox)
         if let Some(program) = normalized.get("program").and_then(Value::as_str) {
             if !self.ptc_enabled {
+                drop(publish);
                 return ToolRun::Finished {
                     output: "Error: programmatic JavaScript execution is disabled for this Turn; submit a JSON calls batch instead.".into(),
                     is_error: true,
                 };
             }
+            let program_call_id = {
+                let mut used = self
+                    .used_program_call_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tofu_tasks::tool_display::mint_program_call_id(&call.id, &mut used)
+            };
+            let program_round_num = self.program_round_seq.fetch_add(1, Ordering::SeqCst);
+            let t_start = super::serve::now_unix_ms() as f64;
+            let llm_round_i64 = i64::from(llm_round);
+            let limits = json!({
+                "maxChildCalls": ptc_runtime::PTC_MAX_CHILD_CALLS,
+                "maxCatalogSearches": ptc_runtime::PTC_MAX_CATALOG_SEARCHES,
+                "maxSteps": ptc_runtime::PTC_MAX_STEPS,
+                "maxCallDepth": ptc_runtime::PTC_MAX_CALL_DEPTH,
+                "maxResultBytes": ptc_runtime::PTC_MAX_RESULT_BYTES,
+                "maxSourceBytes": ptc_runtime::PTC_MAX_SOURCE_BYTES,
+            });
+            let _ = Self::emit_live(
+                publish.as_ref(),
+                "program_start",
+                json!({
+                    "roundNum": program_round_num as i64,
+                    "llmRound": llm_round_i64,
+                    "programCallId": program_call_id,
+                    "code": program,
+                    "childCallIds": [],
+                    "childToolNames": [],
+                    "limits": limits,
+                    "source": "execute_program",
+                    "backend": "local_javascript",
+                    "status": "running",
+                    "tStart": t_start,
+                }),
+            );
+
             struct PortPtcBridge<'a> {
                 port: &'a ProductionToolPort,
+                outer_call_id: &'a str,
+                outer_operation_id: &'a str,
+                llm_round: u32,
+                program_round_num: u64,
+                program_call_id: &'a str,
+                publish: Option<&'a super::ports::ToolEventPublisher>,
                 cancel: &'a CancelToken,
+                children: Mutex<(Vec<String>, Vec<String>)>,
             }
             impl ptc_runtime::PtcHostBridge for PortPtcBridge<'_> {
                 fn is_read_only(&self, tool_name: &str) -> bool {
@@ -2272,15 +2661,87 @@ impl ProductionToolPort {
                     args: &Value,
                     call_index: usize,
                 ) -> ptc_runtime::PtcChildOutcome {
-                    self.port
-                        .invoke_gateway_child(tool_name, args, call_index, self.cancel)
+                    let outcome = self.port.invoke_gateway_child_live(
+                        self.outer_call_id,
+                        self.outer_operation_id,
+                        tool_name,
+                        args,
+                        None,
+                        call_index,
+                        self.llm_round,
+                        "execute_program",
+                        Some(self.program_call_id),
+                        self.publish,
+                        self.cancel,
+                    );
+                    let snapshot = {
+                        let mut guard = self.children.lock().unwrap_or_else(|e| e.into_inner());
+                        if !guard.0.contains(&outcome.call_id) {
+                            guard.0.push(outcome.call_id.clone());
+                            guard.1.push(outcome.name.clone());
+                        }
+                        (guard.0.clone(), guard.1.clone())
+                    };
+                    let _ = ProductionToolPort::emit_live(
+                        self.publish,
+                        "program_progress",
+                        json!({
+                            "roundNum": self.program_round_num as i64,
+                            "llmRound": i64::from(self.llm_round),
+                            "programCallId": self.program_call_id,
+                            "childCallIds": snapshot.0,
+                            "childToolNames": snapshot.1,
+                            "source": "execute_program",
+                            "backend": "local_javascript",
+                            "status": "running",
+                        }),
+                    );
+                    outcome
                 }
                 fn search_catalog(&self, args: &Value) -> Value {
                     self.port.search_tools_value(args)
                 }
             }
-            let bridge = PortPtcBridge { port: self, cancel };
+
+            let bridge = PortPtcBridge {
+                port: self,
+                outer_call_id: &call.id,
+                outer_operation_id: operation_id,
+                llm_round,
+                program_round_num,
+                program_call_id: &program_call_id,
+                publish: publish.as_ref(),
+                cancel,
+                children: Mutex::new((Vec::new(), Vec::new())),
+            };
             let outcome = ptc_runtime::execute_ptc_program(program, &bridge);
+            let (child_call_ids, child_tool_names) = {
+                let guard = bridge.children.lock().unwrap_or_else(|e| e.into_inner());
+                (guard.0.clone(), guard.1.clone())
+            };
+            drop(bridge);
+            let (program_status, program_result, program_stats) =
+                outcome.to_program_output_payload();
+            let t_end = super::serve::now_unix_ms() as f64;
+            let _ = Self::emit_live(
+                publish.as_ref(),
+                "program_output",
+                json!({
+                    "roundNum": program_round_num as i64,
+                    "llmRound": llm_round_i64,
+                    "programCallId": program_call_id,
+                    "result": program_result,
+                    "stats": program_stats,
+                    "status": program_status,
+                    "childCallIds": child_call_ids,
+                    "childToolNames": child_tool_names,
+                    "source": "execute_program",
+                    "backend": "local_javascript",
+                    "tStart": t_start,
+                    "tEnd": t_end,
+                }),
+            );
+            drop(publish);
             let is_error = outcome.status == "error";
             return ToolRun::Finished {
                 output: outcome.to_json().to_string(),
@@ -2290,6 +2751,7 @@ impl ProductionToolPort {
 
         // JSON `calls` batch execution (parallel scoped threads when all calls are ReadOnly)
         let Some(calls) = normalized.get("calls").and_then(Value::as_array) else {
+            drop(publish);
             return ToolRun::Finished {
                 output: "Error: execute requires calls array or program".into(),
                 is_error: true,
@@ -2313,14 +2775,29 @@ impl ProductionToolPort {
             .iter()
             .all(|(name, _, _)| self.effect_class(name) == EffectClass::ReadOnly);
         let run_parallel = execution != "sequential" && all_readonly && parsed_calls.len() > 1;
+        let pub_ref = publish.as_ref();
 
         let outcomes: Vec<ptc_runtime::PtcChildOutcome> = if run_parallel {
             std::thread::scope(|s| {
                 let handles: Vec<_> = parsed_calls
                     .iter()
                     .enumerate()
-                    .map(|(idx, (name, call_args, _))| {
-                        s.spawn(move || self.invoke_gateway_child(name, call_args, idx, cancel))
+                    .map(|(idx, (name, call_args, supplied_id))| {
+                        s.spawn(move || {
+                            self.invoke_gateway_child_live(
+                                &call.id,
+                                operation_id,
+                                name,
+                                call_args,
+                                supplied_id.as_deref(),
+                                idx,
+                                llm_round,
+                                "execute_calls",
+                                None,
+                                pub_ref,
+                                cancel,
+                            )
+                        })
                     })
                     .collect();
                 handles
@@ -2330,25 +2807,37 @@ impl ProductionToolPort {
             })
         } else {
             let mut out = Vec::with_capacity(parsed_calls.len());
-            for (idx, (name, call_args, _)) in parsed_calls.iter().enumerate() {
+            for (idx, (name, call_args, supplied_id)) in parsed_calls.iter().enumerate() {
                 if cancel.is_cancelled() {
                     break;
                 }
-                out.push(self.invoke_gateway_child(name, call_args, idx, cancel));
+                out.push(self.invoke_gateway_child_live(
+                    &call.id,
+                    operation_id,
+                    name,
+                    call_args,
+                    supplied_id.as_deref(),
+                    idx,
+                    llm_round,
+                    "execute_calls",
+                    None,
+                    pub_ref,
+                    cancel,
+                ));
             }
             out
         };
+        drop(publish);
 
         let mut any_error = false;
         let results: Vec<Value> = outcomes
             .into_iter()
-            .zip(parsed_calls.iter())
-            .map(|(res, (_, _, supplied_id))| {
+            .map(|res| {
                 if res.is_error {
                     any_error = true;
                 }
                 json!({
-                    "call_id": supplied_id.clone().unwrap_or(res.call_id),
+                    "call_id": res.call_id,
                     "name": res.name,
                     "status": if res.is_error { "error" } else { "ok" },
                     "is_error": res.is_error,

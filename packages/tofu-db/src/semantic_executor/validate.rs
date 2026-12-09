@@ -455,6 +455,7 @@ pub(super) fn normalized_turn_projection(mut projection: Map<String, Value>) -> 
             },
         );
     }
+    crate::turn::fold_projection_initiator(&mut projection);
     projection
 }
 
@@ -507,6 +508,47 @@ pub(super) fn normalized_turn_projection_raw(
             Some(text) => text,
         };
         projection.insert("content".to_owned(), content);
+    }
+    if projection.contains_key("initiator") {
+        let mut origin_subset = Map::new();
+        for key in [
+            "initiator",
+            "origin",
+            "_initiator",
+            "_peerMessage",
+            "_peerHuman",
+            "_fromConv",
+            "_brainDispatch",
+            "_brainEpic",
+            "_isVirtualUser",
+            "_autopilotRunId",
+            "_proactive",
+            "_proactiveTaskId",
+            "_timer",
+            "_swarmAutoContinue",
+            "_boardTaskId",
+            "boardTaskId",
+        ] {
+            if let Some(raw) = projection.get(key) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(raw.get()) {
+                    origin_subset.insert(key.to_owned(), parsed);
+                }
+            }
+        }
+        crate::turn::fold_projection_initiator(&mut origin_subset);
+        projection.remove("initiator");
+        match origin_subset.remove("origin") {
+            Some(origin) => {
+                if let Ok(encoded) = serde_json::to_string(&origin) {
+                    if let Ok(raw) = serde_json::value::RawValue::from_string(encoded) {
+                        projection.insert("origin".to_owned(), raw);
+                    }
+                }
+            }
+            None => {
+                projection.remove("origin");
+            }
+        }
     }
     projection
 }

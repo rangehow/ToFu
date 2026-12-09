@@ -236,6 +236,10 @@ fn legacy_initiator(projection: &Obj) -> OpResult<String> {
     if value_in(declared, VALID_INITIATORS)? {
         return Ok(python_str(declared));
     }
+    let top_level = get(projection, "initiator");
+    if value_in(top_level, VALID_INITIATORS)? {
+        return Ok(python_str(top_level));
+    }
     let flag = |key: &str| truthy(get(projection, key));
     Ok(if flag("_peerMessage") {
         if flag("_peerHuman") {
@@ -320,7 +324,8 @@ fn normalize_origin(projection: &Obj) -> OpResult<Option<Obj>> {
         "boardTaskId",
     ]
     .iter()
-    .any(|key| !get(projection, key).is_null());
+    .any(|key| !get(projection, key).is_null())
+        || value_in(get(projection, "initiator"), VALID_INITIATORS)?;
     if initiator == "human" && origin.is_empty() && !has_legacy_origin {
         return Ok(None);
     }
@@ -1475,5 +1480,16 @@ mod forwarded_fields_tests {
             normalized.get("origin").and_then(Value::as_object).and_then(|origin| origin.get("initiator")),
             Some(&json!("proactive"))
         );
+
+        let operator_only = normalize_projection_document(&json!({
+            "content": "operator repair notice",
+            "initiator": "operator",
+        }))
+        .expect("normalizes operator top-level initiator");
+        assert!(
+            !operator_only.contains_key("initiator"),
+            "top-level operator initiator must not leak: {operator_only:?}"
+        );
+        assert_eq!(operator_only.get("origin"), Some(&json!({"blockId": "origin", "initiator": "operator"})));
     }
 }

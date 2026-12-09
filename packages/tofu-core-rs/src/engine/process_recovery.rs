@@ -20,7 +20,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,10 +38,11 @@ use super::recovery::{
     RetireSourceRequest,
 };
 use super::redaction::ExactValueRedactor;
+use super::serve::LiveProjection;
 use super::session::{run, run_with_content, Ports, SessionConfig, SessionOutcome};
 use super::storage_v2::{
-    complete_worker_job, read_turn_record, CheckpointArchive, PreparedTurnEvent, SteerRequeue,
-    StorageIdentity, StorageProjection, StorageV2DurableStore,
+    complete_worker_job, read_turn_record, CheckpointArchive, SteerRequeue, StorageIdentity,
+    StorageV2DurableStore,
 };
 use super::types::{EffectClass, Message, ProviderOutcome, RaisedClass, Role, ToolCall, ToolRun};
 
@@ -202,177 +202,6 @@ fn load_storage_config(path: &Path) -> Result<AuthorityConfig, String> {
         owner_user_id,
         authority_id,
     })
-}
-
-/// Maintains the Turn projection (`content`, `thinking`, `toolRounds`) in lockstep
-/// with committed engine events, using strict CAS revisions and ascending task-log
-/// sequences.
-struct LiveProjection {
-    next_sequence: AtomicU64,
-    next_revision: AtomicU64,
-    state: Mutex<ProjectionAccumulator>,
-}
-
-struct ProjectionAccumulator {
-    content: String,
-    thinking: String,
-    tool_rounds: Vec<Value>,
-    projection_initialized: bool,
-}
-
-impl LiveProjection {
-    fn new(base_revision: u64, initial_content: String, initial_tool_rounds: Vec<Value>) -> Self {
-        Self {
-            next_sequence: AtomicU64::new(1),
-            next_revision: AtomicU64::new(base_revision),
-            state: Mutex::new(ProjectionAccumulator {
-                content: initial_content,
-                thinking: String::new(),
-                tool_rounds: initial_tool_rounds,
-                projection_initialized: false,
-            }),
-        }
-    }
-
-    fn current_content(&self) -> String {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .content
-            .clone()
-    }
-}
-
-impl StorageProjection for LiveProjection {
-    fn prepare(
-        &self,
-        _identity: &StorageIdentity,
-        event: &Value,
-        terminal: Option<&Value>,
-    ) -> Result<PreparedTurnEvent, StoreError> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let event_type_str = event.get("type").and_then(Value::as_str);
-        if terminal.is_none() && event_type_str == Some("delta") && guard.projection_initialized {
-            let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
-            let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
-            let delta_bytes = content_chunk.len().saturating_add(thinking_chunk.len());
-            if delta_bytes
-                <= tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES
-            {
-                if !content_chunk.is_empty() {
-                    guard.content.push_str(content_chunk);
-                }
-                if !thinking_chunk.is_empty() {
-                    guard.thinking.push_str(thinking_chunk);
-                }
-                let mut ops = Vec::with_capacity(2);
-                if !content_chunk.is_empty() {
-                    ops.push(
-                        json!({"op": "append_text", "path": ["content"], "value": content_chunk}),
-                    );
-                }
-                if !thinking_chunk.is_empty() {
-                    ops.push(
-                        json!({"op": "append_text", "path": ["thinking"], "value": thinking_chunk}),
-                    );
-                }
-                let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
-                let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
-                return Ok(PreparedTurnEvent {
-                    projection: Map::new(),
-                    patch_operations: Some(ops),
-                    base_revision,
-                    status: "running".to_owned(),
-                    settlement: Map::new(),
-                    error: Value::Null,
-                    event_type: "projection_updated".to_owned(),
-                    event_payload: json!({"updateKind": event["type"]})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                    sequence: seq,
-                    now_ms: now_unix_ms(),
-                });
-            }
-        }
-        match event_type_str {
-            Some("delta") => {
-                if let Some(chunk) = event.get("content").and_then(Value::as_str) {
-                    guard.content.push_str(chunk);
-                }
-                if let Some(chunk) = event.get("thinking").and_then(Value::as_str) {
-                    guard.thinking.push_str(chunk);
-                }
-            }
-            Some("delta_reset" | "retry_reset") => {
-                guard.content.clear();
-                guard.thinking.clear();
-            }
-            Some("tool_effect") => {
-                let state = event["executionEffect"]["state"].as_str().unwrap_or("");
-                if matches!(state, "returned" | "not_started" | "unknown") {
-                    guard.tool_rounds.push(json!({
-                        "toolCallId": event["toolCallId"],
-                        "toolName": event["toolName"],
-                        "executionEffect": event["executionEffect"],
-                        "toolContent": event["toolContent"],
-                        "status": if event["isError"] == true { "error" } else { "done" },
-                    }));
-                }
-            }
-            _ => {}
-        }
-        let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
-        let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
-        let projection = json!({
-            "content": guard.content,
-            "thinking": guard.thinking,
-            "toolRounds": guard.tool_rounds,
-        })
-        .as_object()
-        .unwrap()
-        .clone();
-        let (status, event_type, settlement) = if let Some(summary) = terminal {
-            let status = match summary.get("status").and_then(Value::as_str) {
-                Some("aborted") => "interrupted",
-                Some("error") => "failed",
-                _ => "completed",
-            };
-            (
-                status.to_owned(),
-                "terminal_settlement".to_owned(),
-                json!({
-                    "outcome": status,
-                    "finishReason": summary.get("finishReason").cloned().unwrap_or(Value::Null),
-                })
-                .as_object()
-                .unwrap()
-                .clone(),
-            )
-        } else {
-            (
-                "running".to_owned(),
-                "projection_updated".to_owned(),
-                Map::new(),
-            )
-        };
-        guard.projection_initialized = true;
-        Ok(PreparedTurnEvent {
-            projection,
-            patch_operations: None,
-            base_revision,
-            status,
-            settlement,
-            error: Value::Null,
-            event_type,
-            event_payload: json!({"updateKind": event["type"]})
-                .as_object()
-                .unwrap()
-                .clone(),
-            sequence: seq,
-            now_ms: now_unix_ms(),
-        })
-    }
 }
 
 struct NoopRequeue;
@@ -957,6 +786,8 @@ fn run_initial(
     let archive_id = format!("ckpt-{attempt_id}");
     let projection = Arc::new(LiveProjection::new(
         base_revision,
+        1,
+        String::new(),
         String::new(),
         Vec::new(),
     ));
@@ -1125,7 +956,9 @@ fn run_resume(
         .collect();
     let projection = Arc::new(LiveProjection::new(
         adopted.projection_revision,
+        1,
         adopted.committed_content.clone(),
+        adopted.committed_thinking.clone(),
         initial_rounds,
     ));
     let store = StorageV2DurableStore::new(

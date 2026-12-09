@@ -178,6 +178,20 @@ pub trait ToolPort: Send + Sync {
         self.run_in_round(call, round, cancel)
     }
 
+    /// Execute a call with its per-tool occurrence `round`, zero-based
+    /// originating model round `llm_round`, and live event publisher.
+    fn run_with_live_events_in_llm_round(
+        &self,
+        call: &ToolCall,
+        round: u32,
+        _llm_round: u32,
+        operation_id: &str,
+        publish: ToolEventPublisher,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        self.run_with_live_events(call, round, operation_id, publish, cancel)
+    }
+
     fn prepare_human_guidance<'a>(
         &'a self,
         _call: &ToolCall,

@@ -1,11 +1,14 @@
 /** Render-scoped batch membership and title indexes; first matching context occurrence preserves wire semantics. */
 import { computeToolBatches, type ToolRoundBatch } from '../../presentation/tool-execution-groups';
 import { deriveSiblingTitleDiscriminators } from '../../presentation/tool-sibling-titles';
+import { isBatchExecutionGateway } from '../../presentation/execution-gateway';
 import type { ToolGroupRound } from './contracts';
 
 import { programOwnsGateway } from '../../presentation/program-activity';
 export function createToolGroupContext(rounds: readonly ToolGroupRound[]) {
-  const groups = computeToolBatches(rounds.filter(round => !programOwnsGateway(round, rounds)));
+  const groups = computeToolBatches(
+    rounds.filter(round => !isBatchExecutionGateway(round) && !programOwnsGateway(round, rounds)),
+  );
   const byObject = new Map<ToolGroupRound, number>();
   const byId = new Map<string, number>();
   groups.forEach((group, index) => {
@@ -37,7 +40,8 @@ export function createStandaloneTitleIndex() {
     if (round.toolCallId == null) return '';
     let index = cache.get(rounds);
     if (!index || index.length !== rounds.length) {
-      index = { length: rounds.length, titles: deriveSiblingTitleDiscriminators(computeToolBatches(rounds)) };
+      const visible = rounds.filter(item => !isBatchExecutionGateway(item));
+      index = { length: rounds.length, titles: deriveSiblingTitleDiscriminators(computeToolBatches(visible)) };
       cache.set(rounds, index);
     }
     return index.titles.get(String(round.toolCallId)) || '';

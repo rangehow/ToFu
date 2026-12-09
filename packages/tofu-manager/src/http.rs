@@ -562,28 +562,22 @@ impl Server {
         }
     }
 
-    fn reload_candidate_executable(&self) -> PathBuf {
-        if let Ok(explicit) = std::env::var("TOFU_MANAGER_BINARY") {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() {
-                let candidate = PathBuf::from(trimmed);
-                if crate::server_binary::is_executable_file(&candidate) {
-                    return candidate;
-                }
+    fn reload_candidate_executable(&self, expected_fingerprint: Option<&str>) -> PathBuf {
+        let mut candidates = manager_reload_candidates(&self.config.source_root);
+        if !candidates.contains(&self.executable) {
+            candidates.push(self.executable.clone());
+        }
+        if let Some(expected) = expected_fingerprint.filter(|v| !v.is_empty()) {
+            if let Some(matched) = candidates.iter().find(|candidate| {
+                executable_source_fingerprint(candidate).as_deref() == Some(expected)
+            }) {
+                return matched.clone();
             }
         }
-        let published = self
-            .config
-            .source_root
-            .join("data/releases/manager-current/tofu-manager");
-        if crate::server_binary::is_executable_file(&published) {
-            return published;
-        }
-        let built = self.config.source_root.join("target/release/tofu-manager");
-        if crate::server_binary::is_executable_file(&built) {
-            return built;
-        }
-        self.executable.clone()
+        candidates
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| self.executable.clone())
     }
 
     fn reload(&self, project: &str, body: &Object, source: &str) -> (u16, Value) {
@@ -615,7 +609,7 @@ impl Server {
                        "expectedFingerprint": expected, "diskFingerprint": disk}),
             );
         }
-        let candidate_path = self.reload_candidate_executable();
+        let candidate_path = self.reload_candidate_executable(Some(&expected));
         let Ok(image) = std::fs::File::open(&candidate_path) else {
             return (
                 409,
@@ -911,6 +905,54 @@ impl Server {
     }
 }
 
+/// Candidate `tofu-manager` executables on disk for `source_root`, in
+/// precedence order: explicit `TOFU_MANAGER_BINARY`, published release
+/// `data/releases/manager-current/tofu-manager`, workspace release build
+/// `target/release/tofu-manager`, and debug build `target/debug/tofu-manager`.
+pub fn manager_reload_candidates(source_root: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if crate::server_binary::is_executable_file(&path) && !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    };
+    if let Ok(explicit) = std::env::var("TOFU_MANAGER_BINARY") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            push_unique(PathBuf::from(trimmed));
+        }
+    }
+    push_unique(source_root.join("data/releases/manager-current/tofu-manager"));
+    push_unique(source_root.join("target/release/tofu-manager"));
+    push_unique(source_root.join("target/debug/tofu-manager"));
+    candidates
+}
+
+/// Probe `candidate source-fingerprint` when `candidate` is an executable file.
+pub fn executable_source_fingerprint(candidate: &Path) -> Option<String> {
+    if !crate::server_binary::is_executable_file(candidate) {
+        return None;
+    }
+    std::process::Command::new(candidate)
+        .arg("source-fingerprint")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// Whether any installed or built `tofu-manager` candidate on disk reports
+/// `expected_fingerprint` via `source-fingerprint`.
+pub fn has_reload_candidate_matching(source_root: &Path, expected_fingerprint: &str) -> bool {
+    manager_reload_candidates(source_root)
+        .into_iter()
+        .any(|candidate| {
+            executable_source_fingerprint(&candidate).as_deref() == Some(expected_fingerprint)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,6 +1063,76 @@ mod tests {
         assert_eq!(
             resp["binarySha256"],
             crate::certification::sha256_file(&new_bin).unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reload_selects_matching_target_release_when_manager_current_is_stale() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "tofu-manager-reload-stale-release-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let published_dir = root.join("data/releases/manager-current");
+        let target_release = root.join("target/release");
+        std::fs::create_dir_all(&published_dir).unwrap();
+        std::fs::create_dir_all(&target_release).unwrap();
+
+        let stale_fp = "a".repeat(64);
+        let published_bin = published_dir.join("tofu-manager");
+        std::fs::write(
+            &published_bin,
+            format!("#!/bin/sh\nprintf '%s\\n' '{stale_fp}'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&published_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let config = Config {
+            source_root: root.clone(),
+            allowlist: BTreeSet::new(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            owner_pid: None,
+        };
+        let mut server = Server::new(config).unwrap();
+        let instance = Arc::get_mut(&mut server).unwrap();
+        let expected_fp = instance.source_fingerprint.clone();
+        instance.executable = published_bin.clone();
+        instance.binary_sha256 = crate::certification::sha256_file(&published_bin).unwrap();
+        instance.source_fingerprint = stale_fp.clone();
+
+        // With only a stale published release and a stale target/release binary,
+        // POST /reload must still refuse with 409.
+        let built_bin = target_release.join("tofu-manager");
+        std::fs::write(
+            &built_bin,
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", "b".repeat(64)),
+        )
+        .unwrap();
+        std::fs::set_permissions(&built_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let payload = json!({"expectedFingerprint": expected_fp});
+        let (status, refused) = server.reload("test", payload.as_object().unwrap(), "test");
+        assert_eq!(status, 409, "{refused}");
+        assert!(server.reload_request().is_none());
+
+        // Once target/release/tofu-manager matches expectedFingerprint, reload
+        // must pick it instead of failing 409 on the stale manager-current.
+        std::fs::write(
+            &built_bin,
+            format!("#!/bin/sh\nprintf '%s\\n' '{expected_fp}'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&built_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (status, accepted) = server.reload("test", payload.as_object().unwrap(), "test");
+        assert_eq!(status, 202, "{accepted}");
+        assert_eq!(accepted["reloading"], true);
+        assert_eq!(
+            accepted["binarySha256"],
+            crate::certification::sha256_file(&built_bin).unwrap()
         );
         std::fs::remove_dir_all(root).unwrap();
     }

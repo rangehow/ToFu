@@ -196,10 +196,21 @@ pub struct SessionOutcome {
 
 type PreExecutedMap = HashMap<String, (String, String, ToolRun)>;
 
+#[derive(Debug, Clone)]
+struct AnnouncedToolMeta {
+    call_id: String,
+    tool_name: String,
+    tool_round_num: u32,
+    query: String,
+    t_start: f64,
+    repaired_meta: Option<Value>,
+}
+
 enum RoundEnd {
     Answer {
         text: String,
         tool_calls: Vec<ToolCall>,
+        tool_metas: Vec<AnnouncedToolMeta>,
         finish_reason: String,
         reasoning_blocks: Vec<ReasoningBlock>,
         carried_steers: BTreeSet<String>,
@@ -245,6 +256,7 @@ struct Loop<'a> {
     deadline_usage_unconfirmed: bool,
     tool_limit: Option<u64>,
     admitted_tool_calls: u64,
+    next_tool_round_num: u32,
     bounded_tool_receipt_error: Option<StoreError>,
     trace: SessionOutcome,
 }
@@ -309,6 +321,7 @@ pub fn run_with_runtime(
         deadline_usage_unconfirmed: false,
         tool_limit: ports.tools.attended_tool_limit(),
         admitted_tool_calls: 0,
+        next_tool_round_num: 1,
         bounded_tool_receipt_error: None,
         trace: SessionOutcome {
             kind: TerminalKind::Error,
@@ -461,6 +474,7 @@ impl Loop<'_> {
                 RoundEnd::Answer {
                     text,
                     tool_calls,
+                    tool_metas,
                     finish_reason,
                     reasoning_blocks,
                     carried_steers,
@@ -568,13 +582,13 @@ impl Loop<'_> {
                     if let Some(reason) = self.tool_limit.and_then(|limit| {
                         attended_tool_budget::refusal(limit, self.admitted_tool_calls, &tool_calls)
                     }) {
-                        self.refuse_tool_batch(round, &tool_calls, reason);
+                        self.refuse_tool_batch(round, &tool_calls, &tool_metas, reason);
                         if let Some(error) = self.bounded_tool_receipt_error.take() {
                             return self.settle_storage_failure(&error);
                         }
                         return self.settle_failed(round, "error", "budget_exceeded", reason);
                     }
-                    self.run_tools(round, &tool_calls, pre_executed);
+                    self.run_tools(round, &tool_calls, &tool_metas, pre_executed);
                     if let Some(error) = self.bounded_tool_receipt_error.take() {
                         return self.settle_storage_failure(&error);
                     }
@@ -1034,8 +1048,8 @@ impl Loop<'_> {
             // Everything emitted so far is durable before the paid request.
             self.flush_events();
             let mut streamed = String::new();
-            let mut streamed_thinking = false;
-            let mut announced: Vec<ToolCall> = Vec::new();
+            let mut streamed_thinking = String::new();
+            let mut announced: Vec<(ToolCall, Option<AnnouncedToolMeta>)> = Vec::new();
             let provider = self.ports.provider;
             let tools = self.ports.tools;
             let cancel = self.cancel;
@@ -1065,22 +1079,31 @@ impl Loop<'_> {
                     }
                     StreamItem::Thinking(thinking) => {
                         if !thinking.is_empty() {
-                            streamed_thinking = true;
+                            streamed_thinking.push_str(&thinking);
                             self.emit("delta", json!({"thinking": thinking}));
                             self.flush_events();
                         }
                     }
                     StreamItem::ToolCall(call) => {
                         if planner_text_only {
-                            announced.push(call);
+                            announced.push((call, None));
                             return;
                         }
                         // A round's first attempt announces each call as it
                         // streams, durably, before the stream ends.
-                        if attempt == 0 {
-                            self.emit_tool_start(round, &call);
+                        let announced_meta = if attempt == 0 {
+                            let is_first = announced.is_empty();
+                            let meta = self.emit_tool_start(
+                                round,
+                                &call,
+                                is_first.then_some(streamed.as_str()),
+                                is_first.then_some(streamed_thinking.as_str()),
+                            );
                             self.flush_events();
-                        }
+                            Some(meta)
+                        } else {
+                            None
+                        };
                         if enable_spec
                             && tools.effect_class(&call.name) == EffectClass::ReadOnly
                             && !tools.requires_live_events(&call.name)
@@ -1114,7 +1137,7 @@ impl Loop<'_> {
                                 }));
                             }
                         }
-                        announced.push(call);
+                        announced.push((call, announced_meta));
                     }
                 };
                 let (outcome, facts_returned) =
@@ -1156,6 +1179,7 @@ impl Loop<'_> {
             });
 
             if self.cancel.is_cancelled() || matches!(outcome, ProviderOutcome::Cancelled { .. }) {
+                self.discard_announced_tools(round, &announced);
                 if self.cancel.reason().as_deref()
                     == Some(super::serve::attended_deadline::EXCEEDED)
                 {
@@ -1197,8 +1221,10 @@ impl Loop<'_> {
                     detail: "Plan Mode admits text responses only".into(),
                 };
             }
-            let text_only = announced.is_empty() && !streamed_thinking && fact_input.is_none();
+            let text_only =
+                announced.is_empty() && streamed_thinking.is_empty() && fact_input.is_none();
             if let ProviderOutcome::Dropped { detail, .. } = outcome {
+                self.discard_announced_tools(round, &announced);
                 self.reset_live_text(round, &streamed);
                 let kind = "premature_close";
                 let Some(backoff_s) = self.turn_retry(kind) else {
@@ -1231,13 +1257,35 @@ impl Loop<'_> {
                             .confirm_working_fact_input(input, self.cancel);
                     }
                     self.record_reply_usage(round, &request.model, &usage);
-                    if !tool_calls.is_empty() {
+                    let tool_metas = if !tool_calls.is_empty() {
+                        let pre_thinking = if !streamed_thinking.is_empty() {
+                            streamed_thinking.clone()
+                        } else {
+                            reasoning_blocks
+                                .iter()
+                                .filter_map(|b| b.text.as_deref())
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
                         let streamed_live = attempt == 0 && !announced.is_empty();
-                        self.announce_tools(round, &tool_calls, attempt == 0, streamed_live);
-                    }
+                        self.announce_tools(
+                            round,
+                            &tool_calls,
+                            attempt == 0,
+                            streamed_live,
+                            &announced,
+                            &text,
+                            &pre_thinking,
+                        )
+                    } else {
+                        self.discard_announced_tools(round, &announced);
+                        Vec::new()
+                    };
                     return RoundEnd::Answer {
                         text,
                         tool_calls,
+                        tool_metas,
                         finish_reason,
                         reasoning_blocks,
                         carried_steers: self.ledger.carried_blocks(&request.messages),
@@ -1245,6 +1293,7 @@ impl Loop<'_> {
                     };
                 }
                 FallbackDecision::RetrySameModel { backoff_s, .. } => {
+                    self.discard_announced_tools(round, &announced);
                     self.reset_live_text(round, &streamed);
                     (self.ports.pause)(backoff_s);
                     canonical_text_retry &= text_only
@@ -1296,6 +1345,7 @@ impl Loop<'_> {
                     discard_partial,
                 } => {
                     canonical_text_retry = false;
+                    self.discard_announced_tools(round, &announced);
                     if discard_partial {
                         self.reset_live_text(round, &streamed);
                     }
@@ -1308,6 +1358,7 @@ impl Loop<'_> {
                     resend_on_fallback = true;
                 }
                 FallbackDecision::Fail { kind } => {
+                    self.discard_announced_tools(round, &announced);
                     if kind == FailureKind::ModelRefusal {
                         self.reset_live_text(round, &streamed);
                     }
@@ -1358,43 +1409,180 @@ impl Loop<'_> {
         }
     }
 
+    fn alloc_tool_round_num(&mut self) -> u32 {
+        let current = self.next_tool_round_num;
+        self.next_tool_round_num = self.next_tool_round_num.saturating_add(1);
+        current
+    }
+
+    fn discard_announced_tools(
+        &mut self,
+        round: u32,
+        announced: &[(ToolCall, Option<AnnouncedToolMeta>)],
+    ) {
+        let mut emitted = false;
+        let llm_round = i64::from(round.saturating_sub(1));
+        let t_end = super::serve::now_unix_ms() as f64;
+        for (_, maybe_meta) in announced {
+            let Some(meta) = maybe_meta else {
+                continue;
+            };
+            emitted = true;
+            self.emit(
+                "tool_result",
+                json!({
+                    "roundNum": i64::from(meta.tool_round_num),
+                    "llmRound": llm_round,
+                    "toolCallId": meta.call_id,
+                    "toolName": meta.tool_name,
+                    "query": meta.query,
+                    "results": [],
+                    "status": "aborted",
+                    "_providerAttemptDiscarded": true,
+                    "tStart": meta.t_start,
+                    "tEnd": t_end,
+                }),
+            );
+        }
+        if emitted {
+            self.flush_events();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn announce_tools(
         &mut self,
         round: u32,
         calls: &[ToolCall],
         while_streaming: bool,
         already_announced: bool,
-    ) {
+        announced: &[(ToolCall, Option<AnnouncedToolMeta>)],
+        pre_tool_text: &str,
+        pre_tool_thinking: &str,
+    ) -> Vec<AnnouncedToolMeta> {
         if !while_streaming {
-            self.emit_reset(round);
+            self.emit_reset(round, false);
         }
-        if !already_announced {
-            for call in calls {
-                self.emit_tool_start(round, call);
+        let mut metas = Vec::with_capacity(calls.len());
+        if already_announced {
+            let mut used = vec![false; announced.len()];
+            for (idx, call) in calls.iter().enumerate() {
+                if let Some((pos, (_, Some(meta)))) =
+                    announced.iter().enumerate().find(|(i, (ann_call, meta))| {
+                        !used[*i] && meta.is_some() && ann_call.id == call.id
+                    })
+                {
+                    used[pos] = true;
+                    metas.push(meta.clone());
+                } else {
+                    let meta = self.emit_tool_start(
+                        round,
+                        call,
+                        (idx == 0).then_some(pre_tool_text),
+                        (idx == 0).then_some(pre_tool_thinking),
+                    );
+                    metas.push(meta);
+                }
+            }
+        } else {
+            for (idx, call) in calls.iter().enumerate() {
+                let meta = self.emit_tool_start(
+                    round,
+                    call,
+                    (idx == 0).then_some(pre_tool_text),
+                    (idx == 0).then_some(pre_tool_thinking),
+                );
+                metas.push(meta);
             }
         }
         if while_streaming {
-            self.emit_reset(round);
+            self.emit_reset(round, false);
         }
+        metas
     }
 
-    fn emit_tool_start(&mut self, round: u32, call: &ToolCall) {
-        self.emit(
-            "tool_start",
-            json!({"roundNum": round, "toolName": call.name, "query": call.arguments}),
-        );
+    fn emit_tool_start(
+        &mut self,
+        round: u32,
+        call: &ToolCall,
+        pre_tool_text: Option<&str>,
+        pre_tool_thinking: Option<&str>,
+    ) -> AnnouncedToolMeta {
+        let tool_round_num = self.alloc_tool_round_num();
+        let llm_round = i64::from(round.saturating_sub(1));
+        let t_start = super::serve::now_unix_ms() as f64;
+        let (parsed_args, tool_args_str, repaired_meta) = if self.runtime.enable_tool_input_repair {
+            let schema = self
+                .runtime
+                .tool_schemas
+                .and_then(|map| map.get(&call.name));
+            match parse_and_repair_tool_arguments(&call.name, &call.arguments, schema) {
+                Ok(repaired) => {
+                    let args_str = serde_json::to_string(&repaired.args)
+                        .unwrap_or_else(|_| call.arguments.clone());
+                    let rep_meta = repaired
+                        .repaired
+                        .then(|| build_repaired_meta(&repaired.notes));
+                    (repaired.args, args_str, rep_meta)
+                }
+                Err(_) => (
+                    serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null),
+                    call.arguments.clone(),
+                    None,
+                ),
+            }
+        } else {
+            (
+                serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null),
+                call.arguments.clone(),
+                None,
+            )
+        };
+        let display = tofu_tasks::tool_display::format_tool_start(&call.name, &parsed_args);
+        let mut obj = Map::new();
+        obj.insert("roundNum".into(), json!(i64::from(tool_round_num)));
+        obj.insert("llmRound".into(), json!(llm_round));
+        obj.insert("toolCallId".into(), json!(call.id));
+        obj.insert("toolName".into(), json!(call.name));
+        obj.insert("query".into(), json!(display.query));
+        obj.insert("toolArgs".into(), json!(tool_args_str));
+        obj.insert("status".into(), json!("searching"));
+        obj.insert("attentionKind".into(), json!(display.attention_kind));
+        obj.insert("source".into(), json!("native_direct"));
+        obj.insert("tStart".into(), json!(t_start));
+        for (k, v) in display.extra_fields {
+            obj.entry(k).or_insert(v);
+        }
+        if let Some(ref rep) = repaired_meta {
+            obj.insert("_repaired".into(), rep.clone());
+        }
+        if let Some(text) = pre_tool_text.filter(|s| !s.trim().is_empty()) {
+            obj.insert("assistantContent".into(), json!(text));
+        }
+        if let Some(think) = pre_tool_thinking.filter(|s| !s.trim().is_empty()) {
+            obj.insert("thinking".into(), json!(think));
+        }
+        self.emit("tool_start", Value::Object(obj));
+        AnnouncedToolMeta {
+            call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            tool_round_num,
+            query: display.query,
+            t_start,
+            repaired_meta,
+        }
     }
 
     fn reset_live_text(&mut self, round: u32, streamed: &str) {
         if !streamed.is_empty() {
-            self.emit_reset(round);
+            self.emit_reset(round, true);
         }
     }
 
-    fn emit_reset(&mut self, round: u32) {
+    fn emit_reset(&mut self, round: u32, discard: bool) {
         self.emit(
             "delta_reset",
-            json!({"roundNum": round, "discard": true, "contentEpoch": round}),
+            json!({"roundNum": round, "discard": discard, "contentEpoch": round}),
         );
     }
 
@@ -1411,12 +1599,22 @@ impl Loop<'_> {
     /// Plan every call, repair/validate arguments, enforce optional human
     /// approval gates, commit durable intents in call order, run the admitted
     /// calls at once (one thread per call, no pool), then settle in order.
-    fn refuse_tool_batch(&mut self, round: u32, calls: &[ToolCall], reason: &str) {
+    fn refuse_tool_batch(
+        &mut self,
+        round: u32,
+        calls: &[ToolCall],
+        tool_metas: &[AnnouncedToolMeta],
+        reason: &str,
+    ) {
         self.flush_events();
         for (index, call) in calls.iter().enumerate() {
+            let meta = tool_metas.get(index);
+            let tool_round_num = meta.map_or(round, |m| m.tool_round_num);
+            let query = meta.map_or(call.arguments.as_str(), |m| m.query.as_str());
+            let t_start = meta.map_or_else(|| super::serve::now_unix_ms() as f64, |m| m.t_start);
             let effect = plan_effect(
                 call,
-                i64::from(round),
+                i64::from(tool_round_num),
                 RecoveryPolicy::from(self.ports.tools.effect_class(&call.name)),
                 EffectScope::Attempt,
                 operation_id(&self.config.attempt_id, round, index, &call.id),
@@ -1424,24 +1622,78 @@ impl Loop<'_> {
             .effect;
             self.settle_tool(
                 round,
+                tool_round_num,
                 call,
                 effect,
                 ToolRun::RefusedBeforeEntry {
                     reason: reason.into(),
                 },
+                query,
+                t_start,
+                meta.and_then(|m| m.repaired_meta.as_ref()),
+                Some(Value::Object(build_rejection_map(
+                    "budget_exceeded",
+                    &call.name,
+                    &call.arguments,
+                    reason,
+                ))),
             );
         }
     }
 
-    fn run_tools(&mut self, round: u32, calls: &[ToolCall], mut pre_executed: PreExecutedMap) {
+    fn run_tools(
+        &mut self,
+        round: u32,
+        calls: &[ToolCall],
+        tool_metas: &[AnnouncedToolMeta],
+        mut pre_executed: PreExecutedMap,
+    ) {
         let mut effective_calls: Vec<ToolCall> = calls.to_vec();
+        let tool_round_nums: Vec<u32> = calls
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| tool_metas.get(idx).map_or(round, |m| m.tool_round_num))
+            .collect();
+        let mut queries: Vec<String> = calls
+            .iter()
+            .enumerate()
+            .map(|(idx, call)| {
+                tool_metas
+                    .get(idx)
+                    .map(|m| m.query.clone())
+                    .unwrap_or_else(|| {
+                        let parsed =
+                            serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
+                        tofu_tasks::tool_display::format_tool_start(&call.name, &parsed).query
+                    })
+            })
+            .collect();
+        let t_starts: Vec<f64> = calls
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| {
+                tool_metas
+                    .get(idx)
+                    .map_or_else(|| super::serve::now_unix_ms() as f64, |m| m.t_start)
+            })
+            .collect();
+        let mut repaired_metas: Vec<Option<Value>> = calls
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| tool_metas.get(idx).and_then(|m| m.repaired_meta.clone()))
+            .collect();
+        let mut rejections: Vec<Option<Value>> = vec![None; calls.len()];
         let mut admitted = Vec::new();
         let mut settled: Vec<Option<(ExecutionEffect, ToolRun)>> = vec![None; calls.len()];
         let active_model = self.fallback.model_for_request(false).to_owned();
+        let llm_round_u32 = round.saturating_sub(1);
+        let llm_round = i64::from(llm_round_u32);
         let tools = self.ports.tools;
         let cancel = self.cancel;
 
         for (index, raw_call) in calls.iter().enumerate() {
+            let tool_round_num = tool_round_nums[index];
+            let t_start = t_starts[index];
             let policy = RecoveryPolicy::from(self.ports.tools.effect_class(&raw_call.name));
             let op_id = operation_id(&self.config.attempt_id, round, index, &raw_call.id);
 
@@ -1453,13 +1705,37 @@ impl Loop<'_> {
                     .and_then(|map| map.get(&raw_call.name));
                 match parse_and_repair_tool_arguments(&raw_call.name, &raw_call.arguments, schema) {
                     Ok(repaired) => {
-                        effective_calls[index].arguments = serde_json::to_string(&repaired.args)
+                        let repaired_args_str = serde_json::to_string(&repaired.args)
                             .unwrap_or_else(|_| raw_call.arguments.clone());
+                        effective_calls[index].arguments = repaired_args_str;
+                        if repaired.repaired {
+                            let rep_meta = build_repaired_meta(&repaired.notes);
+                            let refreshed = tofu_tasks::tool_display::format_tool_start(
+                                &raw_call.name,
+                                &repaired.args,
+                            );
+                            queries[index] = refreshed.query.clone();
+                            if repaired_metas[index].is_none() {
+                                self.emit(
+                                    "tool_progress",
+                                    json!({
+                                        "roundNum": i64::from(tool_round_num),
+                                        "toolCallId": raw_call.id,
+                                        "toolName": raw_call.name,
+                                        "query": refreshed.query,
+                                        "_repaired": rep_meta,
+                                        "tStart": t_start,
+                                    }),
+                                );
+                                self.flush_events();
+                            }
+                            repaired_metas[index] = Some(rep_meta);
+                        }
                     }
                     Err(failure) => {
                         let planned = plan_effect(
                             raw_call,
-                            i64::from(round),
+                            i64::from(tool_round_num),
                             policy,
                             EffectScope::Attempt,
                             op_id,
@@ -1467,6 +1743,7 @@ impl Loop<'_> {
                         self.emit(
                             "tool_schema_rejected",
                             json!({
+                                "toolCallId": raw_call.id,
                                 "toolName": raw_call.name,
                                 "stage": "tool_input_validation",
                                 "reasonCode": "invalid_tool_arguments",
@@ -1474,10 +1751,16 @@ impl Loop<'_> {
                                 "action": "refused_before_entry",
                                 "model": active_model,
                                 "parentSpanId": format!("{}:r{round}", self.config.attempt_id),
-                                "roundNum": i64::from(round),
+                                "roundNum": i64::from(tool_round_num),
                             }),
                         );
                         self.flush_events();
+                        rejections[index] = Some(Value::Object(build_rejection_map(
+                            "schema_validation",
+                            &raw_call.name,
+                            &raw_call.arguments,
+                            &failure.message,
+                        )));
                         settled[index] = Some((
                             planned.effect,
                             ToolRun::RefusedBeforeEntry {
@@ -1506,7 +1789,7 @@ impl Loop<'_> {
                         self.emit(
                             "human_guidance_request",
                             json!({
-                                "roundNum": i64::from(round),
+                                "roundNum": i64::from(tool_round_num),
                                 "toolCallId": call.id,
                                 "guidanceId": guidance_id,
                                 "question": detail,
@@ -1523,11 +1806,17 @@ impl Loop<'_> {
                             ApprovalDecision::Denied(reason) => {
                                 let planned = plan_effect(
                                     call,
-                                    i64::from(round),
+                                    i64::from(tool_round_num),
                                     policy,
                                     EffectScope::Attempt,
                                     op_id,
                                 );
+                                rejections[index] = Some(Value::Object(build_rejection_map(
+                                    "approval_denied",
+                                    &call.name,
+                                    &call.arguments,
+                                    &reason,
+                                )));
                                 settled[index] =
                                     Some((planned.effect, ToolRun::RefusedBeforeEntry { reason }));
                                 continue;
@@ -1535,7 +1824,7 @@ impl Loop<'_> {
                             ApprovalDecision::Cancelled => {
                                 let planned = plan_effect(
                                     call,
-                                    i64::from(round),
+                                    i64::from(tool_round_num),
                                     policy,
                                     EffectScope::Attempt,
                                     op_id,
@@ -1554,7 +1843,13 @@ impl Loop<'_> {
             }
 
             // 3. Plan durable effect intent and commit before entry.
-            let planned = plan_effect(call, i64::from(round), policy, EffectScope::Attempt, op_id);
+            let planned = plan_effect(
+                call,
+                i64::from(tool_round_num),
+                policy,
+                EffectScope::Attempt,
+                op_id,
+            );
             // Events emitted before an effect enters are durable before it.
             self.flush_events();
             let ack = planned
@@ -1606,7 +1901,7 @@ impl Loop<'_> {
                             self.emit(
                                 "human_guidance_request",
                                 json!({
-                                    "roundNum": round,
+                                    "roundNum": i64::from(tool_round_num),
                                     "toolCallId": call.id,
                                     "guidanceId": guidance_id,
                                     "question": prompt.question,
@@ -1655,12 +1950,14 @@ impl Loop<'_> {
             .map(|(index, effect, _)| (*index, effect.clone()))
             .collect();
         let mut prepared_files = HashMap::new();
+        let tool_round_nums_ref = &tool_round_nums;
         let runs: Vec<(usize, ExecutionEffect, ToolRun)> = std::thread::scope(|scope| {
             let (events, live_events) = std::sync::mpsc::channel();
             let handles: Vec<_> = admitted
                 .into_iter()
                 .map(|(index, effect, guidance)| {
                     let call = &effective_calls[index];
+                    let tool_round_num = tool_round_nums_ref[index];
                     let events = events.clone();
                     scope.spawn(move || {
                         let run =
@@ -1684,9 +1981,10 @@ impl Loop<'_> {
                                                     .ok()
                                                     .map(|()| ack)
                                             });
-                                        tools.run_with_live_events(
+                                        tools.run_with_live_events_in_llm_round(
                                             call,
-                                            round,
+                                            tool_round_num,
+                                            llm_round_u32,
                                             &effect.operation_id,
                                             publish,
                                             cancel,
@@ -1705,6 +2003,7 @@ impl Loop<'_> {
                 .collect();
             drop(events);
             for (index, kind, fields, tool_call_id, ack) in live_events {
+                let parent_round_num = tool_round_nums[index];
                 if kind == FILE_WRITE_PREPARED {
                     let accepted = if let Some(effect) = issued.get(&index).filter(|effect| {
                         !prepared_files.contains_key(&index)
@@ -1715,8 +2014,11 @@ impl Loop<'_> {
                         let mut effect = effect.clone();
                         effect.recovery = RecoveryPolicy::Reconcile;
                         effect.reconciliation = Some(fields);
-                        let intent =
-                            intent_event(&effective_calls[index], i64::from(round), &effect);
+                        let intent = intent_event(
+                            &effective_calls[index],
+                            i64::from(parent_round_num),
+                            &effect,
+                        );
                         if self.commit_pending_events()
                             && self
                                 .retry_transient(|store| store.commit_tool_intent(&intent))
@@ -1733,12 +2035,71 @@ impl Loop<'_> {
                     let _ = ack.send(accepted);
                     continue;
                 }
+                if kind == "tool_effect" {
+                    let _ = self.commit_pending_events();
+                    let mut effect_event = self
+                        .ports
+                        .redactor
+                        .redact_value(self.config.owner_user_id, &fields);
+                    if let Some(obj) = effect_event.as_object_mut() {
+                        obj.insert("type".into(), json!("tool_effect"));
+                        if obj.get("roundNum").is_none_or(Value::is_null) {
+                            obj.insert("roundNum".into(), json!(i64::from(parent_round_num)));
+                        }
+                        if obj.get("llmRound").is_none_or(Value::is_null) {
+                            obj.insert("llmRound".into(), json!(llm_round));
+                        }
+                        if obj.get("toolCallId").is_none_or(Value::is_null) {
+                            obj.insert("toolCallId".into(), json!(tool_call_id));
+                        }
+                    }
+                    let state = effect_event
+                        .get("executionEffect")
+                        .and_then(|e| e.get("state"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let ok = match state {
+                        "entered" => {
+                            match self
+                                .retry_transient(|store| store.commit_tool_intent(&effect_event))
+                            {
+                                Ok(()) => {
+                                    self.trace.events.push(effect_event.clone());
+                                    self.ports.sink.publish(&effect_event);
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        }
+                        "returned" | "not_started" | "unknown" => self
+                            .retry_transient(|store| store.commit_tool_settlement(&effect_event))
+                            .is_ok(),
+                        _ => false,
+                    };
+                    let _ = ack.send(ok);
+                    continue;
+                }
                 let mut fields = self
                     .ports
                     .redactor
                     .redact_value(self.config.owner_user_id, &fields);
-                fields["roundNum"] = json!(round);
-                fields["toolCallId"] = json!(tool_call_id);
+                if let Some(obj) = fields.as_object_mut() {
+                    if obj.get("roundNum").is_none_or(Value::is_null) {
+                        obj.insert("roundNum".into(), json!(i64::from(parent_round_num)));
+                    }
+                    let is_program_event = matches!(
+                        kind,
+                        "program_start" | "program_progress" | "program_output"
+                    );
+                    if is_program_event {
+                        obj.remove("toolCallId");
+                    } else if obj.get("toolCallId").is_none_or(Value::is_null) {
+                        obj.insert("toolCallId".into(), json!(tool_call_id));
+                    }
+                    if obj.get("llmRound").is_none_or(Value::is_null) {
+                        obj.insert("llmRound".into(), json!(llm_round));
+                    }
+                }
                 self.emit(kind, fields);
                 let _ = ack.send(self.commit_pending_events());
             }
@@ -1757,7 +2118,17 @@ impl Loop<'_> {
         for (index, (call, slot)) in effective_calls.iter().zip(settled).enumerate() {
             let (effect, run) = slot.expect("every call is planned");
             let effect = prepared_files.remove(&index).unwrap_or(effect);
-            self.settle_tool(round, call, effect, run);
+            self.settle_tool(
+                round,
+                tool_round_nums[index],
+                call,
+                effect,
+                run,
+                &queries[index],
+                t_starts[index],
+                repaired_metas[index].as_ref(),
+                rejections[index].take(),
+            );
         }
         let staged_images = self.ports.tools.drain_pending_tool_images();
         if !staged_images.is_empty() {
@@ -1778,8 +2149,23 @@ impl Loop<'_> {
         }
     }
 
-    fn settle_tool(&mut self, round: u32, call: &ToolCall, effect: ExecutionEffect, run: ToolRun) {
+    #[allow(clippy::too_many_arguments)]
+    fn settle_tool(
+        &mut self,
+        round: u32,
+        tool_round_num: u32,
+        call: &ToolCall,
+        effect: ExecutionEffect,
+        run: ToolRun,
+        query: &str,
+        t_start: f64,
+        repaired_meta: Option<&Value>,
+        rejection_override: Option<Value>,
+    ) {
         let owner = self.config.owner_user_id;
+        let llm_round = i64::from(round.saturating_sub(1));
+        let is_refused = matches!(run, ToolRun::RefusedBeforeEntry { .. });
+        let is_cancelled = matches!(run, ToolRun::Cancelled { .. });
         let creation_receipt = match (&run, effect.reconciliation.as_ref()) {
             (
                 ToolRun::Finished {
@@ -1842,6 +2228,15 @@ impl Loop<'_> {
             }
         };
         let mut result = redact_tool_content(self.ports.redactor, owner, &result);
+        let parsed_args = serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null);
+        let result_display = tofu_tasks::tool_display::format_tool_result(
+            &call.name,
+            &parsed_args,
+            &result,
+            is_error,
+        );
+        let raw_tool_tokens = super::context::estimate_text_tokens(&result) as i64;
+        let mut compaction_meta: Option<(i64, i64, i64, i64)> = None;
         if let Some(offloader) = self.runtime.artifact_offloader {
             let max_inline = self
                 .runtime
@@ -1859,7 +2254,7 @@ impl Loop<'_> {
                     "tool_compacted",
                     json!({
                         "toolCallId": call.id,
-                        "roundNum": i64::from(round),
+                        "roundNum": i64::from(tool_round_num),
                         "toolName": call.name,
                         "compactionLayer": "L1",
                         "compactedFromChars": notice.original_chars as i64,
@@ -1869,20 +2264,60 @@ impl Loop<'_> {
                     }),
                 );
                 self.ports.tools.stage_offloaded_result(
-                    round,
-                    &call,
+                    tool_round_num,
+                    call,
                     &notice.artifact_id,
                     &result,
                     &notice.preview,
                 );
+                compaction_meta = Some((
+                    notice.original_chars as i64,
+                    notice.compacted_chars as i64,
+                    notice.compacted_tokens as i64,
+                    raw_tool_tokens,
+                ));
                 result = notice.preview;
             }
         }
+        let status = if is_refused {
+            "rejected"
+        } else if is_cancelled {
+            "aborted"
+        } else if is_error {
+            "error"
+        } else {
+            "done"
+        };
+        let effective_query = result_display
+            .query_override
+            .unwrap_or_else(|| query.to_owned());
+        let rejection_obj = if is_refused {
+            rejection_override
+                .and_then(|v| v.as_object().cloned())
+                .or_else(|| {
+                    Some(build_rejection_map(
+                        classify_refusal_kind(&result),
+                        &call.name,
+                        &call.arguments,
+                        &result,
+                    ))
+                })
+        } else {
+            None
+        };
+        let t_end = super::serve::now_unix_ms() as f64;
         if effect.recovery != RecoveryPolicy::ReadOnly || self.tool_limit.is_some() {
             let settlement = json!({
-                "type": "tool_effect", "roundNum": round, "toolName": call.name,
-                "toolCallId": call.id, "executionEffect": effect.to_json(),
-                "toolContent": creation_receipt.as_ref().unwrap_or(&result), "isError": is_error,
+                "type": "tool_effect",
+                "roundNum": i64::from(tool_round_num),
+                "llmRound": llm_round,
+                "toolName": call.name,
+                "toolCallId": call.id,
+                "toolArgs": call.arguments,
+                "query": effective_query,
+                "executionEffect": effect.to_json(),
+                "toolContent": creation_receipt.as_ref().unwrap_or(&result),
+                "isError": is_error,
             });
             // The settled state lands on the tool round; a lost commit leaves
             // the durable `entered` intent, which recovery reads as uncertain.
@@ -1894,11 +2329,57 @@ impl Loop<'_> {
                 }
             }
         }
-        self.emit(
-            "tool_complete",
-            json!({"roundNum": round, "toolCallId": call.id, "toolName": call.name,
-                   "toolContent": result, "isError": is_error}),
-        );
+        if result_display.results.is_some()
+            || !result_display.extra_fields.is_empty()
+            || effective_query != query
+        {
+            let mut result_obj = Map::new();
+            result_obj.insert("roundNum".into(), json!(i64::from(tool_round_num)));
+            result_obj.insert("llmRound".into(), json!(llm_round));
+            result_obj.insert("toolCallId".into(), json!(call.id));
+            result_obj.insert("toolName".into(), json!(call.name));
+            result_obj.insert("query".into(), json!(effective_query));
+            result_obj.insert(
+                "results".into(),
+                Value::Array(result_display.results.unwrap_or_default()),
+            );
+            result_obj.insert("status".into(), json!(status));
+            result_obj.insert("tStart".into(), json!(t_start));
+            result_obj.insert("tEnd".into(), json!(t_end));
+            for (k, v) in result_display.extra_fields {
+                result_obj.entry(k).or_insert(v);
+            }
+            if let Some(ref rej) = rejection_obj {
+                result_obj.insert("rejection".into(), Value::Object(rej.clone()));
+                result_obj.insert("_rejected".into(), Value::Object(rej.clone()));
+            }
+            if let Some(rep) = repaired_meta {
+                result_obj.insert("_repaired".into(), rep.clone());
+            }
+            self.emit("tool_result", Value::Object(result_obj));
+        }
+        let mut complete_obj = Map::new();
+        complete_obj.insert("roundNum".into(), json!(i64::from(tool_round_num)));
+        complete_obj.insert("llmRound".into(), json!(llm_round));
+        complete_obj.insert("toolCallId".into(), json!(call.id));
+        complete_obj.insert("toolName".into(), json!(call.name));
+        complete_obj.insert("toolContent".into(), json!(result));
+        complete_obj.insert("isError".into(), json!(is_error));
+        complete_obj.insert("status".into(), json!(status));
+        complete_obj.insert("tStart".into(), json!(t_start));
+        complete_obj.insert("tEnd".into(), json!(t_end));
+        if let Some((from_chars, to_chars, comp_tokens, raw_tokens)) = compaction_meta {
+            complete_obj.insert("compactionLayer".into(), json!("L1"));
+            complete_obj.insert("compactedFromChars".into(), json!(from_chars));
+            complete_obj.insert("compactedToChars".into(), json!(to_chars));
+            complete_obj.insert("toolTokens".into(), json!(comp_tokens));
+            complete_obj.insert("rawToolTokens".into(), json!(raw_tokens));
+        }
+        if let Some(ref rej) = rejection_obj {
+            complete_obj.insert("rejection".into(), Value::Object(rej.clone()));
+            complete_obj.insert("_rejected".into(), Value::Object(rej.clone()));
+        }
+        self.emit("tool_complete", Value::Object(complete_obj));
         self.trace
             .messages
             .push(Message::tool_result(&call.id, result.clone()));
@@ -2549,4 +3030,50 @@ fn model_error_text(error: &TypedToolError) -> String {
 fn operation_id(attempt_id: &str, round: u32, position: usize, call_id: &str) -> String {
     let digest = Sha256::digest(format!("{attempt_id}\0{round}\0{position}\0{call_id}").as_bytes());
     digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn build_repaired_meta(notes: &[String]) -> Value {
+    let detail = if notes.is_empty() {
+        "Repaired malformed tool arguments".to_owned()
+    } else {
+        notes.join(", ")
+    };
+    json!({
+        "label": "Auto-repaired arguments",
+        "detail": detail,
+        "patterns": notes,
+    })
+}
+
+fn build_rejection_map(
+    kind: &str,
+    tool: &str,
+    attempted: &str,
+    reason: &str,
+) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("kind".into(), json!(kind));
+    map.insert("tool".into(), json!(tool));
+    map.insert(
+        "attempted".into(),
+        json!(py_prefix(attempted, ARGUMENT_PREVIEW_CHARS)),
+    );
+    map.insert("reason".into(), json!(reason));
+    map
+}
+
+fn classify_refusal_kind(reason: &str) -> &'static str {
+    if reason.contains("plan_mode_soft_revoked") {
+        "plan_mode"
+    } else if reason.contains("disabled_by_user") {
+        "disabled_tool"
+    } else if reason.contains("invalid arguments") || reason.contains("schema") {
+        "schema_validation"
+    } else if reason.contains("approval") || reason.contains("denied") {
+        "approval_denied"
+    } else if reason.contains("unknown tool") {
+        "unknown_tool"
+    } else {
+        "refused_before_entry"
+    }
 }

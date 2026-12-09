@@ -13,6 +13,7 @@ import type {
 import { buildToolFallbackCard } from '../presentation/tool-fallback-presentation';
 import { renderProgramExecutionCard } from './program-execution-card';
 
+import { effectiveGatewayToolArgs } from '../presentation/execution-gateway';
 import { isNativeProgramGateway } from '../presentation/program-gateway-presentation';
 
 import { programChildParentCallId } from '../presentation/tool-execution-groups';
@@ -55,9 +56,10 @@ export function renderDefaultBlock(
   }
   if (block.kind === 'tool') {
 
-    if (isNativeProgramGateway({ ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs })) {
+    const gatewayArgs = effectiveGatewayToolArgs(block.input, block.round?.toolArgs);
+    if (isNativeProgramGateway({ ...block.round, toolName: block.name, toolArgs: gatewayArgs })) {
       renderProgramExecutionCard(node, { ...block.round, toolName: block.name,
-        toolArgs: block.input ?? block.round?.toolArgs, status: block.round?.status ?? block.result?.status, result: block.result });
+        toolArgs: gatewayArgs, status: block.round?.status ?? block.result?.status, result: block.result });
       return;
     }
 

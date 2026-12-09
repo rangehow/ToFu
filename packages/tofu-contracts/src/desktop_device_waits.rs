@@ -613,7 +613,10 @@ impl Delivery {
                 json!(self.notice(&pending.wait, active_node)),
             ),
             ("timestamp".into(), json!(now_ms as f64 / 1000.0)),
-            ("initiator".into(), json!("proactive")),
+            (
+                "origin".into(),
+                json!({"blockId": "origin", "initiator": "proactive"}),
+            ),
             ("_initiator".into(), json!("proactive")),
             ("_proactive".into(), json!(true)),
             ("_deviceWaitId".into(), json!(self.wait_id)),

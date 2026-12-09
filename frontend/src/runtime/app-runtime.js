@@ -263,7 +263,7 @@ import {
   swarmRoundAgentIds, swarmStatusAgents, swarmFrameMatchesExecution, swarmFrameExecutionTaskId,
   swarmLaunchSelection, swarmLaunchFailure, swarmRoundRunId, swarmRoundExplicitRunId, swarmAgentLogId,
   swarmAgentPhaseLabel, swarmAgentBrief,
-  swarmRoundIsActive, swarmRoundNeedsRecovery, swarmStatusFingerprint,
+  swarmRoundIsActive, swarmRoundNeedsRecovery, swarmRoundStatusIsActive, swarmStatusFingerprint,
 } from '../conversation/presentation/swarm-agent-presentation';
 import {
   createSwarmReconciliationScheduler,
@@ -301,6 +301,7 @@ import { createConversationReviewTracker, isReviewedReply } from '../conversatio
 import {
   computeExecutionBatches,
   computeToolBatches,
+  isActiveToolStatus,
   presentToolExecutionPanel,
   siblingTitleDiscriminators,
   shouldCollapseToolBatch,
@@ -310,6 +311,7 @@ import {
   toolGroupRoundTitle,
   toolExecutionLlmRound,
 } from '../conversation/presentation/tool-execution-groups';
+import { isBatchExecutionGateway } from '../conversation/presentation/execution-gateway';
 import { projectChecklistHistory, isSupersededToolOrphan, renderToolSegmentTimeline } from '../conversation/ui/segment-timeline/index';
 import { createToolGroupPresentation } from '../conversation/ui/tool-groups/index';
 import {
@@ -1700,11 +1702,12 @@ if (typeof window !== "undefined") {
 }
 
 function getToolRoundsFromMsg(msg) {
-  // execute_tools is a wire/protocol adapter, not user-visible work. Keep the
+  // Batch execution gateways (legacy execute_tools and unified JSON-batch
+  // execute) are wire/protocol adapters, not user-visible work. Keep the
   // persisted round intact for replay and diagnostics, but project only its
   // real child tools into every chat renderer.
   const visible = (rounds) => (rounds || []).filter(
-    (r) => !(r && r.toolName === "execute_tools"));
+    (r) => !isBatchExecutionGateway(r));
   // The inject sidecars must be rehydrated onto REAL rounds too, not only
   // onto the empty base — after a reload or turn-projection refresh a
   // turn normally has both. Returning `msg.toolRounds` directly here dropped
@@ -7198,7 +7201,7 @@ function _recoveryRoundFallbackTitle(round, td) {
 
 function _renderUnifiedToolLine(round, isSearching) {
   // Protocol-only adapter: its real children render as ordinary tool rows.
-  if (round && round.toolName === "execute_tools") return "";
+  if (isBatchExecutionGateway(round)) return "";
   const svg = toolRoundSvg(round);
   const td = _getToolDisplay(round);
   /* Preserve real newlines in the tool-call title — batch search/fetch
@@ -7495,7 +7498,8 @@ function _timerRecoveryPresentation(round) {
 }
 function _renderTimerWaitingRow(round, ctx) {
   const { q } = ctx;
-  if (!(round.toolName === "timer_create" && round.status === "searching"
+  if (!(round.toolName === "timer_create"
+      && isActiveToolStatus(round.status) && String(round.status || "").toLowerCase() !== "queued"
       && !_timerRecoveryPresentation(round).polls.length)) return "";
   // Try to recover timer polls from the API if timerId is known
   if (_claimTimerPollRecovery(round._timerTimerId)) {
@@ -8405,7 +8409,7 @@ function _isSupersededOrphanRound(r) { return isSupersededToolOrphan(r); }
 
 function renderToolRoundsHTML(rounds, isStreaming, segments) {
   if (!rounds || rounds.length === 0) return "";
-  rounds = rounds.filter((r) => !(r && r.toolName === "execute_tools"));
+  rounds = rounds.filter((r) => !isBatchExecutionGateway(r));
   if (rounds.length === 0) return "";
   /* Drop superseded orphan rounds (FloorRetry/stream-retry duplicates left
    *   result-less and reconciled) so they never render a misleading
@@ -11289,6 +11293,13 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       : null;
   },
   renderToolBlockHtml(block, turn) {
+    /* A settled turn can never receive a human-guidance answer again — the
+     * backend pending-request map is process-local and the blocked handler
+     * either finalized the round itself (user Stop) or died with the process
+     * (server restart, which leaves the persisted round at awaiting_human
+     * forever). The renderer downgrades those leftovers to an expired,
+     * non-interactive card off this flag. */
+    const turnSettled = !(turn.status === 'pending' || turn.status === 'running');
     const sourceRound = block.round || {
       attemptId: block.source?.attemptId,
       taskId: block.source?.taskId,
@@ -11300,15 +11311,8 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       toolArgs: block.input,
       toolContent: block.result?.content,
       result: block.result,
-      status: block.result?.status,
+      status: block.result?.status ?? (!turnSettled ? 'searching' : undefined),
     };
-    /* A settled turn can never receive a human-guidance answer again — the
-     * backend pending-request map is process-local and the blocked handler
-     * either finalized the round itself (user Stop) or died with the process
-     * (server restart, which leaves the persisted round at awaiting_human
-     * forever). The renderer downgrades those leftovers to an expired,
-     * non-interactive card off this flag. */
-    const turnSettled = !(turn.status === 'pending' || turn.status === 'running');
     /* A settled turn that died inside ask_human keeps the persisted question
      * round at awaiting_human forever. When its settlement offers the
      * answer_guidance resume option for THIS question, the expired card
@@ -21323,11 +21327,11 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
      saved mid-flight with _swarmActive:true but a settled snapshot must read
      as Complete, not tick "Running" toward Stale). Idempotent. */
   if (round._swarmSnapshot && round._swarmSnapshot.settled
-      && (round._swarmActive || round._asyncRunning || round.status === "searching"
+      && (round._swarmActive || round._asyncRunning || swarmRoundStatusIsActive(round.status)
           || !round._swarmEndTime)) {
     round._swarmActive = false;
     round._asyncRunning = false;
-    if (round.status === "searching") round.status = "done";
+    if (swarmRoundStatusIsActive(round.status)) round.status = "done";
     if (!round._swarmEndTime) {
       round._swarmEndTime = round._swarmStartTime || Date.now();
     }

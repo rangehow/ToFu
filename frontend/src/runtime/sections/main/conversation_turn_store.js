@@ -1010,6 +1010,13 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       : null;
   },
   renderToolBlockHtml(block, turn) {
+    /* A settled turn can never receive a human-guidance answer again — the
+     * backend pending-request map is process-local and the blocked handler
+     * either finalized the round itself (user Stop) or died with the process
+     * (server restart, which leaves the persisted round at awaiting_human
+     * forever). The renderer downgrades those leftovers to an expired,
+     * non-interactive card off this flag. */
+    const turnSettled = !(turn.status === 'pending' || turn.status === 'running');
     const sourceRound = block.round || {
       attemptId: block.source?.attemptId,
       taskId: block.source?.taskId,
@@ -1021,15 +1028,8 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       toolArgs: block.input,
       toolContent: block.result?.content,
       result: block.result,
-      status: block.result?.status,
+      status: block.result?.status ?? (!turnSettled ? 'searching' : undefined),
     };
-    /* A settled turn can never receive a human-guidance answer again — the
-     * backend pending-request map is process-local and the blocked handler
-     * either finalized the round itself (user Stop) or died with the process
-     * (server restart, which leaves the persisted round at awaiting_human
-     * forever). The renderer downgrades those leftovers to an expired,
-     * non-interactive card off this flag. */
-    const turnSettled = !(turn.status === 'pending' || turn.status === 'running');
     /* A settled turn that died inside ask_human keeps the persisted question
      * round at awaiting_human forever. When its settlement offers the
      * answer_guidance resume option for THIS question, the expired card

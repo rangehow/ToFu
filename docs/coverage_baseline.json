@@ -3,28 +3,42 @@
   "recordedAt": "2026-12-09",
   "packages": {
     "tofu-front-host": {
-      "linesPercent": 54.31,
+      "linesPercent": 55.89,
       "functionsPercent": 55.45,
       "minimumLinesPercent": 54,
       "minimumFunctionsPercent": 55
     },
     "tofu-contracts": {
-      "linesPercent": 31.37,
+      "linesPercent": 30.84,
       "functionsPercent": 26.53,
       "minimumLinesPercent": 30,
       "minimumFunctionsPercent": 26
     },
     "tofu-xtask": {
-      "linesPercent": 68.93,
-      "functionsPercent": 62.47,
-      "minimumLinesPercent": 68,
+      "linesPercent": 78.97,
+      "functionsPercent": 62.85,
+      "minimumLinesPercent": 78,
       "minimumFunctionsPercent": 62
     },
     "tofu-runtime": {
-      "linesPercent": 48.45,
+      "linesPercent": 51.29,
       "functionsPercent": 54.47,
-      "minimumLinesPercent": 48,
+      "minimumLinesPercent": 50,
       "minimumFunctionsPercent": 54
+    },
+    "tofu-core-rs": {
+      "scope": "--lib",
+      "linesPercent": 37.59,
+      "functionsPercent": 35.64,
+      "minimumLinesPercent": 37,
+      "minimumFunctionsPercent": 35
+    },
+    "tofu-server": {
+      "scope": "--lib",
+      "linesPercent": 43.25,
+      "functionsPercent": 34.61,
+      "minimumLinesPercent": 42,
+      "minimumFunctionsPercent": 34
     }
   }
 }

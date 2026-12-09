@@ -170,9 +170,13 @@ test-coverage: ## Run the recorded line/function coverage floors for contract an
 	$(CARGO) llvm-cov --locked --offline -p tofu-contracts --tests --summary-only \
 		--fail-under-lines 30 --fail-under-functions 26
 	$(CARGO) llvm-cov --locked --offline -p tofu-xtask --tests --summary-only \
-		--fail-under-lines 68 --fail-under-functions 62
+		--fail-under-lines 78 --fail-under-functions 62
 	$(CARGO) llvm-cov --locked --offline -p tofu-runtime --tests --summary-only \
-		--fail-under-lines 48 --fail-under-functions 54
+		--fail-under-lines 50 --fail-under-functions 54
+	$(CARGO) llvm-cov --locked --offline -p tofu-core-rs --lib --summary-only \
+		--fail-under-lines 37 --fail-under-functions 35
+	$(CARGO) llvm-cov --locked --offline -p tofu-server --lib --summary-only \
+		--fail-under-lines 42 --fail-under-functions 34
 
 test-source-bound: ## Build and verify the native engine and SQL binaries from a clean Git snapshot
 	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- native-proof engine-wire

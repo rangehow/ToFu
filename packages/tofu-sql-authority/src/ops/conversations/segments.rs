@@ -2236,6 +2236,9 @@ mod normalize {
         if let Some(origin) = origin {
             result.insert("origin".into(), Value::Object(origin));
         }
+        // The wire contract declares `initiator` only inside `origin`;
+        // historical producers also wrote it at the projection top level.
+        result.shift_remove("initiator");
         if let Some(translation) = translation {
             result.insert("translation".into(), Value::Object(translation));
         }

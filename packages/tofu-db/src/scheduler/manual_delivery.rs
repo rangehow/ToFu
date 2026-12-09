@@ -99,7 +99,6 @@ pub(super) fn deliver(
             ("timestamp".into(), json!(delivery.now)),
             ("_proactive".into(), json!(true)),
             ("_proactiveTaskId".into(), json!(task_id)),
-            ("initiator".into(), json!("proactive")),
         ]),
         input_presentation_id: format!("{command}:input"),
         output_presentation_id: format!("{command}:output"),

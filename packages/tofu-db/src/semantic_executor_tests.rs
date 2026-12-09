@@ -20164,6 +20164,240 @@
         );
     }
 
+    /// The resident engine's full projections carry only
+    /// content/thinking/toolRounds (no `segments`, no stable attestation).
+    /// Publishing that set-root patch verbatim replaces the client's
+    /// projection with a segment-less document, so live clients never render
+    /// thinking/tool blocks mid-turn. The committed replay patch must carry
+    /// the storage-normalized segments instead.
+    #[test]
+    fn turn_event_record_normalizes_unstable_full_projection_replay_patch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        execute(
+            &mut database,
+            &request(
+                "conversation.create",
+                11,
+                json!({
+                    "conv_id": "unstable-conversation",
+                    "user_id": 11,
+                    "title": "Unstable",
+                    "settings": {}
+                }),
+                Some("unstable-conversation-create"),
+            ),
+            1_000,
+        )
+        .unwrap();
+        let pair = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "unstable-conversation",
+                    "user_id": 11,
+                    "command_id": "unstable-pair",
+                    "input_projection": {"content": "question"},
+                    "config": {},
+                    "now": 1_100
+                }),
+                Some("unstable-pair-command"),
+            ),
+            1_100,
+        )
+        .unwrap();
+        let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap();
+        let turn_id = pair["turn"]["turnId"].as_str().unwrap();
+        execute(
+            &mut database,
+            &request(
+                "turn.attempt.bind",
+                11,
+                json!({"attempt_id": attempt_id, "task_id": "unstable-task", "user_id": 11}),
+                Some("unstable-bind"),
+            ),
+            1_200,
+        )
+        .unwrap();
+        // turn.attempt.bind already advanced the pair revision 1 -> 2.
+        let applied = execute(
+            &mut database,
+            &request(
+                "turn.event.record",
+                11,
+                json!({
+                    "attempt_id": attempt_id,
+                    "user_id": 11,
+                    "task_id": "unstable-task",
+                    "status": "running",
+                    "event_type": "projection_updated",
+                    "event_payload": {"updateKind": "tool_complete"},
+                    "projection_patch": {
+                        "version": 1,
+                        "baseRevision": 2,
+                        "targetRevision": 3,
+                        "operations": [
+                            {"op": "set", "path": [], "value": {
+                                "content": "",
+                                "thinking": "reasoning text",
+                                "toolRounds": [{
+                                    "toolCallId": "call-1",
+                                    "toolName": "run_command",
+                                    "toolContent": "output",
+                                    "status": "done"
+                                }],
+                                "usage": {}
+                            }}
+                        ]
+                    },
+                    "task_event": {
+                        "task_id": "unstable-task",
+                        "sequence": 1,
+                        "event": {"type": "tool_complete"}
+                    },
+                    "now": 1_300
+                }),
+                Some("unstable-full-projection"),
+            ),
+            1_300,
+        )
+        .unwrap();
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["projection_revision"], 3);
+        let turn = execute(
+            &mut database,
+            &request(
+                "turn.get",
+                11,
+                json!({
+                    "conversation_id": "unstable-conversation",
+                    "turn_id": turn_id,
+                    "user_id": 11
+                }),
+                None,
+            ),
+            1_400,
+        )
+        .unwrap();
+        let segments = turn["projection"]["segments"].as_array().unwrap();
+        assert!(
+            segments.iter().any(|segment| {
+                segment["type"] == "thinking" && segment["text"] == "reasoning text"
+            }),
+            "stored projection carries the thinking segment: {segments:?}"
+        );
+        assert!(
+            segments.iter().any(|segment| {
+                segment["type"] == "tool_use" && segment["id"] == "call-1"
+            }),
+            "stored projection carries the tool segment: {segments:?}"
+        );
+        let replay = execute(
+            &mut database,
+            &request(
+                "turn.events.list",
+                11,
+                json!({
+                    "attempt_id": attempt_id,
+                    "user_id": 11,
+                    "projection_mode": "patch"
+                }),
+                None,
+            ),
+            1_401,
+        )
+        .unwrap();
+        let live_event = replay.as_array().unwrap().last().unwrap().clone();
+        let replay_patch = live_event["payload"]["projectionPatch"]
+            .as_object()
+            .unwrap()
+            .clone();
+        let wire_base = json!({"content": "", "thinking": "", "segments": [], "toolRounds": []})
+            .as_object()
+            .unwrap()
+            .clone();
+        let rebuilt =
+            crate::turn_projection_patch::apply_projection_patch(Some(&wire_base), &replay_patch)
+                .unwrap();
+        assert_eq!(
+            Value::Object(rebuilt),
+            turn["projection"].clone(),
+            "the published replay patch carries the normalized segments"
+        );
+    }
+
+    /// Historical producers wrote `initiator` at the projection top level,
+    /// which the sync wire contract does not declare there. Reads must fold
+    /// it into `origin` instead of leaking it into the snapshot.
+    #[test]
+    fn turn_read_folds_top_level_initiator_into_origin() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        execute(
+            &mut database,
+            &request(
+                "conversation.create",
+                11,
+                json!({
+                    "conv_id": "initiator-conversation",
+                    "user_id": 11,
+                    "title": "Initiator",
+                    "settings": {}
+                }),
+                Some("initiator-conversation-create"),
+            ),
+            1_000,
+        )
+        .unwrap();
+        let pair = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "initiator-conversation",
+                    "user_id": 11,
+                    "command_id": "initiator-pair",
+                    "input_projection": {
+                        "content": "background finished",
+                        "initiator": "proactive",
+                        "_initiator": "proactive",
+                        "_proactive": true
+                    },
+                    "config": {},
+                    "now": 1_100
+                }),
+                Some("initiator-pair-command"),
+            ),
+            1_100,
+        )
+        .unwrap();
+        let input_turn_id = pair["submittedTurn"]["turnId"].as_str().unwrap();
+        let turn = execute(
+            &mut database,
+            &request(
+                "turn.get",
+                11,
+                json!({
+                    "conversation_id": "initiator-conversation",
+                    "turn_id": input_turn_id,
+                    "user_id": 11
+                }),
+                None,
+            ),
+            1_200,
+        )
+        .unwrap();
+        assert!(
+            turn["projection"].get("initiator").is_none(),
+            "top-level initiator must not leak into the wire projection: {}",
+            turn["projection"]
+        );
+        assert_eq!(turn["projection"]["origin"]["initiator"], "proactive");
+    }
+
     /// A slim delta leaves the stored segment mirror intentionally stale; the
     /// next structural patch normalizes that baseline, so the replay patch
     /// must be rebuilt from the raw wire document rather than reusing the

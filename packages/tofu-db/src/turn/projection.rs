@@ -655,6 +655,12 @@ pub(super) fn materialize_turn_at(
             }
         }
     }
+    if let Some(projection) = document
+        .get_mut("projection")
+        .and_then(Value::as_object_mut)
+    {
+        fold_projection_initiator(projection);
+    }
     Ok(document)
 }
 
@@ -1689,6 +1695,31 @@ pub(super) fn normalize_visible_origin(message: &Map<String, Value>) -> Option<M
         }
     }
     Some(origin)
+}
+
+/// Historical producers wrote the initiator at the projection top level,
+/// which the sync wire contract does not declare there (it lives under
+/// `origin`). Fold it into `origin` on read so stored turns stay servable
+/// without a storage rewrite, synthesizing the origin from the legacy
+/// flags the same producers also wrote.
+fn fold_projection_initiator(projection: &mut Map<String, Value>) {
+    let Some(initiator) = projection.remove("initiator") else {
+        return;
+    };
+    if projection.contains_key("origin") {
+        return;
+    }
+    if let Some(origin) = normalize_visible_origin(projection) {
+        projection.insert("origin".to_owned(), Value::Object(origin));
+    } else if let Some(initiator) = initiator
+        .as_str()
+        .filter(|value| VALID_INITIATORS.contains(value))
+    {
+        projection.insert(
+            "origin".to_owned(),
+            json!({"blockId": "origin", "initiator": initiator}),
+        );
+    }
 }
 
 pub(super) fn visible_shape(

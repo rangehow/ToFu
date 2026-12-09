@@ -763,6 +763,31 @@ fn event_record_with_projection(
         // that result as well as its no-op proof instead of walking them twice.
         let replay_is_patch =
             !request.projection_segments_stable || verified_stable_segments.is_some();
+        // An unattested whole-document replacement (the resident engine's
+        // full projections carry content/thinking/toolRounds only) destroys
+        // the segments the stored document and snapshot clients carry.
+        // Field patches preserve them, so only a root replacement needs
+        // renormalization below. Keep the exact wire document for its diff;
+        // publishing the producer patch verbatim would strand live clients
+        // on a segment-less projection that renders no thinking/tool blocks
+        // until the next snapshot assembly.
+        let replaces_document = patch
+            .get("operations")
+            .and_then(Value::as_array)
+            .is_some_and(|operations| {
+                operations.iter().any(|operation| {
+                    operation.get("op").and_then(Value::as_str) == Some("set")
+                        && operation
+                            .get("path")
+                            .and_then(Value::as_array)
+                            .is_some_and(|path| path.is_empty())
+                })
+            });
+        let wire_previous = if request.projection_segments_stable || !replaces_document {
+            Map::new()
+        } else {
+            previous_projection.clone()
+        };
         // The exact length follows the base the patch is applied to: the
         // committed projection, advanced through any normalization repair.
         let mut measured_base_bytes = previous_projection_bytes;
@@ -791,20 +816,52 @@ fn event_record_with_projection(
             None => crate::turn_projection_patch::apply_projection_patch_owned(patch_base, patch)
                 .map_err(|_| invalid_input("Turn projection patch is invalid"))?,
         };
-        let replay = if replay_is_patch {
-            patch.clone()
+        if request.projection_segments_stable || !replaces_document {
+            let replay = if replay_is_patch {
+                patch.clone()
+            } else {
+                crate::turn_projection_patch::build_projection_patch(
+                    &previous_projection,
+                    &next,
+                    previous_revision,
+                    next_revision,
+                )
+                .map_err(|_| {
+                    crate::resource_exhaustion::domain_bound("Turn repair patch exceeds its bound")
+                })?
+            };
+            (next, replay)
         } else {
-            crate::turn_projection_patch::build_projection_patch(
-                &previous_projection,
-                &next,
+            // Normalize the applied projection through the shared segment
+            // authority and publish the diff from the exact wire document,
+            // so the stored projection and every replay carry the derived
+            // segments (docs/contracts/CONVERSATION_SYNC_V3.md: normalization
+            // must remain visible in the revision patch).
+            let mut normalized = next;
+            if !normalized.contains_key("segments") {
+                normalized.insert("segments".to_owned(), Value::Array(Vec::new()));
+            }
+            crate::turn_projection_segments::stable_fields(
+                &normalized,
+                turn.get("actor")
+                    .and_then(Value::as_str)
+                    .unwrap_or("assistant"),
+                &request.status,
+            )?
+            .apply_to(&mut normalized);
+            // The measured length described the pre-normalization document.
+            patched_projection_bytes = None;
+            let replay = crate::turn_projection_patch::build_projection_patch(
+                &wire_previous,
+                &normalized,
                 previous_revision,
                 next_revision,
             )
             .map_err(|_| {
-                crate::resource_exhaustion::domain_bound("Turn repair patch exceeds its bound")
-            })?
-        };
-        (next, replay)
+                crate::resource_exhaustion::domain_bound("Turn normalized patch exceeds its bound")
+            })?;
+            (normalized, replay)
+        }
     } else {
         let next = request.projection.as_object().cloned().unwrap_or_default();
         let patch = crate::turn_projection_patch::build_projection_patch(

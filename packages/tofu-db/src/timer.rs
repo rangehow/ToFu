@@ -991,7 +991,6 @@ fn deliver(
                 ("timestamp".into(), json!(now)),
                 ("_timer".into(), json!(true)),
                 ("_timerId".into(), json!(timer_id)),
-                ("initiator".into(), json!("timer")),
             ]),
             input_presentation_id: format!("{command}:input"),
             output_presentation_id: format!("{command}:output"),

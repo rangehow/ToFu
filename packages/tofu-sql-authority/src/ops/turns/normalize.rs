@@ -966,6 +966,9 @@ pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
     if let Some(origin) = origin {
         result.insert("origin".into(), Value::Object(origin));
     }
+    // The wire contract declares `initiator` only inside `origin`; historical
+    // producers also wrote it at the projection top level.
+    result.shift_remove("initiator");
     if let Some(translation) = translation {
         result.insert("translation".into(), Value::Object(translation));
     }
@@ -1451,5 +1454,26 @@ mod forwarded_fields_tests {
         assert_eq!(forwarded.get("question"), Some(&json!("Which provider?")));
         assert!(forwarded.contains_key("excerpt"));
         assert!(!forwarded.contains_key("unknown"));
+    }
+
+    #[test]
+    fn top_level_initiator_is_folded_into_origin_on_read() {
+        // Historical producers wrote `initiator` at the projection top level,
+        // which the sync wire contract does not declare there.
+        let normalized = normalize_projection_document(&json!({
+            "content": "background finished",
+            "initiator": "proactive",
+            "_initiator": "proactive",
+            "_proactive": true
+        }))
+        .expect("normalizes");
+        assert!(
+            !normalized.contains_key("initiator"),
+            "top-level initiator must not leak into the wire projection: {normalized:?}"
+        );
+        assert_eq!(
+            normalized.get("origin").and_then(Value::as_object).and_then(|origin| origin.get("initiator")),
+            Some(&json!("proactive"))
+        );
     }
 }

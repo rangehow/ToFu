@@ -72,7 +72,7 @@ pub(super) fn deliver(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         "user_id":owner,"conversation_id":target,"command_id":command,
         "dispatch_mode":"conversation_executor","dispatch_worker":true,
         "kind":"proactive_reply","require_lane_idle":true,
-        "input_projection":{"content":content, "timestamp":now, "_proactive":true, "_proactiveTaskId":task_id, "initiator":"proactive"},
+        "input_projection":{"content":content, "timestamp":now, "_proactive":true, "_proactiveTaskId":task_id},
         "config":config,"expected_conversation_revision":revision
     });
     let operation = "turn.create_pair";

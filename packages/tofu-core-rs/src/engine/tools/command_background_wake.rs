@@ -127,7 +127,7 @@ pub(super) fn admit(
         "require_lane_idle":true,"reject_if_human_queued":true,"lane_id":"main",
         "kind":"reply","input_actor":"human","output_actor":"assistant","now":now,
         "input_projection":{"content":BATCH_PROMPT,"timestamp":now,
-            "initiator":"proactive","_initiator":"proactive","_proactive":true},
+            "_initiator":"proactive","_proactive":true},
         "conversation_defaults":{"allowCreate":false},
         "config":config,
     });

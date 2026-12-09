@@ -1,5 +1,6 @@
 //! Prepare an owned Rust source checkout and launch through the native manager.
 
+use super::vscode_settings;
 use crate::{ctl, healthcheck, prepare};
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
@@ -195,6 +196,26 @@ fn install(options: Options) -> Result<(), String> {
     install_frontend(&project, &environment)?;
     prepare::prepare_native_engine_artifact(&project, &environment, None)?;
     initialize_storage(&project, &environment)?;
+    // Dev-host hardening (non-fatal): keep VS Code's fileWatcher away from
+    // build/runtime trees even when the opened folder is $HOME, not this
+    // checkout. See `vscode_settings` for the root-cause write-up.
+    match vscode_settings::ensure_machine_settings(environment.get("HOME").map(Path::new), &project)
+    {
+        Ok(vscode_settings::Outcome::Created) => {
+            eprintln!(
+                "Prepared VS Code machine settings (~/.vscode-server/data/Machine/settings.json)"
+            );
+        }
+        Ok(vscode_settings::Outcome::Updated { added }) => {
+            eprintln!(
+                "Added {added} entries to VS Code machine settings (~/.vscode-server/data/Machine/settings.json)"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("Warning: could not apply VS Code watcher exclusions: {error}");
+        }
+    }
     if !updates.is_empty() {
         envpolicy::update_dotenv_file(&dotenv, &updates, &[])?;
     }

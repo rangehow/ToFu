@@ -530,6 +530,25 @@ impl ProductionToolPort {
         self
     }
 
+    #[cfg(unix)]
+    pub fn with_managed_file_write(
+        mut self,
+        data_root: PathBuf,
+        turn_id: impl Into<String>,
+        claim: super::storage_v2::WorkerClaim,
+    ) -> Self {
+        self.managed_file_write = Some(managed_file_write::Binding {
+            data_root,
+            turn_id: turn_id.into(),
+            claim,
+        });
+        self.tool_schemas.insert(
+            file_effect_inspection::NAME.into(),
+            file_effect_inspection::specification()["function"]["parameters"].clone(),
+        );
+        self
+    }
+
     pub(super) fn with_response_publication(
         mut self,
         root: response_documents::PublicationRoot,

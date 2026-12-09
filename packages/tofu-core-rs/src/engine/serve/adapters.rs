@@ -1104,8 +1104,11 @@ fn build_projection_segments(
                         "deliverable": false,
                         "llmRound": llm_round.clone().unwrap_or(Value::Null),
                     });
-                    if !scope.is_empty() {
-                        seg["attemptId"] = json!(scope);
+                    if !attempt_id.is_empty() {
+                        seg["attemptId"] = json!(attempt_id);
+                    }
+                    if !task_id.is_empty() {
+                        seg["taskId"] = json!(task_id);
                     }
                     segments.push(seg);
                 }
@@ -2247,5 +2250,33 @@ mod checkpoint_projection_tests {
             2,
             "discarded early-announced tool_start must be dropped"
         );
+    }
+
+    #[test]
+    fn build_projection_segments_stamps_task_id_and_attempt_id_on_round_prose() {
+        let rounds = vec![json!({
+            "roundNum": 1,
+            "llmRound": 0,
+            "toolCallId": "call-1",
+            "toolName": "read_file",
+            "toolArgs": "{\"path\":\"a.txt\"}",
+            "attemptId": "att-42",
+            "taskId": "task-42",
+            "thinking": "Inspect a.txt first.",
+            "assistantContent": "Reading a.txt now.",
+            "status": "done",
+            "toolContent": "hello",
+        })];
+        let segments =
+            build_projection_segments(&rounds, "Final answer.", "Final thought.", "completed");
+        assert_eq!(segments.len(), 5);
+        for seg in &segments[..3] {
+            assert_eq!(
+                seg["attemptId"], "att-42",
+                "segment missing attemptId: {seg}"
+            );
+            assert_eq!(seg["taskId"], "task-42", "segment missing taskId: {seg}");
+            assert_eq!(seg["llmRound"], 0);
+        }
     }
 }

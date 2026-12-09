@@ -1155,6 +1155,145 @@ fn core_read_routes_are_storage_wired_on_a_fresh_authority() {
     }
 }
 
+fn fill_census_path_params(template: &str) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('>') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let param = &rest[start + 1..start + end];
+        if param.starts_with("int:") {
+            if param.contains("year") {
+                out.push_str("2026");
+            } else if param.contains("month") {
+                out.push_str("12");
+            } else if param.contains("day") {
+                out.push('8');
+            } else {
+                out.push('1');
+            }
+        } else if param.starts_with("path:") {
+            out.push_str("nested/resource");
+        } else if param.contains("date") {
+            out.push_str("2026-12-08");
+        } else if param.contains("domain") {
+            out.push_str("example.com");
+        } else if param.contains("filename") || param.contains("name") {
+            out.push_str("sample.pdf");
+        } else {
+            out.push_str("test-id-1");
+        }
+        rest = &rest[start + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn census_get(address: SocketAddr, path: &str) -> (u16, Option<String>) {
+    let mut stream = match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+        Ok(stream) => stream,
+        Err(_) => return (0, None),
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    if stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .is_err()
+    {
+        return (0, None);
+    }
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                if buffer.len() >= 256 * 1024 {
+                    break;
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&buffer);
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let code = text
+        .split("\"code\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .map(str::to_owned);
+    (status, code)
+}
+
+/// Explicit environment-owned refusals on a fresh authority. Everything else
+/// at 5xx is a storage-wiring defect the census must surface.
+fn census_accepted_refusal(status: u16, template: &str, code: Option<&str>) -> bool {
+    (status == 503 && template == "/api/v4/browser/test")
+        || (status == 502 && template.starts_with("/api/v4/trading/"))
+        || (status == 503 && code == Some("colab_configuration_missing"))
+}
+
+#[test]
+fn every_v4_get_is_storage_wired_on_a_fresh_authority() {
+    let root = scratch("v4-get-census");
+    let authority = fake_authority_for_project(Some(root.join("authority")));
+    let server = start_server_in(root, authority.port, |_, _| {});
+    let index: Value = serde_json::from_str(include_str!(
+        "../../../contracts/api_endpoint_index_v1.json"
+    ))
+    .expect("endpoint index");
+    let mut failures = Vec::new();
+    let mut accepted = 0usize;
+    let mut checked = 0usize;
+    for endpoint in index["endpoints"].as_array().expect("endpoints") {
+        if endpoint["transport"].as_str() != Some("http")
+            || endpoint["method"].as_str() != Some("GET")
+        {
+            continue;
+        }
+        let template = endpoint["path"].as_str().expect("path");
+        if !template.starts_with("/api/v4/") {
+            continue;
+        }
+        // Streaming surfaces never terminate on their own; the auth census
+        // already covers their admission behavior.
+        if template.contains("events")
+            || template.ends_with("/stream")
+            || template.contains("/stream/")
+        {
+            continue;
+        }
+        checked += 1;
+        let concrete = fill_census_path_params(template);
+        let (status, code) = census_get(server.address, &concrete);
+        if status >= 500 {
+            if census_accepted_refusal(status, template, code.as_deref()) {
+                accepted += 1;
+                eprintln!("accepted {status} GET {template} code={code:?}");
+            } else {
+                failures.push(format!("GET {template} answered {status} code={code:?}"));
+            }
+        } else if status == 0 || status == 405 {
+            failures.push(format!("GET {template} answered {status}"));
+        }
+    }
+    eprintln!("checked {checked} v4 GET operations, accepted {accepted} environment refusals");
+    assert!(
+        failures.is_empty(),
+        "v4 GET operations not storage-wired on a fresh authority:\n{}",
+        failures.join("\n")
+    );
+}
+
 #[test]
 fn scheduler_manual_trigger_reaches_the_authority_through_the_standalone_server() {
     let authority = fake_authority();

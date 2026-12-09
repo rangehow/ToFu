@@ -182,10 +182,12 @@ handler test. A new storage operation must be added to the contract first.
 `make test-coverage` runs `cargo llvm-cov --tests` for the contract generators
 and execution owners and enforces the floors in
 `docs/coverage_baseline.json`: `tofu-front-host` 54% lines / 55% functions,
-`tofu-contracts` 30% / 26%, `tofu-xtask` 68% / 62%, and `tofu-runtime` 48% /
-54%. The baseline is a ratchet: raise it when a change improves coverage; never
-lower it to pass a change. The command fails with an install hint when
-`cargo-llvm-cov` is absent rather than silently skipping the gate.
+`tofu-contracts` 30% / 26%, `tofu-xtask` 78% / 62%, `tofu-runtime` 50% / 54%,
+plus `--lib` floors for the resident engine (`tofu-core-rs` 37% / 35%) and the
+server composition/execution host (`tofu-server` 42% / 34%). The baseline is a
+ratchet: raise it when a change improves coverage; never lower it to pass a
+change. The command fails with an install hint when `cargo-llvm-cov` is absent
+rather than silently skipping the gate.
 
 ## Frontend policy
 

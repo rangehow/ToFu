@@ -56,6 +56,7 @@ pub mod dispatch;
 pub mod execution;
 pub(crate) mod fernet;
 pub mod folders;
+pub mod gdrive;
 pub(crate) mod http_client;
 pub mod knowledge;
 mod knowledge_batch_upload;
@@ -100,6 +101,7 @@ pub mod projects;
 pub mod proof;
 pub mod providers;
 pub mod providers_ext;
+pub mod remote_access;
 pub mod research;
 pub mod research_ext;
 pub mod resource_endpoint_probe;
@@ -265,6 +267,9 @@ pub struct NativeRoutes {
     trading_provider_history: Option<Arc<dyn trading_provider_history::TradingProviderHistoryPort>>,
     knowledge_enrichment_wake: Option<(i64, Arc<tokio::sync::Notify>)>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
+    gdrive_transport: Option<Arc<dyn gdrive::GdriveTransport>>,
+    remote_access_supervisor: Option<Arc<remote_access::RemoteAccessSupervisor>>,
+    cloudflared_installer: Option<Arc<remote_access::CloudflaredInstaller>>,
     oauth_reachability: Option<Arc<dyn oauth_reachability::OAuthReachability>>,
     plan_quota_network: Option<Arc<dyn plan_quota_network::PlanQuotaNetwork>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
@@ -332,6 +337,9 @@ impl NativeRoutes {
             trading_provider_history: None,
             knowledge_enrichment_wake: None,
             colab_transport: None,
+            gdrive_transport: None,
+            remote_access_supervisor: None,
+            cloudflared_installer: None,
             oauth_reachability: None,
             plan_quota_network: None,
             resource_endpoint_probe: None,
@@ -523,6 +531,48 @@ impl NativeRoutes {
             .expect("Colab transport attaches before routes are shared")
             .colab_transport = Some(transport);
         self
+    }
+
+    pub fn with_gdrive_transport(
+        mut self: Arc<Self>,
+        transport: Arc<dyn gdrive::GdriveTransport>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Google Drive transport attaches before routes are shared")
+            .gdrive_transport = Some(transport);
+        self
+    }
+
+    pub fn gdrive_transport(&self) -> Option<Arc<dyn gdrive::GdriveTransport>> {
+        self.gdrive_transport.clone()
+    }
+
+    pub fn with_remote_access_supervisor(
+        mut self: Arc<Self>,
+        supervisor: Arc<remote_access::RemoteAccessSupervisor>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Remote access supervisor attaches before routes are shared")
+            .remote_access_supervisor = Some(supervisor);
+        self
+    }
+
+    pub fn remote_access_supervisor(&self) -> Option<Arc<remote_access::RemoteAccessSupervisor>> {
+        self.remote_access_supervisor.clone()
+    }
+
+    pub fn with_cloudflared_installer(
+        mut self: Arc<Self>,
+        installer: Arc<remote_access::CloudflaredInstaller>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Cloudflared installer attaches before routes are shared")
+            .cloudflared_installer = Some(installer);
+        self
+    }
+
+    pub fn cloudflared_installer(&self) -> Option<Arc<remote_access::CloudflaredInstaller>> {
+        self.cloudflared_installer.clone()
     }
 
     pub fn with_oauth_reachability(

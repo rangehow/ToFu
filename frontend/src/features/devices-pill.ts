@@ -22,6 +22,8 @@ export function pillStatus(snapshot: DevicesSnapshot): { text: string; tone: 'ok
     const hub = projectHubFromDevicesSnapshot(snapshot);
     const { online, total, attention, highlights } = hub.summary;
     const parts = [t('devicesPage.dock.readySummary', { online: String(online), total: String(total) })];
+    if (highlights.remote_access_active) parts.push(t('devicesPage.remote.pillShort'));
+    if (highlights.gdrive_connected) parts.push('Drive');
     if (highlights.colab_connected) parts.push('Colab');
     if (highlights.cloud_drives > 0) {
       parts.push(t('devicesPage.dock.drivesShort', { count: String(highlights.cloud_drives) }));
@@ -69,8 +71,12 @@ function collapseMobileSidebar(): void {
   if (typeof toggle === 'function') void toggle();
 }
 
-function navigateHub(category?: HubCategory, openAdd = false): void {
-  publishResourceHubIntent({ category: category ?? 'all', openAdd });
+function navigateHub(category?: HubCategory, opts?: { openAdd?: boolean; openRemote?: boolean }): void {
+  publishResourceHubIntent({
+    category: category ?? 'all',
+    openAdd: opts?.openAdd ?? false,
+    ...(opts?.openRemote ? { openRemote: true } : {}),
+  });
   goToWorkspace('resources');
   collapseMobileSidebar();
 }
@@ -143,6 +149,8 @@ export function mountDevicesPill(): void {
       meta.className = 'resource-dock__peek-row-meta';
       const extras: string[] = [`${counts.online}/${counts.total}`];
       if (rowSpec.key === 'compute' && hub.summary.highlights.colab_connected) extras.push('Colab');
+      if (rowSpec.key === 'storage' && hub.summary.highlights.gdrive_connected) extras.push('Drive');
+      if (rowSpec.key === 'network' && hub.summary.highlights.remote_access_active) extras.push(t('devicesPage.remote.pillShort'));
       if (rowSpec.key === 'storage' && hub.summary.highlights.cloud_drives > 0) {
         extras.push(t('devicesPage.dock.drivesShort', { count: String(hub.summary.highlights.cloud_drives) }));
       }
@@ -166,15 +174,23 @@ export function mountDevicesPill(): void {
       setPeekOpen(false);
       navigateHub();
     });
+    const mobileBtn = document.createElement('button');
+    mobileBtn.type = 'button';
+    mobileBtn.className = 'resource-dock__peek-action resource-dock__peek-action--full';
+    mobileBtn.textContent = t('devicesPage.hub.mobileConnectBtn');
+    mobileBtn.addEventListener('click', () => {
+      setPeekOpen(false);
+      navigateHub(undefined, { openRemote: true });
+    });
     const addBtn = document.createElement('button');
     addBtn.type = 'button';
     addBtn.className = 'resource-dock__peek-action resource-dock__peek-action--primary';
     addBtn.textContent = `+ ${t('devicesPage.add')}`;
     addBtn.addEventListener('click', () => {
       setPeekOpen(false);
-      navigateHub(undefined, true);
+      navigateHub(undefined, { openAdd: true });
     });
-    actions.append(openBtn, addBtn);
+    actions.append(openBtn, addBtn, mobileBtn);
     peekHost.replaceChildren(header, list, actions);
   };
 

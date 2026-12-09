@@ -29,6 +29,18 @@ function agentUsageSummary(item: HubResourceItem): { title: string; detail: stri
       detail: t('devicesPage.hub.inspector.agentColab'),
     };
   }
+  if (item.source === 'google_drive' || item.id === 'gdrive:managed') {
+    return {
+      title: t('devicesPage.hub.inspector.agentReady'),
+      detail: t('devicesPage.hub.inspector.agentGdrive'),
+    };
+  }
+  if (item.source === 'remote_access' || item.subtype === 'remote_access') {
+    return {
+      title: t('devicesPage.hub.inspector.agentReady'),
+      detail: t('devicesPage.hub.inspector.agentRemote'),
+    };
+  }
   if (item.mount_path) {
     return {
       title: t('devicesPage.hub.inspector.agentReady'),
@@ -92,9 +104,18 @@ export function openResourceInspector(ports: ResourceInspectorPorts): () => void
       onClick: () => { drawer.close(); ports.onEdit?.(); },
     }));
   }
-  if (!item.managed && ports.onPrimaryAction && item.action?.kind === 'open_settings_tab') {
+  if (!item.managed && ports.onPrimaryAction && (
+    item.action?.kind === 'open_settings_tab'
+    || item.action?.kind === 'open_gdrive'
+    || item.action?.kind === 'open_remote_access'
+  )) {
+    const label = item.action.kind === 'open_gdrive'
+      ? (item.status === 'online' ? t('devicesPage.hub.actionBrowseGdrive') : t('devicesPage.hub.actionConnectGdrive'))
+      : item.action.kind === 'open_remote_access'
+        ? (item.status === 'online' ? t('devicesPage.hub.actionManageRemote') : t('devicesPage.hub.actionSetupRemote'))
+        : t('devicesPage.hub.actionConfigure');
     actionRow.append(createButton({
-      label: t('devicesPage.hub.actionConfigure'),
+      label,
       variant: 'secondary',
       size: 'sm',
       onClick: () => { drawer.close(); ports.onPrimaryAction?.(); },

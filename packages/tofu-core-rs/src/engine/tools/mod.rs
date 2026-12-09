@@ -1635,7 +1635,10 @@ impl ProductionToolPort {
                 }
                 "resource_storage" if self.tool_schemas.contains_key("resource_storage") => {
                     let config_dir = self.colab_execution.as_ref().map(|(cfg, _, _)| cfg.as_path());
-                    self.run_storage_tool(call, |ctx| resource_tools::storage::execute(ctx, &args, config_dir))
+                    let mcp_host = self.colab_execution.as_ref().map(|(_, host, _)| host.as_ref());
+                    self.run_storage_tool(call, |ctx| {
+                        resource_tools::storage::execute(ctx, &args, config_dir, mcp_host, cancel)
+                    })
                 }
                 "resource_change" if self.tool_schemas.contains_key("resource_change") => {
                     self.run_storage_tool(call, |ctx| resource_tools::draft(ctx, &args))

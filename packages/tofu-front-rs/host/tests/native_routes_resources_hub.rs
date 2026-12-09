@@ -14,10 +14,15 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tofu_front_host::auth::AuthContext;
+use tofu_front_host::routes::gdrive::{
+    GdriveNetworkError, GdriveReply, GdriveRequest, GdriveTransport,
+};
+use tofu_front_host::routes::remote_access::RemoteAccessSupervisor;
 use tofu_front_host::routes::resource_endpoint_probe::{
     ResourceEndpointNetworkError, ResourceEndpointProbe,
 };
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+use tofu_front_host::storage_auth::ProtectedHosts;
 
 #[path = "support/strict_storage.rs"]
 mod strict_storage;
@@ -25,6 +30,7 @@ mod strict_storage;
 #[derive(Default)]
 struct HubMockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
+    credentials: Mutex<Vec<Value>>,
 }
 
 impl ApiStoragePort for HubMockStore {
@@ -71,6 +77,10 @@ impl ApiStoragePort for HubMockStore {
                 Ok(Value::Array(rows))
             }
             "model_routing.get" => Ok(Value::Null),
+            "credential.list" => {
+                let rows = self.credentials.lock().unwrap().clone();
+                Ok(Value::Array(rows))
+            }
             _ => Ok(Value::Null),
         }
     }
@@ -120,6 +130,15 @@ impl ApiStoragePort for HubMockStore {
                 let mut guard = self.records.lock().unwrap();
                 guard.remove(&(ns.to_owned(), key.to_owned()));
                 Ok(json!({ "deleted": true }))
+            }
+            "credential.create" => {
+                let mut row = Value::Object(payload.clone());
+                if let Some(id) = payload.get("credential_id").cloned() {
+                    row["id"] = id;
+                }
+                row["revoked_at"] = Value::Null;
+                self.credentials.lock().unwrap().push(row);
+                Ok(json!({ "created": true }))
             }
             _ => Ok(json!({})),
         }
@@ -339,8 +358,8 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(filtered["data"]["summary"]["highlights"]["cloud_drives"], 2);
     let matched = filtered["data"]["items"].as_array().unwrap();
-    assert_eq!(matched.len(), 1);
-    assert_eq!(matched[0]["id"], "custom:gdrive-local");
+    assert!(matched.iter().any(|m| m["id"] == "custom:gdrive-local"));
+    assert!(matched.iter().any(|m| m["id"] == "gdrive:managed"));
 
     // 8. Owner B cannot see or mutate Owner A's custom resources.
     let (status, b_list) = send(
@@ -594,4 +613,371 @@ async fn colab_gui_config_and_direct_allocate_work_without_cli_or_approval() {
     let active = after["data"]["active_allocations"].as_array().unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0]["id"], alloc_id);
+}
+
+struct FakeGdriveTransport;
+
+impl GdriveTransport for FakeGdriveTransport {
+    fn send<'a>(
+        &'a self,
+        _owner: u64,
+        request: GdriveRequest,
+        _bearer: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<GdriveReply, GdriveNetworkError>> + Send + 'a>> {
+        Box::pin(async move {
+            let reply = if request.url.contains("oauth2.googleapis.com/token") {
+                GdriveReply {
+                    status: StatusCode::OK,
+                    bytes: serde_json::to_vec(&json!({
+                        "access_token": "ya29.mock-drive-access",
+                        "refresh_token": "1//mock-drive-refresh",
+                        "expires_in": 3600,
+                        "token_type": "Bearer",
+                        "scope": "https://www.googleapis.com/auth/drive"
+                    }))
+                    .unwrap(),
+                }
+            } else if request.url.contains("/drive/v3/about") {
+                GdriveReply {
+                    status: StatusCode::OK,
+                    bytes: serde_json::to_vec(&json!({
+                        "user": {
+                            "displayName": "Alice Researcher",
+                            "emailAddress": "alice@example.edu"
+                        },
+                        "storageQuota": {
+                            "usage": "10737418240",
+                            "limit": "107374182400"
+                        }
+                    }))
+                    .unwrap(),
+                }
+            } else if request.url.contains("/drive/v3/files/doc-1/export") {
+                GdriveReply {
+                    status: StatusCode::OK,
+                    bytes: b"# Lab Notes\nExperiment succeeded.".to_vec(),
+                }
+            } else if request.url.contains("/drive/v3/files/doc-1?") {
+                GdriveReply {
+                    status: StatusCode::OK,
+                    bytes: serde_json::to_vec(&json!({
+                        "id": "doc-1",
+                        "name": "Lab Notes",
+                        "mimeType": "application/vnd.google-apps.document",
+                        "modifiedTime": "2026-12-09T02:00:00Z"
+                    }))
+                    .unwrap(),
+                }
+            } else if request.url.contains("/drive/v3/files?") {
+                GdriveReply {
+                    status: StatusCode::OK,
+                    bytes: serde_json::to_vec(&json!({
+                        "files": [
+                            {
+                                "id": "folder-1",
+                                "name": "Papers",
+                                "mimeType": "application/vnd.google-apps.folder"
+                            },
+                            {
+                                "id": "doc-1",
+                                "name": "Lab Notes",
+                                "mimeType": "application/vnd.google-apps.document"
+                            }
+                        ]
+                    }))
+                    .unwrap(),
+                }
+            } else {
+                GdriveReply {
+                    status: StatusCode::NOT_FOUND,
+                    bytes: b"{}".to_vec(),
+                }
+            };
+            Ok(reply)
+        })
+    }
+}
+
+#[tokio::test]
+async fn gdrive_oauth_reuse_colab_browse_preview_and_hub_projection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    // Seed an existing Colab OAuth file to verify 1-click reuse.
+    std::fs::write(
+        cfg_dir.join("colab-oauth.json"),
+        serde_json::to_vec(&json!({
+            "client_id": "9999-shared.apps.googleusercontent.com",
+            "client_secret": "GOCSPX-shared-secret",
+            "redirect_uri": "http://localhost:15000/api/v4/resources/colab/oauth/callback"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let store = Arc::new(HubMockStore::default());
+    let routes = NativeRoutes::with_store(store)
+        .with_data_dir(tmp.path().to_path_buf())
+        .with_gdrive_transport(Arc::new(FakeGdriveTransport));
+    let admin = principal(1, &["capabilities", "admin"]);
+
+    // 1. Initial status advertises reusable Colab config.
+    let (status, initial) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/gdrive",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["data"]["configured"], false);
+    assert_eq!(initial["data"]["colab_config_available"], true);
+
+    // 2. Reuse Colab OAuth credentials with zero secret echo.
+    let (status, saved) = send(
+        &routes,
+        Method::PUT,
+        "/api/v4/resources/gdrive/config",
+        None,
+        &admin,
+        Some(json!({ "reuse_colab": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["data"]["configured"], true);
+    assert!(!serde_json::to_string(&saved)
+        .unwrap()
+        .contains("GOCSPX-shared-secret"));
+
+    // 3. Complete PKCE OAuth authorization flow.
+    let (status, auth) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/gdrive/oauth/authorize",
+        None,
+        &admin,
+        Some(json!({ "access_scope": "read_write" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let auth_url = url::Url::parse(auth["data"]["authorization_url"].as_str().unwrap()).unwrap();
+    let state = auth_url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let cb = routes
+        .handle(
+            &Method::GET,
+            "/api/v4/resources/gdrive/oauth/callback",
+            Some(&format!("state={state}&code=mock-drive-code")),
+            &HeaderMap::new(),
+            bytes::Bytes::new(),
+            Some(&admin),
+            "gd-cb-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        cb.headers().get("location").unwrap().to_str().unwrap(),
+        "/#/devices/gdrive"
+    );
+
+    // 4. Connected status surfaces email and quota; files list and Doc export preview work.
+    let (status, conn) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/gdrive",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(conn["data"]["connected"], true);
+    assert_eq!(conn["data"]["account_email"], "alice@example.edu");
+    assert_eq!(conn["data"]["storage_usage_bytes"], 10_737_418_240u64);
+    assert_eq!(conn["data"]["storage_limit_bytes"], 107_374_182_400u64);
+
+    let (status, listed) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/gdrive/files",
+        Some("folder_id=root"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["data"]["files"].as_array().unwrap().len(), 2);
+
+    let (status, preview) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/gdrive/files/read",
+        None,
+        &admin,
+        Some(json!({ "file_id": "doc-1", "max_bytes": 32768 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["data"]["binary"], false);
+    assert!(preview["data"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Experiment succeeded"));
+
+    // 5. Resource Hub projects connected Google Drive card and highlight.
+    let (status, hub) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        hub["data"]["summary"]["highlights"]["gdrive_connected"],
+        true
+    );
+    let drive_card = hub["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "gdrive:managed")
+        .expect("gdrive:managed card");
+    assert_eq!(drive_card["status"], "online");
+    assert_eq!(drive_card["action"]["kind"], "open_gdrive");
+
+    // 6. Disconnect cleanly revokes local grant.
+    let (status, disc) = send(
+        &routes,
+        Method::DELETE,
+        "/api/v4/resources/gdrive",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(disc["data"]["connected"], false);
+}
+
+#[tokio::test]
+async fn remote_access_custom_url_protected_hosts_and_mobile_qr_flow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(HubMockStore::default());
+    let protected = ProtectedHosts::default();
+    let supervisor = Arc::new(RemoteAccessSupervisor::new(15000, protected.clone()));
+    let routes = NativeRoutes::with_store(store)
+        .with_data_dir(tmp.path().to_path_buf())
+        .with_remote_access_supervisor(supervisor);
+    let admin = principal(1, &["capabilities", "admin"]);
+
+    // 1. Start with custom public URL -> registers ProtectedHosts immediately.
+    let (status, started) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/remote-access/start",
+        None,
+        &admin,
+        Some(json!({
+            "provider": "custom_url",
+            "custom_public_url": "https://tofu-campus.example.com/"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(started["data"]["runtime"]["state"], "running");
+    assert_eq!(
+        started["data"]["runtime"]["public_url"],
+        "https://tofu-campus.example.com"
+    );
+    assert!(protected.request_is_tunneled(&HeaderMap::new(), "tofu-campus.example.com"));
+
+    // 2. Mint 1-scan mobile login QR -> persists credential & emits PNG data URIs.
+    let (status, qr) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/remote-access/mobile-link",
+        None,
+        &admin,
+        Some(json!({ "label": "My iPhone", "ttl_days": 30 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let login_url = qr["data"]["login_url"].as_str().unwrap();
+    assert!(login_url.starts_with("https://tofu-campus.example.com/?token=tofu_admin_"));
+    assert!(qr["data"]["login_qr"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+    assert!(qr["data"]["app_deep_link"]
+        .as_str()
+        .unwrap()
+        .starts_with("tofu://connect?"));
+    assert!(qr["data"]["app_qr"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+
+    // 3. Status lists the issued mobile credential and Hub shows live Remote Access card.
+    let (status, st) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/remote-access",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(st["data"]["mobile_tokens"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        st["data"]["mobile_tokens"][0]["name"],
+        "Mobile / Remote Access · My iPhone"
+    );
+
+    let (status, hub) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        hub["data"]["summary"]["highlights"]["remote_access_active"],
+        true
+    );
+    let remote_card = hub["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "network:remote-access")
+        .expect("network:remote-access card");
+    assert_eq!(remote_card["status"], "online");
+    assert_eq!(remote_card["action"]["kind"], "open_remote_access");
+
+    // 4. Stopping the tunnel clears ProtectedHosts.
+    let (status, stopped) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/remote-access/stop",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped["data"]["runtime"]["state"], "stopped");
+    assert!(!protected.request_is_tunneled(&HeaderMap::new(), "tofu-campus.example.com"));
 }

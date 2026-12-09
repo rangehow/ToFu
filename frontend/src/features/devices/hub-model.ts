@@ -15,7 +15,7 @@ export type HubCategory = typeof HUB_CATEGORIES[number];
 export type HubHealthStatus = 'online' | 'ready' | 'degraded' | 'offline' | 'attention' | 'unconfigured';
 
 export type HubSourceKind =
-  | 'fabric' | 'colab' | 'cloud_registry' | 'local_serve' | 'network_config'
+  | 'fabric' | 'colab' | 'google_drive' | 'remote_access' | 'cloud_registry' | 'local_serve' | 'network_config'
   | 'oauth' | 'providers' | 'mcp' | 'database' | 'browser' | 'channels';
 
 export type HubAccessMode = 'read_only' | 'read_write';
@@ -76,6 +76,10 @@ export interface HubHighlights {
   gpu_count: number;
   colab_configured: boolean;
   colab_connected: boolean;
+  gdrive_configured?: boolean;
+  gdrive_connected?: boolean;
+  remote_access_active?: boolean;
+  remote_access_url?: string;
   cloud_drives: number;
   workspaces: number;
   proxies: number;
@@ -168,6 +172,9 @@ export function emptyHighlights(): HubHighlights {
     gpu_count: 0,
     colab_configured: false,
     colab_connected: false,
+    gdrive_configured: false,
+    gdrive_connected: false,
+    remote_access_active: false,
     cloud_drives: 0,
     workspaces: 0,
     proxies: 0,
@@ -198,7 +205,7 @@ export function summarizeHubItems(items: readonly HubResourceItem[], baseHighlig
       if (ok) bucket.online += 1;
       if (att) bucket.attention += 1;
     }
-    if (item.category === 'storage' && CLOUD_DRIVE_SUBTYPES.has(item.subtype)) {
+    if (item.category === 'storage' && item.status !== 'unconfigured' && CLOUD_DRIVE_SUBTYPES.has(item.subtype)) {
       drives += 1;
     }
   }

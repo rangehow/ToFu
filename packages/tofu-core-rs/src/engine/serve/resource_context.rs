@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tofu_resource_fabric::{
     colab::{Authorization, AUTHORIZATION_NAMESPACE},
+    gdrive::{
+        Authorization as GdriveAuthorization,
+        AUTHORIZATION_NAMESPACE as GDRIVE_AUTHORIZATION_NAMESPACE,
+    },
     hub::{CustomResourceRecord, HUB_ITEMS_NAMESPACE},
 };
 use tofu_storage_client::StorageV2Client;
@@ -66,6 +70,36 @@ pub(super) fn build_system_context(
             lines.push(
                 "- [compute/google_colab] Google Colab: Connected. Call `resource_execute` directly with Python code (omit `allocation_id` to auto-reuse/provision a GPU runtime; call `resource_query` if you need live allocation IDs).".into(),
             );
+        }
+    }
+
+    // 1b. Native Google Drive (OAuth2 + Drive API v3)
+    let gdrive_configured = data_root.join("config").join("gdrive-oauth.json").is_file();
+    if gdrive_configured {
+        let auth_req = json!({
+            "namespace": GDRIVE_AUTHORIZATION_NAMESPACE,
+            "key": owner_user_id.to_string(),
+            "user_id": owner_user_id,
+        });
+        let active_grant = client
+            .query("record.get", auth_req.as_object(), None, None)
+            .ok()
+            .filter(|row| !row.is_null())
+            .and_then(|row| {
+                serde_json::from_value::<GdriveAuthorization>(row["value"].clone()).ok()
+            })
+            .and_then(|auth| auth.grant);
+        if let Some(grant) = active_grant {
+            has_mounted_storage = true;
+            let acct = grant
+                .account_email
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- [storage/google_drive] Google Drive{acct}: Connected via native Drive API v3 (access={}). Call `resource_storage` with `resource_id=\"google_drive\"` (actions: list, search, stat, read, write) to browse, search, read/export Google Docs, or write files directly.",
+                grant.access_scope.as_str()
+            ));
         }
     }
 

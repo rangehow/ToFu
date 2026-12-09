@@ -35,6 +35,8 @@ export interface DevicesPagePorts {
   backToChat(): void;
   openDevice(key: string): void;
   openColab?(): void;
+  openGdrive?(): void;
+  openRemoteAccess?(): void;
   openResourceChange?(id: string): void;
   prepareResourceReview?(request: ResourceCatalogReview, focusKey: string, resumeAfterApply?: () => void): Promise<void>;
   openWizard(confirmNodeId: string | undefined, focusKey: string): void;
@@ -158,7 +160,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
   const page = el('section', 'devices-page');
   page.setAttribute('aria-labelledby', 'devicesPageTitle');
   const hubHost = el('div', 'rh-host');
-  const hubWorkbench = el('div', 'rh-workbench devices-page');
+  const hubWorkbench = el('div', 'rh-workbench');
   let hubController: ResourceHubController | null = null;
   let mode: 'legacy' | 'hub' = 'legacy';
   root.replaceChildren(page);
@@ -232,15 +234,15 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
           backToChat: ports.backToChat,
           openDevice: ports.openDevice,
           openColab: ports.openColab,
+          openGdrive: ports.openGdrive,
+          openRemoteAccess: ports.openRemoteAccess,
           openWizard: ports.openWizard,
           openSettingsTab: ports.openSettingsTab,
           observeNode: observe ? (nodeId, key) => observe({ node: nodeId }, key) : undefined,
           askResources: ports.askResources,
         });
       }
-      const catalogOpen = hubWorkbench.querySelector<HTMLDetailsElement>('.resource-catalog-disclosure')?.open ?? false;
-      const connectionsOpen = hubWorkbench.querySelector<HTMLDetailsElement>('.resource-connections')?.open ?? false;
-      const advancedOpen = hubWorkbench.querySelector<HTMLDetailsElement>('.resource-advanced')?.open ?? false;
+      const advancedOpen = hubWorkbench.querySelector<HTMLDetailsElement>('.rh-advanced')?.open ?? false;
       closeFilter?.();
       closeFilter = undefined;
 
@@ -267,32 +269,39 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
           ));
           open();
         });
-        const catalogDisclosure = el('details', 'resource-advanced resource-catalog-disclosure');
-        catalogDisclosure.open = catalogOpen;
-        catalogDisclosure.append(
-          createDisclosureSummary(document, t('devicesPage.hub.fabricCatalog')),
-          renderResourceCatalog(center, catalogState, ask, review, observe, checkRoute, checkMove),
-        );
-        workbenchNodes.push(catalogDisclosure);
-
-        const panel = renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange, observe);
-        if (panel) {
-          const advanced = el('details', 'resource-advanced');
-          advanced.open = advancedOpen;
-          advanced.append(createDisclosureSummary(document, t('devicesPage.resources.topology')), panel);
-          workbenchNodes.push(advanced);
-        }
+        const advanced = el('details', 'rh-advanced resource-catalog-disclosure');
+        const summary = createDisclosureSummary(document, t('devicesPage.hub.fabricCatalog'));
+        summary.classList.add('rh-advanced__summary');
+        const body = el('div', 'rh-advanced__body');
+        const syncAdvancedBody = () => {
+          if (!advanced.open) {
+            body.replaceChildren();
+            return;
+          }
+          if (body.childElementCount) return;
+          const catalogSection = el('section', 'rh-advanced__section');
+          catalogSection.append(
+            renderResourceCatalog(center, catalogState, ask, review, observe, checkRoute, checkMove),
+          );
+          body.append(catalogSection);
+          const panel = renderFabricPanel(
+            fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange, observe,
+          );
+          if (panel) {
+            const topologySection = el('section', 'rh-advanced__section');
+            topologySection.append(
+              el('h3', 'rh-advanced__heading', t('devicesPage.resources.topology')),
+              panel,
+            );
+            body.append(topologySection);
+          }
+        };
+        advanced.append(summary, body);
+        advanced.open = advancedOpen;
+        syncAdvancedBody();
+        advanced.addEventListener('toggle', syncAdvancedBody);
+        workbenchNodes.push(advanced);
       }
-
-      const pair = createButton({
-        label: t('devicesPage.wizard.title'), variant: 'secondary',
-        onClick: () => ports.openWizard(undefined, 'pair-node'),
-      });
-      pair.dataset.focusKey = 'pair-node';
-      const connections = el('details', 'resource-connections');
-      connections.open = connectionsOpen;
-      connections.append(createDisclosureSummary(document, t('devicesPage.resources.connections')), pair, fleetSection(snapshot));
-      workbenchNodes.push(connections);
 
       hubWorkbench.replaceChildren(...workbenchNodes);
       return;

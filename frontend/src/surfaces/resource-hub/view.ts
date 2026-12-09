@@ -1,6 +1,6 @@
 /** Pure declarative `lit-html` view for the Unified Resource Hub surface (v2).
  *
- * Calm editorial visual design: single-row sticky header, sleek horizontal
+ * Calm editorial visual design: single-row normal-flow header, sleek horizontal
  * segmented category bar (zero giant KPI boxes), borderless inline filter strip,
  * and whisper-quiet airy resource cards with focused actions + click-to-inspect.
  */
@@ -27,12 +27,14 @@ export interface ResourceHubViewState {
   deletingIds: ReadonlySet<string>;
   canManage: boolean;
   hasColabPort: boolean;
+  hasRemoteAccessPort?: boolean;
 }
 
 export interface ResourceHubViewActions {
   onBack(): void;
   onRefresh(): void;
   onOpenConnect(): void;
+  onOpenRemoteAccess?(): void;
   onOpenDefaults(): void;
   onSelectCategory(category: HubFilterCategory): void;
   onSelectStatus(status: HubFilterStatus): void;
@@ -71,6 +73,9 @@ function categoryIcon(category: HubCategory, subtype = ''): TemplateResult {
   if (subtype === 'google_colab') {
     return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>`;
   }
+  if (subtype === 'remote_access') {
+    return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg>`;
+  }
   if (CLOUD_DRIVE_SUBTYPES.has(subtype)) {
     return svg`<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>`;
   }
@@ -96,6 +101,14 @@ function primaryActionLabel(item: HubResourceItem): string | null {
       return item.status === 'online'
         ? t('devicesPage.hub.actionManageColab')
         : t('devicesPage.hub.actionConnectColab');
+    case 'open_gdrive':
+      return item.status === 'online'
+        ? t('devicesPage.hub.actionBrowseGdrive')
+        : t('devicesPage.hub.actionConnectGdrive');
+    case 'open_remote_access':
+      return item.status === 'online'
+        ? t('devicesPage.hub.actionManageRemote')
+        : t('devicesPage.hub.actionSetupRemote');
     case 'open_device':
       return t('devicesPage.hub.actionDetails');
     case 'observe_node':
@@ -211,7 +224,10 @@ function renderCard(
           ${primaryLabel
             ? uiButtonTpl({
                 label: primaryLabel,
-                variant: item.subtype === 'google_colab' ? 'primary' : 'secondary',
+                variant: item.subtype === 'google_colab'
+                  || item.subtype === 'google_drive'
+                  || item.subtype === 'remote_access'
+                  ? 'primary' : 'secondary',
                 size: 'sm',
                 onClick: () => actions.onPrimaryAction(item),
               })
@@ -286,6 +302,17 @@ export function renderResourceHubView(
           </span>
         </div>
         <div class="rh-topbar__right">
+          ${state.hasRemoteAccessPort && actions.onOpenRemoteAccess
+            ? uiButtonTpl({
+                label: h.remote_access_active
+                  ? t('devicesPage.hub.mobileConnectLive')
+                  : t('devicesPage.hub.mobileConnectBtn'),
+                variant: h.remote_access_active ? 'secondary' : 'secondary',
+                size: 'sm',
+                focusKey: 'remote',
+                onClick: actions.onOpenRemoteAccess,
+              })
+            : nothing}
           ${uiButtonTpl({
             label: t('devicesPage.colab.refresh'),
             variant: 'ghost',
@@ -384,6 +411,12 @@ export function renderResourceHubView(
           </div>
 
           <div class="rh-highlights">
+            ${h.remote_access_active
+              ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.remote.highlightLive')}</span>`
+              : nothing}
+            ${h.gdrive_connected
+              ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.gdrive.highlightConnected')}</span>`
+              : nothing}
             ${h.colab_connected
               ? html`<span class="rh-highlight rh-highlight--ok">${t('devicesPage.colab.allocatedReady')}</span>`
               : nothing}

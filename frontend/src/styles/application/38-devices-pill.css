@@ -268,6 +268,27 @@
   background: var(--accent-hover);
   border-color: var(--accent-hover);
 }
+.resource-dock__peek-action--full {
+  grid-column: 1 / -1;
+}
+
+/* The Resource Hub workspace shows its own scrollable page in .main,
+ * isolated into its own stacking context so nothing inside it can rise above
+ * shell modals (#settingsModal). On narrow screens the top bar keeps only the
+ * sidebar toggle. */
+#devicesPageContainer { display: none; }
+body[data-workspace="devices"] #devicesPageContainer {
+  display: block;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  isolation: isolate;
+}
+body[data-workspace="devices"] .main > :not(#devicesPageContainer):not(.topbar) { display: none; }
+body[data-workspace="devices"] .topbar > :not(.toggle-sidebar-btn) { display: none; }
+@media (min-width: 769px) {
+  body[data-workspace="devices"] .topbar { display: none; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   .resource-dock__bar,

@@ -102,6 +102,8 @@ impl HubHealthStatus {
 pub enum HubSourceKind {
     Fabric,
     Colab,
+    GoogleDrive,
+    RemoteAccess,
     CloudRegistry,
     LocalServe,
     NetworkConfig,
@@ -231,6 +233,14 @@ pub struct HubHighlights {
     pub gpu_count: usize,
     pub colab_configured: bool,
     pub colab_connected: bool,
+    #[serde(default)]
+    pub gdrive_configured: bool,
+    #[serde(default)]
+    pub gdrive_connected: bool,
+    #[serde(default)]
+    pub remote_access_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_access_url: Option<String>,
     pub cloud_drives: usize,
     pub workspaces: usize,
     pub proxies: usize,
@@ -617,6 +627,7 @@ pub fn summarize_hub(items: &[HubResourceItem], mut highlights: HubHighlights) -
             }
         }
         if item.category == HubCategory::Storage
+            && item.status != HubHealthStatus::Unconfigured
             && matches!(
                 item.subtype.as_str(),
                 "cloud_drive"
@@ -703,13 +714,27 @@ pub fn builtin_presets() -> Vec<HubPresetBlueprint> {
             subtype: "google_drive".into(),
             name: "Google Drive".into(),
             provider: "Google One / Gemini".into(),
-            action_kind: "custom_form".into(),
-            supports_endpoint: true,
-            supports_mount: true,
-            supports_secret: true,
-            endpoint_placeholder: Some("gdrive://my-drive/work".into()),
-            mount_placeholder: Some("/mnt/gdrive".into()),
+            action_kind: "open_gdrive".into(),
+            supports_endpoint: false,
+            supports_mount: false,
+            supports_secret: false,
+            endpoint_placeholder: None,
+            mount_placeholder: None,
             default_subscription: Some("Google One / Gemini".into()),
+        },
+        HubPresetBlueprint {
+            id: "remote_access".into(),
+            category: HubCategory::Network,
+            subtype: "remote_access".into(),
+            name: "Public Link & Mobile QR".into(),
+            provider: "Cloudflare Tunnel / Tailscale / FRP".into(),
+            action_kind: "open_remote_access".into(),
+            supports_endpoint: false,
+            supports_mount: false,
+            supports_secret: false,
+            endpoint_placeholder: None,
+            mount_placeholder: None,
+            default_subscription: None,
         },
         HubPresetBlueprint {
             id: "webdav".into(),

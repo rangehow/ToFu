@@ -31,6 +31,8 @@ export interface ResourceHubPorts {
   backToChat(): void;
   openDevice(key: string): void;
   openColab?(): void;
+  openGdrive?(): void;
+  openRemoteAccess?(): void;
   openWizard(confirmNodeId: string | undefined, focusKey: string): void;
   openSettingsTab?(tab: string): void;
   observeNode?(nodeId: string, focusKey: string): void;
@@ -99,6 +101,7 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       deletingIds: new Set(internal.deletingIds),
       canManage: hub.can_manage || ports.store.client.createHubItem !== undefined,
       hasColabPort: typeof ports.openColab === 'function',
+      hasRemoteAccessPort: typeof ports.openRemoteAccess === 'function',
     };
   };
 
@@ -145,6 +148,8 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
         await ports.store.refresh();
       },
       onOpenColab: ports.openColab,
+      onOpenGdrive: ports.openGdrive,
+      onOpenRemoteAccess: ports.openRemoteAccess,
       onOpenPairWizard: () => ports.openWizard(undefined, 'add'),
       onOpenNetworkSettings: () => ports.openSettingsTab?.('network'),
       onAskAgent: () => ports.askResources?.(),
@@ -156,6 +161,7 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
     onBack: () => ports.backToChat(),
     onRefresh: () => { void ports.store.refresh(); },
     onOpenConnect: () => openConnectModal(),
+    onOpenRemoteAccess: () => ports.openRemoteAccess?.(),
     onOpenDefaults: () => ports.openSettingsTab?.('devices'),
     onSelectCategory: cat => {
       internal.category = cat;
@@ -226,6 +232,14 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
         ports.openColab?.();
         return;
       }
+      if (hint.kind === 'open_gdrive') {
+        ports.openGdrive?.();
+        return;
+      }
+      if (hint.kind === 'open_remote_access') {
+        ports.openRemoteAccess?.();
+        return;
+      }
       if (hint.kind === 'open_device' && hint.target) {
         ports.openDevice(hint.target);
         return;
@@ -259,7 +273,9 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       internal.category = detail.category;
       repaint();
     }
-    if (detail.openAdd) openConnectModal();
+    if (detail.openRemote) ports.openRemoteAccess?.();
+    else if (detail.openGdrive) ports.openGdrive?.();
+    else if (detail.openAdd) openConnectModal();
   };
 
   const onIntent = (event: Event) => {

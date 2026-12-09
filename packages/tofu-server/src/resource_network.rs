@@ -10,6 +10,9 @@ use std::{
 use tofu_front_host::routes::colab::{
     ColabBody, ColabNetworkError, ColabReply, ColabRequest, ColabTransport,
 };
+use tofu_front_host::routes::gdrive::{
+    GdriveBody, GdriveNetworkError, GdriveReply, GdriveRequest, GdriveTransport,
+};
 use tofu_front_host::routes::oauth_reachability::{
     OAuthEndpoint, OAuthProbeReply, OAuthProbeResult, OAuthReachability,
 };
@@ -102,6 +105,56 @@ impl ColabTransport for ResourceNetwork {
                 Err(_) => return Err(ColabNetworkError),
             };
             Ok(ColabReply { status, body })
+        })
+    }
+}
+
+const GDRIVE_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+impl GdriveTransport for ResourceNetwork {
+    fn send<'a>(
+        &'a self,
+        owner: u64,
+        request: GdriveRequest,
+        bearer: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<GdriveReply, GdriveNetworkError>> + Send + 'a>> {
+        Box::pin(async move {
+            let client = self.client(owner).ok_or(GdriveNetworkError)?;
+            let url = request.url.as_str();
+            let method = request.method.clone();
+            let mut response = client
+                .send(url, |http| {
+                    let mut builder = http.request(method.clone(), url);
+                    builder = match &request.body {
+                        GdriveBody::Empty => builder,
+                        GdriveBody::Form(form) => builder
+                            .header("content-type", "application/x-www-form-urlencoded")
+                            .body(form.clone()),
+                        GdriveBody::Json(val) => builder.json(val),
+                        GdriveBody::Raw {
+                            content_type,
+                            bytes,
+                        } => builder
+                            .header("content-type", content_type.as_str())
+                            .body(bytes.clone()),
+                    };
+                    match bearer {
+                        Some(tok) => builder.bearer_auth(tok),
+                        None => builder,
+                    }
+                })
+                .await
+                .map_err(|_| GdriveNetworkError)?;
+            let status = response.status();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| GdriveNetworkError)? {
+                if bytes.len().saturating_add(chunk.len()) > GDRIVE_MAX_RESPONSE_BYTES {
+                    bytes.extend_from_slice(&chunk[..GDRIVE_MAX_RESPONSE_BYTES - bytes.len()]);
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(GdriveReply { status, bytes })
         })
     }
 }

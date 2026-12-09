@@ -35899,6 +35899,301 @@ paths:
       security:
       - bearerAuth: []
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive:
+    get:
+      operationId: resources_gdrive_status
+      tags: [capabilities]
+      summary: Inspect Google Drive OAuth status and storage quota
+      responses:
+        '200':
+          description: Google Drive OAuth status and storage quota
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    delete:
+      operationId: resources_gdrive_disconnect
+      tags: [capabilities]
+      summary: Remove the owner's Google Drive authorization from Tofu
+      responses:
+        '200':
+          description: Google Drive disconnected
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive/config:
+    put:
+      operationId: resources_gdrive_configure
+      tags: [capabilities]
+      summary: Configure Google Drive OAuth client directly from the UI
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Google Drive OAuth client saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive/oauth/authorize:
+    post:
+      operationId: resources_gdrive_authorize
+      tags: [capabilities]
+      summary: Begin Google authorization for Google Drive
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Authorization URL returned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive/oauth/callback:
+    get:
+      operationId: resources_gdrive_authorize_callback
+      tags: [capabilities]
+      summary: Return from Google authorization for Google Drive
+      parameters:
+      - name: state
+        in: query
+        required: true
+        schema: {type: string}
+      - name: code
+        in: query
+        schema: {type: string}
+      - name: error
+        in: query
+        schema: {type: string}
+      responses:
+        '303':
+          description: Redirect back to Resources Google Drive panel
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive/files:
+    get:
+      operationId: resources_gdrive_files_list
+      tags: [capabilities]
+      summary: List or search files in connected Google Drive
+      parameters:
+      - name: folder_id
+        in: query
+        schema: {type: string}
+      - name: q
+        in: query
+        schema: {type: string}
+      - name: page_size
+        in: query
+        schema: {type: integer}
+      responses:
+        '200':
+          description: Drive file listing
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/gdrive/files/read:
+    post:
+      operationId: resources_gdrive_file_read
+      tags: [capabilities]
+      summary: Preview or export a file from connected Google Drive
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: File preview or exported text content
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access:
+    get:
+      operationId: resources_remote_access_status
+      tags: [capabilities]
+      summary: Inspect public tunnel status, Tailscale state, and mobile QR info
+      responses:
+        '200':
+          description: Remote access configuration, live tunnel state, and mobile QR payload
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access/config:
+    put:
+      operationId: resources_remote_access_configure
+      tags: [capabilities]
+      summary: Save public tunnel provider and credentials configuration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Saved remote access configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access/install:
+    post:
+      operationId: resources_remote_access_install
+      tags: [capabilities]
+      summary: Download and install official cloudflared binary for public tunnels
+      responses:
+        '200':
+          description: Binary installation outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access/start:
+    post:
+      operationId: resources_remote_access_start
+      tags: [capabilities]
+      summary: Start the configured outbound public tunnel
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Live tunnel runtime snapshot and connect payload
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access/stop:
+    post:
+      operationId: resources_remote_access_stop
+      tags: [capabilities]
+      summary: Stop the active outbound public tunnel
+      responses:
+        '200':
+          description: Stopped tunnel runtime snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/remote-access/mobile-link:
+    post:
+      operationId: resources_remote_access_mobile_link
+      tags: [capabilities]
+      summary: Mint a revocable mobile login link and QR code for the public URL
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '201':
+          description: One-time mobile browser login link + QR PNG and Android app deep link
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/devices/fabric:
     get:
       operationId: api_v1_devices_v4_device_fabric_4_get

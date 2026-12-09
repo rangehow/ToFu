@@ -159,6 +159,11 @@ endpoint and the behavior a production request actually reaches:
   wiring failures are not. Typed runtime refusals (execution host, MCP
   snapshot, retired task starters, Colab configuration, trading archive) are
   accepted only by explicit code.
+- `storage_backed_route::write_path_roundtrips_are_consistent_on_a_fresh_authority`
+  verifies state consistency, not just status codes: create a tenant user,
+  deposit billing credits and read the balance back from wallet and ledger;
+  add, relink and clear a recent project; create, list and delete an API key;
+  create, update, toggle and delete a memory item.
 - `frontend_api_inventory` requires the real source scan's computed URLs to
   match an explicit allowlist; a new deferred URL must become a typed route or
   document its non-API owner.

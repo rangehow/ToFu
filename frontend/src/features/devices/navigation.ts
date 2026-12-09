@@ -7,6 +7,8 @@ export type ResourceHubIntentCategory = 'all' | HubCategory;
 export interface ResourceHubIntent {
   category?: ResourceHubIntentCategory;
   openAdd?: boolean;
+  openRemote?: boolean;
+  openGdrive?: boolean;
 }
 
 export const RESOURCE_HUB_INTENT_EVENT = 'tofu:resource-hub-intent';

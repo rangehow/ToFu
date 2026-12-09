@@ -14,6 +14,8 @@ import {
 } from '../application-shell/page-host';
 import { mountDevicesPage } from './devices/page';
 import { openColab } from './devices/colab';
+import { openGdrive } from './devices/gdrive';
+import { openRemoteAccess } from './devices/remote_access';
 import { openResourceChange, prepareResourceChange } from './devices/resource_change';
 import { openDeviceDrawer } from './devices/drawer';
 import { openAddDeviceWizard } from './devices/wizard';
@@ -117,6 +119,28 @@ export function _mountDevicesPage(): void {
           prefillWorkUnitComposer(document, prompt, () => {});
         },
       );
+    } else if (sub === 'gdrive' && (rest.length === 0 || (rest.length === 1 && rest[0] === 'authorization-failed'))) {
+      entry.close = openGdrive(
+        store.client,
+        rest.length > 0,
+        () => {
+          void store.refresh();
+          closed();
+        },
+        () => {
+          goToWorkspace('chat');
+          prefillWorkUnitComposer(document, t('devicesPage.gdrive.chatUse'), () => {});
+        },
+      );
+    } else if (sub === 'remote' && rest.length === 0) {
+      entry.close = openRemoteAccess(
+        store.client,
+        () => {
+          void store.refresh();
+          closed();
+        },
+        () => { void store.refresh(); },
+      );
     } else if (sub === 'changes' && rest.length === 1 && /^rch-[a-f0-9]{32}$/.test(rest[0] ?? '')) {
       entry.close = openResourceChange(store, rest[0]!, applied => {
         if (current !== entry || workspacePath() !== path) return;
@@ -145,6 +169,8 @@ export function _mountDevicesPage(): void {
       prefillWorkUnitComposer(document, resourceChatPrompt(resource), () => {});
     },
     openColab: () => openChild('devices/colab', 'colab'),
+    openGdrive: () => openChild('devices/gdrive', 'gdrive'),
+    openRemoteAccess: () => openChild('devices/remote', 'remote'),
     openResourceChange: id => openChild(`devices/changes/${id}`, 'add'),
     prepareResourceReview: async (request, focusKey, resumeAfterApply) => {
       const path = workspacePath();

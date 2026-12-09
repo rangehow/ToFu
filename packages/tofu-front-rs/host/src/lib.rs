@@ -465,8 +465,9 @@ impl FrontHost {
                     .to_string();
                 let auth_path = if is_private_index { "/" } else { path };
                 let loopback = address_is_loopback(peer);
+                let tunneled = auth.request_is_tunneled(request.headers(), &host);
                 let auth_mode = auth.mode();
-                let login_token = if is_private_index && loopback {
+                let login_token = if is_private_index && loopback && !tunneled {
                     self.local_first_run_token()
                 } else {
                     None

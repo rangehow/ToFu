@@ -3,6 +3,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DevicesSnapshot, DevicesStore } from '../../features/devices/live';
 import type { HubSnapshot } from '../../features/devices/hub-model';
 import { consumePendingResourceHubIntent, publishResourceHubIntent } from '../../features/devices/navigation';
+import { mountDevicesPage } from '../../features/devices/page';
+import { openGdrive } from '../../features/devices/gdrive';
+import { openRemoteAccess } from '../../features/devices/remote_access';
+import type { DevicesClient } from '../../features/devices/client';
 import { mountResourceHubSurface } from './index';
 
 beforeAll(() => {
@@ -385,6 +389,225 @@ describe('resource-hub surface', () => {
       await vi.waitFor(() => expect(dialog.open).toBe(false));
     } finally {
       ctrl.dispose();
+    }
+  });
+
+  it('keeps #devicesPageContainer scrollable and isolated, and keeps .rh-topbar non-sticky with modal/advanced styles', async () => {
+    const { readFileSync } = await vi.importActual<{
+      readFileSync(path: string, encoding: 'utf8'): string;
+    }>('node:fs');
+    const { fileURLToPath } = await vi.importActual<{ fileURLToPath(url: string): string }>('node:url');
+    const here = fileURLToPath(import.meta.url).replace(/[^/]+$/, '');
+    const pillCss = readFileSync(`${here}../../styles/application/38-devices-pill.css`, 'utf8');
+    const hubCss = readFileSync(`${here}surface.css`, 'utf8');
+
+    expect(pillCss).toMatch(/body\[data-workspace="devices"\]\s+#devicesPageContainer\s*\{[^}]*flex:\s*1/s);
+    expect(pillCss).toMatch(/body\[data-workspace="devices"\]\s+#devicesPageContainer\s*\{[^}]*min-height:\s*0/s);
+    expect(pillCss).toMatch(/body\[data-workspace="devices"\]\s+#devicesPageContainer\s*\{[^}]*overflow:\s*auto/s);
+    expect(pillCss).toMatch(/body\[data-workspace="devices"\]\s+#devicesPageContainer\s*\{[^}]*isolation:\s*isolate/s);
+
+    const topbarBlock = hubCss.match(/\.rh-topbar\s*\{[^}]*\}/s)?.[0] ?? '';
+    expect(topbarBlock).not.toBe('');
+    expect(topbarBlock).not.toMatch(/position:\s*sticky/);
+    expect(topbarBlock).not.toMatch(/z-index:/);
+
+    expect(hubCss).toContain('.rh-blueprints');
+    expect(hubCss).toContain('.rh-form__grid');
+    expect(hubCss).toContain('.rh-form__input');
+    expect(hubCss).toContain('.rh-advanced__summary');
+  });
+
+  it('omits redundant legacy fleet disclosures in Resource Hub mode', () => {
+    const root = document.createElement('div');
+    document.body.append(root);
+    const { store } = fakeStore(sampleHub());
+    const page = mountDevicesPage(root, store, {
+      backToChat: vi.fn(),
+      openDevice: vi.fn(),
+      openWizard: vi.fn(),
+      ensureRelay: vi.fn(),
+    });
+    try {
+      expect(root.querySelector('.rh-shell')).not.toBeNull();
+      expect(root.querySelector('.resource-connections')).toBeNull();
+      expect(root.querySelector('.devices-fleet')).toBeNull();
+      expect(root.querySelectorAll('.rh-workbench details')).toHaveLength(0);
+    } finally {
+      page.dispose();
+    }
+  });
+
+  it('wires Phone Connect topbar CTA, Google Drive card, and Remote Access card actions', () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const hub = sampleHub();
+    hub.summary.highlights.gdrive_connected = true;
+    hub.summary.highlights.remote_access_active = true;
+    hub.items.push(
+      {
+        id: 'gdrive:managed',
+        category: 'storage',
+        subtype: 'google_drive',
+        name: 'Google Drive',
+        provider: 'Google One / Drive API v3',
+        status: 'online',
+        summary: 'alice@example.edu · 10 GiB / 100 GiB',
+        source: 'google_drive',
+        managed: false,
+        enabled: true,
+        action: { kind: 'open_gdrive' },
+      },
+      {
+        id: 'network:remote-access',
+        category: 'network',
+        subtype: 'remote_access',
+        name: 'Public Link & Mobile QR',
+        provider: 'Cloudflare Quick Tunnel',
+        status: 'online',
+        summary: 'https://campus.trycloudflare.com',
+        endpoint: 'https://campus.trycloudflare.com',
+        source: 'remote_access',
+        managed: false,
+        enabled: true,
+        action: { kind: 'open_remote_access' },
+      },
+    );
+    const { store } = fakeStore(hub);
+    const openGdrivePort = vi.fn();
+    const openRemotePort = vi.fn();
+    const ctrl = mountResourceHubSurface(host, {
+      store,
+      backToChat: vi.fn(),
+      openDevice: vi.fn(),
+      openGdrive: openGdrivePort,
+      openRemoteAccess: openRemotePort,
+      openWizard: vi.fn(),
+    });
+    try {
+      const topRemoteBtn = host.querySelector<HTMLButtonElement>('[data-focus-key="remote"]');
+      expect(topRemoteBtn).not.toBeNull();
+      topRemoteBtn!.click();
+      expect(openRemotePort).toHaveBeenCalledTimes(1);
+
+      const driveBtn = host.querySelector<HTMLButtonElement>('article[data-resource-id="gdrive:managed"] .ui-btn--primary');
+      expect(driveBtn).not.toBeNull();
+      driveBtn!.click();
+      expect(openGdrivePort).toHaveBeenCalledTimes(1);
+
+      const remoteCardBtn = host.querySelector<HTMLButtonElement>('article[data-resource-id="network:remote-access"] .ui-btn--primary');
+      expect(remoteCardBtn).not.toBeNull();
+      remoteCardBtn!.click();
+      expect(openRemotePort).toHaveBeenCalledTimes(2);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('opens Remote Access console and mints a mobile login QR code', async () => {
+    const client = {
+      remoteAccessStatus: vi.fn(async () => ({
+        config: {
+          provider: 'custom_url' as const,
+          auto_start: false,
+          cloudflare_protocol: 'http2' as const,
+          custom_public_url: 'https://campus.trycloudflare.com',
+          has_cloudflare_token: false,
+          has_frp_token: false,
+          updated_at_ms: Date.now(),
+        },
+        runtime: {
+          state: 'running' as const,
+          provider: 'custom_url' as const,
+          public_url: 'https://campus.trycloudflare.com',
+          public_host: 'campus.trycloudflare.com',
+          recent_logs: [],
+        },
+        binaries: {
+          cloudflared: { installed: true, path: '/usr/bin/cloudflared', auto_install_supported: true },
+          frpc: { installed: false, auto_install_supported: false },
+        },
+        tailscale: { installed: false, running: false },
+        local_port: 15000,
+        auth_mode: 'open',
+        tunnel_auth_enforced: true,
+        mobile_tokens: [],
+        connect: {
+          url: 'https://campus.trycloudflare.com',
+          name: 'ToFu',
+          deep_link: 'tofu://connect?url=https%3A%2F%2Fcampus.trycloudflare.com',
+          app_qr: 'data:image/png;base64,AAAA',
+          web_qr: 'data:image/png;base64,BBBB',
+        },
+      })),
+      mintMobileLink: vi.fn(async () => ({
+        credential_id: 'k_mob1',
+        credential_name: 'Mobile · My Phone',
+        credential_prefix: 'tofu_admin_1234',
+        expires_at: Math.floor(Date.now() / 1000) + 86400 * 30,
+        url: 'https://campus.trycloudflare.com',
+        login_url: 'https://campus.trycloudflare.com/?token=tofu_admin_123456',
+        login_qr: 'data:image/png;base64,CCCC',
+        app_deep_link: 'tofu://connect?url=https%3A%2F%2Fcampus.trycloudflare.com',
+        app_qr: 'data:image/png;base64,AAAA',
+      })),
+    } as unknown as DevicesClient;
+
+    const close = openRemoteAccess(client, vi.fn());
+    try {
+      await vi.waitFor(() => {
+        expect(document.querySelector('dialog.rh-remote-dialog[open]')).not.toBeNull();
+        expect(document.querySelector('.rh-remote__qr-card')).not.toBeNull();
+      });
+      const mintBtn = document.querySelector<HTMLButtonElement>('.rh-remote__mint-row .ui-btn--primary')!;
+      mintBtn.click();
+      await vi.waitFor(() => {
+        expect(client.mintMobileLink).toHaveBeenCalledOnce();
+        const qrImg = document.querySelector<HTMLImageElement>('.rh-remote__qr-img');
+        expect(qrImg?.src).toContain('data:image/png;base64,CCCC');
+      });
+    } finally {
+      close();
+    }
+  });
+
+  it('opens Google Drive dialog, browses cloud files, and previews a document', async () => {
+    const client = {
+      gdriveStatus: vi.fn(async () => ({
+        configured: true,
+        connected: true,
+        account_email: 'alice@example.edu',
+        storage_usage_bytes: 5 * 1024 ** 3,
+        storage_limit_bytes: 100 * 1024 ** 3,
+      })),
+      gdriveFiles: vi.fn(async () => ({
+        folder_id: 'root',
+        query: '',
+        files: [
+          { id: 'doc-1', name: 'Research Plan', mime_type: 'application/vnd.google-apps.document', is_folder: false },
+        ],
+      })),
+      gdriveReadFile: vi.fn(async () => ({
+        file: { id: 'doc-1', name: 'Research Plan', mime_type: 'application/vnd.google-apps.document', is_folder: false },
+        exported_mime: 'text/markdown',
+        binary: false,
+        size_bytes: 28,
+        content: '# Research Plan\nReady to go.',
+      })),
+    } as unknown as DevicesClient;
+
+    const close = openGdrive(client, false, vi.fn());
+    try {
+      await vi.waitFor(() => {
+        expect(document.querySelector('.rh-gdrive__list')).not.toBeNull();
+      });
+      const previewBtn = document.querySelector<HTMLButtonElement>('.rh-gdrive__row button')!;
+      previewBtn.click();
+      await vi.waitFor(() => {
+        const pre = document.querySelector<HTMLElement>('.rh-gdrive__preview-code');
+        expect(pre?.textContent).toContain('Ready to go.');
+      });
+    } finally {
+      close();
     }
   });
 });

@@ -1925,6 +1925,57 @@ retains the container ID, loopback endpoint and registration revision.
 The settled mock-runtime route fixture measured 573 JSON bytes. Only the
 pending registration retains the candidate config.
 
+### Native Google Drive (OAuth2 PKCE + Drive REST API v3)
+
+**Problem.** Mounting Google Drive on a Linux server via `rclone`/FUSE adds CLI
+setup friction, kernel FUSE privileges, and fragile mount health. Owners who
+already connect Google Colab expect a zero-CLI browser flow and direct LLM file
+access.
+
+**Decision.** `packages/tofu-resource-fabric/src/gdrive.rs` owns the pure OAuth2
+PKCE + Drive API v3 protocol, `packages/tofu-front-rs/host/src/routes/gdrive.rs`
+exposes owner-scoped `/api/v4/resources/gdrive*` routes (including 1-click reuse
+of existing `colab-oauth.json`, Fernet-sealed token storage under
+`resource.gdrive.authorization.v1`, live storage quota, folder/search browsing,
+and Google Workspace export preview), `packages/tofu-mcp/src/managed_gdrive.rs`
+handles engine-side Drive calls via `mcp-host`, and
+`packages/tofu-core-rs/src/engine/tools/resource_tools/storage.rs` routes
+`resource_storage` calls targeting `google_drive` / `gdrive:managed` directly to
+Drive API v3 with automatic token refresh and `read_only` / `read_write` scope
+enforcement.
+
+**Alternatives considered.** Requiring `rclone mount` or adding a separate
+`gdrive_*` tool family were rejected to avoid host FUSE dependencies and keep
+one storage tool vocabulary (`resource_storage`).
+
+### Public Remote Access & One-Scan Mobile QR Connect
+
+**Problem.** Servers behind campus/lab/home NAT have no public IP, blocking
+phone and external laptop access. At the same time, forwarding an external
+tunnel to `127.0.0.1` would defeat `AuthMode::Open`'s loopback assumption if not
+explicitly fenced.
+
+**Decision.** `packages/tofu-resource-fabric/src/remote_access.rs` models the
+five remote-access providers (`cloudflare_quick`, `cloudflare_named`,
+`tailscale`, `frp`, `custom_url`), log secret scrubbing, and `frpc.toml` /
+`cloudflared` release specifications.
+`packages/tofu-front-rs/host/src/routes/remote_access.rs` runs the process-local
+`RemoteAccessSupervisor` (inheriting ToFu's saved outbound proxy with
+`NO_PROXY=127.0.0.1,localhost,::1`, defaulting Cloudflare Quick Tunnels to
+campus-friendly HTTP/2, and supporting one-click atomic `cloudflared` install
+via `packages/tofu-server/src/cloudflared_install.rs`) and exposes
+`/api/v4/resources/remote-access*` including per-device revocable one-scan
+browser login QR links (`/?token=tofu_admin_...` -> `HttpOnly` cookie exchange)
+and Android `tofu://connect` QR links. A shared `ProtectedHosts` registry wired
+into `AuthGate` (`packages/tofu-front-rs/host/src/storage_auth.rs`) refuses
+`AuthMode::Open` bypass and `local_first_run_token()` whenever `CF-Connecting-IP`,
+`CF-Ray`, `*.trycloudflare.com`, or any active tunnel hostname is present.
+
+**Alternatives considered.** Requiring manual reverse-proxy setup or relying on
+global `AuthMode::Private` toggle were rejected because intranet users need
+zero-config tunneling and fail-closed per-host tunnel protection even when
+local desktop access stays in `AuthMode::Open`.
+
 ## Verification and limits
 
 ```sh

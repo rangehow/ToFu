@@ -204,6 +204,38 @@ impl Host {
         }
         match method {
             #[cfg(feature = "native-network")]
+            "native_gdrive_refresh" | "native_gdrive_op" => {
+                if self.bound_owner.is_none() {
+                    return Err(CallError::Invalid(
+                        "Google Drive requires an owner-bound execution host.".into(),
+                    ));
+                }
+                let network = Arc::new(crate::network::NetworkClient::exact(
+                    self.binding.clone(),
+                    None,
+                ));
+                let cancel = CancellationToken::new();
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(id.to_owned(), cancel.clone());
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(CallError::Cancelled("Google Drive operation cancelled.".into())),
+                    result = async {
+                        match method {
+                            "native_gdrive_refresh" => crate::managed_gdrive::refresh(network, str_param(params, "form")?).await,
+                            _ => crate::managed_gdrive::execute(network, params).await,
+                        }
+                    } => result,
+                };
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(id);
+                result
+            }
+            #[cfg(feature = "native-network")]
             "native_colab_refresh"
             | "native_colab_cell"
             | "native_colab_download"

@@ -14954,6 +14954,153 @@
       ]
     },
     {
+      "method": "DELETE",
+      "path": "/api/v4/resources/gdrive",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Remove the owner's Google Drive authorization from Tofu",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/gdrive.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/gdrive.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/gdrive",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Inspect Google Drive OAuth status and storage quota",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/gdrive.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/gdrive.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/resources/gdrive/config",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Configure Google Drive OAuth client directly from the UI",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/gdrive.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/gdrive.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/gdrive/files",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List or search files in connected Google Drive",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/gdrive.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/gdrive.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/gdrive/files/read",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Preview or export a file from connected Google Drive",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/gdrive.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/gdrive.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/gdrive/oauth/authorize",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Begin Google authorization for Google Drive",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/gdrive.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/gdrive.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/gdrive/oauth/callback",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Return from Google authorization for Google Drive",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/gdrive.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/gdrive.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/v4/resources/hub",
       "transport": "http",
@@ -15140,6 +15287,132 @@
       "handler": "get_observations",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/devices/fabric.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/remote-access",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Inspect public tunnel status, Tailscale state, and mobile QR info",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/remote_access.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/remote_access.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/resources/remote-access/config",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Save public tunnel provider and credentials configuration",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/remote_access.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/remote_access.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/remote-access/install",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Download and install official cloudflared binary for public tunnels",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/remote_access.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/remote_access.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/remote-access/mobile-link",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Mint a revocable mobile login link and QR code for the public URL",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/remote_access.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/remote_access.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/remote-access/start",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Start the configured outbound public tunnel",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/remote_access.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/remote_access.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/remote-access/stop",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Stop the active outbound public tunnel",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/remote_access.rs",
+      "handler": "serve",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/remote_access.rs"
       ]
     },
     {

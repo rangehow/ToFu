@@ -49,6 +49,9 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let local = listener.local_addr().map_err(ServerError::Bind)?;
     let mut composition = composition;
     composition.listen = local;
+    if let Some(supervisor) = composition.native_routes.remote_access_supervisor() {
+        supervisor.set_local_port(local.port());
+    }
     tofu_front_host::routes::channels::wechat_bridge::start(
         Arc::clone(&composition.native_routes),
         composition.storage_owner_id.unwrap_or(1),
@@ -199,6 +202,9 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         let _ = sweeper.await;
     }
     served.map_err(|error| ServerError::Serve(error.to_string()))?;
+    if let Some(supervisor) = composition.native_routes.remote_access_supervisor() {
+        let _ = supervisor.stop().await;
+    }
     composition.execution.shutdown();
     composition.lifecycle.transition(LifecycleState::Stopped);
     logger.info(

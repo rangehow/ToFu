@@ -11,11 +11,25 @@
 
 use super::super::fs_ops::{atomic_write_file, looks_binary, resolve_confined_path};
 use super::super::storage_tools::{storage_err_run, StorageToolContext};
-use crate::engine::types::ToolRun;
+use super::super::McpHostClient;
+use crate::engine::{
+    cancel::CancelToken,
+    provider_routing::{fernet_decrypt, fernet_encrypt, SecretKeySource},
+    types::ToolRun,
+};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use tofu_resource_fabric::hub::{CustomResourceRecord, HubAccessMode, HUB_ITEMS_NAMESPACE};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_resource_fabric::{
+    gdrive::{
+        Authorization as GdriveAuth, DriveAccessScope, GrantTokens as GdriveGrantTokens,
+        OAuthClient as GdriveOAuthClient, Tokens as GdriveTokens,
+        AUTHORIZATION_NAMESPACE as GDRIVE_AUTH_NAMESPACE, SECRET_PURPOSE as GDRIVE_SECRET_PURPOSE,
+    },
+    hub::{CustomResourceRecord, HubAccessMode, HUB_ITEMS_NAMESPACE},
+};
 
 pub const NAME: &str = "resource_storage";
 const DEFAULT_MAX_BYTES: usize = 65_536;
@@ -34,12 +48,16 @@ pub fn schema() -> Value {
             },
             "action": {
                 "type": "string",
-                "enum": ["list", "read", "write", "stat"],
-                "description": "Operation to perform on the mounted storage resource."
+                "enum": ["list", "search", "read", "write", "stat"],
+                "description": "Operation to perform on the storage resource ('search' is supported for native Google Drive)."
             },
             "path": {
                 "type": "string",
-                "description": "Relative path inside the mounted storage root. Defaults to '.' for list."
+                "description": "Relative path inside the mounted storage root or Google Drive (or 'id:<drive_file_id>' for Google Drive). Defaults to '.' for list."
+            },
+            "query": {
+                "type": "string",
+                "description": "Filename search query when action is 'search' on native Google Drive."
             },
             "content": {
                 "type": "string",
@@ -68,7 +86,7 @@ pub fn specification() -> Value {
         "type": "function",
         "function": {
             "name": NAME,
-            "description": "List, inspect, read, or write files inside a mounted cloud drive (Google Drive, OneDrive, Rclone, WebDAV, S3, NAS) or storage resource registered in the user's Resource Hub. Pass resource_id (ID or exact name from resource_query or the Available User Resources context) and a relative path.",
+            "description": "List, search, inspect, read, or write files inside native OAuth Google Drive (resource_id='google_drive') or any mounted cloud drive (OneDrive, Rclone, WebDAV, S3, NAS) registered in the user's Resource Hub.",
             "parameters": schema()
         }
     })
@@ -128,10 +146,188 @@ fn find_owner_item(
     Ok(name_match)
 }
 
+fn is_native_gdrive_selector(selector: &str) -> bool {
+    matches!(
+        selector.trim().to_ascii_lowercase().as_str(),
+        "google_drive" | "gdrive" | "gdrive:managed" | "google drive"
+    )
+}
+
+fn now_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn active_gdrive_token(
+    ctx: &StorageToolContext<'_>,
+    host: &McpHostClient,
+    config_dir: &Path,
+    cancel: &CancelToken,
+) -> Result<(String, DriveAccessScope), &'static str> {
+    let config = std::fs::read(config_dir.join("gdrive-oauth.json"))
+        .map_err(|_| "Connect Google Drive in Resources first.")?;
+    let client = GdriveOAuthClient::from_json(&config)?;
+    let key = ctx.owner_user_id.to_string();
+    let query =
+        json!({"namespace": GDRIVE_AUTH_NAMESPACE, "key": key, "user_id": ctx.owner_user_id});
+    let row = ctx
+        .client
+        .query("record.get", query.as_object(), None, None)
+        .map_err(|_| "Could not read Google Drive authorization record.")?;
+    if row.is_null() {
+        return Err("Connect Google Drive in Resources first.");
+    }
+    let version = row["version"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or("Invalid Google Drive authorization version.")?;
+    let mut auth: GdriveAuth = serde_json::from_value(row["value"].clone())
+        .map_err(|_| "Invalid Google Drive authorization record.")?;
+    let grant = auth
+        .grant
+        .as_mut()
+        .filter(|g| g.client_id == client.client_id)
+        .ok_or("Google Drive OAuth grant is missing or outdated; reconnect in Resources.")?;
+    let scope = grant.access_scope;
+    let secret_key = SecretKeySource::ConfigDir(config_dir.to_owned())
+        .resolve_key_bytes()
+        .map_err(|_| "Could not open Google Drive secret key.")?;
+    let raw = fernet_decrypt(&secret_key, &grant.sealed_tokens)
+        .ok_or("Could not decrypt Google Drive grant.")?;
+    let mut envelope: Value =
+        serde_json::from_slice(&raw).map_err(|_| "Invalid Google Drive grant envelope.")?;
+    if envelope["purpose"] != GDRIVE_SECRET_PURPOSE
+        || envelope["version"] != 1
+        || envelope["owner_user_id"].as_u64() != Some(ctx.owner_user_id)
+        || envelope["record_id"] != grant.id
+    {
+        return Err("Google Drive authorization binding mismatch.");
+    }
+    let mut tokens: GdriveGrantTokens =
+        serde_json::from_str(envelope["value"].as_str().unwrap_or_default())
+            .map_err(|_| "Invalid stored Google Drive tokens.")?;
+    if tokens.expires_at > now_seconds().saturating_add(60) {
+        return Ok((tokens.access, scope));
+    }
+    let form = client.refresh_form(&tokens.refresh);
+    let refreshed = host
+        .request(
+            "native_gdrive_refresh",
+            json!({"owner_user_id": ctx.owner_user_id, "form": form}),
+            Some(cancel),
+        )
+        .map_err(|_| "Could not refresh Google Drive token; reconnect in Resources.")?;
+    let incoming = GdriveTokens::from_google(refreshed, scope, false)?;
+    tokens.access = incoming.access_token;
+    if let Some(r) = incoming.refresh_token.filter(|s| !s.is_empty()) {
+        tokens.refresh = r;
+    }
+    let now = now_seconds();
+    tokens.expires_at = now.saturating_add(incoming.expires_in);
+    envelope["value"] = json!(serde_json::to_string(&tokens).expect("tokens serialize"));
+    let mut iv = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut iv))
+        .map_err(|_| "Could not re-seal refreshed Google Drive tokens.")?;
+    let re_sealed = fernet_encrypt(
+        &secret_key,
+        &serde_json::to_vec(&envelope).expect("envelope serialize"),
+        iv,
+        now as u64,
+    )
+    .ok_or("Could not re-seal refreshed Google Drive tokens.")?;
+    grant.sealed_tokens = re_sealed;
+    let put_args = json!({
+        "namespace": GDRIVE_AUTH_NAMESPACE,
+        "key": ctx.owner_user_id.to_string(),
+        "user_id": ctx.owner_user_id,
+        "expected_version": version,
+        "value": auth,
+    });
+    let _ = ctx
+        .client
+        .command("record.put", put_args.as_object(), None, None);
+    Ok((tokens.access, scope))
+}
+
+fn execute_native_gdrive(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    action: &str,
+    config_dir: Option<&Path>,
+    mcp_host: Option<&McpHostClient>,
+    cancel: &CancelToken,
+) -> ToolRun {
+    let (Some(cfg), Some(host)) = (config_dir, mcp_host) else {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "Native Google Drive API requires a resident owner-scoped execution host."
+                .into(),
+        };
+    };
+    let (bearer, scope) = match active_gdrive_token(ctx, host, cfg, cancel) {
+        Ok(pair) => pair,
+        Err(reason) => {
+            return ToolRun::Finished {
+                output: reason.into(),
+                is_error: true,
+            }
+        }
+    };
+    if action == "write" && scope == DriveAccessScope::ReadOnly {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "Google Drive is connected with read_only scope. Reconnect with read_write access in Resources to write files.".into(),
+        };
+    }
+    if action == "write" {
+        if let Some(content) = args["content"].as_str() {
+            if content.len() > MAX_WRITE_BYTES {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Content exceeds {MAX_WRITE_BYTES}-byte limit for resource_storage write."
+                    ),
+                    is_error: true,
+                };
+            }
+        }
+    }
+    let mut request = json!({
+        "owner_user_id": ctx.owner_user_id,
+        "bearer": bearer,
+        "action": action,
+        "path": args["path"].as_str().unwrap_or("."),
+    });
+    if let Some(q) = args["query"].as_str() {
+        request["query"] = json!(q);
+    }
+    if let Some(c) = args["content"].as_str() {
+        request["content"] = json!(c);
+    }
+    if let Some(n) = args["max_bytes"].as_u64() {
+        request["max_bytes"] = json!(n);
+    }
+    if let Some(n) = args["max_entries"].as_u64() {
+        request["max_entries"] = json!(n);
+    }
+    match host.request("native_gdrive_op", request, Some(cancel)) {
+        Ok(val) => ToolRun::Finished {
+            output: val.to_string(),
+            is_error: false,
+        },
+        Err(err) => ToolRun::Finished {
+            output: format!("Google Drive operation failed: {err}"),
+            is_error: true,
+        },
+    }
+}
+
 pub(in crate::engine::tools) fn execute(
     ctx: &StorageToolContext<'_>,
     args: &Value,
     config_dir: Option<&Path>,
+    mcp_host: Option<&McpHostClient>,
+    cancel: &CancelToken,
 ) -> ToolRun {
     if let Err(error) = ctx.verify_owner() {
         return error;
@@ -148,10 +344,16 @@ pub(in crate::engine::tools) fn execute(
     };
     let Some(action) = args["action"].as_str() else {
         return ToolRun::Finished {
-            output: "resource_storage requires action ('list', 'read', 'write', or 'stat').".into(),
+            output:
+                "resource_storage requires action ('list', 'search', 'read', 'write', or 'stat')."
+                    .into(),
             is_error: true,
         };
     };
+
+    if is_native_gdrive_selector(selector) {
+        return execute_native_gdrive(ctx, args, action, config_dir, mcp_host, cancel);
+    }
 
     let item = match find_owner_item(ctx, selector) {
         Ok(Some(item)) => item,

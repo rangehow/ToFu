@@ -1,0 +1,1025 @@
+//! Owner-scoped native Google Drive OAuth2 (PKCE) & Drive REST API v3 routes.
+//!
+//! Mirrors `colab.rs` for zero-CLI GUI setup, Fernet-sealed owner-bound refresh
+//! tokens, and outbound requests through the shared `ResourceNetwork`.
+//!
+//! Endpoints:
+//! - `GET` / `HEAD` `/api/v4/resources/gdrive`
+//! - `DELETE` `/api/v4/resources/gdrive`
+//! - `PUT` `/api/v4/resources/gdrive/config`
+//! - `POST` `/api/v4/resources/gdrive/oauth/authorize`
+//! - `GET` `/api/v4/resources/gdrive/oauth/callback`
+//! - `GET` / `HEAD` `/api/v4/resources/gdrive/files`
+//! - `POST` `/api/v4/resources/gdrive/files/read`
+
+use super::fernet::{open_bound_secret, seal_bound_secret};
+use super::{
+    now_millis, parse_json_body, parse_query_pairs, random_hex, require_owner_id, sha256_hex,
+    v4_bad_request, v4_forbidden, v4_json_response_with_headers, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+};
+use crate::auth::{AuthContext, ADMIN_SCOPE};
+use crate::BoxBody;
+use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
+use serde_json::{json, Value};
+use std::{future::Future, io, pin::Pin};
+use tofu_resource_fabric::gdrive::{
+    self, Authorization, DriveAccessScope, Grant, GrantTokens, OAuthClient, OAuthClientConfig,
+    Pending, Tokens, AUTHORIZATION_NAMESPACE as NAMESPACE, CALLBACK_PATH, SECRET_PURPOSE,
+};
+
+const COLLECTION: &str = "/api/v4/resources/gdrive";
+const CONFIG_PATH: &str = "/api/v4/resources/gdrive/config";
+const AUTHORIZE_PATH: &str = "/api/v4/resources/gdrive/oauth/authorize";
+const FILES_PATH: &str = "/api/v4/resources/gdrive/files";
+const FILE_READ_PATH: &str = "/api/v4/resources/gdrive/files/read";
+const OAUTH_FLOW_TTL_SECONDS: i64 = 600;
+const DEFAULT_PREVIEW_BYTES: usize = 65_536;
+const MAX_PREVIEW_BYTES: usize = 262_144;
+
+pub enum GdriveBody {
+    Empty,
+    Form(String),
+    Json(Value),
+    Raw {
+        content_type: String,
+        bytes: Vec<u8>,
+    },
+}
+
+pub struct GdriveRequest {
+    pub method: Method,
+    pub url: String,
+    pub body: GdriveBody,
+}
+
+pub struct GdriveReply {
+    pub status: StatusCode,
+    pub bytes: Vec<u8>,
+}
+
+impl GdriveReply {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.bytes).unwrap_or(Value::Null)
+    }
+}
+
+#[derive(Debug)]
+pub struct GdriveNetworkError;
+
+/// Shared outbound network transport for Google OAuth2 and Drive API v3.
+pub trait GdriveTransport: Send + Sync {
+    fn send<'a>(
+        &'a self,
+        owner: u64,
+        request: GdriveRequest,
+        bearer: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<GdriveReply, GdriveNetworkError>> + Send + 'a>>;
+}
+
+fn storage_error(message: &'static str) -> RouteStorageError {
+    RouteStorageError::new("database_integrity", message, false, None, None)
+}
+
+async fn load(
+    routes: &NativeRoutes,
+    owner: i64,
+) -> Result<(Authorization, i64), RouteStorageError> {
+    let request = json!({"namespace": NAMESPACE, "key": owner.to_string(), "user_id": owner});
+    let row = routes
+        .query("record.get", request.as_object().unwrap().clone())
+        .await?;
+    if row.is_null() {
+        return Ok((Authorization::default(), 0));
+    }
+    let revision = row["version"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| storage_error("Invalid Google Drive authorization revision."))?;
+    let authorization = serde_json::from_value(row["value"].clone())
+        .map_err(|_| storage_error("Invalid Google Drive authorization record."))?;
+    Ok((authorization, revision))
+}
+
+async fn save(
+    routes: &NativeRoutes,
+    owner: i64,
+    revision: i64,
+    record: &Authorization,
+) -> Result<(), RouteStorageError> {
+    let request = json!({
+        "namespace": NAMESPACE, "key": owner.to_string(), "user_id": owner,
+        "expected_version": revision, "value": record,
+    });
+    routes
+        .command("record.put", request.as_object().unwrap().clone(), None)
+        .await?;
+    Ok(())
+}
+
+async fn configured_client(routes: &NativeRoutes) -> Result<Option<OAuthClient>, &'static str> {
+    match tokio::fs::read(routes.config_dir().join("gdrive-oauth.json")).await {
+        Ok(contents) => OAuthClient::from_json(&contents).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("Google Drive OAuth configuration could not be loaded."),
+    }
+}
+
+async fn colab_config_exists(routes: &NativeRoutes) -> bool {
+    tokio::fs::metadata(routes.config_dir().join("colab-oauth.json"))
+        .await
+        .is_ok_and(|m| m.is_file())
+}
+
+fn seal(routes: &NativeRoutes, owner: i64, key: &str, value: &str) -> Result<String, &'static str> {
+    seal_bound_secret(&routes.config_dir(), value, SECRET_PURPOSE, owner, key)
+        .map_err(|_| "Google Drive authorization secrets could not be stored.")
+}
+
+fn unseal(
+    routes: &NativeRoutes,
+    owner: i64,
+    key: &str,
+    value: &str,
+) -> Result<String, &'static str> {
+    open_bound_secret(&routes.config_dir(), value, SECRET_PURPOSE, owner, key)
+        .map_err(|_| "Google Drive authorization secrets could not be opened.")
+}
+
+fn open_grant(
+    routes: &NativeRoutes,
+    owner: i64,
+    grant: &Grant,
+) -> Result<GrantTokens, &'static str> {
+    let plaintext = unseal(routes, owner, &grant.id, &grant.sealed_tokens)?;
+    serde_json::from_str(&plaintext).map_err(|_| "Invalid stored Google Drive grant.")
+}
+
+fn seal_grant_tokens(
+    routes: &NativeRoutes,
+    owner: i64,
+    grant: &mut Grant,
+    tokens: &GrantTokens,
+) -> Result<(), &'static str> {
+    let plaintext = serde_json::to_string(tokens).map_err(|_| "Invalid Google Drive grant.")?;
+    grant.sealed_tokens = seal(routes, owner, &grant.id, &plaintext)?;
+    Ok(())
+}
+
+fn apply_tokens(
+    tokens: Tokens,
+    previous_refresh: Option<String>,
+) -> Result<GrantTokens, &'static str> {
+    Ok(GrantTokens {
+        access: tokens.access_token,
+        refresh: tokens
+            .refresh_token
+            .filter(|t| !t.is_empty())
+            .or(previous_refresh)
+            .ok_or("Google did not return an offline Drive grant.")?,
+        expires_at: now_millis()
+            .div_euclid(1000)
+            .saturating_add(tokens.expires_in),
+    })
+}
+
+fn suggested_redirect_uri(headers: &HeaderMap) -> String {
+    let valid_origin = |raw: &str| -> Option<String> {
+        let parsed = url::Url::parse(raw.trim()).ok()?;
+        let host = parsed.host_str()?;
+        let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+        if parsed.scheme() == "https" || (loopback && parsed.scheme() == "http") {
+            Some(parsed.origin().ascii_serialization())
+        } else {
+            None
+        }
+    };
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(valid_origin)
+    {
+        return format!("{origin}{CALLBACK_PATH}");
+    }
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https"));
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('@'));
+    if let Some(host) = host {
+        let host_name = host.split(':').next().unwrap_or(host);
+        let loopback = matches!(host_name, "localhost" | "127.0.0.1" | "[::1]");
+        let scheme = forwarded_proto.unwrap_or(if loopback { "http" } else { "https" });
+        let candidate = format!("{scheme}://{host}");
+        if let Some(origin) = valid_origin(&candidate) {
+            return format!("{origin}{CALLBACK_PATH}");
+        }
+    }
+    format!("http://localhost:15000{CALLBACK_PATH}")
+}
+
+async fn write_oauth_config_file(
+    routes: &NativeRoutes,
+    config: &OAuthClientConfig,
+) -> Result<(), &'static str> {
+    let dir = routes.config_dir();
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|_| "Could not create Tofu config directory for Google Drive OAuth.")?;
+    let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|_| "Could not serialize Google Drive OAuth configuration.")?;
+    let suffix = random_hex(8).map_err(|_| "Could not generate temp filename.")?;
+    let tmp = dir.join(format!("gdrive-oauth.{suffix}.tmp"));
+    let target = dir.join("gdrive-oauth.json");
+    tokio::fs::write(&tmp, &bytes)
+        .await
+        .map_err(|_| "Could not write Google Drive OAuth configuration file.")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
+    }
+    if tokio::fs::rename(&tmp, &target).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err("Could not save Google Drive OAuth configuration file.");
+    }
+    Ok(())
+}
+
+fn redirect(method: &Method, request_id: &str, target: &str) -> Response<BoxBody> {
+    v4_json_response_with_headers(
+        method,
+        StatusCode::SEE_OTHER,
+        &json!({}),
+        request_id,
+        Some("no-store"),
+        &[
+            (
+                header::LOCATION,
+                HeaderValue::from_str(target).expect("validated callback redirect path"),
+            ),
+            (
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            ),
+        ],
+    )
+}
+
+async fn ensure_fresh_access_token(
+    routes: &NativeRoutes,
+    transport: &dyn GdriveTransport,
+    client: &OAuthClient,
+    owner: i64,
+    authorization: &mut Authorization,
+    revision: i64,
+) -> Result<String, &'static str> {
+    let Some(grant) = authorization.grant.as_mut() else {
+        return Err("Google Drive is not connected.");
+    };
+    if grant.client_id != client.client_id {
+        return Err("Google Drive OAuth client changed; reconnect your Google account.");
+    }
+    let mut tokens = open_grant(routes, owner, grant)?;
+    let now_s = now_millis().div_euclid(1000);
+    if tokens.expires_at > now_s.saturating_add(60) {
+        return Ok(tokens.access);
+    }
+    let reply = transport
+        .send(
+            owner as u64,
+            GdriveRequest {
+                method: Method::POST,
+                url: OAuthClient::token_endpoint().to_owned(),
+                body: GdriveBody::Form(client.refresh_form(&tokens.refresh)),
+            },
+            None,
+        )
+        .await
+        .map_err(|_| "Could not reach Google OAuth token endpoint to refresh Drive access.")?;
+    if !reply.status.is_success() {
+        return Err("Google Drive authorization expired; reconnect in Resources.");
+    }
+    let incoming = Tokens::from_google(reply.json(), grant.access_scope, false)?;
+    tokens = apply_tokens(incoming, Some(tokens.refresh))?;
+    seal_grant_tokens(routes, owner, grant, &tokens)?;
+    let _ = save(routes, owner, revision, authorization).await;
+    Ok(tokens.access)
+}
+
+pub(crate) struct GdriveHubSummary {
+    pub configured: bool,
+    pub connected: bool,
+    pub pending: bool,
+    pub access_scope: DriveAccessScope,
+    pub account_email: Option<String>,
+    pub storage_usage_bytes: Option<u64>,
+    pub storage_limit_bytes: Option<u64>,
+}
+
+pub(crate) async fn hub_summary(
+    routes: &NativeRoutes,
+    owner: i64,
+) -> Result<GdriveHubSummary, RouteStorageError> {
+    let configured = configured_client(routes).await.ok().flatten().is_some();
+    let (auth, _) = load(routes, owner).await?;
+    let grant = auth.grant.as_ref();
+    let now_s = now_millis().div_euclid(1000);
+    let pending = auth.pending.as_ref().is_some_and(|p| p.expires_at > now_s);
+    Ok(GdriveHubSummary {
+        configured,
+        connected: configured && grant.is_some(),
+        pending,
+        access_scope: grant.map(|g| g.access_scope).unwrap_or_default(),
+        account_email: grant.and_then(|g| g.account_email.clone()),
+        storage_usage_bytes: grant.and_then(|g| g.storage_usage_bytes),
+        storage_limit_bytes: grant.and_then(|g| g.storage_limit_bytes),
+    })
+}
+
+pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
+    (*method == Method::PUT && path == CONFIG_PATH)
+        || (*method == Method::POST && matches!(path, AUTHORIZE_PATH | FILE_READ_PATH))
+        || (*method == Method::DELETE && path == COLLECTION)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let is_read = matches!(*method, Method::GET | Method::HEAD)
+        && matches!(path, COLLECTION | CALLBACK_PATH | FILES_PATH);
+    if !is_read && !claims_mutation(method, path) {
+        return None;
+    }
+    Some(
+        serve(
+            routes, method, path, query, headers, body, principal, request_id,
+        )
+        .await,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !principal.is_some_and(|p| p.has_scope(ADMIN_SCOPE)) {
+        return v4_forbidden(
+            method,
+            "Google Drive management requires administrator scope.",
+            path,
+            request_id,
+        );
+    }
+    let ok = |value: Value| {
+        v4_json_response_with_headers(
+            method,
+            StatusCode::OK,
+            &value,
+            request_id,
+            Some("no-store"),
+            &[],
+        )
+    };
+    let fail = |status, code, detail: &str| {
+        v4_problem_with_code(method, status, code, detail, path, request_id)
+    };
+    let storage = |error| v4_storage_problem(method, &error, path, request_id, false);
+    if *method == Method::HEAD {
+        return ok(json!({}));
+    }
+
+    let suggested = suggested_redirect_uri(headers);
+    let colab_available = colab_config_exists(routes).await;
+
+    if *method == Method::PUT && path == CONFIG_PATH {
+        let parsed: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => {
+                return v4_bad_request(
+                    method,
+                    "Invalid JSON body for Google Drive OAuth configuration.",
+                    path,
+                    request_id,
+                )
+            }
+        };
+        let reuse_colab = parsed
+            .get("reuse_colab")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cfg = if reuse_colab {
+            let colab_bytes =
+                match tokio::fs::read(routes.config_dir().join("colab-oauth.json")).await {
+                    Ok(b) => b,
+                    Err(_) => {
+                        return v4_bad_request(
+                            method,
+                            "No existing Google Colab OAuth configuration found to reuse.",
+                            path,
+                            request_id,
+                        )
+                    }
+                };
+            let override_uri = parsed
+                .get("redirect_uri")
+                .and_then(Value::as_str)
+                .or(Some(&suggested));
+            match OAuthClientConfig::from_colab_json(&colab_bytes, override_uri) {
+                Ok(cfg) => cfg,
+                Err(detail) => return v4_bad_request(method, detail, path, request_id),
+            }
+        } else {
+            match OAuthClientConfig::from_input_value(&parsed, Some(&suggested)) {
+                Ok(cfg) => cfg,
+                Err(detail) => return v4_bad_request(method, detail, path, request_id),
+            }
+        };
+        if let Err(detail) = write_oauth_config_file(routes, &cfg).await {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "gdrive_configuration_save_failed",
+                detail,
+            );
+        }
+        let client = OAuthClient::from_json(&serde_json::to_vec(&cfg).unwrap_or_default()).ok();
+        routes.notify_devices_changed(owner);
+        return ok(json!({
+            "configured": true,
+            "redirect_uri": cfg.redirect_uri,
+            "client_id_preview": client.map(|c| c.client_id_preview()).unwrap_or_default(),
+        }));
+    }
+
+    let (mut authorization, revision) = match load(routes, owner).await {
+        Ok(record) => record,
+        Err(error) => return storage(error),
+    };
+
+    if *method == Method::DELETE && path == COLLECTION {
+        if authorization.pending.is_some() || authorization.grant.is_some() {
+            if let Err(error) = save(routes, owner, revision, &Authorization::default()).await {
+                return storage(error);
+            }
+            routes.notify_devices_changed(owner);
+        }
+        return ok(json!({ "connected": false }));
+    }
+
+    let client = match configured_client(routes).await {
+        Ok(Some(client)) => client,
+        Ok(None) if path == COLLECTION => {
+            return ok(json!({
+                "configured": false,
+                "connected": false,
+                "colab_config_available": colab_available,
+                "suggested_redirect_uri": suggested,
+            }))
+        }
+        Err(detail) if path != CALLBACK_PATH => {
+            return fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gdrive_configuration_invalid",
+                detail,
+            )
+        }
+        _ => {
+            return fail(
+                StatusCode::PRECONDITION_FAILED,
+                "gdrive_not_configured",
+                "Configure Google Drive OAuth credentials first.",
+            )
+        }
+    };
+
+    if *method == Method::POST && path == AUTHORIZE_PATH {
+        let parsed = if body.is_empty() {
+            serde_json::Map::new()
+        } else {
+            match parse_json_body(body, headers, true, true, Some(&["access_scope"])) {
+                Ok(m) => m,
+                Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+            }
+        };
+        let scope = parsed
+            .get("access_scope")
+            .and_then(Value::as_str)
+            .and_then(DriveAccessScope::parse)
+            .unwrap_or(DriveAccessScope::ReadWrite);
+        let state = match random_hex(32) {
+            Ok(s) => s,
+            Err(detail) => {
+                return fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "oauth_state_failed",
+                    &detail,
+                )
+            }
+        };
+        let verifier = match random_hex(32) {
+            Ok(v) => v,
+            Err(detail) => {
+                return fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "oauth_verifier_failed",
+                    &detail,
+                )
+            }
+        };
+        let expires_at = now_millis()
+            .div_euclid(1000)
+            .saturating_add(OAUTH_FLOW_TTL_SECONDS);
+        let sealed_verifier = match seal(routes, owner, "pending", &verifier) {
+            Ok(s) => s,
+            Err(detail) => {
+                return fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "oauth_seal_failed",
+                    detail,
+                )
+            }
+        };
+        authorization.pending = Some(Pending {
+            state_digest: sha256_hex(state.as_bytes()),
+            verifier: Some(sealed_verifier),
+            client_id: client.client_id.clone(),
+            access_scope: scope,
+            expires_at,
+        });
+        if let Err(error) = save(routes, owner, revision, &authorization).await {
+            return storage(error);
+        }
+        let url = client.authorization_url(&state, &verifier, scope);
+        return ok(json!({ "authorization_url": url.as_str() }));
+    }
+
+    if *method == Method::GET && path == CALLBACK_PATH {
+        let failure_target = format!("{}/authorization-failed", client.resources_path());
+        let params: std::collections::BTreeMap<String, String> =
+            parse_query_pairs(query).into_iter().collect();
+        if params.get("error").is_some_and(|e| !e.is_empty()) {
+            authorization.pending = None;
+            let _ = save(routes, owner, revision, &authorization).await;
+            return redirect(method, request_id, &failure_target);
+        }
+        let Some(state) = params.get("state").filter(|s| s.len() == 64) else {
+            return redirect(method, request_id, &failure_target);
+        };
+        let Some(code) = params.get("code").filter(|c| !c.is_empty()) else {
+            return redirect(method, request_id, &failure_target);
+        };
+        let Some(pending) = authorization.pending.take() else {
+            return redirect(method, request_id, &failure_target);
+        };
+        let now_s = now_millis().div_euclid(1000);
+        if pending.expires_at < now_s
+            || pending.client_id != client.client_id
+            || pending.state_digest != sha256_hex(state.as_bytes())
+        {
+            let _ = save(routes, owner, revision, &authorization).await;
+            return redirect(method, request_id, &failure_target);
+        }
+        let Some(sealed_verifier) = pending.verifier.as_deref() else {
+            let _ = save(routes, owner, revision, &authorization).await;
+            return redirect(method, request_id, &failure_target);
+        };
+        let Ok(verifier) = unseal(routes, owner, "pending", sealed_verifier) else {
+            let _ = save(routes, owner, revision, &authorization).await;
+            return redirect(method, request_id, &failure_target);
+        };
+        let Some(transport) = routes.gdrive_transport() else {
+            let _ = save(routes, owner, revision, &authorization).await;
+            return redirect(method, request_id, &failure_target);
+        };
+        let token_reply = match transport
+            .send(
+                owner as u64,
+                GdriveRequest {
+                    method: Method::POST,
+                    url: OAuthClient::token_endpoint().to_owned(),
+                    body: GdriveBody::Form(client.exchange_form(code, &verifier)),
+                },
+                None,
+            )
+            .await
+        {
+            Ok(r) if r.status.is_success() => r,
+            _ => {
+                let _ = save(routes, owner, revision, &authorization).await;
+                return redirect(method, request_id, &failure_target);
+            }
+        };
+        let incoming = match Tokens::from_google(token_reply.json(), pending.access_scope, true) {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = save(routes, owner, revision, &authorization).await;
+                return redirect(method, request_id, &failure_target);
+            }
+        };
+        let grant_tokens = match apply_tokens(incoming, None) {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = save(routes, owner, revision, &authorization).await;
+                return redirect(method, request_id, &failure_target);
+            }
+        };
+        // Best-effort fetch of Drive user email & storage quota.
+        let about = match transport
+            .send(
+                owner as u64,
+                GdriveRequest {
+                    method: Method::GET,
+                    url: gdrive::about_url().to_string(),
+                    body: GdriveBody::Empty,
+                },
+                Some(&grant_tokens.access),
+            )
+            .await
+        {
+            Ok(r) if r.status.is_success() => Some(gdrive::parse_about(&r.json())),
+            _ => None,
+        };
+        let grant_id = match random_hex(12) {
+            Ok(id) => format!("gd_{id}"),
+            Err(_) => return redirect(method, request_id, &failure_target),
+        };
+        let mut grant = Grant {
+            id: grant_id,
+            client_id: client.client_id.clone(),
+            access_scope: pending.access_scope,
+            account_email: about.as_ref().and_then(|a| a.email.clone()),
+            display_name: about.as_ref().and_then(|a| a.display_name.clone()),
+            storage_usage_bytes: about.as_ref().and_then(|a| a.usage_bytes),
+            storage_limit_bytes: about.as_ref().and_then(|a| a.limit_bytes),
+            sealed_tokens: String::new(),
+        };
+        if seal_grant_tokens(routes, owner, &mut grant, &grant_tokens).is_err() {
+            return redirect(method, request_id, &failure_target);
+        }
+        authorization.grant = Some(grant);
+        if save(routes, owner, revision, &authorization).await.is_err() {
+            return redirect(method, request_id, &failure_target);
+        }
+        routes.notify_devices_changed(owner);
+        return redirect(method, request_id, &client.resources_path());
+    }
+
+    if path == COLLECTION && *method == Method::GET {
+        let Some(grant) = authorization.grant.as_ref() else {
+            return ok(json!({
+                "configured": true,
+                "connected": false,
+                "colab_config_available": colab_available,
+                "redirect_uri": client.redirect_uri(),
+                "suggested_redirect_uri": suggested,
+                "client_id_preview": client.client_id_preview(),
+            }));
+        };
+        let mut reconnect = grant.client_id != client.client_id;
+        let mut account_email = grant.account_email.clone();
+        let mut display_name = grant.display_name.clone();
+        let mut usage = grant.storage_usage_bytes;
+        let mut limit = grant.storage_limit_bytes;
+        let scope = grant.access_scope;
+
+        if !reconnect {
+            if let Some(transport) = routes.gdrive_transport() {
+                match ensure_fresh_access_token(
+                    routes,
+                    transport.as_ref(),
+                    &client,
+                    owner,
+                    &mut authorization,
+                    revision,
+                )
+                .await
+                {
+                    Ok(access) => {
+                        if let Ok(reply) = transport
+                            .send(
+                                owner as u64,
+                                GdriveRequest {
+                                    method: Method::GET,
+                                    url: gdrive::about_url().to_string(),
+                                    body: GdriveBody::Empty,
+                                },
+                                Some(&access),
+                            )
+                            .await
+                        {
+                            if reply.status.is_success() {
+                                let about = gdrive::parse_about(&reply.json());
+                                account_email = about.email.or(account_email);
+                                display_name = about.display_name.or(display_name);
+                                usage = about.usage_bytes.or(usage);
+                                limit = about.limit_bytes.or(limit);
+                                if let Some(g) = authorization.grant.as_mut() {
+                                    if g.account_email != account_email
+                                        || g.storage_usage_bytes != usage
+                                        || g.storage_limit_bytes != limit
+                                    {
+                                        g.account_email = account_email.clone();
+                                        g.display_name = display_name.clone();
+                                        g.storage_usage_bytes = usage;
+                                        g.storage_limit_bytes = limit;
+                                        let _ = save(routes, owner, revision, &authorization).await;
+                                    }
+                                }
+                            } else if reply.status == StatusCode::UNAUTHORIZED {
+                                reconnect = true;
+                            }
+                        }
+                    }
+                    Err(_) => reconnect = true,
+                }
+            }
+        }
+
+        return ok(json!({
+            "configured": true,
+            "connected": !reconnect,
+            "reconnect": reconnect,
+            "colab_config_available": colab_available,
+            "redirect_uri": client.redirect_uri(),
+            "suggested_redirect_uri": suggested,
+            "client_id_preview": client.client_id_preview(),
+            "access_scope": scope.as_str(),
+            "account_email": account_email,
+            "display_name": display_name,
+            "storage_usage_bytes": usage,
+            "storage_limit_bytes": limit,
+        }));
+    }
+
+    if path == FILES_PATH && *method == Method::GET {
+        let Some(transport) = routes.gdrive_transport() else {
+            return fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gdrive_transport_unavailable",
+                "Google Drive network transport is unavailable on this host.",
+            );
+        };
+        let access = match ensure_fresh_access_token(
+            routes,
+            transport.as_ref(),
+            &client,
+            owner,
+            &mut authorization,
+            revision,
+        )
+        .await
+        {
+            Ok(token) => token,
+            Err(detail) => {
+                return fail(
+                    StatusCode::PRECONDITION_FAILED,
+                    "gdrive_not_connected",
+                    detail,
+                )
+            }
+        };
+        let params: std::collections::BTreeMap<String, String> =
+            parse_query_pairs(query).into_iter().collect();
+        let folder_id = params
+            .get("folder_id")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let search_q = params
+            .get("q")
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let effective_parent = if search_q.is_some() && folder_id.is_none() {
+            None
+        } else {
+            Some(folder_id.unwrap_or("root"))
+        };
+        let page_size = params
+            .get("page_size")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(50)
+            .clamp(1, 200);
+        let url = gdrive::list_files_url(effective_parent, search_q, None, page_size);
+        let reply = match transport
+            .send(
+                owner as u64,
+                GdriveRequest {
+                    method: Method::GET,
+                    url: url.to_string(),
+                    body: GdriveBody::Empty,
+                },
+                Some(&access),
+            )
+            .await
+        {
+            Ok(r) if r.status.is_success() => r,
+            Ok(r) => {
+                return fail(
+                    StatusCode::BAD_GATEWAY,
+                    "gdrive_list_failed",
+                    &format!("Google Drive API returned HTTP {}.", r.status.as_u16()),
+                )
+            }
+            Err(_) => {
+                return fail(
+                    StatusCode::BAD_GATEWAY,
+                    "gdrive_network_error",
+                    "Could not reach Google Drive API.",
+                )
+            }
+        };
+        let files = gdrive::parse_file_list(&reply.json());
+        return ok(json!({
+            "folder_id": effective_parent.unwrap_or("root"),
+            "query": search_q.unwrap_or(""),
+            "files": files,
+        }));
+    }
+
+    if path == FILE_READ_PATH && *method == Method::POST {
+        let parsed =
+            match parse_json_body(body, headers, false, false, Some(&["file_id", "max_bytes"])) {
+                Ok(m) => m,
+                Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+            };
+        let Some(file_id) = parsed
+            .get("file_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| gdrive::valid_drive_id(id))
+        else {
+            return v4_bad_request(
+                method,
+                "A valid Google Drive file_id is required.",
+                path,
+                request_id,
+            );
+        };
+        let max_bytes = parsed
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(DEFAULT_PREVIEW_BYTES)
+            .clamp(1, MAX_PREVIEW_BYTES);
+        let Some(transport) = routes.gdrive_transport() else {
+            return fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gdrive_transport_unavailable",
+                "Google Drive network transport is unavailable on this host.",
+            );
+        };
+        let access = match ensure_fresh_access_token(
+            routes,
+            transport.as_ref(),
+            &client,
+            owner,
+            &mut authorization,
+            revision,
+        )
+        .await
+        {
+            Ok(token) => token,
+            Err(detail) => {
+                return fail(
+                    StatusCode::PRECONDITION_FAILED,
+                    "gdrive_not_connected",
+                    detail,
+                )
+            }
+        };
+        let Some(meta_url) = gdrive::file_metadata_url(file_id) else {
+            return v4_bad_request(method, "Invalid file_id.", path, request_id);
+        };
+        let meta_reply = match transport
+            .send(
+                owner as u64,
+                GdriveRequest {
+                    method: Method::GET,
+                    url: meta_url.to_string(),
+                    body: GdriveBody::Empty,
+                },
+                Some(&access),
+            )
+            .await
+        {
+            Ok(r) if r.status.is_success() => r,
+            _ => {
+                return fail(
+                    StatusCode::BAD_GATEWAY,
+                    "gdrive_metadata_failed",
+                    "Could not read file metadata from Google Drive.",
+                )
+            }
+        };
+        let Some(entry) = gdrive::parse_entry(&meta_reply.json()) else {
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                "gdrive_metadata_invalid",
+                "Google Drive returned invalid file metadata.",
+            );
+        };
+        if entry.is_folder {
+            return v4_bad_request(
+                method,
+                "Target ID is a folder; use /files?folder_id= to list it.",
+                path,
+                request_id,
+            );
+        }
+        let (download_url, exported_mime) =
+            if let Some((exp_mime, _)) = gdrive::workspace_export_format(&entry.mime_type) {
+                (gdrive::file_export_url(file_id, exp_mime), Some(exp_mime))
+            } else {
+                (gdrive::file_download_url(file_id), None)
+            };
+        let Some(dl_url) = download_url else {
+            return v4_bad_request(
+                method,
+                "Unsupported Google Drive file type.",
+                path,
+                request_id,
+            );
+        };
+        let dl_reply = match transport
+            .send(
+                owner as u64,
+                GdriveRequest {
+                    method: Method::GET,
+                    url: dl_url.to_string(),
+                    body: GdriveBody::Empty,
+                },
+                Some(&access),
+            )
+            .await
+        {
+            Ok(r) if r.status.is_success() => r,
+            Ok(r) => {
+                return fail(
+                    StatusCode::BAD_GATEWAY,
+                    "gdrive_download_failed",
+                    &format!("Google Drive download returned HTTP {}.", r.status.as_u16()),
+                )
+            }
+            Err(_) => {
+                return fail(
+                    StatusCode::BAD_GATEWAY,
+                    "gdrive_network_error",
+                    "Could not download file content from Google Drive.",
+                )
+            }
+        };
+        let total_bytes = dl_reply.bytes.len();
+        let truncated = total_bytes > max_bytes;
+        let slice = &dl_reply.bytes[..total_bytes.min(max_bytes)];
+        let binary = slice.iter().take(8192).any(|&b| b == 0);
+        if binary {
+            return ok(json!({
+                "file": entry,
+                "exported_mime": exported_mime,
+                "binary": true,
+                "size_bytes": total_bytes,
+            }));
+        }
+        let text = String::from_utf8_lossy(slice).into_owned();
+        return ok(json!({
+            "file": entry,
+            "exported_mime": exported_mime,
+            "binary": false,
+            "size_bytes": total_bytes,
+            "truncated": truncated,
+            "content": text,
+        }));
+    }
+
+    v4_bad_request(
+        method,
+        "Unsupported Google Drive operation.",
+        path,
+        request_id,
+    )
+}

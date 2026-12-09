@@ -20,6 +20,8 @@ pub mod launcher;
 #[cfg(feature = "native-network")]
 mod managed_colab;
 #[cfg(feature = "native-network")]
+mod managed_gdrive;
+#[cfg(feature = "native-network")]
 mod managed_search;
 pub mod names;
 pub mod network;

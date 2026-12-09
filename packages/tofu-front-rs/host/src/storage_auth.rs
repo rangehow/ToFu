@@ -19,10 +19,10 @@ use crate::credential::{select_credential, Source};
 use http::HeaderMap;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_storage_client::StorageV2Client;
 use tokio::sync::Semaphore;
@@ -336,6 +336,105 @@ impl GateDecision {
     }
 }
 
+/// Shared set of lowercase hostnames currently fronted by a managed public
+/// tunnel (Cloudflare Quick/Named, FRP, Tailscale, or custom public URL).
+///
+/// Requests arriving for any registered host—or carrying Cloudflare tunnel
+/// proxy headers (`cf-connecting-ip`, `cf-ray`) or a `.trycloudflare.com`
+/// host—are NEVER granted `AuthMode::Open` loopback/remote bypass and must
+/// always authenticate with a valid credential or session cookie.
+#[derive(Clone, Default, Debug)]
+pub struct ProtectedHosts {
+    hosts: Arc<RwLock<BTreeSet<String>>>,
+}
+
+impl ProtectedHosts {
+    pub fn insert(&self, host: impl Into<String>) {
+        let normalized = normalize_host_header(&host.into());
+        if normalized.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.hosts.write() {
+            guard.insert(normalized);
+        }
+    }
+
+    pub fn remove(&self, host: &str) {
+        let normalized = normalize_host_header(host);
+        if normalized.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.hosts.write() {
+            guard.remove(&normalized);
+        }
+    }
+
+    pub fn replace_single(&self, host: Option<&str>) {
+        if let Ok(mut guard) = self.hosts.write() {
+            guard.clear();
+            if let Some(raw) = host {
+                let normalized = normalize_host_header(raw);
+                if !normalized.is_empty() {
+                    guard.insert(normalized);
+                }
+            }
+        }
+    }
+
+    pub fn contains(&self, host: &str) -> bool {
+        let normalized = normalize_host_header(host);
+        if normalized.is_empty() {
+            return false;
+        }
+        self.hosts
+            .read()
+            .map(|guard| guard.contains(&normalized))
+            .unwrap_or(false)
+    }
+
+    pub fn request_is_tunneled(&self, headers: &HeaderMap, host: &str) -> bool {
+        if headers.contains_key("cf-connecting-ip") || headers.contains_key("cf-ray") {
+            return true;
+        }
+        let check_host = |raw: &str| -> bool {
+            let norm = normalize_host_header(raw);
+            !norm.is_empty() && (norm.ends_with(".trycloudflare.com") || self.contains(&norm))
+        };
+        if check_host(host) {
+            return true;
+        }
+        if let Some(xfh) = headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+        {
+            if check_host(xfh) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn normalize_host_header(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(authority) = trimmed.parse::<http::uri::Authority>() {
+        return authority
+            .host()
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+    }
+    trimmed
+        .split(':')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase()
+}
+
 pub struct AuthGate {
     validator: Arc<dyn CredentialValidator>,
     mode: AuthMode,
@@ -343,6 +442,8 @@ pub struct AuthGate {
     /// One-shot capability handed by the native desktop launcher to its own
     /// server child. It is accepted only at the desktop poll boundary.
     process_agent_token: Option<String>,
+    /// Active managed public-tunnel hostnames that must never bypass auth.
+    protected_hosts: ProtectedHosts,
     /// Bounded concurrency budget for background best-effort `credential.touch`
     /// RPCs; excess touches are dropped rather than stalling requests.
     touch_permits: Arc<Semaphore>,
@@ -355,6 +456,7 @@ impl AuthGate {
             mode: AuthMode::current(),
             open_allow_remote: open_mode_allows_remote(),
             process_agent_token: None,
+            protected_hosts: ProtectedHosts::default(),
             touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
         }
     }
@@ -369,8 +471,18 @@ impl AuthGate {
             mode,
             open_allow_remote,
             process_agent_token: None,
+            protected_hosts: ProtectedHosts::default(),
             touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
         }
+    }
+
+    pub fn with_protected_hosts(mut self, hosts: ProtectedHosts) -> Self {
+        self.protected_hosts = hosts;
+        self
+    }
+
+    pub fn request_is_tunneled(&self, headers: &HeaderMap, host: &str) -> bool {
+        self.protected_hosts.request_is_tunneled(headers, host)
     }
 
     pub fn mode(&self) -> AuthMode {
@@ -512,6 +624,7 @@ impl AuthGate {
                         .is_ok_and(crate::auth_mode::is_loopback_ip)
             });
         if self.mode == AuthMode::Open
+            && !self.protected_hosts.request_is_tunneled(headers, host)
             && (self.open_allow_remote || (address_is_loopback(peer) && local_host))
         {
             return GateDecision::Allow(Some(local_admin_context()));
@@ -547,7 +660,10 @@ impl AuthGate {
                     Err(refusal) => refusal,
                 };
             }
-            if self.mode == AuthMode::Open && (self.open_allow_remote || address_is_loopback(peer))
+            let tunneled = self.protected_hosts.request_is_tunneled(headers, host);
+            if self.mode == AuthMode::Open
+                && !tunneled
+                && (self.open_allow_remote || address_is_loopback(peer))
             {
                 return GateDecision::Allow(Some(local_admin_context()));
             }
@@ -575,7 +691,8 @@ impl AuthGate {
             None
         };
 
-        if self.mode == AuthMode::Open {
+        let tunneled = self.protected_hosts.request_is_tunneled(headers, host);
+        if self.mode == AuthMode::Open && !tunneled {
             if let Some(context) = &context {
                 return decide_scopes(method, path, context);
             }
@@ -1246,6 +1363,115 @@ mod credential_store_tests {
             Ok(Ok(()))
         ));
         let _ = release_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn tunnel_traffic_never_bypasses_auth_in_open_mode() {
+        let protected = ProtectedHosts::default();
+        let store = Arc::new(FakeStore {
+            row: Some(row()),
+            validate_error: None,
+            touch_error: None,
+            seen_hash: Mutex::new(None),
+            touches: Mutex::new(Vec::new()),
+        });
+        let gate = AuthGate::with_policy(
+            Arc::new(StorageAuth::with_store(store, 1)),
+            AuthMode::Open,
+            true, // even with open_allow_remote, tunneled requests MUST require auth
+        )
+        .with_protected_hosts(protected.clone());
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 51234));
+
+        // 1. Plain loopback request without tunnel headers is allowed in Open mode.
+        let plain = HeaderMap::new();
+        assert!(matches!(
+            gate.authorize(&plain, "GET", "/", None, loopback, "localhost:15000")
+                .await,
+            GateDecision::Allow(Some(_))
+        ));
+
+        // 2. Cloudflare tunnel headers force auth even from loopback TCP peer.
+        let mut cf_headers = HeaderMap::new();
+        cf_headers.insert(
+            "cf-connecting-ip",
+            http::header::HeaderValue::from_static("203.0.113.10"),
+        );
+        assert!(matches!(
+            gate.authorize(&cf_headers, "GET", "/", None, loopback, "localhost:15000")
+                .await,
+            GateDecision::Unauthorized
+        ));
+        assert!(matches!(
+            gate.authorize(
+                &cf_headers,
+                "GET",
+                "/api/v4/resources/hub",
+                None,
+                loopback,
+                "localhost:15000"
+            )
+            .await,
+            GateDecision::Unauthorized
+        ));
+        assert!(matches!(
+            gate.authorize_push(&cf_headers, loopback, "localhost:15000")
+                .await,
+            GateDecision::Unauthorized
+        ));
+
+        // 3. *.trycloudflare.com host blocks open bypass even without CF headers.
+        assert!(matches!(
+            gate.authorize(
+                &plain,
+                "GET",
+                "/",
+                None,
+                loopback,
+                "campus-demo-42.trycloudflare.com"
+            )
+            .await,
+            GateDecision::Unauthorized
+        ));
+
+        // 4. Registered custom tunnel host blocks open bypass until cleared.
+        protected.replace_single(Some("tofu.lab.example.com"));
+        assert!(matches!(
+            gate.authorize(
+                &plain,
+                "GET",
+                "/api/v4/resources/hub",
+                None,
+                loopback,
+                "tofu.lab.example.com"
+            )
+            .await,
+            GateDecision::Unauthorized
+        ));
+
+        // 5. Valid bearer token passes cleanly through the protected tunnel host.
+        let mut authed = HeaderMap::new();
+        authed.insert(
+            "authorization",
+            http::header::HeaderValue::from_static("Bearer tofu_live_abc"),
+        );
+        authed.insert(
+            "cf-ray",
+            http::header::HeaderValue::from_static("9abc1234-HKG"),
+        );
+        assert!(matches!(
+            gate.authorize(&authed, "GET", "/", None, loopback, "tofu.lab.example.com")
+                .await,
+            GateDecision::Allow(Some(_))
+        ));
+
+        // 6. Stopping the tunnel clears the custom host protection.
+        protected.replace_single(None);
+        assert!(matches!(
+            gate.authorize(&plain, "GET", "/", None, loopback, "tofu.lab.example.com")
+                .await,
+            GateDecision::Allow(Some(_))
+        ));
     }
 }
 

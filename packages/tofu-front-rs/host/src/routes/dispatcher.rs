@@ -182,6 +182,8 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
             "resources" => {
                 resources_hub::claims_mutation(method, path)
                     || colab::claims_mutation(method, path)
+                    || gdrive::claims_mutation(method, path)
+                    || remote_access::claims_mutation(method, path)
                     || devices::claims_mutation(method, path)
             }
             "router" => router::claims_mutation(method, path),
@@ -487,6 +489,12 @@ fn dispatch_v4<'a>(
                 return Some(resp);
             }
             if let Some(resp) = colab::handle(routes, m, p, q, h, b, auth, rid).await {
+                return Some(resp);
+            }
+            if let Some(resp) = gdrive::handle(routes, m, p, q, h, b, auth, rid).await {
+                return Some(resp);
+            }
+            if let Some(resp) = remote_access::handle(routes, m, p, h, b, auth, rid).await {
                 return Some(resp);
             }
             devices::handle(routes, m, p, q, h, b, auth, rid).await

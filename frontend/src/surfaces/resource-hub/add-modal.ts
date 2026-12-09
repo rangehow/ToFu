@@ -19,6 +19,8 @@ export interface ResourceModalPorts {
   onCreate(payload: CustomResourceCreatePayload, probeAfter: boolean): Promise<void>;
   onUpdate(customId: string, payload: CustomResourcePatchPayload, probeAfter: boolean): Promise<void>;
   onOpenColab?(): void;
+  onOpenGdrive?(): void;
+  onOpenRemoteAccess?(): void;
   onOpenPairWizard?(): void;
   onOpenNetworkSettings?(): void;
   onAskAgent?(): void;
@@ -43,10 +45,14 @@ const FALLBACK_PRESETS: readonly HubPresetBlueprint[] = [
   },
   {
     id: 'google_drive', category: 'storage', subtype: 'google_drive',
-    name: 'Google Drive', provider: 'Google One / Gemini', action_kind: 'custom_form',
-    supports_endpoint: true, supports_mount: true, supports_secret: true,
-    endpoint_placeholder: 'gdrive://my-drive/work', mount_placeholder: '/mnt/gdrive',
+    name: 'Google Drive', provider: 'Google One / Drive API v3', action_kind: 'open_gdrive',
+    supports_endpoint: false, supports_mount: false, supports_secret: false,
     default_subscription: 'Google One / Gemini',
+  },
+  {
+    id: 'remote_access', category: 'network', subtype: 'remote_access',
+    name: 'Public Link & Mobile QR', provider: 'Cloudflare Tunnel / Tailscale / FRP', action_kind: 'open_remote_access',
+    supports_endpoint: false, supports_mount: false, supports_secret: false,
   },
   {
     id: 'webdav', category: 'storage', subtype: 'webdav',
@@ -134,6 +140,16 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
         if (bp.action_kind === 'open_colab') {
           dialog.close();
           ports.onOpenColab?.();
+          return;
+        }
+        if (bp.action_kind === 'open_gdrive') {
+          dialog.close();
+          ports.onOpenGdrive?.();
+          return;
+        }
+        if (bp.action_kind === 'open_remote_access') {
+          dialog.close();
+          ports.onOpenRemoteAccess?.();
           return;
         }
         if (bp.action_kind === 'open_wizard') {

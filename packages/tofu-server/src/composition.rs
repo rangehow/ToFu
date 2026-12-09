@@ -292,8 +292,28 @@ pub fn compose_with_resident(
             ))
         }))
     };
+    let protected_hosts = tofu_front_host::storage_auth::ProtectedHosts::default();
+    let remote_access_supervisor = Arc::new(
+        tofu_front_host::routes::remote_access::RemoteAccessSupervisor::new(
+            config.listen.port(),
+            protected_hosts.clone(),
+        ),
+    );
+    let routes = {
+        let install_data = config.data_dir.clone();
+        let install_network = resource_network.clone();
+        routes.with_cloudflared_installer(Arc::new(move |owner| {
+            Box::pin(crate::cloudflared_install::install(
+                install_data.clone(),
+                install_network.clone(),
+                owner,
+            ))
+        }))
+    };
     let routes = routes
         .with_colab_transport(resource_network.clone())
+        .with_gdrive_transport(resource_network.clone())
+        .with_remote_access_supervisor(remote_access_supervisor)
         .with_oauth_reachability(resource_network.clone())
         .with_plan_quota_network(resource_network.clone())
         .with_trading_asset_search(resource_network.clone())
@@ -461,7 +481,8 @@ pub fn compose_with_resident(
         .with_native_push(Arc::clone(&push_hub))
         .with_auth(Arc::new(
             AuthGate::new(storage::auth_owner(&storage, owner_id))
-                .with_process_agent_token(process_agent_token),
+                .with_process_agent_token(process_agent_token)
+                .with_protected_hosts(protected_hosts),
         ))
         .with_native_routes(Arc::clone(&routes))
         .with_request_gate(ExecutionGate::new(Arc::clone(&execution_port)));

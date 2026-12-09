@@ -55,6 +55,7 @@ mod timer_schedule;
 #[cfg(unix)]
 mod antigravity_install;
 mod browser_bridge;
+mod cloudflared_install;
 mod motion_subtitles;
 mod oci_runtime;
 mod plan_quota_network;

@@ -14,6 +14,12 @@ import type {
 } from './model';
 
 import type { ColabAllocationResult, ColabConfigPayload, ColabConfigResult, ColabInventory } from './colab';
+import type {
+  GdriveConfigPayload, GdriveConfigResult, GdriveFileListResult, GdriveFileReadResult, GdriveStatus,
+} from './gdrive';
+import type {
+  MobileLinkPayload, MobileLinkResult, RemoteAccessConfigPayload, RemoteAccessStartPayload, RemoteAccessStatus,
+} from './remote_access';
 import {
   isValidHubSnapshot, type CustomResourceCreatePayload, type CustomResourcePatchPayload,
   type HubProbeSnapshot, type HubResourceItem, type HubSnapshot,
@@ -64,6 +70,19 @@ export interface DevicesClient {
   allocateColab?(requirements?: Partial<ColabSpec>): Promise<ColabAllocationResult>;
   authorizeColab?(): Promise<{ authorization_url: string }>;
   disconnectColab?(): Promise<{ connected: boolean }>;
+  gdriveStatus?(signal: AbortSignal): Promise<GdriveStatus>;
+  configureGdrive?(payload: GdriveConfigPayload): Promise<GdriveConfigResult>;
+  authorizeGdrive?(accessScope?: 'read_write' | 'read_only'): Promise<{ authorization_url: string }>;
+  disconnectGdrive?(): Promise<{ connected: boolean }>;
+  gdriveFiles?(params: { folder_id?: string; q?: string; page_size?: number }, signal: AbortSignal): Promise<GdriveFileListResult>;
+  gdriveReadFile?(fileId: string, maxBytes?: number): Promise<GdriveFileReadResult>;
+  remoteAccessStatus?(signal: AbortSignal): Promise<RemoteAccessStatus>;
+  configureRemoteAccess?(payload: RemoteAccessConfigPayload): Promise<{ config: RemoteAccessStatus['config'] }>;
+  installCloudflared?(): Promise<{ binary: string; status: string; path?: string; detail?: string }>;
+  startRemoteAccess?(payload?: RemoteAccessStartPayload): Promise<{ config: RemoteAccessStatus['config']; runtime: RemoteAccessStatus['runtime']; connect?: RemoteAccessStatus['connect'] }>;
+  stopRemoteAccess?(): Promise<{ runtime: RemoteAccessStatus['runtime'] }>;
+  mintMobileLink?(payload?: MobileLinkPayload): Promise<MobileLinkResult>;
+  revokeApiKey?(keyId: string): Promise<unknown>;
   discoverSshHost?(nodeId: string): Promise<{ rev: number; manifest: unknown }>;
 }
 
@@ -158,6 +177,25 @@ export function createDevicesClient(request: Request = transportRequest): Device
     ),
     authorizeColab: () => send('/api/v4/resources/colab/oauth/authorize', 'POST'),
     disconnectColab: () => send('/api/v4/resources/colab', 'DELETE'),
+    gdriveStatus: signal => get('/api/v4/resources/gdrive', signal),
+    configureGdrive: payload => send('/api/v4/resources/gdrive/config', 'PUT', payload),
+    authorizeGdrive: accessScope => send(
+      '/api/v4/resources/gdrive/oauth/authorize', 'POST',
+      accessScope ? { access_scope: accessScope } : {},
+    ),
+    disconnectGdrive: () => send('/api/v4/resources/gdrive', 'DELETE'),
+    gdriveFiles: (params, signal) => get('/api/v4/resources/gdrive/files', signal, params),
+    gdriveReadFile: (fileId, maxBytes) => send(
+      '/api/v4/resources/gdrive/files/read', 'POST',
+      maxBytes ? { file_id: fileId, max_bytes: maxBytes } : { file_id: fileId },
+    ),
+    remoteAccessStatus: signal => get('/api/v4/resources/remote-access', signal),
+    configureRemoteAccess: payload => send('/api/v4/resources/remote-access/config', 'PUT', payload),
+    installCloudflared: () => send('/api/v4/resources/remote-access/install', 'POST', {}),
+    startRemoteAccess: payload => send('/api/v4/resources/remote-access/start', 'POST', payload ?? {}),
+    stopRemoteAccess: () => send('/api/v4/resources/remote-access/stop', 'POST', {}),
+    mintMobileLink: payload => send('/api/v4/resources/remote-access/mobile-link', 'POST', payload ?? {}),
+    revokeApiKey: keyId => request(`/api/v4/keys/${path(keyId)}`, { method: 'DELETE', onError: 'throw' }),
     createResourceChange: intent => send('/api/v4/resources/changes', 'POST', intent),
     resourceChange: (id, signal) => get(`/api/v4/resources/changes/${path(id)}`, signal),
     prepareResourceChange: id => send(`/api/v4/resources/changes/${path(id)}/prepare`, 'POST'),

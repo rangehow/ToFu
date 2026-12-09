@@ -2680,3 +2680,727 @@ fn web_fetch_uses_a_paired_page_after_connect_failure_and_keeps_http_denials() {
     );
     let _ = fs::remove_dir_all(root);
 }
+
+struct ScriptedStreamingStep {
+    thinking: &'static str,
+    text: &'static str,
+    calls: Vec<ToolCall>,
+    drop_after_stream: bool,
+}
+
+struct ScriptedStreamingProvider {
+    steps: Vec<ScriptedStreamingStep>,
+    cursor: AtomicUsize,
+}
+
+impl ProviderPort for ScriptedStreamingProvider {
+    fn stream(
+        &self,
+        _request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        _cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        let idx = self.cursor.fetch_add(1, Ordering::SeqCst);
+        let Some(step) = self.steps.get(idx) else {
+            return ProviderOutcome::Internal {
+                detail: format!("scripted provider exhausted at step {idx}"),
+            };
+        };
+        if !step.thinking.is_empty() {
+            on_item(StreamItem::Thinking(step.thinking.to_owned()));
+        }
+        if !step.text.is_empty() {
+            on_item(StreamItem::Text(step.text.to_owned()));
+        }
+        for call in &step.calls {
+            on_item(StreamItem::ToolCall(call.clone()));
+        }
+        if step.drop_after_stream {
+            return ProviderOutcome::Dropped {
+                partial_text: step.text.to_owned(),
+                detail: "simulated_midstream_drop".into(),
+            };
+        }
+        ProviderOutcome::Completed {
+            text: step.text.to_owned(),
+            tool_calls: step.calls.clone(),
+            finish_reason: if step.calls.is_empty() {
+                "stop".into()
+            } else {
+                "tool_calls".into()
+            },
+            usage: json!({"prompt_tokens": 20, "completion_tokens": 10}),
+            reasoning_blocks: Vec::new(),
+        }
+    }
+}
+
+struct RecordingSink {
+    events: Mutex<Vec<Value>>,
+}
+
+impl RecordingSink {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Value> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl tofu_core_rs::engine::ports::EventSink for RecordingSink {
+    fn publish(&self, event: &Value) {
+        self.events.lock().unwrap().push(event.clone());
+    }
+}
+
+struct TestNoopRequeue;
+
+impl tofu_core_rs::engine::storage_v2::SteerRequeue for TestNoopRequeue {
+    fn confirm(
+        &self,
+        _: &tofu_core_rs::engine::storage_v2::StorageIdentity,
+        _: &[Value],
+    ) -> Result<(), tofu_core_rs::engine::ports::StoreError> {
+        Ok(())
+    }
+
+    fn requeue(
+        &self,
+        _: &tofu_core_rs::engine::storage_v2::StorageIdentity,
+        _: &Value,
+        _: &str,
+    ) -> Result<(), tofu_core_rs::engine::ports::StoreError> {
+        Ok(())
+    }
+}
+
+fn setup_real_tofudb_session(
+    tag: &str,
+) -> (
+    PathBuf,
+    IsolatedTofuDb,
+    Arc<StorageV2Client>,
+    String,
+    String,
+    String,
+    String,
+    Arc<tofu_core_rs::engine::serve::LiveProjection>,
+    tofu_core_rs::engine::storage_v2::StorageV2DurableStore,
+) {
+    let dir = unique_test_dir(tag);
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let now = now_unix_ms();
+    let conv_id = format!("conv-{tag}");
+    let pair = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": conv_id,
+                "user_id": OWNER_ID,
+                "command_id": format!("pair-{tag}"),
+                "input_projection": {"content": "Run streaming test."},
+                "config": {"model": "test-model"},
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": tag,
+                    "createdAt": now,
+                    "settings": {},
+                },
+            })
+            .as_object(),
+            Some(&format!("pair-{tag}")),
+            None,
+        )
+        .unwrap();
+    let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+    let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    let task_id = format!("test-stream-{attempt_id}");
+    client
+        .command(
+            "turn.attempt.bind",
+            json!({
+                "attempt_id": attempt_id,
+                "task_id": task_id,
+                "user_id": OWNER_ID,
+            })
+            .as_object(),
+            Some(&format!("bind-{attempt_id}")),
+            None,
+        )
+        .unwrap();
+    let head = read_turn_record(&client, OWNER_ID, &conv_id, &turn_id).unwrap();
+    let base_revision = head["projectionRevision"].as_u64().unwrap();
+    let identity = tofu_core_rs::engine::storage_v2::StorageIdentity {
+        owner_user_id: OWNER_ID,
+        conversation_id: conv_id.clone(),
+        task_id: task_id.clone(),
+        turn_id: turn_id.clone(),
+        attempt_id: attempt_id.clone(),
+    };
+    let projection = Arc::new(tofu_core_rs::engine::serve::LiveProjection::new(
+        base_revision,
+        1,
+        String::new(),
+        String::new(),
+        Vec::new(),
+    ));
+    let store = tofu_core_rs::engine::storage_v2::StorageV2DurableStore::new(
+        Arc::clone(&client),
+        identity,
+        tofu_core_rs::engine::storage_v2::CheckpointArchive {
+            archive_id: format!("ckpt-{attempt_id}"),
+            created_at_ms: now,
+        },
+        projection.clone(),
+        Arc::new(TestNoopRequeue),
+    )
+    .unwrap();
+    (
+        dir, db, client, conv_id, turn_id, attempt_id, task_id, projection, store,
+    )
+}
+
+#[test]
+fn session_streams_readonly_tools_and_preserves_narration_in_live_projection() {
+    use tofu_core_rs::engine::redaction::ExactValueRedactor;
+    use tofu_core_rs::engine::session::{run_with_runtime, Ports, RuntimeOptions, SessionConfig};
+
+    let (dir, db, client, conv_id, turn_id, attempt_id, task_id, _projection, store) =
+        setup_real_tofudb_session("readonly-narration");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("notes.txt"), "hello streaming projection").unwrap();
+
+    let tools = ProductionToolPort::new(ws, OWNER_ID, task_id.clone(), None, None);
+    let provider = ScriptedStreamingProvider {
+        steps: vec![
+            ScriptedStreamingStep {
+                thinking: "Need to inspect notes.txt and search available git tools.",
+                text: "I will read notes.txt first.",
+                calls: vec![
+                    ToolCall {
+                        id: "call-read-1".into(),
+                        name: "read_file".into(),
+                        arguments: json!({"path": "notes.txt"}).to_string(),
+                    },
+                    ToolCall {
+                        id: "call-search-1".into(),
+                        name: "search_tools".into(),
+                        arguments: json!({"query": "git"}).to_string(),
+                    },
+                ],
+                drop_after_stream: false,
+            },
+            ScriptedStreamingStep {
+                thinking: "Got the contents cleanly.",
+                text: "Done reading notes.txt.",
+                calls: Vec::new(),
+                drop_after_stream: false,
+            },
+        ],
+        cursor: AtomicUsize::new(0),
+    };
+    let sink = RecordingSink::new();
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let cfg = SessionConfig {
+        task_id,
+        attempt_id: attempt_id.clone(),
+        turn_id: turn_id.clone(),
+        owner_user_id: OWNER_ID,
+        primary_model: "test-model".into(),
+        fallback_model: None,
+        resumed_accepted_model: None,
+        auto_turn_retry_max: 1,
+    };
+    let outcome = run_with_runtime(
+        &cfg,
+        vec![Message::text(Role::User, "Inspect notes")],
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions {
+            enable_tool_input_repair: true,
+            ..RuntimeOptions::default()
+        },
+        &CancelToken::new(),
+    );
+    assert!(
+        outcome.terminal_committed,
+        "settlement_error={:?}, error_kind={:?}, error_detail={:?}",
+        outcome.settlement_error, outcome.error_kind, outcome.error_detail
+    );
+    for t in &outcome.tools {
+        assert!(
+            !t.is_error,
+            "unexpected tool error on {}: {}",
+            t.call.name, t.result
+        );
+    }
+    assert_eq!(outcome.content, "Done reading notes.txt.");
+
+    // Verify emitted event stream carries human-readable query, toolArgs, llmRound, non-discard reset.
+    let emitted = sink.snapshot();
+    let starts: Vec<&Value> = emitted
+        .iter()
+        .filter(|e| e["type"] == "tool_start")
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["roundNum"], 1);
+    assert_eq!(starts[0]["llmRound"], 0);
+    assert_eq!(starts[0]["toolCallId"], "call-read-1");
+    assert_eq!(starts[0]["status"], "searching");
+    assert_eq!(
+        starts[0]["toolArgs"],
+        json!({"path": "notes.txt"}).to_string()
+    );
+    assert!(
+        !starts[0]["query"].as_str().unwrap().starts_with('{'),
+        "tool_start.query must be human-readable, got {:?}",
+        starts[0]["query"]
+    );
+    assert_eq!(
+        starts[0]["assistantContent"],
+        "I will read notes.txt first."
+    );
+    assert_eq!(
+        starts[0]["thinking"],
+        "Need to inspect notes.txt and search available git tools."
+    );
+    assert_eq!(starts[1]["roundNum"], 2);
+    assert_eq!(starts[1]["llmRound"], 0);
+    let reset = emitted
+        .iter()
+        .find(|e| e["type"] == "delta_reset")
+        .expect("inter-round delta_reset emitted");
+    assert_eq!(reset["discard"], false);
+
+    // Verify persisted Turn projection in real TofuDB has BOTH ReadOnly tool rounds + narration!
+    let turn = read_turn_record(&client, OWNER_ID, &conv_id, &turn_id).unwrap();
+    assert_eq!(turn["status"], "completed");
+    assert_eq!(turn["projection"]["content"], "Done reading notes.txt.");
+    assert_eq!(turn["projection"]["thinking"], "Got the contents cleanly.");
+    let tool_rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+    assert_eq!(tool_rounds.len(), 2);
+    assert_eq!(tool_rounds[0]["toolCallId"], "call-read-1");
+    assert_eq!(tool_rounds[0]["status"], "done");
+    assert_eq!(tool_rounds[0]["llmRound"], 0);
+    assert_eq!(
+        tool_rounds[0]["assistantContent"],
+        "I will read notes.txt first."
+    );
+    assert_eq!(
+        tool_rounds[0]["thinking"],
+        "Need to inspect notes.txt and search available git tools."
+    );
+    assert_eq!(tool_rounds[1]["toolCallId"], "call-search-1");
+    assert_eq!(tool_rounds[1]["status"], "done");
+    assert!(tool_rounds[1]["toolSearchTotal"].as_i64().unwrap_or(0) > 0);
+    assert!(tool_rounds[1]["results"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty()));
+
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_execute_json_batch_streams_parallel_sequential_and_mutating_child_barriers() {
+    use tofu_core_rs::engine::redaction::ExactValueRedactor;
+    use tofu_core_rs::engine::session::{run_with_runtime, Ports, RuntimeOptions, SessionConfig};
+
+    let (dir, db, client, conv_id, turn_id, attempt_id, task_id, _projection, store) =
+        setup_real_tofudb_session("execute-batch-live");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("a.txt"), "alpha-body").unwrap();
+    fs::write(ws.join("b.txt"), "beta-body").unwrap();
+
+    let tools = ProductionToolPort::new(ws.clone(), OWNER_ID, task_id.clone(), None, None);
+    let batch_parallel = json!({
+        "calls": [
+            {"name": "read_file", "arguments": {"path": "a.txt"}, "call_id": "batch-read-a"},
+            {"name": "read_file", "arguments": {"path": "b.txt"}, "call_id": "batch-read-b"}
+        ]
+    });
+    let batch_mutating = json!({
+        "execution": "sequential",
+        "calls": [
+            {"name": "write_file", "arguments": {"path": "created.txt", "content": "written-via-execute"}, "call_id": "batch-write-1"}
+        ]
+    });
+
+    let provider = ScriptedStreamingProvider {
+        steps: vec![
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "",
+                calls: vec![ToolCall {
+                    id: "call-exec-par".into(),
+                    name: "execute".into(),
+                    arguments: batch_parallel.to_string(),
+                }],
+                drop_after_stream: false,
+            },
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "",
+                calls: vec![ToolCall {
+                    id: "call-exec-seq".into(),
+                    name: "execute".into(),
+                    arguments: batch_mutating.to_string(),
+                }],
+                drop_after_stream: false,
+            },
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "All batches done.",
+                calls: Vec::new(),
+                drop_after_stream: false,
+            },
+        ],
+        cursor: AtomicUsize::new(0),
+    };
+    let sink = RecordingSink::new();
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let cfg = SessionConfig {
+        task_id: task_id.clone(),
+        attempt_id: attempt_id.clone(),
+        turn_id: turn_id.clone(),
+        owner_user_id: OWNER_ID,
+        primary_model: "test-model".into(),
+        fallback_model: None,
+        resumed_accepted_model: None,
+        auto_turn_retry_max: 1,
+    };
+    let outcome = run_with_runtime(
+        &cfg,
+        vec![Message::text(Role::User, "Run batches")],
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions::default(),
+        &CancelToken::new(),
+    );
+    assert!(
+        outcome.terminal_committed,
+        "settlement_error={:?}, error_kind={:?}, error_detail={:?}",
+        outcome.settlement_error, outcome.error_kind, outcome.error_detail
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("created.txt")).unwrap(),
+        "written-via-execute"
+    );
+
+    // Verify mutating child committed BOTH entered & returned tool_effect barriers in real TofuDB!
+    let task_events = read_all_task_events(&client, &task_id).unwrap();
+    let write_effects: Vec<&Value> = task_events
+        .iter()
+        .map(|row| &row["event"])
+        .filter(|ev| ev["type"] == "tool_effect" && ev["toolCallId"] == "batch-write-1")
+        .collect();
+    assert!(
+        write_effects
+            .iter()
+            .any(|ev| ev["executionEffect"]["state"] == "entered"),
+        "mutating child must commit entered intent barrier: {write_effects:?}"
+    );
+    assert!(
+        write_effects
+            .iter()
+            .any(|ev| ev["executionEffect"]["state"] == "returned"),
+        "mutating child must commit returned settlement barrier: {write_effects:?}"
+    );
+
+    let turn = read_turn_record(&client, OWNER_ID, &conv_id, &turn_id).unwrap();
+    assert_eq!(turn["status"], "completed");
+    let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+
+    // Outer execute rows carry _hiddenToolAdapter: true
+    let outer_par = rounds
+        .iter()
+        .find(|r| r["toolCallId"] == "call-exec-par")
+        .expect("outer parallel execute row");
+    assert_eq!(outer_par["_hiddenToolAdapter"], true);
+    assert_eq!(outer_par["llmRound"], 0);
+
+    // Children carry human-readable query, toolArgs, execute_calls source, NO parentToolCallId!
+    for cid in ["batch-read-a", "batch-read-b"] {
+        let child = rounds
+            .iter()
+            .find(|r| r["toolCallId"] == cid)
+            .unwrap_or_else(|| panic!("missing child {cid}: {rounds:?}"));
+        assert_eq!(child["source"], "execute_calls");
+        assert_eq!(child["llmRound"], 0);
+        assert_eq!(child["status"], "done");
+        assert!(child["roundNum"].as_i64().unwrap() >= 8_700_000);
+        assert!(child.get("parentToolCallId").is_none());
+        assert!(!child["query"].as_str().unwrap().starts_with('{'));
+    }
+    let write_child = rounds
+        .iter()
+        .find(|r| r["toolCallId"] == "batch-write-1")
+        .expect("missing mutating child write_file");
+    assert_eq!(write_child["source"], "execute_calls");
+    assert_eq!(write_child["llmRound"], 1);
+    assert_eq!(write_child["status"], "done");
+    assert!(write_child.get("parentToolCallId").is_none());
+
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_execute_js_ptc_program_streams_program_events_children_and_observe() {
+    use tofu_core_rs::engine::redaction::ExactValueRedactor;
+    use tofu_core_rs::engine::session::{run_with_runtime, Ports, RuntimeOptions, SessionConfig};
+
+    let (dir, db, client, conv_id, turn_id, attempt_id, task_id, _projection, store) =
+        setup_real_tofudb_session("execute-ptc-live");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("data.txt"), "ptc-payload-42").unwrap();
+
+    let tools = ProductionToolPort::new(ws, OWNER_ID, task_id.clone(), None, None);
+
+    let prog_return = r#"
+        const content = await tools.invoke("read_file", { path: "data.txt" });
+        return { length: content.length, has42: content.includes("42") };
+    "#;
+    let prog_observe = r#"
+        const content = await tools.invoke("read_file", { path: "data.txt" });
+        tools.observe("needs_model_check", { preview: content.slice(0, 14) });
+    "#;
+
+    let provider = ScriptedStreamingProvider {
+        steps: vec![
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "",
+                calls: vec![ToolCall {
+                    id: "call-ptc-1".into(),
+                    name: "execute".into(),
+                    arguments: json!({"input": prog_return}).to_string(),
+                }],
+                drop_after_stream: false,
+            },
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "",
+                calls: vec![ToolCall {
+                    id: "call-ptc-2".into(),
+                    name: "execute".into(),
+                    arguments: json!({"input": prog_observe}).to_string(),
+                }],
+                drop_after_stream: false,
+            },
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "PTC programs finished.",
+                calls: Vec::new(),
+                drop_after_stream: false,
+            },
+        ],
+        cursor: AtomicUsize::new(0),
+    };
+    let sink = RecordingSink::new();
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let cfg = SessionConfig {
+        task_id: task_id.clone(),
+        attempt_id: attempt_id.clone(),
+        turn_id: turn_id.clone(),
+        owner_user_id: OWNER_ID,
+        primary_model: "test-model".into(),
+        fallback_model: None,
+        resumed_accepted_model: None,
+        auto_turn_retry_max: 1,
+    };
+    let outcome = run_with_runtime(
+        &cfg,
+        vec![Message::text(Role::User, "Run PTC")],
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions::default(),
+        &CancelToken::new(),
+    );
+    assert!(
+        outcome.terminal_committed,
+        "settlement_error={:?}, error_kind={:?}, error_detail={:?}",
+        outcome.settlement_error, outcome.error_kind, outcome.error_detail
+    );
+
+    // Program events must NEVER carry toolCallId.
+    let emitted = sink.snapshot();
+    let program_events: Vec<&Value> = emitted
+        .iter()
+        .filter(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("program_start" | "program_progress" | "program_output")
+            )
+        })
+        .collect();
+    assert!(
+        program_events.len() >= 6,
+        "expected start/progress/output for both PTC programs, got {program_events:?}"
+    );
+    for ev in &program_events {
+        assert!(
+            ev.get("toolCallId").is_none(),
+            "program event must never carry toolCallId: {ev}"
+        );
+        assert!(ev["roundNum"].as_i64().unwrap() >= 8_800_000);
+    }
+
+    let turn = read_turn_record(&client, OWNER_ID, &conv_id, &turn_id).unwrap();
+    assert_eq!(turn["status"], "completed");
+    let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+
+    // First PTC program row + child row linked via parentToolCallId
+    let p1 = rounds
+        .iter()
+        .find(|r| r["_programSynthetic"] == true && r["_programCallId"] == "call-ptc-1")
+        .expect("missing synthetic program 1");
+    assert_eq!(p1["llmRound"], 0);
+    assert_eq!(p1["programStatus"], "completed");
+    assert_eq!(p1["status"], "done");
+    assert_eq!(p1["programBackend"], "local_javascript");
+    assert_eq!(p1["programResult"]["has42"], true);
+    assert_eq!(p1["childToolNames"], json!(["read_file"]));
+    let p1_child_id = p1["childCallIds"][0].as_str().unwrap();
+    let p1_child = rounds
+        .iter()
+        .find(|r| r["toolCallId"] == p1_child_id)
+        .expect("missing PTC child row");
+    assert_eq!(p1_child["parentToolCallId"], "call-ptc-1");
+    assert_eq!(p1_child["_programCallId"], "call-ptc-1");
+    assert_eq!(p1_child["source"], "execute_program");
+    assert_eq!(p1_child["llmRound"], 0);
+    assert_eq!(p1_child["status"], "done");
+
+    // Second PTC program (`tools.observe`) -> needs_model + kind: "observation"
+    let p2 = rounds
+        .iter()
+        .find(|r| r["_programSynthetic"] == true && r["_programCallId"] == "call-ptc-2")
+        .expect("missing synthetic program 2");
+    assert_eq!(p2["llmRound"], 1);
+    assert_eq!(p2["programStatus"], "completed");
+    assert_eq!(p2["status"], "done");
+    assert_eq!(p2["programStats"]["outcome"], "needs_model");
+    assert_eq!(p2["programResult"]["kind"], "observation");
+    assert_eq!(p2["programResult"]["reason"], "needs_model_check");
+
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_drops_early_announced_tools_on_midstream_drop_without_stuck_searching_rows() {
+    use tofu_core_rs::engine::redaction::ExactValueRedactor;
+    use tofu_core_rs::engine::session::{run_with_runtime, Ports, RuntimeOptions, SessionConfig};
+
+    let (dir, db, client, conv_id, turn_id, attempt_id, task_id, _projection, store) =
+        setup_real_tofudb_session("drop-early-announce");
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let tools = ProductionToolPort::new(ws, OWNER_ID, task_id.clone(), None, None);
+
+    let provider = ScriptedStreamingProvider {
+        steps: vec![
+            ScriptedStreamingStep {
+                thinking: "Partial draft thought",
+                text: "Partial draft text",
+                calls: vec![ToolCall {
+                    id: "call-dropped-1".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "missing.txt"}).to_string(),
+                }],
+                drop_after_stream: true,
+            },
+            ScriptedStreamingStep {
+                thinking: "",
+                text: "Recovered clean reply.",
+                calls: Vec::new(),
+                drop_after_stream: false,
+            },
+        ],
+        cursor: AtomicUsize::new(0),
+    };
+    let sink = RecordingSink::new();
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let cfg = SessionConfig {
+        task_id,
+        attempt_id,
+        turn_id: turn_id.clone(),
+        owner_user_id: OWNER_ID,
+        primary_model: "test-model".into(),
+        fallback_model: None,
+        resumed_accepted_model: None,
+        auto_turn_retry_max: 1,
+    };
+    let outcome = run_with_runtime(
+        &cfg,
+        vec![Message::text(Role::User, "Hello")],
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions::default(),
+        &CancelToken::new(),
+    );
+    assert!(
+        outcome.terminal_committed,
+        "settlement_error={:?}, error_kind={:?}, error_detail={:?}",
+        outcome.settlement_error, outcome.error_kind, outcome.error_detail
+    );
+    assert_eq!(outcome.content, "Recovered clean reply.");
+
+    let turn = read_turn_record(&client, OWNER_ID, &conv_id, &turn_id).unwrap();
+    assert_eq!(turn["status"], "completed");
+    assert_eq!(turn["projection"]["content"], "Recovered clean reply.");
+    let rounds = turn["projection"]["toolRounds"].as_array().unwrap();
+    assert!(
+        rounds.is_empty(),
+        "dropped early-announced tool_start must not linger as stuck searching row: {rounds:?}"
+    );
+
+    drop(client);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

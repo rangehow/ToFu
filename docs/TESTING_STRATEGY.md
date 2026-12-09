@@ -131,6 +131,11 @@ endpoint and the behavior a production request actually reaches:
   `/api/...` literal in route source and fails when the path is absent from the
   generated endpoint index/`route_registry.rs`. Static/docs routes are
   documented as pre-auth.
+- `authz_census` sends real HTTP requests through `FrontHost` + `AuthGate` for
+  every published HTTP operation: non-public routes reject unauthenticated
+  requests with 401, scoped routes reject under-scoped credentials with 403,
+  and a fully scoped credential is never denied by the auth boundary itself.
+  Bridge-secret and WebSocket doors keep their dedicated suites.
 - In debug/test builds, `NativeRoutes::registration_guard()` fences every
   `/api/` dispatch against the generated `OPERATIONS` table: an unpublished
   path returns `None`, and `claims_mutation` refuses it before body collection.

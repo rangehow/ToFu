@@ -1,0 +1,329 @@
+//! Behavioral auth census over the production front door.
+//!
+//! These tests do not inspect source text. They send real HTTP requests through
+//! `FrontHost` + `AuthGate` and assert the security contract every published
+//! operation promises:
+//!
+//! - a non-public operation rejects an unauthenticated request with 401;
+//! - an operation with required scopes rejects an authenticated credential
+//!   that lacks them with 403;
+//! - a fully scoped credential is never denied by the auth boundary itself.
+//!
+//! WebSocket upgrades and bridge-secret operations authenticate through their
+//! own doors and are covered by their dedicated suites; unpublished static
+//! and documentation routes are served before the auth boundary by design.
+
+use serde_json::{Map, Value};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use tofu_contracts::generated_api_v1::{Operation, Transport, OPERATIONS};
+use tofu_front_host::auth::AuthContext;
+use tofu_front_host::auth_mode::AuthMode;
+use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+use tofu_front_host::storage_auth::{AuthError, AuthGate, CredentialValidator};
+use tofu_front_host::{serve, Config, FrontHost};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+struct PermissiveStore;
+
+impl ApiStoragePort for PermissiveStore {
+    fn query(
+        &self,
+        _operation: &str,
+        _payload: &Map<String, Value>,
+    ) -> Result<Value, RouteStorageError> {
+        Ok(Value::Null)
+    }
+
+    fn command(
+        &self,
+        _operation: &str,
+        _payload: &Map<String, Value>,
+        _command_id: Option<&str>,
+    ) -> Result<Value, RouteStorageError> {
+        Ok(Value::Null)
+    }
+}
+
+struct MapValidator {
+    tokens: std::collections::HashMap<String, AuthContext>,
+}
+
+impl CredentialValidator for MapValidator {
+    fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
+        Ok(self.tokens.get(token).cloned())
+    }
+}
+
+fn principal(scopes: &[&str]) -> AuthContext {
+    AuthContext {
+        key_id: "census-key".to_owned(),
+        name: "census".to_owned(),
+        scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+        rate_limit_rpm: 0,
+        rate_limit_tpd: 0,
+        via_open_mode: false,
+        owner_user_id: Some(1),
+        account_user_id: "1".to_owned(),
+        tenant_id: Some("default".to_owned()),
+    }
+}
+
+struct TempRoot(PathBuf);
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_root(tag: &str) -> TempRoot {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "tofu-authz-census-{tag}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("project")).unwrap();
+    TempRoot(dir)
+}
+
+async fn start_census_server(
+    tag: &str,
+) -> (SocketAddr, TempRoot, tokio::sync::oneshot::Sender<()>) {
+    let root = temp_root(tag);
+    let routes = NativeRoutes::with_store(Arc::new(PermissiveStore))
+        .with_data_dir(root.0.join("data"))
+        .with_logs_dir(root.0.join("logs"))
+        .with_uploads_dir(root.0.join("uploads"))
+        .with_project_root(root.0.join("project"));
+    let mut tokens = std::collections::HashMap::new();
+    tokens.insert("census-full".to_owned(), principal(&["admin"]));
+    tokens.insert("census-wrong".to_owned(), principal(&[]));
+    let gate = Arc::new(AuthGate::with_policy(
+        Arc::new(MapValidator { tokens }),
+        AuthMode::MultiUser,
+        false,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let host = FrontHost::new(Config {
+        listen: address,
+        static_root: repo_root.clone(),
+        index_file: repo_root.join("index.html"),
+    })
+    .unwrap()
+    .with_auth(gate)
+    .with_native_routes(routes);
+    let (shutdown, receiver) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve(listener, host, receiver).await;
+    });
+    (address, root, shutdown)
+}
+
+fn fill_path_params(template: &str) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('>') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let param = &rest[start + 1..start + end];
+        if param.starts_with("int:") {
+            if param.contains("year") {
+                out.push_str("2026");
+            } else if param.contains("month") {
+                out.push_str("12");
+            } else if param.contains("day") {
+                out.push('8');
+            } else {
+                out.push('1');
+            }
+        } else if param.starts_with("path:") {
+            out.push_str("nested/resource");
+        } else if param.contains("date") {
+            out.push_str("2026-12-08");
+        } else if param.contains("domain") {
+            out.push_str("example.com");
+        } else if param.contains("filename") || param.contains("name") {
+            out.push_str("sample.pdf");
+        } else {
+            out.push_str("test-id-1");
+        }
+        rest = &rest[start + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// HTTP operations the auth census owns: published HTTP routes that pass
+/// through the bearer auth boundary. Bridge-secret and WebSocket doors have
+/// their own behavioral suites.
+fn census_operations() -> Vec<&'static Operation> {
+    OPERATIONS
+        .iter()
+        .filter(|operation| {
+            operation.transport == Transport::Http && operation.path.is_some() && !operation.bridge
+        })
+        .collect()
+}
+
+fn is_streaming(rule: &str) -> bool {
+    rule.contains("events") || rule.ends_with("/stream") || rule.contains("/stream/")
+}
+
+async fn request_response(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+) -> (u16, String) {
+    let mut stream = match TcpStream::connect(address).await {
+        Ok(stream) => stream,
+        Err(_) => return (0, String::new()),
+    };
+    let body: &[u8] = if method == "GET" || method == "HEAD" {
+        b""
+    } else {
+        b"{}"
+    };
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        request.push_str("Content-Type: application/json\r\n");
+    }
+    if let Some(token) = token {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    request.push_str("\r\n");
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return (0, String::new());
+    }
+    if stream.write_all(body).await.is_err() {
+        return (0, String::new());
+    }
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk)).await
+        {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(count)) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                if buffer.len() >= 256 * 1024 {
+                    break;
+                }
+            }
+            Ok(Err(_)) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&buffer).into_owned();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+async fn request_status(address: SocketAddr, method: &str, path: &str, token: Option<&str>) -> u16 {
+    request_response(address, method, path, token).await.0
+}
+
+#[tokio::test]
+async fn unauthenticated_requests_are_only_accepted_on_public_operations() {
+    let (address, _root, _shutdown) = start_census_server("anon").await;
+    let mut failures = Vec::new();
+    for operation in census_operations() {
+        let path = fill_path_params(operation.rule);
+        let status = request_status(address, operation.method, &path, None).await;
+        if operation.public == Some(true) {
+            if status == 401 || status == 0 {
+                failures.push(format!(
+                    "public {} {} answered {status} without a credential",
+                    operation.method, operation.rule
+                ));
+            }
+        } else if status != 401 {
+            failures.push(format!(
+                "non-public {} {} answered {status} without a credential (expected 401)",
+                operation.method, operation.rule
+            ));
+        }
+    }
+    // Keep the temp root and server alive until the census is done.
+    drop(_shutdown);
+    assert!(
+        failures.is_empty(),
+        "unauthenticated behavior mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn under_scoped_credentials_are_forbidden_on_scoped_operations() {
+    let (address, _root, _shutdown) = start_census_server("wrong").await;
+    let mut failures = Vec::new();
+    for operation in census_operations() {
+        let Some(scopes) = operation.required_scopes else {
+            continue;
+        };
+        if scopes.is_empty() || operation.public == Some(true) {
+            continue;
+        }
+        let path = fill_path_params(operation.rule);
+        let status = request_status(address, operation.method, &path, Some("census-wrong")).await;
+        if status != 403 {
+            failures.push(format!(
+                "{} {} with scopes {scopes:?} answered {status} (expected 403)",
+                operation.method, operation.rule
+            ));
+        }
+    }
+    drop(_shutdown);
+    assert!(
+        failures.is_empty(),
+        "under-scoped behavior mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn fully_scoped_credentials_are_not_denied_by_the_auth_boundary() {
+    let (address, _root, _shutdown) = start_census_server("full").await;
+    let mut failures = Vec::new();
+    for operation in census_operations() {
+        if is_streaming(operation.rule) {
+            continue;
+        }
+        let path = fill_path_params(operation.rule);
+        let (status, body) =
+            request_response(address, operation.method, &path, Some("census-full")).await;
+        // Handler-level refusals for absent optional capabilities are not
+        // auth-boundary denials. The gate's own denials carry these details.
+        let auth_denied = (status == 401 && body.contains("Authentication required"))
+            || (status == 403 && body.contains("Missing required scope"));
+        if auth_denied || status == 0 {
+            failures.push(format!(
+                "{} {} answered {status} for a fully scoped credential: {body:.200}",
+                operation.method, operation.rule
+            ));
+        }
+    }
+    drop(_shutdown);
+    assert!(
+        failures.is_empty(),
+        "fully scoped behavior mismatches:\n{}",
+        failures.join("\n")
+    );
+}

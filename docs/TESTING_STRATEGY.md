@@ -136,6 +136,18 @@ endpoint and the behavior a production request actually reaches:
   requests with 401, scoped routes reject under-scoped credentials with 403,
   and a fully scoped credential is never denied by the auth boundary itself.
   Bridge-secret and WebSocket doors keep their dedicated suites.
+- `streaming_census` sends real requests through the same composed
+  `FrontHost` (native routes, conversation-SSE owner, push door and browser
+  bridge attached) and asserts observable transport behavior: conversation
+  SSE routes answer 401 before streaming without a credential, the
+  multiplexed route answers a typed 400 without its `streamClientId`/`streams`
+  query contract, scoped SSE connects deliver a first frame and drain cleanly
+  on mid-stream disconnect (a following `/api/v4/boot` still answers 200),
+  task event/stream routes for an unknown task answer a typed 404 promptly
+  (never 401 for a fully scoped credential, never a headerless hang), and
+  the `/api/push` and `/api/browser/ws` doors refuse anonymous or
+  wrong-secret upgrades with 401 while upgrading accepted credentials to
+  `101 Switching Protocols`.
 - In debug/test builds, `NativeRoutes::registration_guard()` fences every
   `/api/` dispatch against the generated `OPERATIONS` table: an unpublished
   path returns `None`, and `claims_mutation` refuses it before body collection.

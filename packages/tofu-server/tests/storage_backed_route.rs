@@ -1696,6 +1696,119 @@ fn write_path_roundtrips_are_consistent_on_a_fresh_authority() {
         "deleted key must not be listed: {keys_list}"
     );
 
+    // Automation definitions survive publish -> read back -> pause -> retire.
+    let definition = json!({
+        "schemaVersion": 1,
+        "id": "def-roundtrip-1",
+        "name": "Roundtrip Definition",
+        "enabled": true,
+        "trigger": {"kind": "manual"},
+        "steps": [{"id": "step-1", "action": "task.show_time", "arguments": {}, "after": []}],
+        "policy": {
+            "maxRuntimeSeconds": 60,
+            "maxModelTokens": 1000,
+            "overlap": "serialize",
+            "permissionMode": "manual"
+        }
+    });
+    let (status, published) = roundtrip_request(
+        addr,
+        "PUT",
+        "/api/v4/automations/definitions/def-roundtrip-1",
+        &json!({
+            "definition": definition,
+            "expectedRevision": 0,
+            "requestId": "roundtrip-publish-1",
+        })
+        .to_string(),
+    );
+    assert_eq!(status, 200, "definition publish: {published}");
+    assert_eq!(
+        published["data"]["id"], "def-roundtrip-1",
+        "publish: {published}"
+    );
+    assert_eq!(
+        published["data"]["status"], "published",
+        "publish: {published}"
+    );
+    let digest = published["data"]["digest"]
+        .as_str()
+        .expect("published digest")
+        .to_owned();
+    assert!(!digest.is_empty());
+    let revision = published["data"]["revision"]
+        .as_i64()
+        .expect("published revision");
+    let (status, fetched) = roundtrip_request(
+        addr,
+        "GET",
+        "/api/v4/automations/definitions/def-roundtrip-1",
+        "",
+    );
+    assert_eq!(status, 200, "definition get: {fetched}");
+    assert_eq!(
+        fetched["data"]["digest"], digest,
+        "stored digest: {fetched}"
+    );
+    assert_eq!(
+        fetched["data"]["definition"]["name"], "Roundtrip Definition",
+        "stored definition: {fetched}"
+    );
+    let (status, definitions_list) =
+        roundtrip_request(addr, "GET", "/api/v4/automations/definitions", "");
+    assert_eq!(status, 200, "definitions list: {definitions_list}");
+    assert!(
+        find_by_id(&definitions_list, "def-roundtrip-1").is_some(),
+        "definitions list must contain the published definition: {definitions_list}"
+    );
+    let (status, paused) = roundtrip_request(
+        addr,
+        "POST",
+        "/api/v4/automations/definitions/def-roundtrip-1/pause",
+        &json!({"expectedRevision": revision, "requestId": "roundtrip-pause-1"}).to_string(),
+    );
+    assert_eq!(status, 200, "definition pause: {paused}");
+    let paused_revision = paused["data"]["revision"].as_i64().unwrap_or(revision + 1);
+    let (status, fetched) = roundtrip_request(
+        addr,
+        "GET",
+        "/api/v4/automations/definitions/def-roundtrip-1",
+        "",
+    );
+    assert_eq!(status, 200, "definition after pause: {fetched}");
+    assert_eq!(
+        fetched["data"]["definition"]["enabled"], false,
+        "paused definition must be disabled: {fetched}"
+    );
+    let (status, retired) = roundtrip_request(
+        addr,
+        "DELETE",
+        "/api/v4/automations/definitions/def-roundtrip-1",
+        &json!({"expectedRevision": paused_revision, "requestId": "roundtrip-delete-1"})
+            .to_string(),
+    );
+    assert_eq!(status, 200, "definition delete: {retired}");
+    let (status, fetched) = roundtrip_request(
+        addr,
+        "GET",
+        "/api/v4/automations/definitions/def-roundtrip-1",
+        "",
+    );
+    assert!(
+        status == 404 || fetched["data"]["status"] == "retired",
+        "retired definition must be gone or retired, got {status}: {fetched}"
+    );
+    let (status, definitions_list) =
+        roundtrip_request(addr, "GET", "/api/v4/automations/definitions", "");
+    assert_eq!(status, 200, "definitions after delete: {definitions_list}");
+    match find_by_id(&definitions_list, "def-roundtrip-1") {
+        Some(entry) => assert_eq!(
+            entry["status"], "retired",
+            "listed definition after delete must be retired: {definitions_list}"
+        ),
+        None => {}
+    }
+
     // Memory items survive create -> update -> toggle -> delete.
     let (status, memory_created) = roundtrip_request(
         addr,

@@ -968,6 +968,38 @@
       "checked_at": "2026-11-24"
     },
     {
+      "creator_id": "minimax",
+      "model_ids": [
+        "MiniMax-M4"
+      ],
+      "inference_profile": {
+        "source": "official",
+        "reasoning": {
+          "support": "supported",
+          "wire_format": "reasoning_effort",
+          "can_disable": false,
+          "supported_efforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "default_effort": "max",
+          "preserve_history": "replay"
+        },
+        "sampling": {
+          "omit": [
+            "temperature",
+            "top_p",
+            "top_k"
+          ]
+        }
+      },
+      "evidence_url": "https://platform.minimax.io/docs/api-reference/text-openai-api",
+      "checked_at": "2026-12-09"
+    },
+    {
       "creator_id": "google",
       "model_ids": [
         "gemini-4-argon",

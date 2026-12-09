@@ -1214,9 +1214,10 @@ mint a fresh one-request session. The template's roster omits free-tier models,
 which OpenCode serves only inside OpenCode (other harnesses receive HTTP 403).
 DeepSeek V4.1 Flash/V4 Pro and LongCat 2.5 need the workspace region set to
 Global, and Muse Spark contributor models need the workspace's
-training-permission setting. All 27 roster models now have official Model
+training-permission setting. All 28 roster models now have official Model
 facts; Qwen4-Max, Muse Spark 1.2, MiniMax M3.1 Flash, Hy3 and Hy4 Preview were
-registered on 2026-11-24, so every plan Deployment admits as `ready`.
+registered on 2026-11-24 and MiniMax M4 on 2026-12-09, so every plan Deployment
+admits as `ready`.
 
 **Open Design.** Facts were checked on 2026-11-26. `opendesign` is OpenDesign
 Cloud's OpenAI-compatible link
@@ -1244,6 +1245,24 @@ The static fallback seeds the public listing's models whose exact identity has
 maintained Model facts; the authenticated listing supplies the rest. GOAT and
 above meter API calls against included credits; the $1 Go plan's allowance
 never pays an API request.
+
+**MiniMax.** The pay-as-you-go `minimax` template and the `minimax_mplan`
+subscription template were re-checked on 2026-12-09. MiniMax M4 (released
+2026-12-03) is the current flagship: 1,000,000-token context, text and image
+input (OpenCode's M4 metadata lists no video input, unlike M3 and M3.1 Flash),
+thinking always on with `reasoning_effort` `low`–`max` (default `max`),
+and a list price of $0.80 input / $3.10 output / $0.05 cached-input per million
+tokens ([pricing](https://platform.minimax.io/docs/pricing/overview),
+[thinking controls](https://platform.minimax.io/docs/api-reference/text-openai-api)).
+It is registered once in `static/provider_templates/minimax.json`, in the M
+Plan roster that every tier includes, in
+`lib/model_info/model_inference_defaults.json` and in the pricing table;
+MiniMax M3.1 Flash stays the cheap tier. The same
+refresh moved the relay rosters: `opencode_go` admits `minimax-m4` (1M context,
+262144 output, text and image input only) and `command_code` admits
+`minimax/minimax-m4`; `sambanova` now lists MiniMax-M3.1-Flash. The plan also
+covers H3 Image and speech models, which stay unregistered because the media
+catalog maintains OpenAI and Google facts only.
 
 **Subscription value comparison.** Settings → 订阅登录 leads with a
 subscription-level ranking. Effective unit cost = monthly price (per connected

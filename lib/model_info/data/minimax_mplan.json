@@ -6,10 +6,11 @@
   "name": "MiniMax M Plan",
   "base_url": "https://api.minimax.cn/v1",
   "catalog_mode": "curated",
-  "catalog_source": {"url": "https://platform.minimax.cn/docs/m-plan/faq", "checked_at": "2026-11-06"},
+  "catalog_source": {"url": "https://platform.minimax.cn/docs/m-plan/faq", "checked_at": "2026-12-09"},
   "subscription": {"key_console_url": "https://platform.minimax.cn/console/plan"},
-  "_plan_note": "Go / Explore / Build subscription key (sk-cp-…), 5-hour and weekly windows; any OpenAI- or Anthropic-compatible AI tool may use it for personal interactive work. MiniMax-M3.1-Flash limits (524288 context, 131072 output) come from the official other-tools guide; M3 and M2.7 are the Token Plan coverage the plan kept. International keys use https://api.minimax.io/v1.",
+  "_plan_note": "Go / Explore / Build / Scale subscription key (sk-cp-…), 5-hour and weekly windows; any OpenAI- or Anthropic-compatible AI tool may use it for personal interactive work. Every tier includes MiniMax-M4 and MiniMax-M3.1-Flash (M3.1-Flash limits 524288 context, 131072 output come from the official other-tools guide); on Go/Explore/Build M4 spends the weekly window only. M3 and M2.7 are the Token Plan coverage the plan kept. Core-tier facts stay on the language models here; the plan also covers H3 Image and speech models, which the media catalog does not register yet. International keys use https://api.minimax.io/v1.",
   "offering_recipes": [
+    {"model_id": "MiniMax-M4", "capabilities": ["text", "vision", "thinking"]},
     {"model_id": "MiniMax-M3.1-Flash", "capabilities": ["text", "vision", "thinking"], "context_window": 524288, "max_output_tokens": 131072},
     {"model_id": "MiniMax-M3", "capabilities": ["text", "vision", "thinking"]},
     {"model_id": "MiniMax-M2.7", "capabilities": ["text", "thinking"]}

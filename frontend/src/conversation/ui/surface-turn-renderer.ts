@@ -15,7 +15,8 @@ import { moveRetainedNodeBefore } from './rich-card-reconciliation';
 import { endAnchoredScroller, setStableData } from './renderers/stable-dom';
 import { finishSurfaceCleanup, releaseSurfacePresentation } from './surface-node-lifecycle';
 import {
-  sameBlock, sameTurnAvatar, sameTurnHeader, sameTurnActions, sameTurnFooter, samePlanDecision,
+  createBlockTurnContext, sameBlock, sameTurnAvatar, sameTurnHeader, sameTurnActions,
+  sameTurnFooter, samePlanDecision,
 } from './surface-presentation-equality';
 import {
   type ManagedBlockElement, type ManagedBlocksContainerElement, type ManagedTurnAvatarElement,
@@ -119,14 +120,18 @@ export function createSurfaceTurnRenderer(
     );
     outline.update(turn, entries);
     const grouped = groupedTurnLayout(turn) !== null;
+    const blockTurnContext = createBlockTurnContext(turn);
     const renderVisibleBlock = (node: ManagedBlockElement, block: ConversationBlockViewModel): void => {
       const renderer = design.renderers.renderBlock;
+      const turnContext = blockTurnContext(block);
       if (!sameBlock(node._tofuBlock, block)
+          || node._tofuBlockTurnContext !== turnContext
           || node._tofuBlockRenderer !== renderer) {
         renderer(node, block, {
           conversationId: ports.conversationId(), lane, turn,
         });
         node._tofuBlockRenderer = renderer;
+        node._tofuBlockTurnContext = turnContext;
       }
       node._tofuBlock = block;
     };
@@ -332,12 +337,14 @@ export function createSurfaceTurnRenderer(
     const managedBlocks = blocksContainer as ManagedBlocksContainerElement;
     if (managedBlocks._tofuBlocksSource !== visibleBlocks
         || managedBlocks._tofuOutlineStatus !== turn.status
+        || managedBlocks._tofuBlocksSettlement !== turn.source?.settlement
         || managedBlocks._tofuBlocksSignature !== windowSignature
         || managedBlocks._tofuNarrationOpen !== narrationOpen
         || managedBlocks._tofuBlocksRenderer !== design.renderers.renderBlock) {
       renderBlocks(blocksContainer, visibleBlocks, windows, lane, turn, narrationOpen);
       managedBlocks._tofuBlocksSource = visibleBlocks;
       managedBlocks._tofuOutlineStatus = turn.status;
+      managedBlocks._tofuBlocksSettlement = turn.source?.settlement;
       managedBlocks._tofuBlocksSignature = windowSignature;
       managedBlocks._tofuNarrationOpen = narrationOpen;
       managedBlocks._tofuBlocksRenderer = design.renderers.renderBlock;

@@ -263,7 +263,7 @@ import {
   swarmRoundAgentIds, swarmStatusAgents, swarmFrameMatchesExecution, swarmFrameExecutionTaskId,
   swarmLaunchSelection, swarmLaunchFailure, swarmRoundRunId, swarmRoundExplicitRunId, swarmAgentLogId,
   swarmAgentPhaseLabel, swarmAgentBrief,
-  swarmRoundIsActive, swarmRoundNeedsRecovery, swarmStatusFingerprint,
+  swarmRoundIsActive, swarmRoundNeedsRecovery, swarmRoundStatusIsActive, swarmStatusFingerprint,
 } from '../conversation/presentation/swarm-agent-presentation';
 import {
   createSwarmReconciliationScheduler,
@@ -301,6 +301,7 @@ import { createConversationReviewTracker, isReviewedReply } from '../conversatio
 import {
   computeExecutionBatches,
   computeToolBatches,
+  isActiveToolStatus,
   presentToolExecutionPanel,
   siblingTitleDiscriminators,
   shouldCollapseToolBatch,
@@ -310,6 +311,7 @@ import {
   toolGroupRoundTitle,
   toolExecutionLlmRound,
 } from '../conversation/presentation/tool-execution-groups';
+import { isBatchExecutionGateway } from '../conversation/presentation/execution-gateway';
 import { projectChecklistHistory, isSupersededToolOrphan, renderToolSegmentTimeline } from '../conversation/ui/segment-timeline/index';
 import { createToolGroupPresentation } from '../conversation/ui/tool-groups/index';
 import {

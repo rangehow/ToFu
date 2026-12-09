@@ -252,6 +252,28 @@ it('suppresses unified batch containers even when another program parent is pres
   expect(blocks.map(block => [block.kind, block.blockId])).toEqual([['program', 'program:reused']]);
 });
 
+it('uses hydrated round toolArgs when segment.input is {} during program-blocks batch filtering (B3)', () => {
+  const unownedJs = {
+    ...gatewaySegment('a'), blockId: 'js-unowned', id: 'js-unowned', name: 'execute',
+    input: {},
+    _round: { ...gatewaySegment('a')._round, toolCallId: 'js-unowned', toolName: 'execute',
+      toolArgs: { input: 'return 2;' } },
+  };
+  const shadowedBatch = {
+    ...gatewaySegment('a'), blockId: 'batch-shadowed', id: 'batch-shadowed', name: 'execute',
+    input: {},
+    _round: { ...gatewaySegment('a')._round, toolCallId: 'batch-shadowed', toolName: 'execute',
+      toolArgs: { calls: [{ name: 'read_files', arguments: {} }] } },
+  };
+  const ownerParent = { ...program('reused', 11), attemptId: 'a' };
+  const ownedJs = { ...gatewaySegment('a'), name: 'execute', input: { input: 'return 1;' }, _round: undefined };
+  const blocks = selectTurnBlocks(selectorTurn([ownedJs, unownedJs, shadowedBatch], [ownerParent]));
+  expect(blocks.map(block => [block.kind, block.blockId])).toEqual([
+    ['program', 'program:reused'],
+    ['tool', 'js-unowned'],
+  ]);
+});
+
 it('keeps equally supported gateway occurrences visible instead of choosing the first', () => {
   const turn = selectorTurn([gatewaySegment('b'), { ...gatewaySegment('b'), blockId: 'gateway:other' }],
     [{ ...program('reused', 11), attemptId: 'b' }]);

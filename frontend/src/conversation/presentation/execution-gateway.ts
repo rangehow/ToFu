@@ -47,6 +47,26 @@ export function isBatchGatewayName(name: unknown): boolean {
   return name === 'execute' || name === 'execute_tools';
 }
 
+function isEmptyToolArgs(value: unknown): boolean {
+  if (value === null || value === undefined) return true;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed === '' || trimmed === '{}';
+  }
+  const rec = record(value);
+  return rec !== undefined && Object.keys(rec).length === 0;
+}
+
+/** Prefer hydrated round arguments when segment input is nullish, blank, or an empty `{}` placeholder. */
+export function effectiveGatewayToolArgs(
+  segmentInput: unknown,
+  roundArgs: unknown,
+): unknown {
+  if (!isEmptyToolArgs(segmentInput)) return segmentInput;
+  if (!isEmptyToolArgs(roundArgs)) return roundArgs;
+  return segmentInput ?? roundArgs;
+}
+
 /** The unified wire reserves JSON objects containing calls/execution for batches.
  * Malformed JSON starting with either reserved field is also a batch failure.
  * Other input text is JavaScript, even if it happens to be valid JSON. */
@@ -57,7 +77,14 @@ export function executionGatewayMode(value: unknown): GatewayMode {
   if (row?.toolName !== 'execute') return 'unknown';
   let args: unknown = row.toolArgs;
   if (typeof args === 'string') {
-    if (args.length > 65_536) return 'unknown';
+    if (args.length > 65_536) {
+      const prefix = args.slice(0, 256).trimStart();
+      if (/^\{\s*"(?:calls|execution)"\s*:/.test(prefix)
+          || /^\{\s*"input"\s*:\s*"(?:\s|\\[nrt])*\{\s*\\?"(?:calls|execution)\\?"\s*:/.test(prefix)) {
+        return 'batch';
+      }
+      return 'unknown';
+    }
     try { args = JSON.parse(args) as unknown; } catch { return 'unknown'; }
   }
   const request = record(args);

@@ -292,11 +292,12 @@ if (typeof window !== "undefined") {
 }
 
 function getToolRoundsFromMsg(msg) {
-  // execute_tools is a wire/protocol adapter, not user-visible work. Keep the
+  // Batch execution gateways (legacy execute_tools and unified JSON-batch
+  // execute) are wire/protocol adapters, not user-visible work. Keep the
   // persisted round intact for replay and diagnostics, but project only its
   // real child tools into every chat renderer.
   const visible = (rounds) => (rounds || []).filter(
-    (r) => !(r && r.toolName === "execute_tools"));
+    (r) => !isBatchExecutionGateway(r));
   // The inject sidecars must be rehydrated onto REAL rounds too, not only
   // onto the empty base — after a reload or turn-projection refresh a
   // turn normally has both. Returning `msg.toolRounds` directly here dropped

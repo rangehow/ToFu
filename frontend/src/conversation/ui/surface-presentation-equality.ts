@@ -232,6 +232,68 @@ export function sameBlock(
   return samePresentationValue(previous.source, current.source);
 }
 
+/**
+ * Precompute the narrow turn-lifecycle context that affects tool/program block
+ * rendering without invalidating unrelated blocks on streaming deltas.
+ * O(toolRounds) once per Turn commit; O(1) per mounted block.
+ */
+export function createBlockTurnContext(
+  turn: ConversationTurnViewModel,
+): (block: ConversationBlockViewModel) => string {
+  const status = turn.status;
+  const resumeOptions = turn.source?.settlement?.resumeOptions;
+  const guidanceResumeSignature = Array.isArray(resumeOptions)
+    ? resumeOptions
+      .filter((option) => option?.operation === 'answer_guidance')
+      .map((option) => {
+        const anchor = option?.anchor as Readonly<Record<string, unknown>> | undefined;
+        return typeof anchor?.guidanceId === 'string' ? anchor.guidanceId : '';
+      })
+      .join(',')
+    : '';
+  const rounds = Array.isArray(turn.source?.projection?.toolRounds)
+    ? turn.source.projection.toolRounds : [];
+  let hasSwarm = false;
+  const sameRoundCounts = new Map<number | string, number>();
+  for (let index = 0; index < rounds.length; index += 1) {
+    const round = rounds[index] as Readonly<Record<string, unknown>> | undefined;
+    if (!round || typeof round !== 'object') continue;
+    if (round.toolName === 'spawn_agents' || round._swarm) hasSwarm = true;
+    const llmRound = round.llmRound;
+    if (typeof llmRound === 'number' || typeof llmRound === 'string') {
+      sameRoundCounts.set(llmRound, (sameRoundCounts.get(llmRound) ?? 0) + 1);
+    }
+  }
+  let swarmSiblingSignature = '';
+  if (hasSwarm) {
+    const parts: string[] = [];
+    for (let index = 0; index < rounds.length; index += 1) {
+      const round = rounds[index] as Readonly<Record<string, unknown>> | undefined;
+      if (!round || typeof round !== 'object') continue;
+      if (round.toolName === 'await_agents' || round.toolName === 'get_agent_result') {
+        const contentLength = typeof round.toolContent === 'string' ? round.toolContent.length : 0;
+        parts.push(`${String(round.toolCallId ?? index)}:${String(round.status ?? '')}:${contentLength}`);
+      }
+    }
+    swarmSiblingSignature = parts.join(',');
+  }
+  return (block) => {
+    if (block.kind === 'program') return status;
+    if (block.kind !== 'tool') return '';
+    const roundRecord = block.round as Readonly<Record<string, unknown>> | undefined;
+    const isGuidance = block.name === 'ask_human' || roundRecord?.toolName === 'ask_human';
+    const isSwarm = block.name === 'spawn_agents'
+      || roundRecord?.toolName === 'spawn_agents'
+      || Boolean(roundRecord?._swarm);
+    const sourceRecord = block.source && typeof block.source === 'object'
+      ? block.source as Readonly<Record<string, unknown>> : undefined;
+    const rawLlmRound = roundRecord?.llmRound ?? sourceRecord?.llmRound;
+    const siblingCount = (typeof rawLlmRound === 'number' || typeof rawLlmRound === 'string')
+      ? (sameRoundCounts.get(rawLlmRound) ?? 0) : 0;
+    return `${status}|${isGuidance ? guidanceResumeSignature : ''}|${isSwarm ? swarmSiblingSignature : ''}|${siblingCount}`;
+  };
+}
+
 function turnTimestamp(
   turn: ConversationTurnViewModel,
 ): string | number | undefined {

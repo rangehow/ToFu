@@ -12,6 +12,7 @@
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
 import { renderSearchDiagnostics } from './tool-search-diagnostics';
+import { resolveToolResultText } from './tool-result-surfaces';
 import {
   isFetchToolRound,
   isSearchToolRound,
@@ -723,6 +724,12 @@ export function createToolSearchPresentation(
     // Web engines can come back empty while the vertical (arXiv/HF/S2) lookup
     // answered: the model received those papers, so this is not "no results".
     if (!results.length && !verticalItemCount) {
+      if (isFetchToolRound(round)) {
+        const text = resolveToolResultText(round);
+        if (round._snapshotToolResult || (text !== null && text.text.trim().length > 0)) {
+          return '';
+        }
+      }
       return renderZeroResultHtml(round, header);
     }
     const badgeCount = projectedResultCount || verticalItemCount;

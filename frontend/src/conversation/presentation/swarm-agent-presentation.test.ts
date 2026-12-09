@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import en from '../../i18n/locales/en.json';
 import zh from '../../i18n/locales/zh.json';
-import { swarmAgentPhaseLabel, type SwarmLabelText } from './swarm-agent-presentation';
+import {
+  swarmAgentPhaseLabel,
+  swarmRoundIsActive,
+  swarmRoundStatusIsActive,
+  type SwarmLabelText,
+} from './swarm-agent-presentation';
 
 const EN = en as Record<string, string>;
 const ZH = zh as Record<string, string>;
@@ -55,5 +60,17 @@ describe('swarm agent status words', () => {
 
   it('reads a phase-only chat frame as worker evidence, not a missing result', () => {
     expect(swarmAgentPhaseLabel({ phase: 'waiting_model' }, localized(EN))).toBe(EN['swarm.phase.waitingModel']);
+  });
+
+  it('recognizes all active tool statuses in swarmRoundIsActive and swarmRoundStatusIsActive', () => {
+    for (const status of ['searching', 'running', 'executing', 'pending', 'queued', 'RUNNING']) {
+      expect(swarmRoundStatusIsActive(status)).toBe(true);
+      expect(swarmRoundIsActive({ toolName: 'spawn_agents', status }, [])).toBe(true);
+      expect(swarmRoundIsActive({ toolName: 'spawn_agents', status, _swarmSnapshot: { settled: true } }, [])).toBe(false);
+    }
+    for (const status of ['done', 'error', 'aborted', '']) {
+      expect(swarmRoundStatusIsActive(status)).toBe(false);
+      expect(swarmRoundIsActive({ toolName: 'spawn_agents', status }, [])).toBe(false);
+    }
   });
 });

@@ -30,7 +30,7 @@ import {
   addProjectionSidecarBlocks,
 } from './projection-sidecars';
 import { integrateContextProvenance } from '../context-provenance';
-import { isBatchExecutionGateway } from '../execution-gateway';
+import { effectiveGatewayToolArgs, isBatchExecutionGateway } from '../execution-gateway';
 
 import { isDuplicatedInboxDeliveryNote } from '../context-note-grouping';
 
@@ -107,7 +107,7 @@ export function selectTurnBlocks(
     // Batches are protocol containers; their child cards and failure activity
     // remain visible. Keep unknown unified arguments rather than guessing.
     if (!hasPrograms && segment.type === 'tool_use' && isBatchExecutionGateway({
-      toolName: segment.name, toolArgs: segment.input ?? richRoundsBySegment[index]?.toolArgs,
+      toolName: segment.name, toolArgs: effectiveGatewayToolArgs(segment.input, richRoundsBySegment[index]?.toolArgs),
     })) return [];
     const block = blockFromSegment(
       turn, segment, index, claims, diagnostics, translationMode,

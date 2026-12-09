@@ -16,6 +16,7 @@ import type { ConversationSurfaceRenderers, ConversationQueueItemRenderContext }
 
 export type ManagedBlockElement = HTMLElement & {
   _tofuBlock?: ConversationBlockViewModel;
+  _tofuBlockTurnContext?: string;
   _tofuBlockRenderer?: ConversationSurfaceRenderers['renderBlock'];
 };
 
@@ -29,6 +30,7 @@ export type ManagedBlocksContainerElement = HTMLElement & {
 
   _tofuRoundOutline?: SurfaceRoundOutline;
   _tofuOutlineStatus?: ConversationTurnViewModel['status'];
+  _tofuBlocksSettlement?: unknown;
   _tofuBlocksSource?: ReadonlyArray<GroupedTurnEntry>;
   /** Region windows last mounted; scroll residency measures each region's
    * own nodes, so pinned head/trail entries never skew its geometry. */

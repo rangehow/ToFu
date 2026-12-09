@@ -5,6 +5,7 @@
 //! explicit pointer to `tofu install source` or `install.sh`.
 
 pub(crate) mod native_source;
+pub(crate) mod vscode_settings;
 
 use crate::bounded_exec;
 use crate::python_wheels;

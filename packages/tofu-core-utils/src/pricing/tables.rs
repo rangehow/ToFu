@@ -891,6 +891,7 @@ const MODEL_ROWS_AFTER_GPT56: &[ModelRowSpec] = &[
         0.1,
         "MiniMax M3.1 Flash",
     ),
+    flat_row("MiniMax-M4", 0.8, 3.1, 1.0, 0.0625, "MiniMax M4"),
     flat_row("MiniMax-M2", 0.3, 1.2, 1.0, 0.1, "MiniMax M2"),
     flat_row("MiniMax-M2.1", 0.3, 1.2, 1.0, 0.1, "MiniMax M2.1"),
     flat_row(
@@ -1459,7 +1460,7 @@ mod tests {
         let models = tables["model_pricing"].as_object().expect("models object");
         assert!(!models.contains_key("deepseek-chat"));
         assert!(!models.contains_key("deepseek-reasoner"));
-        assert_eq!(models.len(), 217);
+        assert_eq!(models.len(), 218);
         assert_eq!(
             models["deepseek-flash"]["peak"]["effective_from"],
             json!(1_786_900_800)

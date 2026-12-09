@@ -952,28 +952,22 @@ fn stable_fields_inner(
                 segments = deduped;
             }
             if segments_missing_tool_round(&segments, projection.get("toolRounds")) {
-                if status != "running" {
-                    if !allow_full_assembly {
-                        return Err(integrity(
-                            "stored turn projection is missing live tool segments",
-                        ));
-                    }
-                    let mut assembled = assemble_segments(&content, &thinking, rounds);
-                    merge_preserved_notes(&mut assembled, notes);
-                    segments = assembled;
-                } else if !has_non_note_segments(&segments) {
-                    // No prior prose/tool timeline exists yet: assemble the full
-                    // round timeline so settled tool rounds and their pre-tool
-                    // narration precede current terminal thinking/content, while
-                    // an un-narrated trailing live tool batch keeps its live
-                    // narration prefix before the tool block.
+                if !has_non_note_segments(&segments) {
+                    // Mirror the SQL authority for both running and terminal
+                    // turns: when no prior prose/tool timeline exists yet,
+                    // assemble the full round timeline so settled tool rounds
+                    // and their pre-tool narration precede terminal
+                    // thinking/content, while an un-narrated trailing live
+                    // tool batch keeps its live narration prefix before the
+                    // tool block.
                     let mut assembled = assemble_segments(&content, &thinking, rounds);
                     merge_preserved_notes(&mut assembled, notes);
                     segments = assembled;
                 } else {
-                    // Incremental live repair: preserve existing segments in
-                    // order, materialize the live prose prefix before newly
-                    // uncovered live tool blocks, and count repeated call IDs.
+                    // Incremental repair (running or terminal): preserve
+                    // existing segments in order, materialize the live prose
+                    // prefix before newly uncovered tool blocks, and append
+                    // missing tool segments without rejecting the Turn.
                     synchronize_terminal_blocks(
                         &mut segments,
                         &content,
@@ -1268,6 +1262,29 @@ mod tests {
     /// Event recording tests and applies the normalization from borrowed
     /// fields instead of a copied Turn; that is exact only while the stable
     /// view differs from its input in `fileChanges`/`segments` alone.
+    #[test]
+    fn terminal_projection_synthesizes_missing_tool_segments_from_rounds() {
+        let projection = json!({
+            "content": "done",
+            "thinking": "",
+            "segments": [],
+            "toolRounds": [{"toolCallId": "call_1", "toolName": "read_files", "status": "completed"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let fields = stable_fields(&projection, "assistant", "completed").unwrap();
+        let Value::Array(segments) = &fields.segments else {
+            panic!("segments must be an array: {:?}", fields.segments);
+        };
+        assert!(
+            segments
+                .iter()
+                .any(|segment| segment["type"] == "tool_use" && segment["id"] == "call_1"),
+            "terminal projection must synthesize the missing tool block: {segments:?}"
+        );
+    }
+
     #[test]
     fn borrowed_stable_fields_reproduce_the_stable_view() {
         let cases = [

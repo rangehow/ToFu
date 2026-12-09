@@ -200,7 +200,22 @@ fn assert_video_request(
                 json!([{"inlineData":{"mimeType":"video/mp4","data":format!("{prefix}{padding}=")}}])
             }
         };
-        assert_eq!(*parts, expected);
+        // The wire request now prepends a <tool_catalog_delta> text part when
+        // the tool catalog changed since the frozen schemas; the attachment
+        // parts themselves must still arrive exactly as expected.
+        let actual_parts: Vec<Value> = parts
+            .as_array()
+            .expect("provider parts")
+            .iter()
+            .filter(|part| {
+                !part
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains("<tool_catalog_delta>"))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(Value::Array(actual_parts), expected);
         assert!(!wire.to_string().contains("file:///forged.mp4"));
         if step == 3 {
             break;

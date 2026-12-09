@@ -125,6 +125,8 @@ test-contract-wiring: ## Verify indexed routes resolve through authz, strict sto
 	$(RUST_TEST) -p tofu-front-host --test native_routes_wave8 audit_wave8_100pct_endpoint_coverage_v4_and_total
 	$(RUST_TEST) -p tofu-server --test storage_backed_route core_read_routes_are_storage_wired_on_a_fresh_authority
 	$(RUST_TEST) -p tofu-server --test storage_backed_route every_v4_get_is_storage_wired_on_a_fresh_authority
+	$(RUST_TEST) -p tofu-server --test storage_backed_route every_v4_mutation_is_storage_wired_on_a_fresh_authority
+	$(RUST_TEST) -p tofu-server --test storage_backed_route paper_layout_rejects_malformed_document_id_as_bad_request
 
 test-mcp: ## Verify the native MCP client and recorded stdio sessions
 	$(RUST_TEST) -p tofu-mcp

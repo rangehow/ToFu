@@ -15,11 +15,48 @@ use crate::preparation::Parts;
 use crate::timing::now;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 const PREWARM_THREAD: &str = "tofu-runtime-prewarm";
+
+/// Coordinated ownership of the single background prewarm thread.
+///
+/// Each prewarm receives its own immutable-once-cancelled `Arc<AtomicBool>` and
+/// stores its `JoinHandle` here so `restart()` and `close()` inhibit new
+/// prewarms, signal cancellation without racing a spawning thread, and join the
+/// exiting prewarm thread before starting their own preparation (guaranteeing
+/// that any cancelled prewarm subprocess has released the storage-engine gate
+/// lock and cargo target locks).
+#[derive(Default)]
+pub(super) struct PrewarmGate {
+    inhibit: usize,
+    cancel: Option<Arc<AtomicBool>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Exclusive preparation guard held by `LifecycleManager::restart`.
+///
+/// While this guard is alive, any prior prewarm has already been cancelled and
+/// joined, no new prewarm can start (`inhibit > 0`), and no concurrent restart
+/// can overlap preparation.
+pub(super) struct RestartPreparationGuard<'a> {
+    _lock: MutexGuard<'a, ()>,
+    manager: &'a LifecycleManager,
+}
+
+impl Drop for RestartPreparationGuard<'_> {
+    fn drop(&mut self) {
+        let mut gate = self
+            .manager
+            .prewarm_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        gate.inhibit = gate.inhibit.saturating_sub(1);
+    }
+}
 
 fn source_head(root: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
@@ -73,15 +110,76 @@ fn prewarm_decision(
 }
 
 impl LifecycleManager {
+    /// Cancel any active background prewarm, wait for its thread (and any
+    /// cancelled subprocess holding `.gate.lock` or cargo locks) to exit
+    /// completely, inhibit new prewarms, and acquire `restart_preparation`.
+    pub(super) fn acquire_restart_preparation(&self) -> RestartPreparationGuard<'_> {
+        let active = {
+            let mut gate = self
+                .prewarm_gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            gate.inhibit = gate.inhibit.saturating_add(1);
+            (gate.cancel.take(), gate.handle.take())
+        };
+        if let Some(cancel) = active.0 {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = active.1 {
+            let _ = handle.join();
+        }
+        let lock = self
+            .restart_preparation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        RestartPreparationGuard {
+            _lock: lock,
+            manager: self,
+        }
+    }
+
+    /// Cancel and join any active background prewarm during manager shutdown or
+    /// `/reload`, preventing orphaned child processes from holding `.gate.lock`.
+    pub(super) fn cancel_and_join_prewarm_for_close(&self) {
+        let active = {
+            let mut gate = self
+                .prewarm_gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            gate.inhibit = gate.inhibit.saturating_add(1);
+            (gate.cancel.take(), gate.handle.take())
+        };
+        if let Some(cancel) = active.0 {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = active.1 {
+            let _ = handle.join();
+        }
+    }
+
+    fn clear_prewarm_slot(&self, cancel: &Arc<AtomicBool>) {
+        let mut gate = self
+            .prewarm_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if gate
+            .cancel
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, cancel))
+        {
+            gate.cancel = None;
+            gate.handle = None;
+        }
+    }
+
     /// Schedule one prewarm for the current committed revision. Cheap to call
     /// on every reconcile tick: an already attempted revision, the serving
     /// revision, a stopped worker and an in-flight restart all skip.
     pub(super) fn prewarm_if_needed(self: &Arc<Self>) {
-        if self.closed.load(Ordering::SeqCst) || self.prewarm_active.swap(true, Ordering::AcqRel) {
+        if self.closed.load(Ordering::SeqCst) {
             return;
         }
         let Some(revision) = source_head(&self.source_root) else {
-            self.prewarm_active.store(false, Ordering::Release);
             return;
         };
         {
@@ -100,19 +198,23 @@ impl LifecycleManager {
                 &revision,
             );
             if decision != PrewarmDecision::Schedule {
-                self.prewarm_active.store(false, Ordering::Release);
                 return;
             }
         }
-        // A restart owns the same target directory. Never schedule a second
-        // builder behind it; the next reconcile tick retries after the lock
-        // is released.
+        // Hold `prewarm_gate` across the inhibit check, state write, and thread
+        // spawn so `restart()` / `close()` can never race a spawning prewarm,
+        // clobber its cancellation flag, or miss joining its thread handle.
+        let mut gate = self
+            .prewarm_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if gate.inhibit > 0 || gate.cancel.is_some() || self.closed.load(Ordering::SeqCst) {
+            return;
+        }
         if self.restart_preparation.try_lock().is_err() {
-            self.prewarm_active.store(false, Ordering::Release);
             return;
         }
         let started_at = now();
-        self.prewarm_cancel.store(false, Ordering::Release);
         {
             let mut s = self.lock();
             s.state.insert(
@@ -125,14 +227,16 @@ impl LifecycleManager {
             Info,
             "prewarming runtime generation from {revision} while the current worker serves"
         );
+        let cancel = Arc::new(AtomicBool::new(false));
         let manager = Arc::clone(self);
         let thread_revision = revision.clone();
         let panic_revision = revision.clone();
+        let thread_cancel = Arc::clone(&cancel);
         let spawned = std::thread::Builder::new()
             .name(PREWARM_THREAD.into())
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    manager.run_prewarm(thread_revision);
+                    manager.run_prewarm(thread_revision, Arc::clone(&thread_cancel));
                 }));
                 if outcome.is_err() {
                     manager.finish_prewarm(
@@ -142,32 +246,55 @@ impl LifecycleManager {
                         "runtime prewarm panicked",
                     );
                 }
-                manager.prewarm_active.store(false, Ordering::Release);
+                manager.clear_prewarm_slot(&thread_cancel);
             });
-        if let Err(error) = spawned {
-            let mut s = self.lock();
-            s.state.insert(
-                "prewarm".into(),
-                json!({
-                    "status": "error",
-                    "revision": revision,
-                    "startedAt": started_at,
-                    "finishedAt": now(),
-                    "error": format!("could not start the prewarm thread: {error}"),
-                }),
-            );
-            self.save_logged(&mut s);
-            self.prewarm_active.store(false, Ordering::Release);
+        match spawned {
+            Ok(handle) => {
+                gate.cancel = Some(cancel);
+                gate.handle = Some(handle);
+            }
+            Err(error) => {
+                let mut s = self.lock();
+                s.state.insert(
+                    "prewarm".into(),
+                    json!({
+                        "status": "error",
+                        "revision": revision,
+                        "startedAt": started_at,
+                        "finishedAt": now(),
+                        "error": format!("could not start the prewarm thread: {error}"),
+                    }),
+                );
+                self.save_logged(&mut s);
+            }
         }
     }
 
-    fn run_prewarm(&self, revision: String) {
+    fn run_prewarm(&self, revision: String, cancel: Arc<AtomicBool>) {
+        if cancel.load(Ordering::Acquire) {
+            self.finish_prewarm(
+                &revision,
+                "superseded",
+                None,
+                "cancelled because a restart needs the generation",
+            );
+            return;
+        }
         let _guard = self
             .restart_preparation
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if self.closed.load(Ordering::SeqCst) {
             self.finish_prewarm(&revision, "superseded", None, "manager closed");
+            return;
+        }
+        if cancel.load(Ordering::Acquire) {
+            self.finish_prewarm(
+                &revision,
+                "superseded",
+                None,
+                "cancelled because a restart needs the generation",
+            );
             return;
         }
         {
@@ -209,8 +336,11 @@ impl LifecycleManager {
                 &self.project,
                 &self.source_root,
                 &composition.environment,
-                Some(&self.prewarm_cancel),
+                Some(cancel.as_ref()),
             )?;
+            if cancel.load(Ordering::Acquire) {
+                return Err("cancelled because a restart needs the generation".into());
+            }
             let mut environment = runtime.apply(&composition.environment);
             let short: String = revision.chars().take(12).collect();
             let operation = format!("manager runtime prewarm {short} before restart");
@@ -221,7 +351,7 @@ impl LifecycleManager {
                 &operation,
                 Parts::StorageEngine,
                 None,
-                Some(&self.prewarm_cancel),
+                Some(cancel.as_ref()),
             );
             if !engine.ready {
                 return Err(format!("storage engine preflight failed: {}", engine.error));
@@ -238,7 +368,7 @@ impl LifecycleManager {
                 );
             }
             Err(error) => {
-                let cancelled = self.prewarm_cancel.load(Ordering::Acquire);
+                let cancelled = cancel.load(Ordering::Acquire);
                 self.finish_prewarm(
                     &revision,
                     if cancelled { "superseded" } else { "error" },
@@ -326,5 +456,150 @@ mod tests {
         };
         assert_eq!(head.len(), 40);
         assert!(head.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    fn try_gate_lock(path: &Path) -> Option<std::fs::File> {
+        use std::os::fd::AsRawFd;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap();
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Some(file)
+        } else {
+            None
+        }
+    }
+
+    fn spawn_gate_holding_prewarm(
+        manager: &Arc<LifecycleManager>,
+        lock_path: &Path,
+        ready_path: &Path,
+    ) -> bool {
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut gate = manager.prewarm_gate.lock().unwrap();
+        if gate.inhibit > 0 || gate.cancel.is_some() || manager.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mgr = Arc::clone(manager);
+        let thread_cancel = Arc::clone(&cancel);
+        let lock = lock_path.to_path_buf();
+        let ready = ready_path.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let _prep = mgr.restart_preparation.lock().unwrap();
+            let env = crate::envpolicy::process_environment();
+            let script = format!("printf locked > {}; sleep 30", ready.display());
+            let _ = crate::child::run(crate::child::Spec {
+                argv: vec![
+                    "flock".into(),
+                    "-x".into(),
+                    lock.to_string_lossy().into_owned(),
+                    "sh".into(),
+                    "-c".into(),
+                    script,
+                ],
+                cwd: &mgr.project,
+                environment: &env,
+                timeout: 30.0,
+                progress: None,
+                termination_grace: 2.0,
+                failure_subject: "Prewarm gate holder",
+                stdin: None,
+                cancel: Some(thread_cancel.as_ref()),
+            });
+            mgr.clear_prewarm_slot(&thread_cancel);
+        });
+        gate.cancel = Some(cancel);
+        gate.handle = Some(handle);
+        true
+    }
+
+    #[test]
+    fn restart_preparation_cancels_active_prewarm_and_waits_for_gate_lock_release() {
+        let root =
+            std::env::temp_dir().join(format!("tofu-prewarm-cancel-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let manager = LifecycleManager::new(&root, root.clone()).unwrap();
+        let lock_path = root.join(crate::native_engine::CERTIFICATION_GATE_LOCK);
+        let ready_path = root.join("prewarm-locked");
+
+        assert!(spawn_gate_holding_prewarm(
+            &manager,
+            &lock_path,
+            &ready_path
+        ));
+        let deadline = crate::timing::Deadline::after(5.0);
+        while !ready_path.exists() && !deadline.expired() {
+            crate::timing::sleep(0.02);
+        }
+        assert!(ready_path.exists(), "prewarm child did not acquire lock");
+        assert!(
+            try_gate_lock(&lock_path).is_none(),
+            "storage-engine gate lock must be held by the prewarm child"
+        );
+
+        // `acquire_restart_preparation` must cancel the prewarm child, wait for
+        // it to exit and release `.gate.lock`, and inhibit new prewarms while held.
+        let started = Instant::now();
+        let guard = manager.acquire_restart_preparation();
+        assert!(
+            started.elapsed().as_secs_f64() < 5.0,
+            "restart preparation must not wait for the 30s prewarm child"
+        );
+        assert!(
+            try_gate_lock(&lock_path).is_some(),
+            "cancelled prewarm subprocess must have released the storage-engine gate lock before restart preparation proceeds"
+        );
+        assert!(
+            !spawn_gate_holding_prewarm(&manager, &lock_path, &ready_path),
+            "new prewarms must be inhibited while restart preparation is active"
+        );
+
+        drop(guard);
+        assert_eq!(manager.prewarm_gate.lock().unwrap().inhibit, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_cancels_and_joins_active_prewarm_releasing_gate_lock() {
+        let root =
+            std::env::temp_dir().join(format!("tofu-prewarm-close-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let manager = LifecycleManager::new(&root, root.clone()).unwrap();
+        let lock_path = root.join(crate::native_engine::CERTIFICATION_GATE_LOCK);
+        let ready_path = root.join("prewarm-locked");
+
+        assert!(spawn_gate_holding_prewarm(
+            &manager,
+            &lock_path,
+            &ready_path
+        ));
+        let deadline = crate::timing::Deadline::after(5.0);
+        while !ready_path.exists() && !deadline.expired() {
+            crate::timing::sleep(0.02);
+        }
+        assert!(ready_path.exists(), "prewarm child did not acquire lock");
+        assert!(try_gate_lock(&lock_path).is_none());
+
+        let started = Instant::now();
+        manager.close();
+        assert!(started.elapsed().as_secs_f64() < 5.0);
+        assert!(
+            try_gate_lock(&lock_path).is_some(),
+            "manager.close() must stop and reap the prewarm child so .gate.lock is released before reload/exit"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

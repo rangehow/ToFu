@@ -476,6 +476,8 @@ impl LifecycleManager {
                 break;
             }
         }
+        drop(state);
+        self.cancel_and_join_prewarm_for_close();
     }
 
     /// Writer descriptors of this manager's hosts that must survive `/reload`.

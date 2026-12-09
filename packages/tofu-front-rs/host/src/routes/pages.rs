@@ -415,16 +415,50 @@ fn resolve_vite_entry_key(project_root: &Path, entry_name: &str) -> String {
     }
 }
 
-fn build_vite_asset_tags(project_root: &Path, entry_name: &str) -> Result<String, String> {
-    let vite_dir = project_root.join("static").join("vite");
-    let manifest_path = vite_dir.join("manifest.json");
-    let text = std::fs::read_to_string(&manifest_path)
+type ViteFallbackWarnCache = HashMap<(PathBuf, String), String>;
+
+fn vite_fallback_warn_cache() -> &'static Mutex<ViteFallbackWarnCache> {
+    static CACHE: OnceLock<Mutex<ViteFallbackWarnCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_vite_fallback_warning(vite_dir: &Path, entry_key: &str, primary_error: &str) {
+    let key = (vite_dir.to_path_buf(), entry_key.to_owned());
+    let should_log = if let Ok(mut cache) = vite_fallback_warn_cache().lock() {
+        if cache.get(&key).map(String::as_str) == Some(primary_error) {
+            false
+        } else {
+            cache.insert(key, primary_error.to_owned());
+            true
+        }
+    } else {
+        true
+    };
+    if should_log {
+        eprintln!(
+            "[Pages] WARNING: primary Vite manifest unusable for entry '{entry_key}' ({primary_error}); falling back to static/vite/previous-manifest.json"
+        );
+    }
+}
+
+fn clear_vite_fallback_warning(vite_dir: &Path, entry_key: &str) {
+    let key = (vite_dir.to_path_buf(), entry_key.to_owned());
+    if let Ok(mut cache) = vite_fallback_warn_cache().lock() {
+        cache.remove(&key);
+    }
+}
+
+fn build_vite_asset_tags_from_manifest(
+    vite_dir: &Path,
+    manifest_path: &Path,
+    entry_key: &str,
+) -> Result<String, String> {
+    let text = std::fs::read_to_string(manifest_path)
         .map_err(|e| format!("Vite manifest missing: {e}"))?;
     let manifest: serde_json::Map<String, Value> =
         serde_json::from_str(&text).map_err(|e| format!("Vite manifest invalid JSON: {e}"))?;
-    let entry_key = resolve_vite_entry_key(project_root, entry_name);
     let entry = manifest
-        .get(&entry_key)
+        .get(entry_key)
         .and_then(Value::as_object)
         .ok_or_else(|| format!("Vite manifest missing entry {entry_key}"))?;
 
@@ -480,8 +514,8 @@ fn build_vite_asset_tags(project_root: &Path, entry_name: &str) -> Result<String
     }
 
     visit(
-        &entry_key,
-        &entry_key,
+        entry_key,
+        entry_key,
         &manifest,
         &mut seen,
         &mut imports,
@@ -492,6 +526,35 @@ fn build_vite_asset_tags(project_root: &Path, entry_name: &str) -> Result<String
         .get("file")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("Vite entry {entry_key} missing file"))?;
+
+    let entry_asset = vite_dir.join(source);
+    if !entry_asset.is_file() {
+        return Err(format!(
+            "Vite entry asset missing: {}",
+            entry_asset.display()
+        ));
+    }
+    for imp in &imports {
+        let asset = vite_dir.join(imp);
+        if !asset.is_file() {
+            return Err(format!("Vite imported asset missing: {}", asset.display()));
+        }
+    }
+    for css in &styles {
+        let asset = vite_dir.join(css);
+        if !asset.is_file() {
+            return Err(format!(
+                "Vite stylesheet asset missing: {}",
+                asset.display()
+            ));
+        }
+    }
+    for font in &fonts {
+        let asset = vite_dir.join(font);
+        if !asset.is_file() {
+            return Err(format!("Vite font asset missing: {}", asset.display()));
+        }
+    }
 
     let mut tags = Vec::new();
     for font in &fonts {
@@ -519,6 +582,30 @@ fn build_vite_asset_tags(project_root: &Path, entry_name: &str) -> Result<String
         html_escape_attr(source)
     ));
     Ok(tags.join("\n"))
+}
+
+fn build_vite_asset_tags(project_root: &Path, entry_name: &str) -> Result<String, String> {
+    let vite_dir = project_root.join("static").join("vite");
+    let entry_key = resolve_vite_entry_key(project_root, entry_name);
+    let primary_path = vite_dir.join("manifest.json");
+    match build_vite_asset_tags_from_manifest(&vite_dir, &primary_path, &entry_key) {
+        Ok(tags) => {
+            clear_vite_fallback_warning(&vite_dir, &entry_key);
+            Ok(tags)
+        }
+        Err(primary_err) => {
+            let fallback_path = vite_dir.join("previous-manifest.json");
+            if fallback_path.is_file() {
+                if let Ok(fallback_tags) =
+                    build_vite_asset_tags_from_manifest(&vite_dir, &fallback_path, &entry_key)
+                {
+                    note_vite_fallback_warning(&vite_dir, &entry_key, &primary_err);
+                    return Ok(fallback_tags);
+                }
+            }
+            Err(primary_err)
+        }
+    }
 }
 
 type CssTagCache = HashMap<PathBuf, (SystemTime, u64, String, PathBuf)>;
@@ -1100,5 +1187,112 @@ mod trading_replay_page_tests {
         let updated = super::css_link_tag(root.path(), "styles");
         assert_ne!(first, updated);
         assert!(updated.contains("static/styles-"));
+    }
+
+    #[tokio::test]
+    async fn missing_primary_vite_entry_fails_closed_503_without_fallback_and_serves_200_with_valid_previous_manifest(
+    ) {
+        use crate::routes::pages::{application_shell_health, handle, render_index_html_sync};
+        use crate::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+        use http::{HeaderMap, Method, StatusCode};
+        use http_body_util::BodyExt;
+        use serde_json::{Map, Value};
+        use std::sync::Arc;
+
+        struct NoopPagesStore;
+        impl ApiStoragePort for NoopPagesStore {
+            fn query(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let vite_dir = root.path().join("static/vite");
+        let assets_dir = vite_dir.join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<!doctype html><html><head><!-- TOFU_APP_ASSETS --></head><body></body></html>",
+        )
+        .unwrap();
+
+        // Primary manifest references a worktree-built hash that is missing on disk.
+        let primary_manifest = json!({
+            "frontend/src/main.ts": {
+                "file": "assets/main-UNBUILT1.js",
+                "isEntry": true,
+            },
+        });
+        std::fs::write(vite_dir.join("manifest.json"), primary_manifest.to_string()).unwrap();
+
+        let routes =
+            NativeRoutes::with_store(Arc::new(NoopPagesStore)).with_project_root(root.path());
+
+        // (a) Without a valid fallback manifest, both shell health and GET / fail closed with 503.
+        assert!(application_shell_health(root.path()).is_err());
+        assert!(render_index_html_sync(root.path(), "en", "proof").is_err());
+        let resp_503 = handle(&routes, &Method::GET, "/", &HeaderMap::new(), "req-503")
+            .await
+            .expect("index response");
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // (b) A previous-manifest.json whose imported chunk is missing must also fail closed (503).
+        let previous_manifest = json!({
+            "frontend/src/main.ts": {
+                "file": "assets/main-PREV0001.js",
+                "css": ["assets/main-PREV0001.css"],
+                "imports": ["_shared.js"],
+                "isEntry": true,
+            },
+            "_shared.js": {
+                "file": "assets/shared-PREV0001.js",
+            },
+        });
+        std::fs::write(
+            vite_dir.join("previous-manifest.json"),
+            previous_manifest.to_string(),
+        )
+        .unwrap();
+        std::fs::write(assets_dir.join("main-PREV0001.js"), "export {};").unwrap();
+        std::fs::write(assets_dir.join("main-PREV0001.css"), "body{}").unwrap();
+        // `shared-PREV0001.js` is not written yet -> fallback must be rejected!
+        assert!(application_shell_health(root.path()).is_err());
+        let resp_partial = handle(&routes, &Method::GET, "/", &HeaderMap::new(), "req-partial")
+            .await
+            .expect("index response");
+        assert_eq!(resp_partial.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // (c) Once all assets referenced by previous-manifest.json exist on disk,
+        // shell health succeeds and GET / returns 200 serving the valid fallback bundle.
+        std::fs::write(assets_dir.join("shared-PREV0001.js"), "export {};").unwrap();
+        assert!(application_shell_health(root.path()).is_ok());
+        let resp_200 = handle(&routes, &Method::GET, "/", &HeaderMap::new(), "req-200")
+            .await
+            .expect("index response");
+        assert_eq!(resp_200.status(), StatusCode::OK);
+        let body = resp_200.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("src=\"static/vite/assets/main-PREV0001.js\""));
+        assert!(html.contains("href=\"static/vite/assets/main-PREV0001.css\""));
+        assert!(html.contains("href=\"static/vite/assets/shared-PREV0001.js\""));
+        assert!(!html.contains("main-UNBUILT1.js"));
+
+        // (d) Once the primary manifest's asset appears, primary immediately wins again.
+        std::fs::write(assets_dir.join("main-UNBUILT1.js"), "export {};").unwrap();
+        let html_primary = render_index_html_sync(root.path(), "en", "proof").unwrap();
+        assert!(html_primary.contains("src=\"static/vite/assets/main-UNBUILT1.js\""));
     }
 }

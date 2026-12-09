@@ -162,6 +162,12 @@ impl Relay {
 
 /// Run one bounded preparation child; `Err` carries the Python-shaped report.
 pub fn run(spec: Spec) -> Result<Output, String> {
+    if spec.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(format!(
+            "{} was cancelled because a restart needs the generation.",
+            spec.failure_subject
+        ));
+    }
     let scratch = scratch_directory()
         .map_err(|error| format!("{} could not start: {error}", spec.failure_subject))?;
     let stdout_path = scratch.0.join("stdout.log");
@@ -335,10 +341,45 @@ mod tests {
     fn cancellation_stops_the_child_group_promptly() {
         let env = crate::envpolicy::process_environment();
         let cancel = AtomicBool::new(true);
-        let mut probe = spec(&["sh", "-c", "sleep 30"], &env, 30.0);
+        let marker =
+            std::env::temp_dir().join(format!("tofu-manager-precancel-{}", std::process::id()));
+        let _ = fs::remove_file(&marker);
+        let script = format!("touch {}; sleep 30", marker.display());
+        let mut probe = spec(&["sh", "-c", &script], &env, 30.0);
         probe.cancel = Some(&cancel);
         let started = std::time::Instant::now();
         let error = run(probe).unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(started.elapsed().as_secs_f64() < 5.0);
+        assert!(
+            !marker.exists(),
+            "a pre-cancelled child must not be spawned"
+        );
+    }
+
+    #[test]
+    fn midflight_cancellation_stops_the_child_group_promptly() {
+        let env = crate::envpolicy::process_environment();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let ready =
+            std::env::temp_dir().join(format!("tofu-manager-midcancel-{}", std::process::id()));
+        let _ = fs::remove_file(&ready);
+        let ready_for_thread = ready.clone();
+        let cancel_for_thread = std::sync::Arc::clone(&cancel);
+        let trigger = std::thread::spawn(move || {
+            let deadline = Deadline::after(5.0);
+            while !ready_for_thread.exists() && !deadline.expired() {
+                sleep(0.02);
+            }
+            cancel_for_thread.store(true, Ordering::SeqCst);
+        });
+        let script = format!("printf ready > {}; sleep 30", ready.display());
+        let mut probe = spec(&["sh", "-c", &script], &env, 30.0);
+        probe.cancel = Some(cancel.as_ref());
+        let started = std::time::Instant::now();
+        let error = run(probe).unwrap_err();
+        trigger.join().unwrap();
+        let _ = fs::remove_file(&ready);
         assert!(error.contains("cancelled"), "{error}");
         assert!(started.elapsed().as_secs_f64() < 5.0);
     }

@@ -1154,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn uncovered_terminal_tool_rounds_fail_closed() {
+    fn uncovered_terminal_tool_rounds_synthesize_in_chronological_order() {
         let projection = json!({
             "content": "",
             "thinking": "",
@@ -1164,8 +1164,12 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        let error = stabilize_for_patch(&projection, "assistant", "completed").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let stabilized = stabilize_for_patch(&projection, "assistant", "completed").unwrap();
+        let segments = stabilized["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0]["type"], "tool_use");
+        assert_eq!(segments[0]["id"], "call-1");
+        assert_eq!(segments[1]["blockId"], "text:terminal");
     }
 
     #[test]

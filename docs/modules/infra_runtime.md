@@ -113,7 +113,10 @@ seconds spent in runtime generation preparation (the `server` phase now builds
 the server, engine and SQL authority), storage preflight, frontend preflight,
 resident preparation, storage probe, executable verify and state persistence,
 plus one `restart drain:` line for worker shutdown. These are the authoritative
-stage timings when a restart is slow. Binary SHA-256 values are cached in
+stage timings when a restart is slow. On shutdown the front host closes push
+sockets and every conversation SSE subscription (`server_shutdown`) before the
+drain wait, so a connected page does not hold the drain open for its full
+timeout. Binary SHA-256 values are cached in
 `data/manager-binary-fingerprints.json`, keyed by canonical path and complete
 file identity; any replacement invalidates the entry.
 
@@ -134,7 +137,10 @@ without the compile-time value). `/update/check` compares that running revision
 against the upstream commit, so `update_available`/`behind_count` are commit
 answers even when `VERSION` is unchanged. `code_pending` compares the checkout
 `HEAD` with the running revision; a manually built binary without an embedded
-revision falls back to a boot-frozen `HEAD + git diff HEAD` digest. The check
+revision falls back to a boot-frozen `HEAD + git diff HEAD` digest. That
+capture runs on a spawned thread during composition and never blocks the
+listener bind — bind/readiness must not wait on git against a slow checkout;
+until it lands, the digest answer is pending-unknown. The check
 reads the local tracking ref immediately and refreshes the network fetch in the
 background; `?force=1` fetches synchronously. Applying runs an explicit
 `fetch` then `merge --ff-only`, and only restores the generated tracked paths

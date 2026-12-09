@@ -32,7 +32,8 @@ use ring::digest::{Context as DigestContext, SHA256};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tofu_core_utils::runtime_layout::{
     classify_working_tree_path, WorkingTreeClass, GENERATED_OUTPUT_PREFIXES,
@@ -98,7 +99,11 @@ struct SourceIdentity {
     digest: Option<String>,
 }
 
-static BOOT_SOURCE: OnceLock<SourceIdentity> = OnceLock::new();
+/// Boot-frozen source identity once its background capture lands. `None`
+/// means capture is pending (or never ran): readers report the env-provided
+/// revision only and must not latch that pending state over a later capture.
+static BOOT_SOURCE: RwLock<Option<SourceIdentity>> = RwLock::new(None);
+static BOOT_SOURCE_CAPTURE_STARTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 struct LatestVersion {
@@ -290,7 +295,14 @@ fn digest_source(head: &str, diff: &[u8]) -> String {
 }
 
 fn observe_source_identity(repo: &Path) -> SourceIdentity {
-    let head = run_git(repo, &["rev-parse", "HEAD"]).filter(|value| is_git_oid(value));
+    let head = run_git_with_timeout(
+        repo,
+        &["rev-parse", "HEAD"],
+        Duration::from_secs(GIT_TIMEOUT_SECS),
+    )
+    .filter(|output| output.status.success())
+    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    .filter(|value| is_git_oid(value));
     let diff = source_diff_bytes(repo);
     let dirty = diff.as_ref().map(|bytes| !bytes.is_empty());
     let digest = match (head.as_deref(), diff.as_deref()) {
@@ -308,13 +320,47 @@ fn observe_source_identity(repo: &Path) -> SourceIdentity {
 /// Freeze the loaded source identity at server startup. A serving process
 /// that first reads it hours later would otherwise fingerprint whatever the
 /// checkout moved to in the meantime.
+///
+/// The capture itself (`rev-parse` plus a full `git diff HEAD` digest) runs
+/// on a spawned thread and never blocks the caller: composition calls this
+/// before the listener binds, so a slow or hung git/FUSE checkout must not
+/// take the freshly spawned worker's bind with it. Until the capture lands,
+/// [`boot_source_identity`] reports the env-provided revision only.
 pub fn capture_source_identity(project_root: &Path) {
-    let identity = observe_source_identity(project_root);
-    let _ = BOOT_SOURCE.set(identity);
+    spawn_source_identity_capture(project_root.to_path_buf(), observe_source_identity);
 }
 
-fn boot_source_identity() -> &'static SourceIdentity {
-    BOOT_SOURCE.get_or_init(|| SourceIdentity {
+fn spawn_source_identity_capture(
+    project_root: PathBuf,
+    observe: impl FnOnce(&Path) -> SourceIdentity + Send + 'static,
+) {
+    if BOOT_SOURCE_CAPTURE_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("tofu-boot-source-identity".to_owned())
+        .spawn(move || {
+            let identity = observe(&project_root);
+            store_boot_source(identity);
+        });
+    if spawned.is_err() {
+        BOOT_SOURCE_CAPTURE_STARTED.store(false, Ordering::Release);
+    }
+}
+
+fn store_boot_source(identity: SourceIdentity) {
+    let mut slot = BOOT_SOURCE
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    *slot = Some(identity);
+}
+
+fn boot_source_identity() -> SourceIdentity {
+    let captured = BOOT_SOURCE
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    captured.unwrap_or_else(|| SourceIdentity {
         revision: running_revision(),
         ..SourceIdentity::default()
     })
@@ -1269,7 +1315,7 @@ pub(crate) async fn handle(
                 .unwrap_or_else(|_| (GitState::default(), SourceIdentity::default()))
             };
             let (state, current_identity) = observed;
-            let loaded = boot_source_identity().clone();
+            let loaded = boot_source_identity();
             let latest =
                 cached_latest_version(&project_root, &state, &update_repo, repo_override, force)
                     .await;
@@ -1409,7 +1455,7 @@ pub(crate) async fn handle(
             let state_path_bg = state_path;
             let task_id_bg = task_id.clone();
             let old_version_bg = old_version;
-            let running_bg = boot_source_identity().revision.clone();
+            let running_bg = boot_source_identity().revision;
             let push_hub_bg = routes.push_hub().cloned();
             tokio::spawn(async move {
                 let old_version_for_pull = old_version_bg.clone();
@@ -1527,6 +1573,52 @@ pub(crate) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The boot capture must never block its caller (composition binds the
+    /// listener right after asking for it), and a read issued while the
+    /// capture is still pending must not latch over the captured identity.
+    /// BOOT_SOURCE is process-global, so this test is the capture's only
+    /// driver in this test binary.
+    #[test]
+    fn source_identity_capture_runs_off_the_callers_path() {
+        use std::sync::mpsc;
+
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        spawn_source_identity_capture(PathBuf::from("."), move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            SourceIdentity {
+                revision: Some("aaaaaaaaaaaa".to_owned()),
+                head: Some("aaaaaaaaaaaa".to_owned()),
+                dirty: Some(false),
+                digest: Some("digest-boot".to_owned()),
+            }
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("capture thread started without blocking the caller");
+
+        let pending = boot_source_identity();
+        assert_eq!(pending.head, None);
+        assert_eq!(pending.digest, None);
+
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if boot_source_identity().digest.as_deref() == Some("digest-boot") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "captured identity never became visible"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let captured = boot_source_identity();
+        assert_eq!(captured.head.as_deref(), Some("aaaaaaaaaaaa"));
+        assert_eq!(captured.dirty, Some(false));
+    }
 
     #[test]
     fn latest_release_prefers_highest_semver_and_skips_non_semver_tags() {

@@ -747,6 +747,31 @@ impl ConversationWakeBroker {
         }
     }
 
+    /// Close every active subscriber with `reason`, returning how many this
+    /// call closed. Server shutdown uses this so open streams end with their
+    /// typed `stream.closed` frame instead of holding the front door's
+    /// connection drain until its timeout.
+    pub fn close_all(&self, reason: &str) -> usize {
+        let subscribers: Vec<Arc<ConversationWakeSubscription>> = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            state
+                .subscriptions
+                .values()
+                .flat_map(|entries| entries.values().cloned())
+                .collect()
+        };
+        let mut closed = 0;
+        for subscriber in subscribers {
+            if subscriber.close(reason) {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     fn committed_scopes(&self, scopes: Option<&[ScopeKey]>) {
         self.invalidate(scopes);
         if let Some(listener) = self.scope_listener.get() {
@@ -2614,6 +2639,24 @@ mod tests {
 
     const EPOCH: &str = "0123456789abcdef";
     const DIGEST: &str = "fedcba9876543210";
+
+    #[test]
+    fn broker_close_all_ends_every_subscriber_once() {
+        let broker = ConversationWakeBroker::new();
+        let first = broker.subscribe(7, "conv-1", "page-a", "", 1);
+        let second = broker.subscribe(7, "conv-2", "page-a", "", 1);
+        assert_eq!(broker.active_count(), 2);
+
+        assert_eq!(broker.close_all("server_shutdown"), 2);
+        assert!(first.is_closed());
+        assert!(second.is_closed());
+        assert_eq!(first.close_reason(), "server_shutdown");
+        assert_eq!(second.close_reason(), "server_shutdown");
+        assert_eq!(broker.active_count(), 0);
+
+        // Closing again is a no-op: the first reason stands.
+        assert_eq!(broker.close_all("server_shutdown"), 0);
+    }
 
     #[test]
     fn cursor_codec_matches_python_and_enforces_owner_scope() {

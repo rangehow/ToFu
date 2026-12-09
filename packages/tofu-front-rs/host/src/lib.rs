@@ -1131,6 +1131,12 @@ pub async fn serve_with_timeouts(
     if let Some(push) = &host.push {
         push.shutdown();
     }
+    if let Some(sse) = &host.conversation_sse {
+        // End every open conversation stream now, with its typed
+        // `stream.closed` frame, so the graceful drain below is not held
+        // open for its full timeout by page-lifetime SSE subscribers.
+        sse.broker().close_all("server_shutdown");
+    }
     tokio::select! {
         _ = graceful.shutdown() => {}
         _ = tokio::time::sleep(timeouts.shutdown_drain) => {}

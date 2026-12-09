@@ -131,6 +131,11 @@ endpoint and the behavior a production request actually reaches:
   `/api/...` literal in route source and fails when the path is absent from the
   generated endpoint index/`route_registry.rs`. Static/docs routes are
   documented as pre-auth.
+- `authz_census` sends real HTTP requests through `FrontHost` + `AuthGate` for
+  every published HTTP operation: non-public routes reject unauthenticated
+  requests with 401, scoped routes reject under-scoped credentials with 403,
+  and a fully scoped credential is never denied by the auth boundary itself.
+  Bridge-secret and WebSocket doors keep their dedicated suites.
 - In debug/test builds, `NativeRoutes::registration_guard()` fences every
   `/api/` dispatch against the generated `OPERATIONS` table: an unpublished
   path returns `None`, and `claims_mutation` refuses it before body collection.
@@ -143,6 +148,11 @@ endpoint and the behavior a production request actually reaches:
   sends core reads through the real HTTP server and a real `AuthorityDatabase`
   and requires `200`. This is the composed storage-wiring proof that a mock
   route audit cannot provide.
+- `storage_backed_route::every_v4_get_is_storage_wired_on_a_fresh_authority`
+  extends that proof to every non-streaming `/api/v4` GET operation (331
+  today): no 5xx and no 405 on a fresh authority, apart from explicitly listed
+  environment refusals (disconnected browser extension, optional trading
+  archive integrity).
 - `frontend_api_inventory` requires the real source scan's computed URLs to
   match an explicit allowlist; a new deferred URL must become a typed route or
   document its non-API owner.

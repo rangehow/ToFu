@@ -444,7 +444,7 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
             "user_id":owner,"conversation_id":conversation,"command_id":command,
             "dispatch_mode":"conversation_executor","dispatch_worker":true,
             "kind":"timer_reply","require_lane_idle":true,
-            "input_projection":{"content":message,"timestamp":now,"_timer":true,"_timerId":id,"initiator":"timer"},
+            "input_projection":{"content":message,"timestamp":now,"_timer":true,"_timerId":id},
             "config":config,"expected_conversation_revision":expected_revision
         });
         let operation = "turn.create_pair";

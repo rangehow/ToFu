@@ -120,6 +120,7 @@ test-contracts: ## Verify generated HTTP and event wire contracts
 
 test-contract-wiring: ## Verify indexed routes resolve through authz, strict storage ops and real storage
 	$(RUST_TEST) -p tofu-front-host --test contract_registration
+	$(RUST_TEST) -p tofu-front-host --test authz_census
 	$(RUST_TEST) -p tofu-front-host --test native_routes_wave7 audit_endpoint_coverage_inventory
 	$(RUST_TEST) -p tofu-front-host --test native_routes_wave8 audit_wave8_100pct_endpoint_coverage_v4_and_total
 	$(RUST_TEST) -p tofu-server --test storage_backed_route core_read_routes_are_storage_wired_on_a_fresh_authority

@@ -35,7 +35,7 @@
         "legacy"
       ],
       "scope": "",
-      "public": false,
+      "public": true,
       "requiredScopes": null,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/pages.rs",
@@ -58,7 +58,7 @@
         "legacy"
       ],
       "scope": "",
-      "public": false,
+      "public": true,
       "requiredScopes": null,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/pages.rs",
@@ -2078,7 +2078,7 @@
         "auth"
       ],
       "scope": "admin",
-      "public": true,
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
@@ -2656,7 +2656,7 @@
         "billing"
       ],
       "scope": "admin",
-      "public": true,
+      "public": false,
       "requiredScopes": [
         "admin"
       ],
@@ -18378,7 +18378,7 @@
         "legacy"
       ],
       "scope": null,
-      "public": false,
+      "public": true,
       "requiredScopes": null,
       "documented": false,
       "owner": "packages/tofu-front-rs/host/src/routes/pages.rs",

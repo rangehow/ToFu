@@ -803,7 +803,12 @@
             .filter(|turn| turn["projection"]["_deviceWaitId"] == wait_id)
             .collect();
         assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0]["projection"]["initiator"], "proactive");
+        assert!(
+            notices[0]["projection"].get("initiator").is_none(),
+            "top-level initiator must not leak into snapshot projection: {}",
+            notices[0]["projection"]
+        );
+        assert_eq!(notices[0]["projection"]["origin"]["initiator"], "proactive");
     }
 
     #[test]
@@ -20396,6 +20401,306 @@
             turn["projection"]
         );
         assert_eq!(turn["projection"]["origin"]["initiator"], "proactive");
+    }
+
+    /// `turn.create_pair` must fold any legacy top-level `projection.initiator`
+    /// into `projection.origin` on write, so neither the immediate response nor
+    /// the live `turn.upsert` sync event ever emits an undeclared top-level
+    /// `initiator` field.
+    #[test]
+    fn turn_create_pair_folds_top_level_initiator_into_origin_in_write_and_sync_event() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        execute(
+            &mut database,
+            &request(
+                "conversation.create",
+                11,
+                json!({
+                    "conv_id": "initiator-write-conv",
+                    "user_id": 11,
+                    "title": "Initiator Write",
+                    "settings": {}
+                }),
+                Some("initiator-write-create"),
+            ),
+            1_000,
+        )
+        .unwrap();
+        let pair = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "initiator-write-conv",
+                    "user_id": 11,
+                    "command_id": "initiator-write-pair",
+                    "input_actor": "virtual_user",
+                    "input_projection": {
+                        "content": "operator repair notice",
+                        "initiator": "operator"
+                    },
+                    "config": {},
+                    "now": 1_100
+                }),
+                Some("initiator-write-pair-cmd"),
+            ),
+            1_100,
+        )
+        .unwrap();
+        let submitted_proj = &pair["submittedTurn"]["projection"];
+        assert!(
+            submitted_proj.get("initiator").is_none(),
+            "create_pair response must not leak top-level initiator: {submitted_proj}"
+        );
+        assert_eq!(
+            submitted_proj["origin"],
+            json!({"blockId": "origin", "initiator": "operator"})
+        );
+        let changes = execute(
+            &mut database,
+            &request(
+                "turn.sync.changes",
+                11,
+                json!({
+                    "conversation_id": "initiator-write-conv",
+                    "user_id": 11,
+                    "after": 0,
+                    "limit": 50
+                }),
+                None,
+            ),
+            1_150,
+        )
+        .unwrap();
+        let upsert = changes["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["type"] == "turn.upsert")
+            .expect("turn.upsert sync event");
+        let upsert_proj = &upsert["payload"]["turns"][0]["projection"];
+        assert!(
+            upsert_proj.get("initiator").is_none(),
+            "live turn.upsert sync event must not leak top-level initiator: {upsert_proj}"
+        );
+        assert_eq!(
+            upsert_proj["origin"],
+            json!({"blockId": "origin", "initiator": "operator"})
+        );
+    }
+
+    /// Multi-round unattested full-document projections (no `segments` field)
+    /// must keep Round 1's pre-tool thinking, narration, and completed tool
+    /// BEFORE Round 2's terminal thinking and final answer, both mid-turn and
+    /// at terminal settlement.
+    #[test]
+    fn turn_event_record_multi_round_full_projection_preserves_chronological_segment_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        execute(
+            &mut database,
+            &request(
+                "conversation.create",
+                11,
+                json!({
+                    "conv_id": "multi-round-conv",
+                    "user_id": 11,
+                    "title": "Multi Round",
+                    "settings": {}
+                }),
+                Some("multi-round-create"),
+            ),
+            1_000,
+        )
+        .unwrap();
+        let pair = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id": "multi-round-conv",
+                    "user_id": 11,
+                    "command_id": "multi-round-pair",
+                    "input_projection": {"content": "inspect file"},
+                    "config": {},
+                    "now": 1_100
+                }),
+                Some("multi-round-pair-cmd"),
+            ),
+            1_100,
+        )
+        .unwrap();
+        let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap();
+        let turn_id = pair["turn"]["turnId"].as_str().unwrap();
+        execute(
+            &mut database,
+            &request(
+                "turn.attempt.bind",
+                11,
+                json!({"attempt_id": attempt_id, "task_id": "multi-round-task", "user_id": 11}),
+                Some("multi-round-bind"),
+            ),
+            1_200,
+        )
+        .unwrap();
+        let round2_payload = json!({
+            "content": "Final answer.",
+            "thinking": "T2",
+            "toolRounds": [{
+                "toolCallId": "call-1",
+                "toolName": "read_file",
+                "toolArgs": "{\"path\":\"lib.rs\"}",
+                "toolContent": "fn main() {}",
+                "status": "done",
+                "llmRound": 1,
+                "thinking": "T1",
+                "assistantContent": "Checking lib.rs."
+            }],
+            "usage": {}
+        });
+        execute(
+            &mut database,
+            &request(
+                "turn.event.record",
+                11,
+                json!({
+                    "attempt_id": attempt_id,
+                    "user_id": 11,
+                    "task_id": "multi-round-task",
+                    "status": "running",
+                    "event_type": "projection_updated",
+                    "event_payload": {"updateKind": "round_end"},
+                    "projection_patch": {
+                        "version": 1,
+                        "baseRevision": 2,
+                        "targetRevision": 3,
+                        "operations": [
+                            {"op": "set", "path": [], "value": round2_payload}
+                        ]
+                    },
+                    "task_event": {
+                        "task_id": "multi-round-task",
+                        "sequence": 1,
+                        "event": {"type": "round_end"}
+                    },
+                    "now": 1_300
+                }),
+                Some("multi-round-running"),
+            ),
+            1_300,
+        )
+        .unwrap();
+        let running_turn = execute(
+            &mut database,
+            &request(
+                "turn.get",
+                11,
+                json!({
+                    "conversation_id": "multi-round-conv",
+                    "turn_id": turn_id,
+                    "user_id": 11
+                }),
+                None,
+            ),
+            1_350,
+        )
+        .unwrap();
+        let running_blocks: Vec<(&str, &str)> = running_turn["projection"]["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seg| {
+                (
+                    seg["type"].as_str().unwrap(),
+                    seg["blockId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            running_blocks,
+            vec![
+                ("thinking", "thinking:llm-1"),
+                ("text", "text:llm-1"),
+                ("tool_use", "tool:call-1"),
+                ("thinking", "thinking:terminal"),
+                ("text", "text:terminal"),
+            ],
+            "running multi-round segments must stay chronological: {}",
+            running_turn["projection"]["segments"]
+        );
+
+        // Terminal settlement with an unattested whole-document replacement
+        // must also succeed and keep the exact same chronological ordering.
+        execute(
+            &mut database,
+            &request(
+                "turn.event.record",
+                11,
+                json!({
+                    "attempt_id": attempt_id,
+                    "user_id": 11,
+                    "task_id": "multi-round-task",
+                    "status": "completed",
+                    "terminal": true,
+                    "settlement": {"outcome": "completed", "cause": "provider_finished", "resumeOptions": []},
+                    "event_type": "terminal_settlement",
+                    "event_payload": {},
+                    "projection_patch": {
+                        "version": 1,
+                        "baseRevision": 3,
+                        "targetRevision": 4,
+                        "operations": [
+                            {"op": "set", "path": [], "value": round2_payload}
+                        ]
+                    },
+                    "now": 1_400
+                }),
+                Some("multi-round-terminal"),
+            ),
+            1_400,
+        )
+        .unwrap();
+        let settled_turn = execute(
+            &mut database,
+            &request(
+                "turn.get",
+                11,
+                json!({
+                    "conversation_id": "multi-round-conv",
+                    "turn_id": turn_id,
+                    "user_id": 11
+                }),
+                None,
+            ),
+            1_450,
+        )
+        .unwrap();
+        let settled_blocks: Vec<(&str, &str)> = settled_turn["projection"]["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seg| {
+                (
+                    seg["type"].as_str().unwrap(),
+                    seg["blockId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            settled_blocks,
+            vec![
+                ("thinking", "thinking:llm-1"),
+                ("text", "text:llm-1"),
+                ("tool_use", "tool:call-1"),
+                ("thinking", "thinking:terminal"),
+                ("text", "text:terminal"),
+            ],
+            "settled multi-round segments must stay chronological: {}",
+            settled_turn["projection"]["segments"]
+        );
     }
 
     /// A slim delta leaves the stored segment mirror intentionally stale; the

@@ -52,11 +52,11 @@ use super::keys_and_indexes::{
 };
 use super::mutations::{guidance_receipts, preserve_guidance_answers};
 use super::projection::{
-    encode_response, materialize_event_projection, materialize_turn, projection_head_from_document,
-    projection_head_id, projection_head_value, retire_event_projection_head,
-    retire_projection_head, store_projection_checkpoint, store_projection_head_patch,
-    take_reusable_projection, AdjacentEventProjection, LoadedAttemptForUpdate,
-    LoadedTurnForAttempt, ProjectionHeadDescriptor,
+    encode_response, fold_projection_initiator, materialize_event_projection, materialize_turn,
+    projection_head_from_document, projection_head_id, projection_head_value,
+    retire_event_projection_head, retire_projection_head, store_projection_checkpoint,
+    store_projection_head_patch, take_reusable_projection, AdjacentEventProjection,
+    LoadedAttemptForUpdate, LoadedTurnForAttempt, ProjectionHeadDescriptor,
 };
 use super::{
     dispatchable_index, effect_interruption, event_retirement, execution_frame, metadata_summary,
@@ -747,18 +747,36 @@ fn event_record_with_projection(
         } else {
             None
         };
+        let patch_touches_initiator = patch
+            .get("operations")
+            .and_then(Value::as_array)
+            .is_some_and(|operations| {
+                operations.iter().any(|operation| {
+                    let Some(path) = operation.get("path").and_then(Value::as_array) else {
+                        return false;
+                    };
+                    (path.len() == 1 && path[0].as_str() == Some("initiator"))
+                        || (path.is_empty()
+                            && operation
+                                .get("value")
+                                .and_then(Value::as_object)
+                                .is_some_and(|value| value.contains_key("initiator")))
+                })
+            });
         // The only later readers of the pre-event projection: a normalization
         // repair's replay diff, settlement's replay diff, receipt
-        // preservation, and store_event_projection closing a text tail or
-        // writing an inline head. Otherwise the patch consumes the stored
-        // projection instead of a copy of the whole Turn.
+        // preservation, legacy initiator folding, and store_event_projection
+        // closing a text tail or writing an inline head. Otherwise the patch
+        // consumes the stored projection instead of a copy of the whole Turn.
         let previous_needed = request.terminal
             || loaded_turn
                 .projection_head
                 .as_ref()
                 .is_none_or(|head| head.text_tail.is_some())
             || !guidance_receipts(&previous_projection).is_empty()
-            || tofu_contracts::turn_steer::has_committed_records(&previous_projection);
+            || tofu_contracts::turn_steer::has_committed_records(&previous_projection)
+            || patch_touches_initiator
+            || previous_projection.contains_key("initiator");
         // normalize_for_patch already compared these exact old trees; reuse
         // that result as well as its no-op proof instead of walking them twice.
         let replay_is_patch =
@@ -838,16 +856,14 @@ fn event_record_with_projection(
             // segments (docs/contracts/CONVERSATION_SYNC_V3.md: normalization
             // must remain visible in the revision patch).
             let mut normalized = next;
-            if !normalized.contains_key("segments") {
-                normalized.insert("segments".to_owned(), Value::Array(Vec::new()));
-            }
-            crate::turn_projection_segments::stable_fields(
+            fold_projection_initiator(&mut normalized);
+            crate::turn_projection_segments::normalize_unattested_projection_fields(
                 &normalized,
                 turn.get("actor")
                     .and_then(Value::as_str)
                     .unwrap_or("assistant"),
                 &request.status,
-            )?
+            )
             .apply_to(&mut normalized);
             // The measured length described the pre-normalization document.
             patched_projection_bytes = None;
@@ -863,7 +879,8 @@ fn event_record_with_projection(
             (normalized, replay)
         }
     } else {
-        let next = request.projection.as_object().cloned().unwrap_or_default();
+        let mut next = request.projection.as_object().cloned().unwrap_or_default();
+        fold_projection_initiator(&mut next);
         let patch = crate::turn_projection_patch::build_projection_patch(
             &previous_projection,
             &next,
@@ -876,6 +893,7 @@ fn event_record_with_projection(
         (next, patch)
     };
 
+    let folded_initiator = fold_projection_initiator(&mut next_projection);
     let preserved_guidance = preserve_guidance_answers(&previous_projection, &mut next_projection);
     let preserved_steers = tofu_contracts::turn_steer::preserve_omitted_records(
         &previous_projection,
@@ -889,7 +907,11 @@ fn event_record_with_projection(
         )
         .map_err(conflict)?;
     }
-    if preserved_guidance || preserved_steers || request.steer_delivery.is_some() {
+    if folded_initiator
+        || preserved_guidance
+        || preserved_steers
+        || request.steer_delivery.is_some()
+    {
         patched_projection_bytes = None;
         replay_patch = crate::turn_projection_patch::build_projection_patch(
             &previous_projection,

@@ -62,10 +62,10 @@ use super::keys_and_indexes::{
     MAX_TOMBSTONE_PRUNE_ROWS, SYNC_DOCUMENT_IDENTITY, TOMBSTONE_RETENTION_MS,
 };
 use super::projection::{
-    encode_response, materialize_projection_head, materialize_turn, projection_head_from_document,
-    public_turn, py_string, retire_projection_head, retire_updated_projection_head,
-    terminalize_restored_projection, visible_flow_kind, visible_shape, LoadedTurnForAttempt,
-    ProjectionUpdateMode, StagedProjectionUpdate,
+    encode_response, fold_projection_initiator, materialize_projection_head, materialize_turn,
+    projection_head_from_document, public_turn, py_string, retire_projection_head,
+    retire_updated_projection_head, terminalize_restored_projection, visible_flow_kind,
+    visible_shape, LoadedTurnForAttempt, ProjectionUpdateMode, StagedProjectionUpdate,
 };
 use super::reads::get;
 use super::{
@@ -1454,6 +1454,7 @@ pub(crate) fn create_pair(
         )?;
     }
     let mut input_projection = request.input_projection.clone();
+    fold_projection_initiator(&mut input_projection);
     if request.dispatch_principal.is_some() {
         use tofu_contracts::turn_attachments::TurnAttachmentKind;
         for (field, kind) in [
@@ -3556,6 +3557,7 @@ pub(super) fn stage_projection_update(
         .ok()
         .and_then(|value| value.as_object().cloned())
         .ok_or_else(|| invalid_input("turn projection must be an object"))?;
+    fold_projection_initiator(&mut next_projection);
 
     if mode == ProjectionUpdateMode::TypedSettledEdit {
         tofu_contracts::conversation_dispatch::retain_usage_recovery_confirmation(

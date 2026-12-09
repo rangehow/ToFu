@@ -832,6 +832,12 @@ pub(super) fn public_turn(
         }
     }
 
+    if let Some(projection) = document
+        .get_mut("projection")
+        .and_then(Value::as_object_mut)
+    {
+        fold_projection_initiator(projection);
+    }
     let context_revision = model_context_revision(&document)?;
     document.remove("_modelContextDisplayOffset");
     if let Some(slot) = document.get_mut("modelContextRevision") {
@@ -960,6 +966,31 @@ fn visible_round_is_synthetic(round: &Map<String, Value>) -> bool {
     .any(|field| round.get(*field).is_some_and(json_truthy))
 }
 
+fn is_superseded_provider_attempt_round(round: &Map<String, Value>) -> bool {
+    if round.get("_providerAttemptDiscarded") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    let Some(Value::Array(results)) = round.get("results") else {
+        return false;
+    };
+    let Some(Value::Object(first)) = results.first() else {
+        return false;
+    };
+    if first.get("badge").and_then(Value::as_str) != Some("superseded") {
+        return false;
+    }
+    let has_fetched_chars = first
+        .get("fetchedChars")
+        .and_then(Value::as_f64)
+        .is_some_and(|chars| chars > 0.0);
+    let has_real_result = round
+        .get("toolContent")
+        .is_some_and(|value| !value.is_null())
+        || first.get("fetched") == Some(&Value::Bool(true))
+        || has_fetched_chars;
+    !has_real_result
+}
+
 pub(crate) fn visible_tool_segment(round: &Map<String, Value>, position: usize) -> Value {
     // Match the public segment constructor in tasks_pkg/segments/_assemble.py.
     // Missing/non-string verdicts are omitted, never serialized as status:null.
@@ -985,32 +1016,22 @@ pub(crate) fn visible_tool_segment(round: &Map<String, Value>, position: usize) 
         .trim();
     let (attempt_id, task_id) = visible_execution_identity(round);
     let llm_round = visible_llm_round(round);
-    let suffix = if let Some(llm_round) = &llm_round {
-        let scope = if attempt_id.is_empty() {
-            task_id.as_str()
-        } else {
-            attempt_id.as_str()
-        };
-        let scope = if scope.is_empty() {
-            String::new()
-        } else {
-            format!("attempt-{scope}:")
-        };
-        format!("{scope}llm-{llm_round}")
-    } else if let Some(round_number) = round.get("roundNum") {
-        let scope = if attempt_id.is_empty() {
-            task_id.as_str()
-        } else {
-            attempt_id.as_str()
-        };
-        let scope = if scope.is_empty() {
-            String::new()
-        } else {
-            format!("attempt-{scope}:")
-        };
-        format!("{scope}round-{round_number}")
+    let scope = if attempt_id.is_empty() {
+        task_id.as_str()
     } else {
-        format!("legacy-{position}")
+        attempt_id.as_str()
+    };
+    let prefix = if scope.is_empty() {
+        String::new()
+    } else {
+        format!("attempt-{scope}:")
+    };
+    let suffix = if let Some(llm_round) = &llm_round {
+        format!("{prefix}llm-{}", py_string(llm_round))
+    } else if let Some(round_number) = round.get("roundNum").filter(|value| !value.is_null()) {
+        format!("{prefix}round-{}", py_string(round_number))
+    } else {
+        format!("{prefix}legacy-{position}")
     };
     let mut segment = Map::from_iter([
         ("type".to_owned(), json!("tool_use")),
@@ -1048,6 +1069,9 @@ pub(crate) fn visible_tool_segment(round: &Map<String, Value>, position: usize) 
     }
     if !task_id.is_empty() {
         segment.insert("taskId".to_owned(), json!(task_id));
+    }
+    if is_superseded_provider_attempt_round(round) {
+        segment.insert("_providerAttemptDiscarded".to_owned(), Value::Bool(true));
     }
     Value::Object(segment)
 }
@@ -1699,27 +1723,55 @@ pub(super) fn normalize_visible_origin(message: &Map<String, Value>) -> Option<M
 
 /// Historical producers wrote the initiator at the projection top level,
 /// which the sync wire contract does not declare there (it lives under
-/// `origin`). Fold it into `origin` on read so stored turns stay servable
-/// without a storage rewrite, synthesizing the origin from the legacy
-/// flags the same producers also wrote.
-fn fold_projection_initiator(projection: &mut Map<String, Value>) {
+/// `origin`). Fold it into `origin` on both write and read so stored turns
+/// and live sync events stay contract-compliant, synthesizing `origin` from
+/// the legacy flags the same producers also wrote.
+pub(crate) fn fold_projection_initiator(projection: &mut Map<String, Value>) -> bool {
     let Some(initiator) = projection.remove("initiator") else {
-        return;
+        return false;
     };
-    if projection.contains_key("origin") {
-        return;
-    }
-    if let Some(origin) = normalize_visible_origin(projection) {
-        projection.insert("origin".to_owned(), Value::Object(origin));
-    } else if let Some(initiator) = initiator
+    let declared_top = initiator
         .as_str()
-        .filter(|value| VALID_INITIATORS.contains(value))
-    {
+        .map(str::trim)
+        .filter(|value| VALID_INITIATORS.contains(value));
+    if let Some(origin) = projection.get_mut("origin").and_then(Value::as_object_mut) {
+        if origin
+            .get("blockId")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            origin.insert("blockId".to_owned(), Value::String("origin".to_owned()));
+        }
+        let has_valid_initiator = origin
+            .get("initiator")
+            .and_then(Value::as_str)
+            .is_some_and(|value| VALID_INITIATORS.contains(&value));
+        if !has_valid_initiator {
+            if let Some(top) = declared_top {
+                origin.insert("initiator".to_owned(), Value::String(top.to_owned()));
+            }
+        }
+        return true;
+    }
+    if projection.get("origin").is_some() {
+        projection.remove("origin");
+    }
+    if let Some(mut origin) = normalize_visible_origin(projection) {
+        if origin.get("initiator").and_then(Value::as_str) == Some("human")
+            && projection.get("_initiator").is_none()
+        {
+            if let Some(top) = declared_top.filter(|value| *value != "human") {
+                origin.insert("initiator".to_owned(), Value::String(top.to_owned()));
+            }
+        }
+        projection.insert("origin".to_owned(), Value::Object(origin));
+    } else if let Some(top) = declared_top {
         projection.insert(
             "origin".to_owned(),
-            json!({"blockId": "origin", "initiator": initiator}),
+            json!({"blockId": "origin", "initiator": top}),
         );
     }
+    true
 }
 
 pub(super) fn visible_shape(
@@ -1918,6 +1970,7 @@ pub(super) fn visible_shape(
     if let Some(origin) = normalize_visible_origin(&message) {
         projection.insert("origin".to_owned(), Value::Object(origin));
     }
+    fold_projection_initiator(&mut projection);
     if seal_live {
         let mut sealed_live = live_projection.clone();
         // Preserve durable block identities on settlement and exact replay.

@@ -1460,6 +1460,298 @@ fn paper_layout_rejects_malformed_document_id_as_bad_request() {
     );
 }
 
+fn roundtrip_json(bytes: &[u8]) -> (u16, Value) {
+    let split = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("HTTP response headers");
+    let header_text = String::from_utf8_lossy(&bytes[..split]).into_owned();
+    let status = header_text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let mut body: &[u8] = &bytes[split + 4..];
+    let mut decoded = Vec::new();
+    if header_text
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        loop {
+            let Some(line_end) = body.windows(2).position(|window| window == b"\r\n") else {
+                break;
+            };
+            let size_text = String::from_utf8_lossy(&body[..line_end]);
+            let Some(size) = usize::from_str_radix(size_text.trim(), 16)
+                .ok()
+                .filter(|size| *size > 0)
+            else {
+                break;
+            };
+            let start = line_end + 2;
+            let end = (start + size).min(body.len());
+            decoded.extend_from_slice(&body[start..end]);
+            let next = (end + 2).min(body.len());
+            body = &body[next..];
+        }
+        let value = serde_json::from_slice(&decoded).unwrap_or(Value::Null);
+        return (status, value);
+    }
+    (status, serde_json::from_slice(body).unwrap_or(Value::Null))
+}
+
+fn roundtrip_request(address: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
+    let raw = request_with_body_bytes(address, method, path, None, body);
+    roundtrip_json(&raw)
+}
+
+fn find_by_id<'a>(value: &'a Value, id: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => {
+            if map.get("id").and_then(Value::as_str) == Some(id)
+                || map.get("credential_id").and_then(Value::as_str) == Some(id)
+            {
+                return Some(value);
+            }
+            map.values().find_map(|child| find_by_id(child, id))
+        }
+        Value::Array(items) => items.iter().find_map(|child| find_by_id(child, id)),
+        _ => None,
+    }
+}
+
+fn find_u64(value: &Value, key: &str) -> Option<i64> {
+    match value {
+        Value::Object(map) => {
+            if let Some(found) = map.get(key).and_then(Value::as_i64) {
+                return Some(found);
+            }
+            map.values().find_map(|child| find_u64(child, key))
+        }
+        Value::Array(items) => items.iter().find_map(|child| find_u64(child, key)),
+        _ => None,
+    }
+}
+
+fn contains_amount(value: &Value, key: &str, amount: i64) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.get(key).and_then(Value::as_i64) == Some(amount)
+                || map
+                    .values()
+                    .any(|child| contains_amount(child, key, amount))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|child| contains_amount(child, key, amount)),
+        _ => false,
+    }
+}
+
+#[test]
+fn write_path_roundtrips_are_consistent_on_a_fresh_authority() {
+    let root = scratch("roundtrip-census");
+    let proj_a = root.join("proj-a");
+    let proj_b = root.join("proj-b");
+    for dir in [&proj_a, &proj_b] {
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+    }
+    let proj_a = std::fs::canonicalize(&proj_a)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let proj_b = std::fs::canonicalize(&proj_b)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let authority = fake_authority_for_project(Some(root.join("authority")));
+    let server = start_server_in(root, authority.port, |_, _| {});
+    let addr = server.address;
+
+    // Billing money movement is visible in both wallet and ledger reads. A
+    // deposit needs a real tenant user, so create one over HTTP first.
+    let (status, user_created) = roundtrip_request(
+        addr,
+        "POST",
+        "/api/v4/users",
+        &json!({
+            "email": "roundtrip-census@example.com",
+            "password": "roundtrip-census-password",
+            "display_name": "Roundtrip Census",
+            "role": "user",
+        })
+        .to_string(),
+    );
+    assert_eq!(status, 201, "user create: {user_created}");
+    let billing_user = user_created["data"]["id"]
+        .as_str()
+        .or_else(|| user_created["data"]["user"]["id"].as_str())
+        .or_else(|| user_created["data"]["user_id"].as_str())
+        .unwrap_or_else(|| panic!("created user id in {user_created}"))
+        .to_owned();
+    let wallet_path = format!("/api/v4/billing/wallet?user_id={billing_user}");
+    let ledger_path = format!("/api/v4/billing/ledger?user_id={billing_user}");
+    let (status, wallet_before) = roundtrip_request(addr, "GET", &wallet_path, "");
+    assert_eq!(status, 200, "wallet before: {wallet_before}");
+    let balance_before = find_u64(&wallet_before, "balance_micro").expect("wallet balance");
+    let (status, deposit) = roundtrip_request(
+        addr,
+        "POST",
+        "/api/v4/billing/deposit",
+        &json!({"user_id": billing_user, "amount_micro": 1_000_000, "note": "roundtrip-census"})
+            .to_string(),
+    );
+    assert_eq!(status, 201, "deposit: {deposit}");
+    let (status, wallet_after) = roundtrip_request(addr, "GET", &wallet_path, "");
+    assert_eq!(status, 200, "wallet after: {wallet_after}");
+    assert_eq!(
+        find_u64(&wallet_after, "balance_micro"),
+        Some(balance_before + 1_000_000),
+        "wallet must reflect the deposit"
+    );
+    let (status, ledger) = roundtrip_request(addr, "GET", &ledger_path, "");
+    assert_eq!(status, 200, "ledger: {ledger}");
+    assert!(
+        contains_amount(&ledger, "amount_micro", 1_000_000),
+        "ledger must contain the deposit entry: {ledger}"
+    );
+
+    // Project recent entries survive add -> relink -> clear state transitions.
+    let (status, recent_add) = roundtrip_request(
+        addr,
+        "POST",
+        "/api/v4/project/recent",
+        &json!({"path": proj_a}).to_string(),
+    );
+    assert_eq!(status, 200, "recent add: {recent_add}");
+    let (status, recent_list) = roundtrip_request(addr, "GET", "/api/v4/project/recent", "");
+    assert_eq!(status, 200, "recent list: {recent_list}");
+    assert!(
+        recent_list.to_string().contains(&proj_a),
+        "recent list must contain the added path: {recent_list}"
+    );
+    let (status, relink) = roundtrip_request(
+        addr,
+        "POST",
+        "/api/v4/project/recent/relink",
+        &json!({"oldPath": proj_a, "newPath": proj_b}).to_string(),
+    );
+    assert_eq!(status, 200, "relink: {relink}");
+    assert_eq!(
+        relink["data"]["project"]["path"], proj_b,
+        "relink must report the new path: {relink}"
+    );
+    let (status, recent_list) = roundtrip_request(addr, "GET", "/api/v4/project/recent", "");
+    assert_eq!(status, 200, "recent after relink: {recent_list}");
+    let recent_text = recent_list.to_string();
+    assert!(
+        recent_text.contains(&proj_b),
+        "recent must contain relinked path"
+    );
+    assert!(
+        !recent_text.contains(&proj_a),
+        "recent must not contain the old path after relink: {recent_list}"
+    );
+    let (status, recent_clear) = roundtrip_request(addr, "DELETE", "/api/v4/project/recent", "");
+    assert_eq!(status, 200, "recent clear: {recent_clear}");
+    let (status, recent_list) = roundtrip_request(addr, "GET", "/api/v4/project/recent", "");
+    assert_eq!(status, 200, "recent after clear: {recent_list}");
+    assert!(
+        !recent_list.to_string().contains(&proj_b),
+        "recent must be empty after clear: {recent_list}"
+    );
+
+    // API keys are listable after creation and gone after deletion.
+    let (status, key_created) = roundtrip_request(
+        addr,
+        "POST",
+        "/api/v4/keys",
+        r#"{"name":"roundtrip-census-key","scopes":["chat"]}"#,
+    );
+    assert_eq!(status, 201, "key create: {key_created}");
+    let key_id = key_created["data"]["key"]["id"]
+        .as_str()
+        .or_else(|| key_created["data"]["key"]["credential_id"].as_str())
+        .unwrap_or_else(|| panic!("created key id in {key_created}"))
+        .to_owned();
+    assert!(
+        key_created["data"]["token"]
+            .as_str()
+            .is_some_and(|token| token.starts_with("tofu_live_")),
+        "created key must carry its one-time token: {key_created}"
+    );
+    let (status, keys_list) = roundtrip_request(addr, "GET", "/api/v4/keys", "");
+    assert_eq!(status, 200, "keys list: {keys_list}");
+    assert!(
+        find_by_id(&keys_list, &key_id).is_some(),
+        "keys list must contain the created key: {keys_list}"
+    );
+    let (status, key_deleted) =
+        roundtrip_request(addr, "DELETE", &format!("/api/v4/keys/{key_id}"), "");
+    assert_eq!(status, 200, "key delete: {key_deleted}");
+    let (status, keys_list) = roundtrip_request(addr, "GET", "/api/v4/keys", "");
+    assert_eq!(status, 200, "keys after delete: {keys_list}");
+    assert!(
+        find_by_id(&keys_list, &key_id).is_none(),
+        "deleted key must not be listed: {keys_list}"
+    );
+
+    // Memory items survive create -> update -> toggle -> delete.
+    let (status, memory_created) = roundtrip_request(
+        addr,
+        "POST",
+        "/api/v4/memory",
+        r#"{"name":"Roundtrip Lesson","body":"Check error codes carefully.","scope":"global"}"#,
+    );
+    assert_eq!(status, 201, "memory create: {memory_created}");
+    let memory_id = memory_created["data"]["id"]
+        .as_str()
+        .expect("created memory id")
+        .to_owned();
+    let (status, memory_updated) = roundtrip_request(
+        addr,
+        "PUT",
+        &format!("/api/v4/memory/{memory_id}"),
+        r#"{"name":"Roundtrip Lesson Updated","body":"Check RFC 7807 codes."}"#,
+    );
+    assert_eq!(status, 200, "memory update: {memory_updated}");
+    assert_eq!(
+        memory_updated["data"]["name"], "Roundtrip Lesson Updated",
+        "memory update response: {memory_updated}"
+    );
+    let (status, memory_toggled) = roundtrip_request(
+        addr,
+        "POST",
+        &format!("/api/v4/memory/{memory_id}/toggle"),
+        "{}",
+    );
+    assert_eq!(status, 200, "memory toggle: {memory_toggled}");
+    assert_eq!(
+        memory_toggled["data"]["enabled"], false,
+        "toggle result: {memory_toggled}"
+    );
+    let (status, memory_list) = roundtrip_request(addr, "GET", "/api/v4/memory", "");
+    assert_eq!(status, 200, "memory list: {memory_list}");
+    let stored = find_by_id(&memory_list, &memory_id).expect("memory must be listed");
+    assert_eq!(
+        stored["name"], "Roundtrip Lesson Updated",
+        "stored memory: {stored}"
+    );
+    assert_eq!(
+        stored["enabled"], false,
+        "stored memory must reflect toggle: {stored}"
+    );
+    let (status, memory_deleted) =
+        roundtrip_request(addr, "DELETE", &format!("/api/v4/memory/{memory_id}"), "");
+    assert_eq!(status, 200, "memory delete: {memory_deleted}");
+    let (status, memory_list) = roundtrip_request(addr, "GET", "/api/v4/memory", "");
+    assert_eq!(status, 200, "memory list after delete: {memory_list}");
+    assert!(
+        find_by_id(&memory_list, &memory_id).is_none(),
+        "deleted memory must not be listed: {memory_list}"
+    );
+}
+
 #[test]
 fn scheduler_manual_trigger_reaches_the_authority_through_the_standalone_server() {
     let authority = fake_authority();

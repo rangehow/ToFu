@@ -65,14 +65,37 @@ fn round_trip(sqlite: bool) {
         let sequence = provider_round.fetch_add(1, Ordering::SeqCst);
         let messages = request["messages"].as_array().unwrap();
         if (3..=9).contains(&sequence) {
+            // The admitted-facts basis is injected as a context block in a
+            // user message (previously a system message). Tool results also
+            // carry facts, so exclude tool-role messages.
             let basis = messages
                 .iter()
-                .filter(|message| message["role"] == "system")
+                .filter(|message| message["role"] != "tool")
                 .filter_map(|message| message["content"].as_str())
                 .flat_map(str::lines)
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .find(|message| message["facts"].is_array())
-                .expect("the admitted facts in the actual provider request");
+                .find(|message| {
+                    message["facts"].is_array() && message.get("revision").is_some()
+                })
+                .unwrap_or_else(|| {
+                    let rendered: Vec<String> = messages
+                        .iter()
+                        .map(|message| {
+                            format!(
+                                "{}:{}",
+                                message["role"],
+                                message["content"]
+                                    .to_string()
+                                    .chars()
+                                    .take(400)
+                                    .collect::<String>()
+                            )
+                        })
+                        .collect();
+                    panic!(
+                        "the admitted facts in the actual provider request at sequence {sequence}; messages: {rendered:?}"
+                    )
+                });
             let expected_revision = [1, 1, 2, 3, 3, 3, 4][sequence - 3];
             assert_eq!(basis["revision"], expected_revision);
             assert_eq!(basis["facts"].as_array().unwrap().len(), expected_revision);

@@ -5139,7 +5139,12 @@ fn public_browser_reply_quotes_reach_the_resident_model_and_regenerate() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|message| { message["role"] == "user" && message["content"] == text }),
+                .any(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|content| content == text || content.ends_with(text))
+                }),
             "{request}"
         );
     };

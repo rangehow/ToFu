@@ -514,11 +514,9 @@ pub(crate) fn stable_fields(
     let content = text_of(projection, "content");
     let thinking = text_of(projection, "thinking");
     if segments_missing_tool_round(&segments, projection.get("toolRounds")) {
-        if status != "running" {
-            return Err(integrity(
-                "stored turn projection is missing live tool segments",
-            ));
-        }
+        // Mirror the SQL authority: a terminal patch whose segments lag its
+        // tool rounds is completed from the rounds themselves instead of
+        // rejecting the record, which would strand the turn forever.
         // The producer materializes the live prose prefix before absent tool
         // blocks. Preserve existing order/identities and count repeated call
         // IDs, which can recur across continued provider attempts.
@@ -807,6 +805,29 @@ mod tests {
     /// Event recording tests and applies the normalization from borrowed
     /// fields instead of a copied Turn; that is exact only while the stable
     /// view differs from its input in `fileChanges`/`segments` alone.
+    #[test]
+    fn terminal_projection_synthesizes_missing_tool_segments_from_rounds() {
+        let projection = json!({
+            "content": "done",
+            "thinking": "",
+            "segments": [],
+            "toolRounds": [{"toolCallId": "call_1", "toolName": "read_files", "status": "completed"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let fields = stable_fields(&projection, "assistant", "completed").unwrap();
+        let Value::Array(segments) = &fields.segments else {
+            panic!("segments must be an array: {:?}", fields.segments);
+        };
+        assert!(
+            segments
+                .iter()
+                .any(|segment| segment["type"] == "tool_use" && segment["id"] == "call_1"),
+            "terminal projection must synthesize the missing tool block: {segments:?}"
+        );
+    }
+
     #[test]
     fn borrowed_stable_fields_reproduce_the_stable_view() {
         let cases = [

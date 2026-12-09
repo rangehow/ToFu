@@ -154,6 +154,9 @@ fn run_bounded(
     let Some(program) = argv.first() else {
         return Err(format!("{failure_subject} has no command"));
     };
+    if CANCELLED.load(Ordering::SeqCst) {
+        return Err(format!("{failure_subject} cancelled"));
+    }
     let scratch = scratch_dir("child").map_err(|error| format!("{failure_subject}: {error}"))?;
     let stdout_path = scratch.join("stdout.log");
     let stderr_path = scratch.join("stderr.log");
@@ -583,8 +586,22 @@ fn build_native_engine_candidate(
     environment: &Env,
 ) -> Result<PathBuf, String> {
     let staging = project.join(tofu_manager::native_engine::ENGINE_PREPARATION_TARGET);
+    let mut build_environment = envpolicy::process_environment();
+    for key in [
+        "CARGO_HOME",
+        "HOME",
+        "PATH",
+        "RUSTC",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+    ] {
+        if let Some(value) = environment.get(key) {
+            build_environment.insert(key.into(), value.clone());
+        }
+    }
+    let cargo = tofu_manager::runtime_binaries::resolve_cargo_for_build(&mut build_environment);
     let argv: Vec<String> = vec![
-        "cargo".into(),
+        cargo,
         "build".into(),
         "--locked".into(),
         "--offline".into(),
@@ -596,18 +613,6 @@ fn build_native_engine_candidate(
         "--target-dir".into(),
         staging.to_string_lossy().into_owned(),
     ];
-    let mut build_environment = envpolicy::process_environment();
-    for key in [
-        "CARGO_HOME",
-        "PATH",
-        "RUSTC",
-        "RUSTUP_HOME",
-        "RUSTUP_TOOLCHAIN",
-    ] {
-        if let Some(value) = environment.get(key) {
-            build_environment.insert(key.into(), value.clone());
-        }
-    }
     let output = run_bounded(
         &argv,
         source_root,
@@ -794,4 +799,87 @@ pub fn cmd_prepare_frontend(config: &CtlConfig, args: &[String]) -> i32 {
 /// diagnostics. Kept public so the Python shims and their tests agree.
 pub fn build_hint() -> &'static str {
     BUILD_HINT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_exec(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn write_fake_toolchain(bin_dir: &Path) {
+        make_exec(&bin_dir.join("rustc"), "#!/bin/sh\nprintf 'rustc-ok\\n'\n");
+        make_exec(
+            &bin_dir.join("cargo"),
+            r#"#!/bin/sh
+set -eu
+rustc_out="$(rustc --version)"
+while [ "$1" != '--target-dir' ]; do shift; done
+target="$2"
+printf '%s' "$rustc_out" > "$target/release/tofu-db"
+"#,
+        );
+    }
+
+    #[test]
+    fn build_native_engine_candidate_resolves_cargo_home_with_stripped_path() {
+        let root = scratch_dir("cargo-home-test").unwrap();
+        let empty_bin = root.join("empty-bin");
+        let cargo_home = root.join("cargo-home");
+        let staging_release = root
+            .join(tofu_manager::native_engine::ENGINE_PREPARATION_TARGET)
+            .join("release");
+        fs::create_dir_all(&empty_bin).unwrap();
+        fs::create_dir_all(&staging_release).unwrap();
+        write_fake_toolchain(&cargo_home.join("bin"));
+
+        let env = Env::from([
+            ("PATH".into(), empty_bin.to_string_lossy().into_owned()),
+            (
+                "CARGO_HOME".into(),
+                cargo_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "HOME".into(),
+                root.join("no-home").to_string_lossy().into_owned(),
+            ),
+        ]);
+        let candidate = build_native_engine_candidate(&root, &root, &env).unwrap();
+        assert_eq!(candidate, staging_release.join("tofu-db"));
+        assert_eq!(fs::read_to_string(&candidate).unwrap(), "rustc-ok");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn build_native_engine_candidate_resolves_home_dot_cargo_with_stripped_path() {
+        let root = scratch_dir("home-cargo-test").unwrap();
+        let empty_bin = root.join("empty-bin");
+        let fake_home = root.join("fake-home");
+        let staging_release = root
+            .join(tofu_manager::native_engine::ENGINE_PREPARATION_TARGET)
+            .join("release");
+        fs::create_dir_all(&empty_bin).unwrap();
+        fs::create_dir_all(&staging_release).unwrap();
+        write_fake_toolchain(&fake_home.join(".cargo/bin"));
+
+        let env = Env::from([
+            ("PATH".into(), empty_bin.to_string_lossy().into_owned()),
+            // Explicitly clear any host CARGO_HOME so resolution uses HOME/.cargo/bin.
+            ("CARGO_HOME".into(), String::new()),
+            ("HOME".into(), fake_home.to_string_lossy().into_owned()),
+        ]);
+        let candidate = build_native_engine_candidate(&root, &root, &env).unwrap();
+        assert_eq!(candidate, staging_release.join("tofu-db"));
+        assert_eq!(fs::read_to_string(&candidate).unwrap(), "rustc-ok");
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

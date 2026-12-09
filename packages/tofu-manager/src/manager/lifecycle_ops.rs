@@ -14,7 +14,6 @@ use crate::preparation::{self, Parts};
 use crate::procfs::{self, hostname};
 use crate::timing::{now, sleep, Deadline};
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 impl LifecycleManager {
@@ -481,12 +480,7 @@ impl LifecycleManager {
         requested_at: Option<f64>,
         engine_override: Option<&Value>,
     ) -> Object {
-        self.prewarm_cancel.store(true, Ordering::SeqCst);
-        let _preparation = self
-            .restart_preparation
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        self.prewarm_cancel.store(false, Ordering::SeqCst);
+        let _preparation = self.acquire_restart_preparation();
         let started = Instant::now();
         let (launch_env, preparation_args, configuration) = {
             let mut s = self.lock();

@@ -233,9 +233,10 @@ pub struct LifecycleManager {
     pub failure_window: f64,
     pub max_failures: i64,
     inner: Mutex<Inner>,
+    /// Lock order across lifecycle preparation:
+    /// `restart_preparation` -> `prewarm_gate` -> `inner`.
     restart_preparation: Mutex<()>,
-    prewarm_active: AtomicBool,
-    prewarm_cancel: AtomicBool,
+    prewarm_gate: Mutex<prewarm::PrewarmGate>,
     closed: AtomicBool,
     /// `(closed, monitor_running)` synchronized with `close()` so the monitor
     /// thread wakes immediately and finishes any in-flight subprocess (`ss`)
@@ -303,8 +304,7 @@ impl LifecycleManager {
             }),
             closed: AtomicBool::new(false),
             restart_preparation: Mutex::new(()),
-            prewarm_active: AtomicBool::new(false),
-            prewarm_cancel: AtomicBool::new(false),
+            prewarm_gate: Mutex::new(prewarm::PrewarmGate::default()),
             monitor_sync: (Mutex::new((false, false)), Condvar::new()),
             project,
         };

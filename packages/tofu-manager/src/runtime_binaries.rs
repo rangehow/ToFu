@@ -196,14 +196,97 @@ fn git_revision(project: &Path, environment: &Env) -> Result<Option<String>, Str
     }
 }
 
+/// Resolve the `cargo` executable for a build environment in order:
+/// `PATH` entries in `build_environment`, `CARGO_HOME/bin/cargo`,
+/// `HOME/.cargo/bin/cargo`, then bare `"cargo"`.
+///
+/// Whenever `cargo` resolves to an explicit path whose parent directory is not
+/// yet in `build_environment["PATH"]`, prepend that parent directory to `PATH`
+/// so child `rustc`, `rustup`, and build scripts also resolve under minimal
+/// service environments (such as cron or systemd).
+pub fn resolve_cargo_for_build(build_environment: &mut Env) -> String {
+    let mut resolved: Option<PathBuf> = None;
+
+    if let Some(path_var) = build_environment.get("PATH").filter(|v| !v.is_empty()) {
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join("cargo");
+            if server_binary::is_executable_file(&candidate) {
+                resolved = Some(candidate);
+                break;
+            }
+        }
+    }
+
+    if resolved.is_none() {
+        if let Some(cargo_home) = build_environment
+            .get("CARGO_HOME")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            let candidate = PathBuf::from(cargo_home).join("bin").join("cargo");
+            if server_binary::is_executable_file(&candidate) {
+                resolved = Some(candidate);
+            }
+        }
+    }
+
+    if resolved.is_none() {
+        if let Some(home) = build_environment
+            .get("HOME")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            let candidate = PathBuf::from(home).join(".cargo").join("bin").join("cargo");
+            if server_binary::is_executable_file(&candidate) {
+                resolved = Some(candidate);
+            }
+        }
+    }
+
+    let Some(cargo_path) = resolved else {
+        return "cargo".to_owned();
+    };
+
+    if let Some(parent) = cargo_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let existing = build_environment
+            .get("PATH")
+            .map(String::as_str)
+            .unwrap_or_default();
+        let already_present = std::env::split_paths(existing).any(|entry| entry == parent);
+        if !already_present {
+            let mut entries = vec![parent.to_path_buf()];
+            entries.extend(
+                std::env::split_paths(existing).filter(|entry| !entry.as_os_str().is_empty()),
+            );
+            let joined = std::env::join_paths(&entries)
+                .map(|os| os.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| {
+                    if existing.is_empty() {
+                        parent.to_string_lossy().into_owned()
+                    } else {
+                        format!("{}:{existing}", parent.display())
+                    }
+                });
+            build_environment.insert("PATH".to_owned(), joined);
+        }
+    }
+
+    cargo_path.to_string_lossy().into_owned()
+}
+
 fn run_cargo(
     snapshot: &Path,
     environment: &Env,
     target: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
+    let mut build_environment = environment.clone();
+    let cargo = resolve_cargo_for_build(&mut build_environment);
     let argv = vec![
-        "cargo".into(),
+        cargo,
         "build".into(),
         "--release".into(),
         "--locked".into(),
@@ -222,7 +305,7 @@ fn run_cargo(
     child::run(Spec {
         argv,
         cwd: snapshot,
-        environment,
+        environment: &build_environment,
         timeout: ARTIFACT_PREPARATION_SECONDS,
         progress: Some("Build runtime generation"),
         termination_grace: PREFLIGHT_TERMINATION_GRACE,
@@ -819,6 +902,118 @@ done
                 .map(String::as_str),
             Some("/pins/sql-authority")
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn write_toolchain_stubs(bin_dir: &Path) {
+        make_exec(
+            &bin_dir.join("rustc"),
+            "#!/bin/sh\nprintf 'rustc-from-prepended-path\\n'\n",
+        );
+        make_exec(
+            &bin_dir.join("cargo"),
+            r#"#!/bin/sh
+set -eu
+rustc_out="$(rustc --version)"
+while [ "$1" != '--target-dir' ]; do shift; done
+target="$2"
+printf '%s' "$rustc_out" > "$target/release/rustc-probe.txt"
+"#,
+        );
+    }
+
+    #[test]
+    fn run_cargo_resolves_cargo_home_bin_and_prepends_path_when_path_is_stripped() {
+        let root = scratch("cargo-home");
+        let empty_bin = root.join("empty-bin");
+        let cargo_home = root.join("cargo-home");
+        let cargo_bin = cargo_home.join("bin");
+        let target = root.join("target");
+        fs::create_dir_all(&empty_bin).unwrap();
+        fs::create_dir_all(target.join("release")).unwrap();
+        write_toolchain_stubs(&cargo_bin);
+
+        let mut env = Env::from([
+            ("PATH".into(), empty_bin.to_string_lossy().into_owned()),
+            (
+                "CARGO_HOME".into(),
+                cargo_home.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let mut resolved_env = env.clone();
+        let resolved = resolve_cargo_for_build(&mut resolved_env);
+        assert_eq!(PathBuf::from(&resolved), cargo_bin.join("cargo"));
+        let path_entries: Vec<PathBuf> =
+            std::env::split_paths(resolved_env.get("PATH").unwrap()).collect();
+        assert_eq!(path_entries.first(), Some(&cargo_bin));
+        assert!(path_entries.contains(&empty_bin));
+
+        // Running `run_cargo` directly with the stripped PATH must find both
+        // `cargo` and sibling `rustc` via the prepended PATH entry.
+        run_cargo(&root, &env, &target, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("release/rustc-probe.txt")).unwrap(),
+            "rustc-from-prepended-path"
+        );
+
+        // If PATH already contains cargo_bin, resolve_cargo_for_build does not
+        // duplicate it.
+        env.insert(
+            "PATH".into(),
+            format!("{}:{}", cargo_bin.display(), empty_bin.display()),
+        );
+        let before_path = env.get("PATH").cloned().unwrap();
+        let resolved_again = resolve_cargo_for_build(&mut env);
+        assert_eq!(PathBuf::from(resolved_again), cargo_bin.join("cargo"));
+        assert_eq!(env.get("PATH").unwrap(), &before_path);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn run_cargo_resolves_home_dot_cargo_bin_and_falls_back_cleanly() {
+        let root = scratch("home-cargo");
+        let empty_bin = root.join("empty-bin");
+        let fake_home = root.join("fake-home");
+        let cargo_bin = fake_home.join(".cargo/bin");
+        let target = root.join("target");
+        fs::create_dir_all(&empty_bin).unwrap();
+        fs::create_dir_all(target.join("release")).unwrap();
+        write_toolchain_stubs(&cargo_bin);
+
+        let env = Env::from([
+            ("PATH".into(), empty_bin.to_string_lossy().into_owned()),
+            ("HOME".into(), fake_home.to_string_lossy().into_owned()),
+        ]);
+        let mut resolved_env = env.clone();
+        let resolved = resolve_cargo_for_build(&mut resolved_env);
+        assert_eq!(PathBuf::from(&resolved), cargo_bin.join("cargo"));
+        assert_eq!(
+            std::env::split_paths(resolved_env.get("PATH").unwrap()).next(),
+            Some(cargo_bin.clone())
+        );
+
+        run_cargo(&root, &env, &target, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("release/rustc-probe.txt")).unwrap(),
+            "rustc-from-prepended-path"
+        );
+
+        // When no cargo executable exists anywhere, fall back to bare "cargo"
+        // without mutating PATH.
+        let mut bare_env = Env::from([
+            ("PATH".into(), empty_bin.to_string_lossy().into_owned()),
+            (
+                "HOME".into(),
+                root.join("missing-home").to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert_eq!(resolve_cargo_for_build(&mut bare_env), "cargo");
+        assert_eq!(
+            bare_env.get("PATH").unwrap(),
+            &empty_bin.to_string_lossy().into_owned()
+        );
+
         let _ = fs::remove_dir_all(root);
     }
 }

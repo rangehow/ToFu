@@ -1490,6 +1490,159 @@ fn ctl_ensure_checks_allowlist_and_reloads_stale_manager() {
 }
 
 #[test]
+fn ctl_ensure_skips_reload_without_matching_candidate_and_reloads_once_built() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project_dir = TempDir::new("ctl-ensure-unbuilt");
+    init_fake_project(project_dir.path());
+    // Populate the minimal `tofu-manager` source-checkout inputs so
+    // `checkout_source_fingerprint` computes a disk fingerprint.
+    fs::create_dir_all(project_dir.path().join("packages/tofu-manager/src")).unwrap();
+    fs::create_dir_all(project_dir.path().join("contracts")).unwrap();
+    fs::write(project_dir.path().join("Cargo.lock"), "# lock\n").unwrap();
+    fs::write(
+        project_dir.path().join("packages/tofu-manager/Cargo.toml"),
+        "[package]\nname = \"tofu-manager\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.path().join("packages/tofu-manager/build.rs"),
+        "fn main() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.path().join("packages/tofu-manager/src/lib.rs"),
+        "// unbuilt edit\n",
+    )
+    .unwrap();
+    fs::write(
+        project_dir.path().join("contracts/resource_policy_v1.json"),
+        "{}\n",
+    )
+    .unwrap();
+    fs::write(project_dir.path().join("contracts/storage_v2.json"), "{}\n").unwrap();
+
+    let canonical = fs::canonicalize(project_dir.path()).unwrap();
+    let project_str = canonical.to_string_lossy().into_owned();
+    let expected_fp = tofu_manager::fingerprint::supervisor_source_fingerprint(&canonical);
+    let old_fp = "2".repeat(64);
+    assert_ne!(expected_fp, old_fp);
+
+    // Install a stale published binary so disk candidates exist but none match expected_fp.
+    let published_dir = canonical.join("data/releases/manager-current");
+    fs::create_dir_all(&published_dir).unwrap();
+    let published_bin = published_dir.join("tofu-manager");
+    fs::write(
+        &published_bin,
+        format!("#!/bin/sh\nprintf '%s\\n' '{old_fp}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&published_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let reloaded = Arc::new(AtomicBool::new(false));
+    let reloaded_srv = reloaded.clone();
+    let proj_srv = project_str.clone();
+    let fp_srv = expected_fp.clone();
+    let old_fp_srv = old_fp.clone();
+    let mgr = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/health") => {
+            let fp = if reloaded_srv.load(Ordering::SeqCst) {
+                fp_srv.as_str()
+            } else {
+                old_fp_srv.as_str()
+            };
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "projects": [proj_srv],
+                    "managerPid": 654,
+                    "implementation": "rust",
+                    "protocolVersion": 2,
+                    "sourceFingerprint": fp,
+                }),
+            )
+        }
+        ("POST", "/reload") => {
+            assert_eq!(req.body["expectedFingerprint"], json!(fp_srv));
+            reloaded_srv.store(true, Ordering::SeqCst);
+            (
+                202,
+                json!({"ok": true, "reloading": true, "sourceFingerprint": fp_srv}),
+            )
+        }
+        _ => (404, json!({"ok": false})),
+    });
+
+    // 1. No candidate binary matches expected_fp: `ctl ensure` succeeds without
+    //    spamming `POST /reload` (preventing the 60s 409 storm).
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "ensure",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &mgr.port.to_string(),
+            "--json",
+        ])
+        .env_remove("TOFU_MANAGER_BINARY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let health: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(health["sourceFingerprint"], json!(old_fp));
+    assert!(
+        !mgr.requests().iter().any(|r| r.path == "/reload"),
+        "ensure must not spam POST /reload when no matching candidate binary is built"
+    );
+
+    // 2. Once `target/release/tofu-manager` is built with expected_fp, `ctl ensure`
+    //    immediately triggers POST /reload and waits for the refreshed generation.
+    let target_release = canonical.join("target/release");
+    fs::create_dir_all(&target_release).unwrap();
+    let built_bin = target_release.join("tofu-manager");
+    fs::write(
+        &built_bin,
+        format!("#!/bin/sh\nprintf '%s\\n' '{expected_fp}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&built_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let out = Command::new(tofu_bin())
+        .args([
+            "ctl",
+            "ensure",
+            "--project",
+            &project_str,
+            "--supervisor-port",
+            &mgr.port.to_string(),
+            "--json",
+        ])
+        .env_remove("TOFU_MANAGER_BINARY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let refreshed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(refreshed["sourceFingerprint"], json!(expected_fp));
+    assert_eq!(
+        mgr.requests()
+            .iter()
+            .filter(|r| r.path == "/reload")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn ctl_install_recovery_dry_run_and_conflict_refusal() {
     let project_dir = TempDir::new("ctl-install-rec");
     init_fake_project(project_dir.path());

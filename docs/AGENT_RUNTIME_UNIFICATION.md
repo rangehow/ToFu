@@ -494,6 +494,24 @@ atomically under an exclusive lock — never executing a downloaded script.
 After install the card re-probes and publishes the fresh catalog to the
 picker via `tofu:ext-models`, so no restart or manual config is needed.
 
+**Generation coherence hardening (2026-12-10).** The incident that motivated
+this design had three layers of skew: uncommitted code (invisible to
+generation builds, which materialize the committed revision), a server-only
+restart that kept the old engine, and live-checkout frontend assets served
+beside older binaries. Fixes landed: ordinary project chats are admitted
+for ACP turns with named blockers instead of one opaque refusal; the
+manager serves the generation snapshot's own `static/` + `index.html`
+(`TOFU_FRONT_STATIC`/`TOFU_FRONT_INDEX` pinned by `PreparedRuntime::apply`
+unless the operator set them); `server-config` carries a `runtime` block
+(`generation`, `sourceRevision`, `antigravityReady`, `opencodeReady`) so
+surfaces can distinguish a missing CLI from an outdated engine; picker and
+settings-card stale-engine states render an explicit "runtime outdated"
+notice with an update action; and the update panel's restart button reads
+"Update runtime & restart" whenever a prepared generation's revision
+differs from the running commit. Manager restart remains one approval →
+prepare → atomic switch of server+engine+storage; builds run in the
+background prewarm/monitor while the current generation keeps serving.
+
 ## Verification
 
 ```sh

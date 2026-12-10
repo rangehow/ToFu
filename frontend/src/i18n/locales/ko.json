@@ -7669,6 +7669,8 @@
   "update.commitPending": "Running {running} · checked out {checkout}",
   "update.diverged": "Local commits have diverged from the update source; merge them on the host before updating.",
   "update.restartToLoad": "A newer checkout is on disk but not loaded. Restart to load it.",
+  "update.runtimeRestartBtn": "Update runtime & restart",
+  "update.runtimeRestartHint": "Builds the prepared runtime generation and switches server, engine and storage together. The current build keeps serving until the switch.",
   "update.prewarmPending": "The new runtime is being prepared in the background; the first restart may still need to build.",
   "update.prewarmReady": "The new runtime is already prepared; restarting should take about a minute.",
   "update.prewarmFailed": "Background preparation failed: {error}. The next restart will rebuild.",

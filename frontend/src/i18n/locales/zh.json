@@ -5294,6 +5294,8 @@
   "update.restartTimeout": "启动耗时较长，正在持续检查；服务就绪后会提示刷新。",
   "update.restartTitle": "正在重启服务器",
   "update.restartToLoad": "磁盘上已有更新的代码，但当前进程尚未加载；重启即可生效。",
+  "update.runtimeRestartBtn": "更新运行时并重启",
+  "update.runtimeRestartHint": "构建已准备好的运行时 generation 并一次性切换 server、engine 与存储；切换前当前版本继续服务。",
   "update.restartUnreachable": "服务器仍未恢复。如果一直无法连接，说明重启在主机上失败了：请在主机上运行 python3 serverctl.py status 查看原因，或运行 python3 serverctl.py restart -y 重试。本页面会继续检查。",
   "update.restarting": "正在重启…",
   "update.retry": "重试",

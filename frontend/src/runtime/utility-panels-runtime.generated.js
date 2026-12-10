@@ -373,13 +373,21 @@ function _revisionSummary(r) {
     : '';
 }
 
-function _restartActionHtml() {
+function _restartActionHtml(r) {
+  // A prepared generation whose revision differs from the running commit is
+  // a generation switch (server+engine+storage together), not a plain
+  // process restart — name it so the click is never a surprise.
+  const prepared = r && r.runtime_prepared;
+  const pendingSwitch = !!(prepared && prepared.ready === true && prepared.revision
+    && r.running_commit && prepared.revision !== r.running_commit);
+  const label = pendingSwitch ? t('update.runtimeRestartBtn') : t('update.restartBtn');
+  const hint = pendingSwitch ? t('update.runtimeRestartHint') : t('update.restartHint');
   return '<button class="upd-apply-btn" id="updateRestartBtn" data-tofu-action="restartServer()">' +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
     'stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/>' +
     '<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>' +
-    escapeHtml(t('update.restartBtn')) + '</button>' +
-    '<p class="upd-hint">' + escapeHtml(t('update.restartHint')) + '</p>';
+    escapeHtml(label) + '</button>' +
+    '<p class="upd-hint">' + escapeHtml(hint) + '</p>';
 }
 
 /** Pre-restart "local edits will go live" banner. The /update/check payload's
@@ -470,12 +478,12 @@ function _renderUpdateDialogBody(r) {
       '<div class="upd-badge warn"><span class="upd-badge-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span><span>' +
       escapeHtml(t('update.dirty')) + '</span></div>' +
       (sample ? '<pre class="upd-files">' + sample + '</pre>' : '');
-    if (pendingCode) actionHtml += _restartActionHtml();
+    if (pendingCode) actionHtml += _restartActionHtml(r);
   } else if (r.update_available && !canApply) {
     actionHtml =
       '<div class="upd-badge warn"><span class="upd-badge-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></span><span>' +
       escapeHtml(t(r.diverged ? 'update.diverged' : 'update.applyBlocked')) + '</span></div>';
-    if (pendingCode) actionHtml += _restartActionHtml();
+    if (pendingCode) actionHtml += _restartActionHtml(r);
   } else if (r.update_available) {
     // A non-git deployment (exported copy / zip) updates via a downloaded
     // release-tarball overlay rather than git pull. Note the method so the
@@ -494,7 +502,7 @@ function _renderUpdateDialogBody(r) {
   } else if (pendingCode) {
     actionHtml =
       '<p class="upd-ready">' + escapeHtml(t('update.restartToLoad')) + '</p>' +
-      _restartActionHtml();
+      _restartActionHtml(r);
   }
 
   body.innerHTML =

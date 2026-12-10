@@ -32,6 +32,7 @@ impl StorageProjection for Projection {
                 .unwrap()
                 .clone(),
             patch_operations: None,
+            segments_stable: false,
             status: if terminal.is_some() {
                 "completed"
             } else {

@@ -738,7 +738,8 @@ export function openRemoteAccess(
       const det = document.createElement('details');
       det.className = 'devices-drawer__tech';
       const sum = document.createElement('summary');
-      sum.className = 'devices-drawer__tech-summary ui-disclosure';
+      sum.className = 'ui-disclosure';
+      sum.classList.add('devices-drawer__tech-summary');
       sum.textContent = t('devicesPage.remote.logsTitle');
       const pre = document.createElement('pre');
       pre.className = 'rh-gdrive__preview-code';

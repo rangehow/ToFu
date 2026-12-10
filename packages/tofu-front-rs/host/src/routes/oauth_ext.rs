@@ -74,6 +74,7 @@ enum OAuthExtRoute {
     AntigravityLogout,
     AntigravityLogin,
     AntigravityInstall,
+    OpencodeInstall,
     AccountsCommands,
 }
 
@@ -99,6 +100,7 @@ fn match_route(method: &Method, path: &str) -> Option<OAuthExtRoute> {
         (&Method::POST, "/api/v4/oauth/antigravity/install") => {
             Some(OAuthExtRoute::AntigravityInstall)
         }
+        (&Method::POST, "/api/v4/oauth/opencode/install") => Some(OAuthExtRoute::OpencodeInstall),
         (&Method::POST, "/api/v4/oauth/accounts/commands") => Some(OAuthExtRoute::AccountsCommands),
         _ => None,
     }
@@ -764,7 +766,8 @@ pub(crate) async fn handle(
         OAuthExtRoute::AntigravityVerify
         | OAuthExtRoute::AntigravityLogout
         | OAuthExtRoute::AntigravityLogin
-        | OAuthExtRoute::AntigravityInstall => {
+        | OAuthExtRoute::AntigravityInstall
+        | OAuthExtRoute::OpencodeInstall => {
             if !auth_ctx.has_scope("admin") {
                 return Some(v4_forbidden(
                     method,
@@ -785,6 +788,9 @@ pub(crate) async fn handle(
                 }
                 OAuthExtRoute::AntigravityInstall => {
                     "Install the Antigravity CLI from the signed-in Tofu browser."
+                }
+                OAuthExtRoute::OpencodeInstall => {
+                    "Install the OpenCode CLI from the signed-in Tofu browser."
                 }
                 _ => unreachable!(),
             };
@@ -826,6 +832,21 @@ pub(crate) async fn handle(
                         install(u64::try_from(owner).expect("personal owner is positive")).await
                     } else {
                         json!({"provider":"antigravity","status":"failed","reason":"install_failed"})
+                    };
+                    return Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &result,
+                        request_id,
+                    ));
+                }
+                OAuthExtRoute::OpencodeInstall => {
+                    let result = if !super::oauth::supports_antigravity(routes, auth_ctx) {
+                        json!({"provider":"opencode","status":"unsupported"})
+                    } else if let Some(install) = routes.opencode_installer.as_ref() {
+                        install(u64::try_from(owner).expect("personal owner is positive")).await
+                    } else {
+                        json!({"provider":"opencode","status":"failed","reason":"install_failed"})
                     };
                     return Some(v4_json_response(
                         method,

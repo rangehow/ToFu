@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_compaction::{
     anchor::MAX_PRESERVE_TURNS,
-    common::{estimate_total_tokens, is_request_message},
+    common::{estimate_msg_tokens, estimate_total_tokens, is_request_message},
     manual::{assemble_manual_plan_indices, manual_preserve_budget, raw_turn_boundary_from_costs},
     pipeline_resume::manual_stamp_summary_stats,
     receipt::build_compaction_receipt,
@@ -163,7 +163,12 @@ struct TextPlan {
 }
 
 fn plan(messages: &[Value], context: u64, output: u64) -> Result<TextPlan, TaskExecutionFailure> {
-    let tokens_before = estimate_total_tokens(messages);
+    // One estimation pass per message: the total is their sum and each
+    // per-request cost is a prefix-sum difference. The previous code
+    // re-estimated every message once for the total and again inside its
+    // request segment (twice the whole-history work per plan).
+    let per_message: Vec<usize> = messages.iter().map(estimate_msg_tokens).collect();
+    let tokens_before: usize = per_message.iter().sum();
     if tokens_before < MANUAL_COMPACT_MIN_TOKENS {
         return Err(nothing_to_compact());
     }
@@ -173,13 +178,19 @@ fn plan(messages: &[Value], context: u64, output: u64) -> Result<TextPlan, TaskE
         .filter(|(_, m)| is_request_message(m))
         .map(|(index, _)| index)
         .collect();
+    let prefix: Vec<usize> = std::iter::once(0)
+        .chain(per_message.iter().copied())
+        .scan(0, |acc, value| {
+            *acc += value;
+            Some(*acc)
+        })
+        .collect();
     let costs: Vec<i64> = requests
         .iter()
         .enumerate()
-        .map(|(index, start)| {
-            estimate_total_tokens(
-                &messages[*start..requests.get(index + 1).copied().unwrap_or(messages.len())],
-            ) as i64
+        .map(|(index, &start)| {
+            let end = requests.get(index + 1).copied().unwrap_or(messages.len());
+            (prefix[end] - prefix[start]) as i64
         })
         .collect();
     let input_window = context.saturating_sub(output);
@@ -325,12 +336,7 @@ fn summarize_once(
     prompt: Vec<Message>,
 ) -> (ProviderOutcome, u32) {
     provider.stream_with_stats(
-        &ProviderRequest {
-            allow_tools: false,
-            model,
-            messages: prompt,
-            round: 1,
-        },
+        &ProviderRequest::new(model, prompt, 1, false),
         &mut |_| {},
         &CancelToken::new(),
     )

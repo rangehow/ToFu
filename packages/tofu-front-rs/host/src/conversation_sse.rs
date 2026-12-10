@@ -26,7 +26,7 @@ use http::{HeaderMap, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -543,7 +543,12 @@ struct BrokerState {
     latest_sequence: HashMap<ScopeKey, i64>,
     stream_owners: HashMap<OwnerKey, Arc<ConversationWakeSubscription>>,
     owner_generations: HashMap<OwnerKey, i64>,
-    owner_order: VecDeque<OwnerKey>,
+    // Recency order as an ordered `(tick, key)` set plus a key->tick index:
+    // touching an owner is a remove+insert by tick instead of the previous
+    // linear position scan and memmove over the whole 4096-entry deque.
+    owner_order: BTreeSet<(u64, OwnerKey)>,
+    owner_ticks: HashMap<OwnerKey, u64>,
+    owner_clock: u64,
     owner_history_capacity: usize,
 }
 
@@ -554,16 +559,20 @@ impl BrokerState {
             latest_sequence: HashMap::new(),
             stream_owners: HashMap::new(),
             owner_generations: HashMap::new(),
-            owner_order: VecDeque::new(),
+            owner_order: BTreeSet::new(),
+            owner_ticks: HashMap::new(),
+            owner_clock: 0,
             owner_history_capacity: owner_history_capacity.max(1),
         }
     }
 
     fn touch_owner_order(&mut self, key: &OwnerKey) {
-        if let Some(position) = self.owner_order.iter().position(|item| item == key) {
-            self.owner_order.remove(position);
+        self.owner_clock += 1;
+        let tick = self.owner_clock;
+        if let Some(old_tick) = self.owner_ticks.insert(key.clone(), tick) {
+            self.owner_order.remove(&(old_tick, key.clone()));
         }
-        self.owner_order.push_back(key.clone());
+        self.owner_order.insert((tick, key.clone()));
     }
 
     fn trim_owner_history(&mut self) {
@@ -571,13 +580,14 @@ impl BrokerState {
             let removable = self
                 .owner_order
                 .iter()
-                .position(|key| !self.stream_owners.contains_key(key));
-            let Some(index) = removable else {
+                .find(|(_, key)| !self.stream_owners.contains_key(key))
+                .cloned();
+            let Some((tick, key)) = removable else {
                 return;
             };
-            if let Some(key) = self.owner_order.remove(index) {
-                self.owner_generations.remove(&key);
-            }
+            self.owner_order.remove(&(tick, key.clone()));
+            self.owner_ticks.remove(&key);
+            self.owner_generations.remove(&key);
         }
     }
 }
@@ -2678,24 +2688,41 @@ fn format_sse_frame(mode: FrameMode, event: &Value, cursor: Option<&str>) -> Byt
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("message");
-    let encoded_json = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
-    let mut out = String::with_capacity(encoded_json.len() + 96);
+    // Serialize the event straight into the frame buffer: the previous
+    // implementation built the JSON String, copied it into a second String,
+    // then copied that into Bytes — two full payload copies per SSE frame.
+    let mut out: Vec<u8> = Vec::with_capacity(96);
     if let Some(cursor) = cursor.filter(|value| !value.is_empty()) {
-        out.push_str("id: ");
-        out.push_str(cursor);
-        out.push('\n');
+        out.extend_from_slice(b"id: ");
+        out.extend_from_slice(cursor.as_bytes());
+        out.push(b'\n');
     }
-    out.push_str("event: ");
-    out.push_str(event_type);
-    out.push('\n');
+    out.extend_from_slice(b"event: ");
+    out.extend_from_slice(event_type.as_bytes());
+    out.push(b'\n');
     if let FrameMode::Multiplexed(index) = mode {
-        out.push_str("data: ");
-        out.push_str(&index.to_string());
-        out.push('\n');
+        out.extend_from_slice(b"data: ");
+        let mut digits = [0u8; 20];
+        let mut pos = digits.len();
+        let mut rest = index;
+        loop {
+            pos -= 1;
+            digits[pos] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&digits[pos..]);
+        out.push(b'\n');
     }
-    out.push_str("data: ");
-    out.push_str(&encoded_json);
-    out.push_str("\n\n");
+    out.extend_from_slice(b"data: ");
+    let json_start = out.len();
+    if serde_json::to_writer(&mut out, event).is_err() {
+        out.truncate(json_start);
+        out.extend_from_slice(b"{}");
+    }
+    out.extend_from_slice(b"\n\n");
     Bytes::from(out)
 }
 
@@ -2874,6 +2901,23 @@ mod tests {
 
         // Closing again is a no-op: the first reason stands.
         assert_eq!(broker.close_all("server_shutdown"), 0);
+    }
+
+    #[test]
+    fn sse_frame_bytes_match_reference_layout() {
+        let event = json!({"type": "turn.completed", "value": 1});
+        assert_eq!(
+            format_sse_frame(FrameMode::Single, &event, Some("cur_1")).as_ref(),
+            b"id: cur_1\nevent: turn.completed\ndata: {\"type\":\"turn.completed\",\"value\":1}\n\n"
+        );
+        assert_eq!(
+            format_sse_frame(FrameMode::Multiplexed(12), &event, None).as_ref(),
+            b"event: turn.completed\ndata: 12\ndata: {\"type\":\"turn.completed\",\"value\":1}\n\n"
+        );
+        assert_eq!(
+            format_sse_frame(FrameMode::Single, &json!({"x": 1}), Some("")).as_ref(),
+            b"event: message\ndata: {\"x\":1}\n\n"
+        );
     }
 
     #[test]

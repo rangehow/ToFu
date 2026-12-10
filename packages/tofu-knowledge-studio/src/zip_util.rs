@@ -7,12 +7,10 @@
 
 use flate2::read::DeflateDecoder;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-
-const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
-const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
-const EOCD_SIG: u32 = 0x0605_4b50;
-const ZIP64_EOCD_LOCATOR_SIG: u32 = 0x0706_4b50;
-const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+use tofu_bytes_util::zip::{
+    read_u16_le, read_u32_le, read_u64_le, CENTRAL_DIR_HEADER_SIG, EOCD_SIG, LOCAL_FILE_HEADER_SIG,
+    ZIP64_EOCD_LOCATOR_SIG, ZIP64_EOCD_SIG,
+};
 
 #[derive(Debug, Clone)]
 pub struct EocdInfo {
@@ -63,23 +61,6 @@ pub struct ZipReader<R: Read + Seek> {
     reader: R,
     pub eocd: EocdInfo,
     pub entries: Vec<ZipEntryInfo>,
-}
-
-fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
-    let s = data.get(off..off + 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
-    let s = data.get(off..off + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn read_u64_le(data: &[u8], off: usize) -> Option<u64> {
-    let s = data.get(off..off + 8)?;
-    Some(u64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
 }
 
 /// Inspect EOCD metadata directly from the tail of any `Read + Seek` source.

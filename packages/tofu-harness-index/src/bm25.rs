@@ -88,6 +88,16 @@ pub struct DocMeta {
     pub namespace: String,
 }
 
+/// Search-facing projection of [`DocMeta`]: everything ranking, filtering,
+/// and hit materialization needs except the retained term list / token count.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct LightDocMeta {
+    pub metadata: Value,
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub namespace: String,
+}
+
 /// Exact structured filter applied to candidate documents during search.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchFilter {
@@ -216,6 +226,27 @@ impl Bm25Index {
             None => Ok(None),
             Some(bytes) => {
                 let doc: DocMeta = serde_json::from_slice(&bytes).map_err(|e| {
+                    IndexError::Codec(format!("failed to decode DocMeta for '{doc_id}': {e}"))
+                })?;
+                Ok(Some(doc))
+            }
+        }
+    }
+
+    /// Reads only the search-facing projection of [`DocMeta`] (namespace,
+    /// metadata, creation time), skipping retention of the full term list.
+    /// Used by search/filter/scoring paths that never need `terms` or
+    /// `token_len` beyond what postings already carry.
+    pub(crate) fn get_document_light<K: KvRead + ?Sized>(
+        &self,
+        kv: &K,
+        doc_id: &str,
+    ) -> Result<Option<LightDocMeta>, IndexError> {
+        validate_doc_id(doc_id)?;
+        match kv.get(&self.doc_key(doc_id))? {
+            None => Ok(None),
+            Some(bytes) => {
+                let doc: LightDocMeta = serde_json::from_slice(&bytes).map_err(|e| {
                     IndexError::Codec(format!("failed to decode DocMeta for '{doc_id}': {e}"))
                 })?;
                 Ok(Some(doc))
@@ -394,8 +425,7 @@ impl Bm25Index {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let (query_terms, mut scored) = self.score_bm25_candidates(kv, query)?;
-        scored.truncate(limit);
+        let (query_terms, scored) = self.score_bm25_candidates(kv, query, limit)?;
         let mut out = Vec::with_capacity(scored.len());
         for cand in scored {
             let matched_terms = cand
@@ -428,7 +458,11 @@ impl Bm25Index {
             return Ok(Vec::new());
         }
 
-        let (query_terms, scored) = self.score_bm25_candidates(kv, query)?;
+        // With an empty filter every ranked candidate becomes a hit, so
+        // the ranking may stop at `limit`; a filtering search must rank the
+        // full candidate set because rejected hits do not consume the limit.
+        let rank_cap = if filter.is_empty() { limit } else { usize::MAX };
+        let (query_terms, scored) = self.score_bm25_candidates(kv, query, rank_cap)?;
         if scored.is_empty() {
             return Ok(Vec::new());
         }
@@ -437,10 +471,10 @@ impl Bm25Index {
         // stopping immediately once `limit` matching hits are collected!
         let mut hits = Vec::with_capacity(limit.min(scored.len()));
         for cand in scored {
-            let doc = match cand.loaded_doc {
-                Some(d) => d,
-                None => match self.get_document(kv, &cand.doc_id)? {
-                    Some(d) => d,
+            let (namespace, metadata, created_at_ms) = match cand.loaded_doc {
+                Some(d) => (d.namespace, d.metadata, d.created_at_ms),
+                None => match self.get_document_light(kv, &cand.doc_id)? {
+                    Some(d) => (d.namespace, d.metadata, d.created_at_ms),
                     None => {
                         return Err(IndexError::Codec(format!(
                             "dangling posting references missing DocMeta '{}'",
@@ -449,7 +483,7 @@ impl Bm25Index {
                     }
                 },
             };
-            if !filter.matches(&doc.namespace, &doc.metadata) {
+            if !filter.matches(&namespace, &metadata) {
                 continue;
             }
             let matched_terms = cand
@@ -461,9 +495,9 @@ impl Bm25Index {
                 doc_id: cand.doc_id,
                 score: cand.score,
                 matched_terms,
-                metadata: doc.metadata,
-                namespace: doc.namespace,
-                created_at_ms: doc.created_at_ms,
+                metadata,
+                namespace,
+                created_at_ms,
             });
             if hits.len() >= limit {
                 break;
@@ -477,6 +511,7 @@ impl Bm25Index {
         &self,
         kv: &K,
         query: &str,
+        limit: usize,
     ) -> Result<(Vec<String>, Vec<ScoredCandidate>), IndexError> {
         let query_terms = unique_query_terms(query);
         if query_terms.is_empty() {
@@ -537,13 +572,18 @@ impl Bm25Index {
                 })?;
                 let (tf, doc_len_opt) = decode_posting(&val)?;
                 if tf > 0 {
-                    let entry =
-                        candidates
+                    // Borrowed lookup first: multi-term queries hit the same
+                    // candidate repeatedly, so only allocate the owned key
+                    // when the candidate is actually new.
+                    let entry = match candidates.get_mut(doc_id) {
+                        Some(existing) => existing,
+                        None => candidates
                             .entry(doc_id.to_string())
-                            .or_insert_with(|| CandidateAccum {
+                            .or_insert(CandidateAccum {
                                 doc_len: doc_len_opt,
                                 postings: Vec::new(),
-                            });
+                            }),
+                    };
                     if entry.doc_len.is_none() {
                         entry.doc_len = doc_len_opt;
                     }
@@ -595,11 +635,20 @@ impl Bm25Index {
             }
         }
 
-        scored.sort_by(|a, b| {
+        // Rank by descending score, ties by ascending doc_id (a total order:
+        // doc_ids are unique). When the caller capped the ranking, select
+        // the top `limit` with `select_nth_unstable` and sort only those;
+        // the retained set is identical to full-sort-then-truncate.
+        let by_rank = |a: &ScoredCandidate, b: &ScoredCandidate| {
             b.score
                 .total_cmp(&a.score)
                 .then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
+        };
+        if limit > 0 && scored.len() > limit {
+            scored.select_nth_unstable_by(limit - 1, by_rank);
+            scored.truncate(limit);
+        }
+        scored.sort_by(by_rank);
 
         Ok((query_terms, scored))
     }
@@ -646,11 +695,12 @@ struct ScoredCandidate {
 }
 
 pub(crate) fn unique_query_terms(query: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut terms = Vec::new();
-    for token in tokenize(query) {
-        if seen.insert(token.clone()) {
-            terms.push(token);
+    let tokens = tokenize(query);
+    let mut seen: HashSet<&str> = HashSet::with_capacity(tokens.len());
+    let mut terms = Vec::with_capacity(tokens.len());
+    for token in &tokens {
+        if seen.insert(token.as_str()) {
+            terms.push(token.clone());
         }
     }
     terms

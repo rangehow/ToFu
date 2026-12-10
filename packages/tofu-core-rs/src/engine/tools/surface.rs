@@ -754,6 +754,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
                 "role": {"type": "string"},
                 "tier": {"type": "string", "enum": ["fast", "standard"]},
                 "model": {"type": "string"},
+                "runtime": {"type": "string", "enum": ["opencode_acp"]},
                 "use_worktree": {"type": "boolean"},
                 "read_only": {"type": "boolean"},
                 "dependencies": {"type": "array", "items": {"type": "string"}},

@@ -281,9 +281,23 @@ mod tests {
     }
 
     fn snapshot(database: &AuthorityDatabase) -> Value {
-        let mut transaction = database.begin(7, 11).unwrap();
-        serde_json::from_slice(&recovery_snapshot(database, &mut transaction, None, false).unwrap())
-            .unwrap()
+        // Follow the resumable cursor to completion: the cooperative 1s
+        // page yield is a latency bound, not a result bound, and on a slow
+        // debug host a 24-project walk legitimately spans several pages.
+        let mut projects = Vec::new();
+        let mut cursor: Option<RecoveryCursor> = None;
+        loop {
+            let mut transaction = database.begin(7, 11).unwrap();
+            let page: Value = serde_json::from_slice(
+                &recovery_snapshot(database, &mut transaction, cursor.as_ref(), false).unwrap(),
+            )
+            .unwrap();
+            projects.extend(page["projects"].as_array().unwrap().iter().cloned());
+            if page["capped"] != true {
+                return json!({"projects": projects, "capped": false});
+            }
+            cursor = Some(serde_json::from_value(page["nextCursor"].clone()).unwrap());
+        }
     }
 
     #[test]

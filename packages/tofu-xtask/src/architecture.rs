@@ -99,6 +99,14 @@ fn validate(graph: &BTreeMap<String, Vec<String>>) -> Vec<String> {
         }
         if matches!(name.as_str(), "tofu-contracts" | "tofu-xtask") {
             for dependency in dependencies {
+                // `tofu-xtask` generates contract artifacts from the route
+                // registry types that live in `tofu-contracts`; that single
+                // downward edge into the leaf is the generator's input, not
+                // a layering violation. Any other first-party edge from
+                // either leaf crate still fails.
+                if name == "tofu-xtask" && dependency == "tofu-contracts" {
+                    continue;
+                }
                 errors.push(format!(
                     "{name} is a leaf layer but normally depends on {dependency}"
                 ));
@@ -181,5 +189,20 @@ mod tests {
         assert!(leaf
             .iter()
             .any(|error| error.contains("tofu-contracts is a leaf layer")));
+
+        // The generator's one downward edge into the contracts leaf is the
+        // registered exception; other leaf edges still fail.
+        let generator = validate(&graph(&[
+            ("tofu-contracts", &[]),
+            ("tofu-xtask", &["tofu-contracts"]),
+        ]));
+        assert!(generator.is_empty(), "{generator:?}");
+        let generator_upward = validate(&graph(&[
+            ("tofu-server", &[]),
+            ("tofu-xtask", &["tofu-server"]),
+        ]));
+        assert!(generator_upward
+            .iter()
+            .any(|error| error.contains("tofu-xtask is a leaf layer")));
     }
 }

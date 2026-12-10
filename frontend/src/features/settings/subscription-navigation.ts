@@ -5,6 +5,7 @@ import {t} from '../../i18n';
 import {createButton} from '../../ui';
 import {setCodexAccountDetailActive, setKimiAccountDetailActive} from './oauth-accounts';
 import {prepareAntigravityDetail} from './antigravity-card';
+import {prepareOpencodeDetail} from './opencode-card';
 import {
   getSubscriptionDirectoryEntry, onSubscriptionDirectoryChange, preparePlanDetail,
 } from './subscription-plans';
@@ -22,6 +23,7 @@ function providerIdForCard(card: HTMLElement): string {
   if (card.id === 'oauthDetailCodex') return 'codex';
   if (card.id === 'oauthDetailKimi') return 'kimi';
   if (card.id === 'oauthDetailAntigravity') return 'antigravity';
+  if (card.id === 'oauthDetailOpencode') return 'opencode';
   if (card.dataset.planKey) return card.dataset.planKey;
   return '';
 }
@@ -70,8 +72,19 @@ function methodLabel(method: string | undefined): string {
 }
 
 function tile(card: HTMLElement, open: OpenDetail, observer: ReturnType<typeof createMirrors>): HTMLButtonElement {
-  const name = card.querySelector<HTMLElement>('.oauth-provider-name')!;
-  const status = card.querySelector<HTMLElement>('.oauth-status-badge')!;
+  // Cards normally mount (and publish name/status) before tiles are built.
+  // Fall back to detached holders so an unmounted local_cli card still gets
+  // a usable tile instead of crashing the whole directory.
+  const name = card.querySelector<HTMLElement>('.oauth-provider-name') ?? (() => {
+    const el = document.createElement('span');
+    el.textContent = card.dataset.subscriptionBrand ?? '';
+    return el;
+  })();
+  const status = card.querySelector<HTMLElement>('.oauth-status-badge') ?? (() => {
+    const el = document.createElement('span');
+    el.className = 'oauth-status-badge';
+    return el;
+  })();
   const button = createButton({label: name.textContent?.trim() ?? '', variant: 'ghost', wrap: true,
     onClick: () => open(card, button)});
   button.classList.add('oauth-subscription-tile');
@@ -210,6 +223,9 @@ function mount(surface: Surface, signal: AbortSignal): void {
       prepareAntigravityDetail();
       const agyCredit = byId('oauthAntigravityCredit');
       if (agyCredit) mountSubscriptionApiCredit(agyCredit, {provider: 'antigravity'});
+    }
+    if (card.id === 'oauthDetailOpencode') {
+      prepareOpencodeDetail();
     }
     if (card.dataset.planKey) preparePlanDetail(card);
     if (scroller) scroller.scrollTop = 0;

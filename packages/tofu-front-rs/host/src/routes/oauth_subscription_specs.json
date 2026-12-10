@@ -151,6 +151,27 @@
       "credit_provider_id": "sub_credit_antigravity"
     },
     {
+      "provider_id": "opencode",
+      "name": "OpenCode (CLI)",
+      "brand": "opencode",
+      "method": "local_cli",
+      "multi_account": false,
+      "key_console_url": "",
+      "terms_url": "https://opencode.ai/docs/console/go/",
+      "account_provider": "opencode",
+      "access_methods": [
+        {
+          "method": "local_cli",
+          "supported_runtimes": [
+            "opencode_acp"
+          ],
+          "multi_account": false,
+          "credential_owner": "vendor_cli",
+          "availability": "available"
+        }
+      ]
+    },
+    {
       "provider_id": "bailian_coding_plan",
       "name": "Alibaba Bailian Coding Plan",
       "brand": "qwen",

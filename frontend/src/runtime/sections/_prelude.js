@@ -30,7 +30,7 @@ import { renderMotionCard } from '../conversation/ui/motion-card';
 import { createCinemaDirectorController } from '../conversation/ui/cinema-director/controller';
 import { createWorkUnitTracker } from '../conversation/ui/work-unit/tracker';
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
-import { observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
+import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
 
 import { inspectorReference } from '../features/inspector-evidence';
 
@@ -921,6 +921,14 @@ const storageAvailabilityMonitor = createStorageAvailabilityMonitor({
 // which always returns ready:true while avoiding blocking on a fenced RPC).
 observeStorageUnavailable(() => { storageAvailabilityMonitor.reportUnavailable(); });
 retainedCompositionLifecycle.add(() => observeStorageUnavailable(null));
+// Confirmed-offline verdict gates the shared transport: while the monitor
+// owns its single health-probe loop, other callers fail fast locally instead
+// of each minting a browser connection-refused line. The monitor's recovery
+// callbacks refire the revalidation reads on reconnect.
+observeBackendUnavailable(
+  () => backendAvailabilityMonitor.snapshot().phase === 'offline',
+);
+retainedCompositionLifecycle.add(() => observeBackendUnavailable(null));
 retainedCompositionLifecycle.add(() => backendAvailabilityMonitor.destroy());
 retainedCompositionLifecycle.add(() => storageAvailabilityMonitor.destroy());
 
@@ -1169,6 +1177,16 @@ const {
 // The ESM entry exposes only selected functions through TofuModules v3.
 runtimeScope.nativeVisibility = nativeVisibility;
 runtimeScope.BackendAvailabilityRestartScope = backendAvailabilityRestartScope;
+// Narrow offline predicate for the retained push section: while the monitor
+// holds a confirmed-offline verdict, push reconnect attempts only mint
+// browser-refused WebSocket lines. Recovery nudges pushConnect() after the
+// phase is already back online, so the gate cannot strand the socket.
+runtimeScope.BackendAvailabilityGate = Object.freeze({
+  isOffline: () => backendAvailabilityMonitor.snapshot().phase === 'offline',
+});
+retainedCompositionLifecycle.add(() => {
+  delete runtimeScope.BackendAvailabilityGate;
+});
 retainedCompositionLifecycle.add(() => {
   if (runtimeScope.BackendAvailabilityRestartScope ===
       backendAvailabilityRestartScope) {

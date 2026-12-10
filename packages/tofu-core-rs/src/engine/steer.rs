@@ -260,7 +260,10 @@ impl SteerLedger {
 
     /// A compaction or compiled context may omit an in-memory steer. Only its
     /// tagged carrier with the original text proves this request carried it.
-    pub fn carried_blocks(&self, messages: &[Message]) -> BTreeSet<String> {
+    pub fn carried_blocks<M: std::borrow::Borrow<Message>>(
+        &self,
+        messages: &[M],
+    ) -> BTreeSet<String> {
         if self.pending.is_empty() {
             return BTreeSet::new();
         }
@@ -271,6 +274,7 @@ impl SteerLedger {
             .collect();
         messages
             .iter()
+            .map(|message| message.borrow())
             .filter(|message| message.role == Role::User && !message.steer_blocks.is_empty())
             .filter(|message| {
                 message
@@ -351,9 +355,10 @@ pub fn take_steers(
 
 /// `can_append_injection`: never insert a carrier into an outstanding tool
 /// batch (the call/result pair must close before another role speaks).
-pub fn can_append_injection(messages: &[Message]) -> bool {
+pub fn can_append_injection<M: std::borrow::Borrow<Message>>(messages: &[M]) -> bool {
     let mut answered: BTreeSet<&str> = BTreeSet::new();
     for message in messages.iter().rev() {
+        let message = message.borrow();
         match message.role {
             Role::Tool => {
                 answered.insert(message.tool_call_id.as_deref().unwrap_or(""));
@@ -375,7 +380,7 @@ pub fn can_append_injection(messages: &[Message]) -> bool {
 /// `messages` and `ledger` unchanged, when nothing was appended: no steer
 /// text, or an open tool batch (the items stay for the next boundary).
 pub fn inject_steers(
-    messages: &mut Vec<Message>,
+    messages: &mut Vec<std::sync::Arc<Message>>,
     items: Vec<SteerItem>,
     ledger: &mut SteerLedger,
 ) -> bool {
@@ -393,7 +398,7 @@ pub fn inject_steers(
         .join("\n\n");
     let mut carrier = Message::text(Role::User, text);
     carrier.steer_blocks = items.iter().map(|item| item.block_id.clone()).collect();
-    messages.push(carrier);
+    messages.push(std::sync::Arc::new(carrier));
     ledger.pending.extend(items);
     true
 }
@@ -537,8 +542,8 @@ mod tests {
     /// provider return.
     #[test]
     fn steers_enter_as_one_user_message_after_closed_tool_results() {
-        let mut messages = vec![Message::text(Role::User, "task")];
-        messages.push(Message {
+        let mut messages = vec![std::sync::Arc::new(Message::text(Role::User, "task"))];
+        messages.push(std::sync::Arc::new(Message {
             retained_user_history: Vec::new(),
             images: Vec::new(),
             videos: Vec::new(),
@@ -551,7 +556,7 @@ mod tests {
             }],
             tool_call_id: None,
             ..Message::default()
-        });
+        }));
         let mut ledger = SteerLedger::default();
         assert!(!inject_steers(
             &mut messages,
@@ -559,7 +564,7 @@ mod tests {
             &mut ledger
         ));
         assert_eq!(messages.len(), 2);
-        messages.push(Message::tool_result("c1", "ok"));
+        messages.push(std::sync::Arc::new(Message::tool_result("c1", "ok")));
         let items = vec![
             local("a", "stop that"),
             local("b", ""),
@@ -577,7 +582,7 @@ mod tests {
         let same_text_without_carrier = [Message::text(Role::User, last.content.clone())];
         let uncarried = ledger.carried_blocks(&same_text_without_carrier);
         assert!(ledger.confirm_consumed(&uncarried).is_empty());
-        let mut changed_carrier = last.clone();
+        let mut changed_carrier = (**last).clone();
         changed_carrier.content.push_str("\npartial rewrite");
         let uncarried = ledger.carried_blocks(&[changed_carrier]);
         assert!(ledger.confirm_consumed(&uncarried).is_empty());
@@ -593,7 +598,7 @@ mod tests {
         let mut ledger = SteerLedger::default();
         let mut owner = local("a", "preview");
         owner.author = Some(json!({"actor": "human", "text": "the owner's full words"}));
-        let mut messages = vec![Message::text(Role::User, "task")];
+        let mut messages = vec![std::sync::Arc::new(Message::text(Role::User, "task"))];
         assert!(inject_steers(&mut messages, vec![owner], &mut ledger));
         let salvaged = ledger.salvage();
         assert_eq!(salvaged.len(), 1);

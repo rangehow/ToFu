@@ -516,6 +516,14 @@ struct Resolved {
     path: Vec<Value>,
     frames: Vec<usize>,
 }
+/// One open sequential blob reader plus its current decoded chunk —
+/// raw scans consume documents front-to-back, so each chunk decodes once.
+struct ChunkWindow<'a> {
+    reader: crate::blob::BlobReader<'a>,
+    buffer: std::sync::Arc<Vec<u8>>,
+    start: u64,
+}
+
 struct Walker<'a> {
     database: &'a AuthorityDatabase,
     transaction: &'a mut AuthorityTransaction,
@@ -523,6 +531,11 @@ struct Walker<'a> {
     root: &'a str,
     state: Position,
     cache: HashMap<String, Option<Node>>,
+    /// Open blob readers by manifest id: a multi-piece raw scan reuses one
+    /// verified manifest open and one decoded chunk at a time instead of
+    /// paying manifest read+verify and whole-chunk decode per 64 KiB piece
+    /// (the shared decode cache may hold nothing onlean hosts).
+    readers: HashMap<[u8; 32], ChunkWindow<'a>>,
     scanned: usize,
     nodes: usize,
     issues: Vec<Value>,
@@ -696,7 +709,7 @@ impl Walker<'_> {
         self.state.r.clear();
         true
     }
-    fn raw_window(&self, document: &ToolResultDocument) -> io::Result<(String, bool)> {
+    fn raw_window(&mut self, document: &ToolResultDocument) -> io::Result<(String, bool)> {
         let offset = self.state.b as u64;
         if offset > document.size_bytes {
             return Err(query_failure(
@@ -704,13 +717,51 @@ impl Walker<'_> {
                 "Continuation segment unavailable",
             ));
         }
-        let reader = self.database.blob_reader(
-            self.transaction.tenant_id(),
-            self.transaction.owner_user_id(),
-            document.content.into(),
-        )?;
-        let bytes =
-            reader.read_range(offset, (document.size_bytes - offset).min(65536) as usize)?;
+        if !self
+            .readers
+            .contains_key(&document.content.manifest_block_id)
+        {
+            let reader = self.database.blob_reader(
+                self.transaction.tenant_id(),
+                self.transaction.owner_user_id(),
+                document.content.into(),
+            )?;
+            self.readers.insert(
+                document.content.manifest_block_id,
+                ChunkWindow {
+                    reader,
+                    buffer: std::sync::Arc::new(Vec::new()),
+                    start: 0,
+                },
+            );
+        }
+        let window = self
+            .readers
+            .get_mut(&document.content.manifest_block_id)
+            .expect("reader inserted above");
+        if offset < window.start {
+            // Backward seek (new segment or resumed cursor): reopen and
+            // stream forward from the first chunk.
+            window.reader = self.database.blob_reader(
+                self.transaction.tenant_id(),
+                self.transaction.owner_user_id(),
+                document.content.into(),
+            )?;
+            window.buffer = std::sync::Arc::new(Vec::new());
+            window.start = 0;
+        }
+        while offset >= window.start + window.buffer.len() as u64 {
+            match window.reader.next_chunk()? {
+                Some(chunk) => {
+                    window.start += window.buffer.len() as u64;
+                    window.buffer = std::sync::Arc::new(chunk);
+                }
+                None => break,
+            }
+        }
+        let inner = (offset - window.start) as usize;
+        let take = (window.buffer.len() - inner).min(65536);
+        let bytes = &window.buffer[inner..inner + take];
         let length = match std::str::from_utf8(&bytes) {
             Ok(_) => bytes.len(),
             Err(error)
@@ -727,6 +778,58 @@ impl Walker<'_> {
             chunk.to_owned(),
             offset + length as u64 == document.size_bytes,
         ))
+    }
+    /// Seek a raw document to the first char boundary at or after
+    /// `state.b + state.skip` without decoding the skipped span: the
+    /// shared decode cache may hold nothing on lean hosts, so streaming
+    /// skipped megabytes piece-by-piece re-decodes every 1 MiB chunk and
+    /// exhausts the scan deadline before reaching the requested tail.
+    /// `state.p` is left at its segment-relative value (raw resume keys
+    /// on byte offsets `b`/`o`; `advance` resets `p` per segment).
+    fn seek_raw_skip(&mut self, document: &ToolResultDocument) -> io::Result<()> {
+        let target = (self.state.b + self.state.skip).min(document.size_bytes as usize);
+        if target == self.state.b {
+            self.state.skip = 0;
+            return Ok(());
+        }
+        if !self
+            .readers
+            .contains_key(&document.content.manifest_block_id)
+        {
+            let reader = self.database.blob_reader(
+                self.transaction.tenant_id(),
+                self.transaction.owner_user_id(),
+                document.content.into(),
+            )?;
+            self.readers.insert(
+                document.content.manifest_block_id,
+                ChunkWindow {
+                    reader,
+                    buffer: std::sync::Arc::new(Vec::new()),
+                    start: 0,
+                },
+            );
+        }
+        let window = self
+            .readers
+            .get_mut(&document.content.manifest_block_id)
+            .expect("reader inserted above");
+        let remaining = (document.size_bytes - target as u64) as usize;
+        let mut boundary = target;
+        if remaining > 0 {
+            let probe = window
+                .reader
+                .read_range(target as u64, remaining.min(65536))?;
+            let trim = probe
+                .iter()
+                .position(|byte| byte & 0xC0 != 0x80)
+                .unwrap_or(probe.len());
+            boundary += trim;
+        }
+        self.state.b = boundary;
+        self.state.o = boundary;
+        self.state.skip = 0;
+        Ok(())
     }
     fn budget_exhausted(&self) -> bool {
         self.nodes >= bound("scanNodes")
@@ -814,6 +917,7 @@ pub(crate) fn run(
         root,
         state: initial.clone(),
         cache: HashMap::new(),
+        readers: HashMap::new(),
         scanned: 0,
         nodes: 0,
         issues: Vec::new(),
@@ -859,6 +963,9 @@ pub(crate) fn run(
             }
             Segment::Raw(document) => {
                 if selector.is_empty() {
+                    if walker.state.skip > 0 {
+                        walker.seek_raw_skip(&document)?;
+                    }
                     walker.raw_window(&document)?
                 } else {
                     let bytes = materialize_blob(
@@ -940,7 +1047,15 @@ pub(crate) fn run(
                 content.push_str(&piece[skip..end]);
                 provenance.push(json!({"artifactRef":resolved.reference,"path":resolved.path,"segment":walker.state.r,"start":walker.state.o+skip,"end":walker.state.o+end}));
             }
-            walker.state.p += piece[..end].chars().count();
+            // Char-position advance: ASCII pieces count bytes directly
+            // instead of iterating every scalar (the scan budget is in
+            // wall-clock seconds, so debug-profile char iteration over
+            // skipped megabytes must not dominate the walk).
+            walker.state.p += if piece[..end].is_ascii() {
+                end
+            } else {
+                piece[..end].chars().count()
+            };
             walker.state.b += end;
             walker.state.o += end;
             if end == piece.len() && eof {

@@ -58,6 +58,7 @@ mod browser_bridge;
 mod cloudflared_install;
 mod motion_subtitles;
 mod oci_runtime;
+mod opencode_install;
 mod plan_quota_network;
 mod presentation_preview;
 mod research_protocol_draft;

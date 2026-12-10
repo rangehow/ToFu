@@ -12,9 +12,9 @@ name = "tofu_tasks"
 crate-type = ["rlib"]
 
 [dependencies]
-hex = "0.4"
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-sha2 = "0.10"
+hex.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha2.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

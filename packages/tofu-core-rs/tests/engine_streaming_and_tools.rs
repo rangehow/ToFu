@@ -277,12 +277,12 @@ fn make_resilient_provider(
 }
 
 fn simple_request(model: &str) -> ProviderRequest {
-    ProviderRequest {
-        allow_tools: true,
-        model: model.to_owned(),
-        messages: vec![Message::text(Role::User, "hello")],
-        round: 1,
-    }
+    ProviderRequest::new(
+        model.to_owned(),
+        vec![Message::text(Role::User, "hello")],
+        1,
+        true,
+    )
 }
 
 // ── 1. Provider streaming parity across all 3 protocols ──────────────────────

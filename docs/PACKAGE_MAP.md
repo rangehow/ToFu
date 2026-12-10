@@ -16,6 +16,7 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | `tofu-agent-runtime` | [`packages/tofu-agent-runtime`](../packages/tofu-agent-runtime) | External agent runtime contracts and vendor CLI adapters | — | root | [AGENTS.md](../packages/tofu-agent-runtime/AGENTS.md) | `cargo test --locked --offline -p tofu-agent-runtime` |
 | `tofu-browser` | [`packages/tofu-browser`](../packages/tofu-browser) | First-party browser domain engine: access policy, protocol and capabilities, URL/credential redaction, content/network-evidence/data-island/media projection, file-transfer state machine, form-fill and site observation. | — | root | [AGENTS.md](../packages/tofu-browser/AGENTS.md) | `cargo test --locked --offline -p tofu-browser` |
 | `tofu-business-domains` | [`packages/tofu-business-domains`](../packages/tofu-business-domains) | First-party business domains: PDF parsing, billing, goal runs, embedded agent APIs, automations, conversation references and MyDay. | — | root | [AGENTS.md](../packages/tofu-business-domains/AGENTS.md) | `cargo test --locked --offline -p tofu-business-domains` |
+| `tofu-bytes-util` | [`packages/tofu-bytes-util`](../packages/tofu-bytes-util) | Shared byte-level helpers: SHA-256 hex digests and ZIP signature/little-endian readers for first-party crates. | — | root | [AGENTS.md](../packages/tofu-bytes-util/AGENTS.md) | `cargo test --locked --offline -p tofu-bytes-util` |
 | `tofu-channels-router` | [`packages/tofu-channels-router`](../packages/tofu-channels-router) | First-party channels and router engine: channel models, protocol codec, outbox state machine, quotes, delivery rendering, platform normalizers, router digest/portfolio/forwarding/delegation/watchdog/proactive/office facts. | — | root | [AGENTS.md](../packages/tofu-channels-router/AGENTS.md) | `cargo test --locked --offline -p tofu-channels-router` |
 | `tofu-cli` | [`packages/tofu-cli`](../packages/tofu-cli) | Unified single `tofu` CLI binary: in-process lifecycle manager, native `tofu ctl` / `tofu doctor`, and subcommand dispatcher for Tofu Rust binaries | `tofu` | root | [AGENTS.md](../packages/tofu-cli/AGENTS.md) | `cargo test --locked --offline -p tofu-cli` |
 | `tofu-compaction` | [`packages/tofu-compaction`](../packages/tofu-compaction) | First-party context compaction engine: budgeting, token estimation, anchoring, evidence/continuity, L1/L2 transforms, splitters and receipts. | — | root | [AGENTS.md](../packages/tofu-compaction/AGENTS.md) | `cargo test --locked --offline -p tofu-compaction` |
@@ -52,9 +53,9 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | `tofu-turn-lifecycle` | [`packages/tofu-turn-lifecycle`](../packages/tofu-turn-lifecycle) | First-party Turn lifecycle, projection, batch state machine and conversation domain engine. | — | root | [AGENTS.md](../packages/tofu-turn-lifecycle/AGENTS.md) | `cargo test --locked --offline -p tofu-turn-lifecycle` |
 | `tofu-xtask` | [`packages/tofu-xtask`](../packages/tofu-xtask) | Rust/TypeScript contract and package-map generators for Tofu machine-readable contracts and repository navigation. | `tofu-xtask` | root | [AGENTS.md](../packages/tofu-xtask/AGENTS.md) | `cargo test --locked --offline -p tofu-xtask` |
 
-38 crates. `Role` is the manifest description; `Owner guide` prefers
+39 crates. `Role` is the manifest description; `Owner guide` prefers
 `AGENTS.md` over `README.md`.
-38 crates name an owner guide; 0 do not yet.
+39 crates name an owner guide; 0 do not yet.
 
 ## Key modules
 
@@ -65,6 +66,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-agent-runtime` | `acp`, `approval`, `codex`, `context`, `contracts`, `process`, `routing`, `session` |
 | `tofu-browser` | `access`, `bridge`, `content`, `content_contract`, `dispatch`, `error`, `network_evidence`, `page`, … |
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
+| `tofu-bytes-util` | `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
 | `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `ctl`, `desktop_launcher`, … |
 | `tofu-compaction` | `anchor`, `common`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, `manual`, … |

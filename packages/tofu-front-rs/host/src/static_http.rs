@@ -5,7 +5,11 @@
 //! Responsibility: deterministic validator computation (`"<mtime>-<size>-<adler32>"`),
 //! IMF-fixdate formatting/parsing, single byte-range resolution, and streaming
 //! file reads so `HEAD`, `304`, `416`, and narrow `206` slices never allocate
-//! the whole file in memory.
+//! the whole file in memory. The Adler-32 checksum is cached by exact file
+//! identity (device + inode + size + mtime): identity proves the bytes
+//! unchanged, so repeat conditional/HEAD/range requests skip the whole-file
+//! hash pass, and full `200` responses stream from disk once the validator
+//! is known instead of buffering the file.
 
 use bytes::Bytes;
 use http::header::{
@@ -15,14 +19,111 @@ use http::header::{
 };
 use http::{HeaderMap, Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
+use std::collections::HashMap;
 use std::io::{ErrorKind, SeekFrom};
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncSeekExt};
 
 use crate::{BoxBody, BoxError};
 
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Exact-identity key for the validator (Adler-32 checksum) cache: the file
+/// identity plus the observed size and full-resolution modification time.
+/// Any content rewrite that keeps the same identity must bump the mtime, so
+/// a cache hit proves the bytes — and therefore the checksum — are unchanged.
+/// Entries for retired generations simply never match again (retention only;
+/// no admission limit is derived from this cache).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ValidatorKey {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    modified: SystemTime,
+}
+
+fn validator_cache() -> &'static Mutex<HashMap<ValidatorKey, u32>> {
+    static CACHE: OnceLock<Mutex<HashMap<ValidatorKey, u32>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn validator_key(meta: &std::fs::Metadata) -> Option<ValidatorKey> {
+    use std::os::unix::fs::MetadataExt;
+    Some(ValidatorKey {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.len(),
+        modified: meta.modified().ok()?,
+    })
+}
+
+#[cfg(not(unix))]
+fn validator_key(_meta: &std::fs::Metadata) -> Option<ValidatorKey> {
+    None
+}
+
+fn cached_checksum(key: Option<ValidatorKey>) -> Option<u32> {
+    let key = key?;
+    let guard = validator_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get(&key).copied()
+}
+
+fn store_checksum(key: Option<ValidatorKey>, checksum: u32) {
+    let Some(key) = key else { return };
+    let mut guard = validator_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(key, checksum);
+}
+
+/// Streaming `hyper` body over a file slice: emits at most `remaining` bytes
+/// in fixed-size buffered chunks without materializing the slice in memory.
+struct FileStreamBody {
+    reader: tokio::io::BufReader<tokio::fs::File>,
+    remaining: u64,
+}
+
+impl hyper::body::Body for FileStreamBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        let remaining = self.remaining;
+        if remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let reader = Pin::new(&mut self.reader);
+        match reader.poll_fill_buf(context) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error.into()))),
+            Poll::Ready(Ok([])) => Poll::Ready(None),
+            Poll::Ready(Ok(content)) => {
+                let take = (content.len() as u64).min(remaining) as usize;
+                let bytes = Bytes::copy_from_slice(&content[..take]);
+                Pin::new(&mut self.reader).consume(take);
+                self.remaining = remaining - take as u64;
+                Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))))
+            }
+        }
+    }
+}
+
+fn file_stream_body(handle: tokio::fs::File, remaining: u64) -> BoxBody {
+    BodyExt::boxed(FileStreamBody {
+        reader: tokio::io::BufReader::with_capacity(HASH_CHUNK_BYTES, handle),
+        remaining,
+    })
+}
 
 /// Incremental Adler-32 matching Python's `zlib.adler32(data) & 0xFFFFFFFF`.
 pub fn adler32_update(state: (u32, u32), data: &[u8]) -> (u32, u32) {
@@ -417,9 +518,18 @@ pub(crate) async fn serve_open_file_result(
         || request_headers.contains_key(IF_MODIFIED_SINCE);
     let has_range = request_headers.contains_key(RANGE);
 
+    // The strong validator was already computed for this exact file identity
+    // (device + inode + size + mtime): identity proves the bytes unchanged,
+    // so conditional/HEAD/range requests skip the whole-file hash pass and
+    // plain GETs stream from disk instead of buffering the file.
+    let key = validator_key(&meta);
+    let cached = cached_checksum(key);
+
     // For HEAD, conditional checks, or range requests, stream-hash the file in
     // fixed 64 KiB chunks so 304/416/HEAD/small-206 never allocate the whole file.
-    let (checksum, preloaded_body) = if *method == Method::HEAD || has_conditional || has_range {
+    let (checksum, preloaded_body) = if let Some(checksum) = cached {
+        (checksum, None)
+    } else if *method == Method::HEAD || has_conditional || has_range {
         let mut state = (1u32, 0u32);
         let mut buf = vec![0u8; HASH_CHUNK_BYTES];
         loop {
@@ -432,13 +542,16 @@ pub(crate) async fn serve_open_file_result(
             }
             state = adler32_update(state, &buf[..read]);
         }
-        (adler32_finish(state), None)
+        let checksum = adler32_finish(state);
+        store_checksum(key, checksum);
+        (checksum, None)
     } else {
         let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
         if handle.read_to_end(&mut data).await.is_err() {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
         let checksum = adler32(&data);
+        store_checksum(key, checksum);
         (checksum, Some(Bytes::from(data)))
     };
 
@@ -466,24 +579,12 @@ pub(crate) async fn serve_open_file_result(
                 RangeOutcome::Satisfiable { start, end } => {
                     let slice_len = end - start + 1;
                     let body = if *method == Method::HEAD {
-                        Bytes::new()
+                        full_body(Bytes::new())
                     } else {
                         if handle.seek(SeekFrom::Start(start)).await.is_err() {
                             return Err(StatusCode::INTERNAL_SERVER_ERROR);
                         }
-                        let mut slice = Vec::with_capacity(usize::try_from(slice_len).unwrap_or(0));
-                        if handle
-                            .take(slice_len)
-                            .read_to_end(&mut slice)
-                            .await
-                            .is_err()
-                        {
-                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                        }
-                        if slice.len() as u64 != slice_len {
-                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                        }
-                        Bytes::from(slice)
+                        file_stream_body(handle, slice_len)
                     };
                     return Ok(partial_content_response(
                         body,
@@ -500,20 +601,18 @@ pub(crate) async fn serve_open_file_result(
         }
     }
 
-    // Full 200 OK response.
+    // Full 200 OK response. When the body was not preloaded on the hashing
+    // pass (or served from the validator cache), stream the file from disk
+    // instead of buffering it whole in memory.
     let body = if *method == Method::HEAD {
-        Bytes::new()
+        full_body(Bytes::new())
     } else if let Some(bytes) = preloaded_body {
-        bytes
+        full_body(bytes)
     } else {
         if handle.seek(SeekFrom::Start(0)).await.is_err() {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
-        let mut data = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
-        if handle.read_to_end(&mut data).await.is_err() {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        Bytes::from(data)
+        file_stream_body(handle, total)
     };
 
     Ok(ok_response(body, total, &etag, &last_modified, &options))
@@ -584,13 +683,13 @@ pub fn serve_bytes(
 }
 
 fn ok_response(
-    body: Bytes,
+    body: BoxBody,
     total: u64,
     etag: &str,
     last_modified: &str,
     options: &StaticOptions,
 ) -> Response<BoxBody> {
-    let mut response = Response::new(full_body(body));
+    let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
     response
         .headers_mut()
@@ -654,7 +753,7 @@ fn not_modified_response(
 }
 
 fn partial_content_response(
-    body: Bytes,
+    body: BoxBody,
     start: u64,
     end: u64,
     total: u64,
@@ -663,7 +762,7 @@ fn partial_content_response(
     options: &StaticOptions,
 ) -> Response<BoxBody> {
     let slice_len = end - start + 1;
-    let mut response = Response::new(full_body(body));
+    let mut response = Response::new(body);
     *response.status_mut() = StatusCode::PARTIAL_CONTENT;
     response
         .headers_mut()

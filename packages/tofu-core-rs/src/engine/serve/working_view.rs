@@ -207,7 +207,7 @@ impl WorkingView {
 
     pub(super) fn candidate(
         &self,
-        messages: &[Message],
+        messages: &[std::sync::Arc<crate::engine::types::Message>],
         model: &str,
         compacted: bool,
         applied_scheduled_request: Option<&str>,
@@ -217,7 +217,7 @@ impl WorkingView {
         if !(compacted || self.inherited)
             || model != self.model
             || content.is_empty()
-            || !messages.iter().all(plain_message)
+            || !messages.iter().all(|message| plain_message(message))
             || messages
                 .last()
                 .is_none_or(|message| message.role != Role::Assistant || message.content != content)
@@ -228,7 +228,7 @@ impl WorkingView {
             "content": content,
             "projection": {
                 "publisher": PUBLISHER, "model": model, "historyProof": self.proof,
-                "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
+                "messages": messages.iter().map(|m| message_json(m)).collect::<Vec<_>>(),
                 "turns": [[turn_id, "0".repeat(64)]],
             },
         });

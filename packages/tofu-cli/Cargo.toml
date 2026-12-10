@@ -16,10 +16,14 @@ path = "src/main.rs"
 
 [dependencies]
 tofu-manager = { path = "../tofu-manager" }
-serde_json = { version = "1" }
-sha2 = "0.10"
+serde_json = { workspace = true }
+sha2.workspace = true
 getrandom = "0.2"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+
+# Uses unsafe code; intentionally does not inherit the workspace
+# unsafe_code = "forbid" lint.
+[lints]

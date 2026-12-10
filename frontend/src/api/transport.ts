@@ -120,6 +120,46 @@ export function observeStorageUnavailable(observer: (() => void) | null): void {
   storageUnavailableObserver = observer;
 }
 
+let backendUnavailablePredicate: (() => boolean) | null = null;
+
+/** The backend availability monitor registers its confirmed-offline verdict
+ * here. While it holds, transport fails fast locally: every real fetch would
+ * only surface as a browser ERR_CONNECTION_REFUSED line, and the monitor
+ * already owns the single health-probe loop plus the recovery revalidation
+ * that refires the reads this gate turns away. One predicate; null releases
+ * it. A throwing predicate fails open to the plain fetch path. */
+export function observeBackendUnavailable(
+  predicate: (() => boolean) | null,
+): void {
+  backendUnavailablePredicate = predicate;
+}
+
+function backendUnavailable(): boolean {
+  try {
+    return backendUnavailablePredicate?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The liveness probe must stay exempt or a confirmed outage could never
+ * prove recovery. Only the canonical health endpoint qualifies. */
+function isHealthProbePath(path: string): boolean {
+  const normalized = path.split('?')[0].replace(/\/+$/, '');
+  return normalized === '/api/health' || normalized.endsWith('/api/health');
+}
+
+function gatedBackendUnavailable<T>(path: string, options: RequestOptions): T {
+  if (options.signal?.aborted) throw abortReason(options.signal);
+  if (options.onError === 'null') return null as T;
+  throw new ApiError('backend unavailable', {
+    status: 0,
+    code: 'network',
+    body: { backendUnavailable: true },
+    url: resolvePath(path),
+  });
+}
+
 function isStorageUnavailableFailure(
   envelope: ErrorEnvelope | null,
   problem: ApiProblemDetails | null,
@@ -740,6 +780,9 @@ async function rpcLaneRequest<T>(
   options: RequestOptions,
 ): Promise<T> {
   let effectiveOptions = options;
+  if (!isHealthProbePath(path) && backendUnavailable()) {
+    return gatedBackendUnavailable<T>(path, options);
+  }
   const rpcStartedAt = Date.now();
   if (CONSTRAINED_PROXY && options.rpcMethod) {
     const rpc = globals.pushRpcRequest;

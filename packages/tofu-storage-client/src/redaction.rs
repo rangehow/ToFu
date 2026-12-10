@@ -20,6 +20,7 @@
 //! the vault store, its key or `server_config.json` (inode, size, mtime), and
 //! that owner's model-routing stamp. Values are never logged.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -243,10 +244,19 @@ impl KnownCredentialRedactor {
     }
 
     pub fn redact(&self, text: &str) -> String {
+        self.redact_cow(text).into_owned()
+    }
+
+    /// Borrowing redaction: returns `text` unchanged (no allocation, not
+    /// even the scalar-offset index) when no credential variant can match.
+    pub fn redact_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.block == 0 || text.len() < 2 * self.block - 1 {
+            return Cow::Borrowed(text);
+        }
         let characters = Characters::new(text);
         let matches = self.matches(&characters);
         if matches.is_empty() {
-            return text.to_owned();
+            return Cow::Borrowed(text);
         }
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0;
@@ -256,7 +266,7 @@ impl KnownCredentialRedactor {
             cursor = end;
         }
         out.push_str(characters.slice(cursor, characters.len()));
-        out
+        Cow::Owned(out)
     }
 
     /// Redact a stream: `(safe output, new pending)`. Output never ends
@@ -285,28 +295,76 @@ impl KnownCredentialRedactor {
 
     /// Redact every string value inside JSON data; object keys are kept.
     pub fn redact_value(&self, value: &Value) -> Value {
-        if self.variants.is_empty() {
-            return value.clone();
-        }
+        self.redact_value_cow(value).into_owned()
+    }
+
+    /// Borrowing form of [`Self::redact_value`]: subtrees without any match
+    /// are returned by reference instead of deep-cloned. An owned result is
+    /// produced only along paths that actually contain a redacted string.
+    pub fn redact_value_cow<'a>(&self, value: &'a Value) -> Cow<'a, Value> {
         match value {
-            Value::String(text) => Value::String(self.redact(text)),
+            Value::String(text) => match self.redact_cow(text) {
+                Cow::Borrowed(_) => Cow::Borrowed(value),
+                Cow::Owned(redacted) => Cow::Owned(Value::String(redacted)),
+            },
             Value::Array(items) => {
-                Value::Array(items.iter().map(|item| self.redact_value(item)).collect())
-            }
-            Value::Object(object) => Value::Object(
-                object
+                let parts: Vec<Cow<'a, Value>> = items
                     .iter()
-                    .map(|(key, item)| (key.clone(), self.redact_value(item)))
-                    .collect(),
-            ),
-            other => other.clone(),
+                    .map(|item| self.redact_value_cow(item))
+                    .collect();
+                if parts.iter().all(|part| matches!(part, Cow::Borrowed(_))) {
+                    Cow::Borrowed(value)
+                } else {
+                    Cow::Owned(Value::Array(
+                        parts.into_iter().map(|part| part.into_owned()).collect(),
+                    ))
+                }
+            }
+            Value::Object(object) => {
+                let parts: Vec<Cow<'a, Value>> = object
+                    .values()
+                    .map(|item| self.redact_value_cow(item))
+                    .collect();
+                if parts.iter().all(|part| matches!(part, Cow::Borrowed(_))) {
+                    Cow::Borrowed(value)
+                } else {
+                    Cow::Owned(Value::Object(
+                        object
+                            .keys()
+                            .cloned()
+                            .zip(parts.into_iter().map(|part| part.into_owned()))
+                            .collect(),
+                    ))
+                }
+            }
+            _ => Cow::Borrowed(value),
         }
     }
 
     pub fn redact_payload(&self, payload: &Map<String, Value>) -> Map<String, Value> {
-        match self.redact_value(&Value::Object(payload.clone())) {
-            Value::Object(object) => object,
-            _ => unreachable!("an object redacts to an object"),
+        self.redact_payload_cow(payload).into_owned()
+    }
+
+    /// Borrowing form of [`Self::redact_payload`] for the write hot path:
+    /// a payload containing no known credential is returned by reference.
+    pub fn redact_payload_cow<'a>(
+        &self,
+        payload: &'a Map<String, Value>,
+    ) -> Cow<'a, Map<String, Value>> {
+        let parts: Vec<Cow<'a, Value>> = payload
+            .values()
+            .map(|value| self.redact_value_cow(value))
+            .collect();
+        if parts.iter().all(|part| matches!(part, Cow::Borrowed(_))) {
+            Cow::Borrowed(payload)
+        } else {
+            Cow::Owned(
+                payload
+                    .keys()
+                    .cloned()
+                    .zip(parts.into_iter().map(|part| part.into_owned()))
+                    .collect(),
+            )
         }
     }
 }
@@ -688,14 +746,23 @@ enum Rebuilt {
 }
 
 impl crate::WriteRedactor for CredentialRedactor {
-    fn redact(&self, payload: &Map<String, Value>, owner_user_id: u64) -> Map<String, Value> {
-        self.current(Some(owner_user_id)).redact_payload(payload)
+    fn redact<'a>(
+        &self,
+        payload: &'a Map<String, Value>,
+        owner_user_id: u64,
+    ) -> Cow<'a, Map<String, Value>> {
+        self.current(Some(owner_user_id))
+            .redact_payload_cow(payload)
     }
 }
 
 impl crate::WriteRedactor for KnownCredentialRedactor {
-    fn redact(&self, payload: &Map<String, Value>, _owner_user_id: u64) -> Map<String, Value> {
-        self.redact_payload(payload)
+    fn redact<'a>(
+        &self,
+        payload: &'a Map<String, Value>,
+        _owner_user_id: u64,
+    ) -> Cow<'a, Map<String, Value>> {
+        self.redact_payload_cow(payload)
     }
 }
 

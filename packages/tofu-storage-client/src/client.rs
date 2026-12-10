@@ -13,6 +13,7 @@
 //! async caller runs it on a dedicated thread per call, never a capped or
 //! CPU-sized pool (`docs/RESOURCE_CONTROL.md`, "Hardware never limits work").
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,8 @@ use crate::error::{from_wire, StorageError, StorageResult};
 use crate::policy::{self, StorageServiceObservations};
 use crate::pool::{Acquire, PoolSnapshot, SessionPool};
 use crate::semantics::{
-    application_notice, application_result, committed_result, request_payload, validate_operation,
+    application_notice, application_result, committed_result, request_payload,
+    request_payload_bytes, validate_operation,
 };
 use crate::session::{Session, SessionTransport, TransportError, TransportResult, WireResponse};
 use crate::timed_lock::TimedLock;
@@ -102,8 +104,14 @@ const SESSION_IDLE_CAP: Duration = Duration::from_secs(20);
 /// Write-time redaction applied to every command payload before it is sent.
 pub trait WriteRedactor: Send + Sync {
     /// `owner_user_id` is the client's authenticated owner, whose
-    /// model-routing keys join the known set.
-    fn redact(&self, payload: &Map<String, Value>, owner_user_id: u64) -> Map<String, Value>;
+    /// model-routing keys join the known set. Implementations return the
+    /// payload by reference when nothing was redacted, so the common
+    /// no-credential write performs no payload clone.
+    fn redact<'a>(
+        &self,
+        payload: &'a Map<String, Value>,
+        owner_user_id: u64,
+    ) -> Cow<'a, Map<String, Value>>;
 }
 
 /// Observability and commit publication ports; every method defaults to a no-op.
@@ -636,6 +644,27 @@ impl StorageV2Client {
         )
     }
 
+    /// [`Self::request_once`] over an already-serialized payload object:
+    /// framed transports send the bytes untouched, with no payload clone
+    /// or re-serialization on the attempt path.
+    fn request_once_bytes(
+        &self,
+        operation: &str,
+        body_bytes: &[u8],
+        timeout: Duration,
+        command_id: Option<&str>,
+        deadline_unix_ms: u64,
+        cancellation: Option<&Cancellation>,
+    ) -> StorageResult<Value> {
+        self.exchange(
+            operation,
+            timeout,
+            cancellation,
+            |session| session.request_bytes(operation, body_bytes, command_id, deadline_unix_ms),
+            |response| decode_response(response, operation),
+        )
+    }
+
     fn attempt(
         &self,
         operation: &str,
@@ -644,11 +673,11 @@ impl StorageV2Client {
         command_id: Option<&str>,
         cancellation: Option<&Cancellation>,
     ) -> StorageResult<Value> {
-        let body = request_payload(operation, payload, self.owner_id)?;
+        let body_bytes = request_payload_bytes(operation, payload, self.owner_id)?;
         let deadline_unix_ms = unix_ms_after(timeout);
-        self.request_once(
+        self.request_once_bytes(
             operation,
-            &body,
+            &body_bytes,
             timeout,
             command_id,
             deadline_unix_ms,
@@ -979,10 +1008,10 @@ impl StorageV2Client {
         if requests.len() > 1 {
             let timeout = deadline_or(deadline, self.timeout);
             let started = Instant::now();
-            let bodies: StorageResult<Vec<(String, Map<String, Value>)>> = requests
+            let bodies: StorageResult<Vec<(String, Vec<u8>)>> = requests
                 .iter()
                 .map(|(operation, payload)| {
-                    request_payload(operation, payload.as_ref(), self.owner_id)
+                    request_payload_bytes(operation, payload.as_ref(), self.owner_id)
                         .map(|body| (operation.clone(), body))
                 })
                 .collect();
@@ -996,7 +1025,7 @@ impl StorageV2Client {
                     &requests[0].0,
                     timeout,
                     None,
-                    |session| session.request_many(&bodies, deadline_unix_ms),
+                    |session| session.request_many_bytes(&bodies, deadline_unix_ms),
                     Decoded::Value,
                 )
                 .unwrap_or_default();
@@ -1083,11 +1112,16 @@ impl StorageV2Client {
             }
             (None, _) => None,
         };
+        // A borrowed redaction is the payload itself: unchanged by
+        // construction, so the payload-equality guards below can skip the
+        // deep comparison entirely.
+        let redaction_unchanged = matches!(&redacted, Some(Cow::Borrowed(_)));
         if operation == "record.put"
             && payload.is_some_and(|payload| {
                 payload.contains_key(tofu_contracts::coordinator_board::WRITE)
             })
-            && payload != redacted.as_ref()
+            && !redaction_unchanged
+            && payload != redacted.as_deref()
         {
             return Err(StorageError::new(
                 "database_forbidden",
@@ -1099,7 +1133,8 @@ impl StorageV2Client {
             && payload.is_some_and(|payload| {
                 payload.get("source").and_then(Value::as_str) == Some("response_file")
             })
-            && payload != redacted.as_ref()
+            && !redaction_unchanged
+            && payload != redacted.as_deref()
         {
             return Err(StorageError::new(
                 "database_forbidden",
@@ -1115,7 +1150,8 @@ impl StorageV2Client {
                     Some(FACTS | CONSUMERS)
                 )
             })
-            && payload != redacted.as_ref()
+            && !redaction_unchanged
+            && payload != redacted.as_deref()
         {
             return Err(StorageError::new(
                 "database_forbidden",
@@ -1123,7 +1159,10 @@ impl StorageV2Client {
             )
             .not_dispatched());
         }
-        if operation == crate::contract::ENVIRONMENT_PUT && payload != redacted.as_ref() {
+        if operation == crate::contract::ENVIRONMENT_PUT
+            && !redaction_unchanged
+            && payload != redacted.as_deref()
+        {
             return Err(StorageError::new(
                 "database_forbidden",
                 "Environment checkpoints contain values requiring credential redaction",
@@ -1133,7 +1172,8 @@ impl StorageV2Client {
         if matches!(
             operation,
             crate::contract::TRADING_PUT | crate::contract::TRADING_BATCH
-        ) && payload != redacted.as_ref()
+        ) && !redaction_unchanged
+            && payload != redacted.as_deref()
         {
             return Err(StorageError::new(
                 "database_forbidden",
@@ -1141,7 +1181,7 @@ impl StorageV2Client {
             )
             .not_dispatched());
         }
-        self.command_pre_redacted(operation, redacted.as_ref(), command_id, deadline)
+        self.command_pre_redacted(operation, redacted.as_deref(), command_id, deadline)
     }
 
     /// One command whose payload the caller already redacted.

@@ -26,7 +26,7 @@ jump straight to a crate owner.
    `tofu-db` dependency in client crates. Application code never branches on SQL
    dialect or physical file paths. A selected unavailable authority fails closed.
 5. **Machine-readable contracts are truth.** Wire schemas live under
-   `contracts/`. `tofu-xtask` generates all 153 Rust, TypeScript, Kotlin, Swift,
+   `contracts/`. `tofu-xtask` generates all 152 Rust, TypeScript, Kotlin, Swift,
    C, and JSON artifacts (`make contracts-check`). Generated outputs are never
    hand-edited.
 6. **Explicit resource lifecycles.** Every worker, lease, stream, subprocess,

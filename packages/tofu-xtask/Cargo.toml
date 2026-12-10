@@ -13,11 +13,11 @@ path = "src/main.rs"
 
 [dependencies]
 # preserve_order: contract key order decides struct field and item order.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { workspace = true, features = ["preserve_order"] }
 serde_yaml = "0.9"
-sha2 = "0.10"
-tempfile = "3"
+sha2.workspace = true
+tempfile.workspace = true
 tofu-contracts = { path = "../tofu-contracts" }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

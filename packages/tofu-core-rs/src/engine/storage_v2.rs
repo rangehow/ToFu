@@ -22,7 +22,9 @@ pub use binding::{
     PreparedTurnEvent, SteerRequeue, StorageIdentity, StorageProjection, StorageV2DurableStore,
     WorkerClaim,
 };
-pub(crate) use binding::{commit_human_guidance_answer, start_attempt_with_project_grant};
+pub(crate) use binding::{
+    commit_human_guidance_answer, field_patch_operations, start_attempt_with_project_grant,
+};
 pub use headless::{
     is_scoped_headless_tool_task_id, owns_sqlite_headless_tool_record,
     owns_tofudb_headless_tool_record, paid_headless_round_id, HeadlessTaskStore,

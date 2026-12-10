@@ -3,7 +3,7 @@
 import type { JsonObject } from './api/endpoint-registry/contracts';
 import type { TradingReplayJob } from './api/endpoint-registry/trading';
 import { t } from './i18n';
-import type { PluginHostV1 } from './plugins/ports';
+import type { PluginApiHostV1 } from './plugins/ports';
 
 const labels = {
   queued: 'trading.replayQueued',
@@ -13,7 +13,7 @@ const labels = {
   cancelled: 'projectCoordination.status.cancelled',
 } as const;
 
-export function mountTradingReplayJob(root: HTMLElement, host: PluginHostV1): void {
+export function mountTradingReplayJob(root: HTMLElement, host: PluginApiHostV1): void {
   const panel = root.querySelector<HTMLDetailsElement>('#tradingManagedReplay');
   const form = panel?.querySelector<HTMLFormElement>('#tradingManagedReplayForm');
   const file = form?.querySelector<HTMLInputElement>('input[type="file"]');
@@ -112,7 +112,7 @@ export function mountTradingReplayJob(root: HTMLElement, host: PluginHostV1): vo
   }
 }
 
-function mountActiveReplayJobs(root: HTMLElement, host: PluginHostV1): void {
+function mountActiveReplayJobs(root: HTMLElement, host: PluginApiHostV1): void {
   const list = root.querySelector<HTMLDetailsElement>('#tradingActiveReplayJobs');
   const status = list?.querySelector<HTMLElement>('#tradingActiveReplayStatus');
   const rows = list?.querySelector<HTMLUListElement>('#tradingActiveReplayRows');

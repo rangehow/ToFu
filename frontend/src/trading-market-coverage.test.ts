@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import shell from './application-shell/trading-replays.html?raw';
 import { ready } from './i18n';
 import locale from './i18n/generated/zh.generated.json';
-import { createPluginHost } from './plugins/ports';
+import { createPluginApiHost } from './plugins/ports';
 import { mountTradingCoverage } from './trading-market-coverage';
 
 afterEach(() => {
@@ -38,7 +38,7 @@ it('fetches the selected archive range on demand and displays unknown dates and 
       : fetch(url, init));
   await ready();
   const root = document.getElementById('tradingReplay')!;
-  mountTradingCoverage(root, createPluginHost(document));
+  mountTradingCoverage(root, createPluginApiHost(document));
   expect(fetch).not.toHaveBeenCalled();
   root.querySelector<HTMLDetailsElement>('#tradingCoverage')!.open = true;
   const form = root.querySelector<HTMLFormElement>('#tradingCoverageQuery')!;

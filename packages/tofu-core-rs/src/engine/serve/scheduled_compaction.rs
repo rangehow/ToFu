@@ -65,7 +65,7 @@ impl<'a> Scope<'a> {
 }
 
 impl ScheduledSummarySource for Scope<'_> {
-    fn begin_reply_retry(&self, messages: &[Message]) {
+    fn begin_reply_retry(&self, messages: &[std::sync::Arc<Message>]) {
         let Some((quote, _)) = self.summary else {
             return;
         };

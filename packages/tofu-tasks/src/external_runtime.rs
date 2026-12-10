@@ -121,33 +121,53 @@ pub fn extract_turn_prompt_and_handoff(messages: &[Value]) -> Value {
 
 /// Map an external runtime error kind into a user-safe structured envelope payload.
 pub fn map_external_runtime_error(kind: &str, message: &str) -> Value {
+    map_external_runtime_error_for("antigravity", kind, message)
+}
+
+/// Vendor-parameterized variant: `vendor` is the subscription id
+/// (`antigravity`, `opencode`) and only selects user-facing labels.
+pub fn map_external_runtime_error_for(vendor: &str, kind: &str, message: &str) -> Value {
+    let (name, cli) = match vendor {
+        "opencode" => ("OpenCode", "opencode"),
+        _ => ("Antigravity", "agy"),
+    };
     match kind {
         "runtime_auth_required" | "antigravity_login_required" | "login_required" => json!({
             "kind": "antigravity_login_required",
-            "detail": "Antigravity 本机登录已失效或未完成认证。",
-            "hint": "请前往「设置 → 订阅登录 → Antigravity」重新连接，或在宿主机运行 `agy acp --login` 后重试。\nReconnect Antigravity in Settings → Subscription Login, or run `agy acp --login` on the host.",
+            "detail": format!("{name} 本机登录已失效或未完成认证。"),
+            "hint": format!("请前往「设置 → 订阅登录 → {name}」重新连接，或在宿主机完成登录后重试。\nReconnect {name} in Settings → Subscription Login, or complete sign-in on the host and retry."),
         }),
-        "antigravity_cli_missing" | "missing_cli" => json!({
-            "kind": "antigravity_cli_missing",
-            "detail": "宿主机未检测到 Antigravity CLI (`agy`)。",
-            "hint": "请前往「设置 → 订阅登录 → Antigravity」安装官方 CLI 后重试。\nInstall the official Antigravity CLI in Settings → Subscription Login and retry.",
+        "antigravity_cli_missing" | "opencode_cli_missing" | "missing_cli" => json!({
+            "kind": format!("{vendor}_cli_missing"),
+            "detail": format!("宿主机未检测到 {name} CLI (`{cli}`)。"),
+            "hint": format!("请前往「设置 → 订阅登录 → {name}」安装官方 CLI 后重试。\nInstall the official {name} CLI in Settings → Subscription Login and retry."),
+        }),
+        "free_limit_exceeded" => json!({
+            "kind": "free_limit_exceeded",
+            "detail": format!("{name} 免费额度已用完（Free usage limit reached）。"),
+            "hint": "请等待额度重置、切换到其他模型，或订阅 OpenCode Go。\nWait for the free quota to reset, switch models, or subscribe to OpenCode Go.",
+        }),
+        "go_limit_exceeded" => json!({
+            "kind": "go_limit_exceeded",
+            "detail": "OpenCode Go 用量已达上限（5 小时/周/月窗口之一）。",
+            "hint": "请等待对应窗口重置，或在 Console 开启 Extra Usage。\nWait for the Go window to reset, or enable Extra Usage in Console.",
+        }),
+        "budget_limit_exceeded" => json!({
+            "kind": "budget_limit_exceeded",
+            "detail": "OpenCode Console 预算已用完。",
+            "hint": "请在 Console 提高预算或充值后重试。\nRaise the Console budget or add credit and retry.",
         }),
         "runtime_unsupported" => json!({
             "kind": "external_runtime_unsupported",
-            "detail": format!("Antigravity 运行时不支持当前操作：{}", if message.is_empty() { kind } else { message }),
+            "detail": format!("{name} 运行时不支持当前操作：{}", if message.is_empty() { kind } else { message }),
             "hint": "",
         }),
         _ => {
             let label = if kind.is_empty() { "unavailable" } else { kind };
-            let suffix = if message.is_empty() {
-                String::new()
-            } else {
-                format!("：{message}")
-            };
             json!({
                 "kind": "external_runtime_unavailable",
-                "detail": format!("Antigravity 运行时调用失败（{label}）{suffix}"),
-                "hint": "请检查本机 `agy` 状态或稍后重试。\nCheck local `agy` CLI health in Settings → Subscription Login and retry.",
+                "detail": format!("{name} 运行时调用失败（{label}）"),
+                "hint": format!("请检查本机 `{cli}` 状态或稍后重试。\nCheck local `{cli}` CLI health in Settings → Subscription Login and retry."),
             })
         }
     }
@@ -268,6 +288,24 @@ mod tests {
         assert_eq!(
             map_external_runtime_error("timeout", "slow")["kind"],
             "external_runtime_unavailable"
+        );
+        assert_eq!(
+            map_external_runtime_error_for("opencode", "opencode_cli_missing", "")["kind"],
+            "opencode_cli_missing"
+        );
+        assert_eq!(
+            map_external_runtime_error_for("opencode", "free_limit_exceeded", "")["kind"],
+            "free_limit_exceeded"
+        );
+        assert_eq!(
+            map_external_runtime_error_for("opencode", "go_limit_exceeded", "")["kind"],
+            "go_limit_exceeded"
+        );
+        assert!(
+            map_external_runtime_error_for("opencode", "free_limit_exceeded", "")["detail"]
+                .as_str()
+                .unwrap()
+                .contains("OpenCode")
         );
         assert_eq!(
             build_child_objective_content("Do X", "Prior Y", "JSON"),

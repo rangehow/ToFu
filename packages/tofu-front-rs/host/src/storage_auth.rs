@@ -22,8 +22,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tofu_contracts::generated_api_v1::Operation;
 use tofu_storage_client::StorageV2Client;
 use tokio::sync::Semaphore;
 
@@ -133,6 +134,82 @@ pub struct StorageAuth {
     store: Arc<dyn CredentialStore>,
     owner_id: u64,
     touches: Mutex<BTreeMap<String, Instant>>,
+    /// In-flight validations by secret hash: concurrent requests carrying
+    /// the same credential (the browser page-load burst) coalesce onto one
+    /// storage RPC instead of one RPC per request. Followers receive the
+    /// leader's outcome; the deferred touch is executed by the leader only.
+    inflight: Arc<Mutex<BTreeMap<String, Arc<InflightValidation>>>>,
+    /// Positive validations by secret hash, bounded by the audit-touch
+    /// window (`TOUCH_INTERVAL`) and the credential's own `expires_at`:
+    /// within that window a repeated request reuses the validated context
+    /// instead of one storage RPC per request, while revocation or
+    /// disable performed elsewhere takes effect within the same bounded
+    /// window the touch throttle already defines as one use-episode.
+    /// Negative results are never cached.
+    validated: Mutex<BTreeMap<String, CachedValidation>>,
+}
+
+struct CachedValidation {
+    context: AuthContext,
+    valid_until: Instant,
+    expires_at: Option<f64>,
+}
+
+struct InflightValidation {
+    result: Mutex<Option<Result<(Option<AuthContext>, Option<Map<String, Value>>), AuthError>>>,
+    ready: Condvar,
+}
+
+impl InflightValidation {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn publish(
+        &self,
+        outcome: &Result<(Option<AuthContext>, Option<Map<String, Value>>), AuthError>,
+    ) {
+        let stored = outcome.clone();
+        *self.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(stored);
+        self.ready.notify_all();
+    }
+}
+
+/// Removes the leader's in-flight entry on every exit path — including a
+/// panic in the store — and wakes followers with a classified failure
+/// instead of leaving them parked forever.
+struct InflightGuard {
+    flight: Arc<InflightValidation>,
+    map: Arc<Mutex<BTreeMap<String, Arc<InflightValidation>>>>,
+    key: String,
+    armed: bool,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        {
+            let mut slot = self.flight.result.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(Err(AuthError::Storage(
+                    "validator_inflight_abandoned".to_string(),
+                )));
+            }
+        }
+        self.flight.ready.notify_all();
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+        {
+            map.remove(&self.key);
+        }
+    }
 }
 
 /// Open one loopback-only `StorageV2Client` from a `TOFU_STORAGE_CONNECTION_FILE`.
@@ -164,6 +241,8 @@ impl StorageAuth {
             store: Arc::new(StorageClientStore { client }),
             owner_id,
             touches: Mutex::new(BTreeMap::new()),
+            inflight: Arc::new(Mutex::new(BTreeMap::new())),
+            validated: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -178,6 +257,8 @@ impl StorageAuth {
             store,
             owner_id,
             touches: Mutex::new(BTreeMap::new()),
+            inflight: Arc::new(Mutex::new(BTreeMap::new())),
+            validated: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -196,12 +277,98 @@ impl StorageAuth {
         {
             return Ok((None, None));
         }
+        let secret_hash = sha256_hex(normalized);
+        if let Some(context) = self.cached_context(&secret_hash) {
+            return Ok((Some(context), None));
+        }
+        let (flight, leader) = {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(&secret_hash) {
+                Some(existing) => (Arc::clone(existing), false),
+                None => {
+                    let flight = Arc::new(InflightValidation::new());
+                    map.insert(secret_hash.clone(), Arc::clone(&flight));
+                    (flight, true)
+                }
+            }
+        };
+        if !leader {
+            let mut slot = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+            while slot.is_none() {
+                slot = flight
+                    .ready
+                    .wait(slot)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            return match slot.as_ref().expect("published above") {
+                Ok((context, _shared_touch)) => Ok((context.clone(), None)),
+                Err(error) => Err(error.clone()),
+            };
+        }
+        let mut guard = InflightGuard {
+            flight: Arc::clone(&flight),
+            map: Arc::clone(&self.inflight),
+            key: secret_hash.clone(),
+            armed: true,
+        };
+        let outcome = self.validate_uncached(&secret_hash);
+        flight.publish(&outcome);
+        guard.armed = false;
+        drop(guard);
+        {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(&secret_hash)
+                .is_some_and(|current| Arc::ptr_eq(current, &flight))
+            {
+                map.remove(&secret_hash);
+            }
+        }
+        outcome
+    }
+
+    fn cached_context(&self, secret_hash: &str) -> Option<AuthContext> {
+        let mut cache = self.validated.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.get(secret_hash)?;
+        let now_secs = unix_seconds();
+        let expired = entry.expires_at.is_some_and(|expiry| expiry <= now_secs);
+        if Instant::now() >= entry.valid_until || expired {
+            cache.remove(secret_hash);
+            return None;
+        }
+        Some(entry.context.clone())
+    }
+
+    fn cache_context(&self, secret_hash: &str, context: &AuthContext, expires_at: Option<f64>) {
+        let mut cache = self.validated.lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            secret_hash.to_owned(),
+            CachedValidation {
+                context: context.clone(),
+                valid_until: Instant::now() + TOUCH_INTERVAL,
+                expires_at,
+            },
+        );
+        while cache.len() > TOUCH_CACHE_MAX {
+            let Some(first) = cache.keys().next().cloned() else {
+                break;
+            };
+            cache.remove(&first);
+        }
+    }
+
+    fn validate_uncached(
+        &self,
+        secret_hash: &str,
+    ) -> Result<(Option<AuthContext>, Option<Map<String, Value>>), AuthError> {
         let now = unix_seconds();
-        let row = self.store.validate(&sha256_hex(normalized), now)?;
+        let row = self.store.validate(secret_hash, now)?;
         let Some(row) = row else {
             return Ok((None, None));
         };
         let context = context_from_row(&row)?;
+        let expires_at = row.get("expires_at").and_then(Value::as_f64);
+        self.cache_context(secret_hash, &context, expires_at);
         let touch_payload = self.prepare_touch_payload(&row, now);
         Ok((Some(context), touch_payload))
     }
@@ -508,8 +675,8 @@ impl AuthGate {
 
     async fn authorize_bridge(
         &self,
+        operation: &Operation,
         headers: &HeaderMap,
-        method: &str,
         path: &str,
     ) -> GateDecision {
         let secret = headers
@@ -532,7 +699,7 @@ impl AuthGate {
             Ok(Some(context))
                 if context.scopes.contains("agents:bridge") && context.owner_user_id.is_some() =>
             {
-                decide_scopes(method, path, &context)
+                decide_scopes(operation, &context)
             }
             Ok(_) => GateDecision::Unauthorized,
             Err(refusal) => refusal,
@@ -677,7 +844,7 @@ impl AuthGate {
             };
         };
         if operation.bridge {
-            return self.authorize_bridge(headers, method, path).await;
+            return self.authorize_bridge(operation, headers, path).await;
         }
         let public = operation.public == Some(true);
         let candidate = select_credential(headers, query);
@@ -694,14 +861,14 @@ impl AuthGate {
         let tunneled = self.protected_hosts.request_is_tunneled(headers, host);
         if self.mode == AuthMode::Open && !tunneled {
             if let Some(context) = &context {
-                return decide_scopes(method, path, context);
+                return decide_scopes(operation, context);
             }
             if !is_safe_method(method) && browser_request_is_cross_site(headers, host) {
                 return GateDecision::ForbiddenCrossSite;
             }
             if self.open_allow_remote || address_is_loopback(peer) {
                 let admin = local_admin_context();
-                return decide_scopes(method, path, &admin);
+                return decide_scopes(operation, &admin);
             }
         }
 
@@ -716,12 +883,12 @@ impl AuthGate {
         let Some(context) = context else {
             return GateDecision::Unauthorized;
         };
-        decide_scopes(method, path, &context)
+        decide_scopes(operation, &context)
     }
 }
 
-fn decide_scopes(method: &str, path: &str, context: &AuthContext) -> GateDecision {
-    match authz::decide(method, path, Some(context)) {
+fn decide_scopes(operation: &Operation, context: &AuthContext) -> GateDecision {
+    match authz::decide_for_operation(operation, Some(context)) {
         AuthDecision::Allow => GateDecision::Allow(Some(context.clone())),
         AuthDecision::Unauthorized => GateDecision::Unauthorized,
         AuthDecision::Forbidden { missing_scope } => GateDecision::Forbidden { missing_scope },
@@ -1298,6 +1465,106 @@ mod credential_store_tests {
             failed.validate("tofu_live_none"),
             Err(AuthError::Storage(code)) if code == "database_timeout"
         ));
+    }
+
+    #[test]
+    fn concurrent_validations_of_one_token_coalesce_to_one_store_call() {
+        struct SlowCountingStore {
+            row: Value,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl CredentialStore for SlowCountingStore {
+            fn validate(&self, _secret_hash: &str, _now: f64) -> Result<Option<Value>, AuthError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(Some(self.row.clone()))
+            }
+
+            fn touch(&self, _payload: &Map<String, Value>) -> Result<(), AuthError> {
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(SlowCountingStore {
+            row: row(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let auth = Arc::new(StorageAuth::with_store(store.clone(), 1));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let auth = Arc::clone(&auth);
+            handles.push(std::thread::spawn(move || {
+                auth.validate("tofu_live_abc").unwrap().unwrap().key_id
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), "key-1");
+        }
+        assert_eq!(
+            store.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "concurrent same-token validations must share one storage RPC"
+        );
+
+        // A later (non-concurrent) validation within the touch window is
+        // served by the bounded positive cache, still without a new call.
+        assert!(auth.validate("tofu_live_abc").unwrap().is_some());
+        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn sequential_validations_reuse_the_bounded_positive_cache() {
+        struct CountingStore {
+            row: Value,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl CredentialStore for CountingStore {
+            fn validate(
+                &self,
+                _secret_hash: &str,
+                _now: f64,
+            ) -> Result<Option<Value>, AuthError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Some(self.row.clone()))
+            }
+
+            fn touch(&self, _payload: &Map<String, Value>) -> Result<(), AuthError> {
+                Ok(())
+            }
+        }
+
+        // No expiry on the row: the touch-window bound serves repeats.
+        let store = Arc::new(CountingStore {
+            row: row(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let auth = StorageAuth::with_store(store.clone(), 1);
+        for _ in 0..3 {
+            assert!(auth.validate("tofu_live_abc").unwrap().is_some());
+        }
+        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A different token still validates against the store.
+        assert!(auth.validate("tofu_live_other").unwrap().is_some());
+        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // An already-expired credential is never served from cache: the
+        // expires_at bound wins over the touch window on every repeat.
+        let mut expired_row = row();
+        expired_row
+            .as_object_mut()
+            .unwrap()
+            .insert("expires_at".into(), json!(unix_seconds() - 1.0));
+        let store = Arc::new(CountingStore {
+            row: expired_row,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let auth = StorageAuth::with_store(store.clone(), 1);
+        for _ in 0..2 {
+            assert!(auth.validate("tofu_live_abc").unwrap().is_some());
+        }
+        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

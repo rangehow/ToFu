@@ -86,12 +86,7 @@ mod owned_image_wire_tests {
             "image/png",
             STANDARD.decode(PNG).unwrap(),
         ));
-        ProviderRequest {
-            allow_tools: true,
-            model: "fixture-model".into(),
-            messages: vec![message],
-            round: 1,
-        }
+        ProviderRequest::new("fixture-model".into(), vec![message], 1, true)
     }
 
     #[test]
@@ -151,7 +146,7 @@ mod owned_image_wire_tests {
     #[test]
     fn owned_image_wire_refuses_unresolved_and_raw_inputs() {
         let mut request = image_request();
-        let image = &mut request.messages[0].images[0];
+        let image = &mut std::sync::Arc::make_mut(&mut request.messages[0]).images[0];
         *image = MessageImage::Reference(image.reference().clone());
         for (protocol, name) in [
             (Protocol::OpenAi, "openai"),
@@ -220,12 +215,7 @@ mod owned_video_wire_tests {
             crate::engine::recovery::parse_checkpoint_messages(&json!([archive])).unwrap();
         assert_eq!(restored[0].videos, vec![MessageVideo::Reference(reference)]);
 
-        let mut request = ProviderRequest {
-            allow_tools: true,
-            model: "fixture-model".into(),
-            messages: vec![message],
-            round: 1,
-        };
+        let mut request = ProviderRequest::new("fixture-model".into(), vec![message], 1, true);
         let mut options = RequestOptions {
             protocol: Protocol::Gemini,
             route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
@@ -245,7 +235,7 @@ mod owned_video_wire_tests {
         );
         options.protocol = Protocol::OpenAi;
         assert!(prepare(&request, &options).is_err());
-        request.messages = restored;
+        request.messages = restored.into_iter().map(std::sync::Arc::new).collect();
         options.protocol = Protocol::Gemini;
         assert!(prepare(&request, &options).is_err());
     }

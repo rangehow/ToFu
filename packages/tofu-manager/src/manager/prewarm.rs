@@ -8,6 +8,12 @@
 //! It deliberately does not publish the frontend graph: the serving UI must
 //! keep matching the serving API until the actual restart. The restart path
 //! still owns the frontend preflight, resident services, drain and swap.
+//! Preparation children run with a cleared environment, so the runtime
+//! generation build resolves cargo by absolute path (composed PATH, then
+//! CARGO_HOME, then HOME/.cargo) instead of trusting the ambient PATH of
+//! whoever launched the manager; an ENOENT here silently turned every
+//! prewarm into a failed build and pushed minutes of compilation into the
+//! restart cutover window.
 
 use super::LifecycleManager;
 use crate::json::ObjectExt;
@@ -191,10 +197,10 @@ impl LifecycleManager {
                 .to_owned();
             let prior = s.state.obj_of("prewarm");
             let decision = prewarm_decision(
-                &s.state.str_of("desired"),
+                s.state.str_of("desired"),
                 &serving,
-                &prior.str_of("revision"),
-                &prior.str_of("status"),
+                prior.str_of("revision"),
+                prior.str_of("status"),
                 &revision,
             );
             if decision != PrewarmDecision::Schedule {

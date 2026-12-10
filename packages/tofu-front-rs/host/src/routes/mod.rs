@@ -275,6 +275,7 @@ pub struct NativeRoutes {
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     oauth_device: oauth_device::Flights,
     antigravity_installer: Option<Arc<oauth::AntigravityInstaller>>,
+    opencode_installer: Option<Arc<oauth::OpencodeInstaller>>,
     resource_oci_runtime: Option<Arc<dyn resource_oci_runtime::OciRuntime>>,
     myday_decompositions: myday::decomposition::Flights,
     push_hub: Option<Arc<PushHub>>,
@@ -345,6 +346,7 @@ impl NativeRoutes {
             resource_endpoint_probe: None,
             oauth_device: oauth_device::Flights::default(),
             antigravity_installer: None,
+            opencode_installer: None,
             resource_oci_runtime: None,
             myday_decompositions: myday::decomposition::Flights::default(),
             push_hub: None,
@@ -612,6 +614,16 @@ impl NativeRoutes {
         Arc::get_mut(&mut self)
             .expect("Antigravity installer attaches before routes are shared")
             .antigravity_installer = Some(installer);
+        self
+    }
+
+    pub fn with_opencode_installer(
+        mut self: Arc<Self>,
+        installer: Arc<oauth::OpencodeInstaller>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("OpenCode installer attaches before routes are shared")
+            .opencode_installer = Some(installer);
         self
     }
 

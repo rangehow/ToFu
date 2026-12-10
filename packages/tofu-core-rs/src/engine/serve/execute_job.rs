@@ -415,6 +415,22 @@ fn execute_conversation_attempt(
             &job["payload"]["principal"],
         ) {
             settle_pending("external_runtime_admission_required");
+            // A delegated ACP worker refused at admission still owes its
+            // lead a settled assignment outcome.
+            if let Some(worker_scope) = attempt["config"]
+                .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            {
+                super::super::tools::coordination_runtime::settle_delegated_worker_turn(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    worker_scope,
+                    "failed",
+                    "",
+                    Some("external_runtime_admission_required"),
+                    &ctx.data_root,
+                );
+            }
             return;
         }
     }
@@ -745,12 +761,34 @@ fn execute_conversation_attempt(
 
     if external_runtime {
         match antigravity::run(ctx, &identity, &claim, &attempt_config, &cancel) {
-            Ok((status, error)) => {
+            Ok((status, error, content)) => {
                 ctx.registry.set_status(task_id, status);
-                finish_worker_job(&ctx.client, task_id, &claim, status, error);
+                finish_worker_job(&ctx.client, task_id, &claim, status, error.clone());
+                // Delegated ACP workers wake their lead exactly like native
+                // workers: settle the assignment record and enqueue the
+                // parent completion notice under the same scope.
+                if let Some(worker_scope) = attempt_config
+                    .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+                {
+                    let worker_terminal = match status {
+                        "succeeded" => "completed",
+                        "cancelled" => "cancelled",
+                        _ => "failed",
+                    };
+                    super::super::tools::coordination_runtime::settle_delegated_worker_turn(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        worker_scope,
+                        worker_terminal,
+                        &content,
+                        error["code"].as_str(),
+                        &ctx.data_root,
+                    );
+                }
             }
             Err(error) => {
-                eprintln!("tofu-engine serve: Antigravity settlement could not be recorded for {attempt_id}: {}", error.code);
+                eprintln!("tofu-engine serve: external runtime settlement could not be recorded for {attempt_id}: {}", error.code);
                 integration::defer_claimed_effect(ctx, &job, &claim);
             }
         }

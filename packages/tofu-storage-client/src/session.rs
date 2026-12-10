@@ -91,12 +91,43 @@ pub trait SessionTransport: Send {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse>;
+    /// One request/response exchange over an already-serialized payload.
+    /// The default decodes the object back into a [`Map`] for transports
+    /// whose logic inspects fields; framed transports override it to send
+    /// the bytes untouched. The object must decode as a JSON object.
+    fn request_bytes(
+        &mut self,
+        operation: &str,
+        payload_bytes: &[u8],
+        command_id: Option<&str>,
+        deadline_unix_ms: u64,
+    ) -> TransportResult<WireResponse> {
+        let payload: Map<String, Value> = serde_json::from_slice(payload_bytes)
+            .map_err(|error| TransportError::Codec(format!("TypeError: {error}")))?;
+        self.request(operation, &payload, command_id, deadline_unix_ms)
+    }
     /// Pipelined independent reads; `None` marks a read that must run alone.
     fn request_many(
         &mut self,
         requests: &[(String, Map<String, Value>)],
         deadline_unix_ms: u64,
     ) -> TransportResult<Vec<Option<WireResponse>>>;
+    /// Pipelined reads over already-serialized payloads. The default
+    /// decodes each object back into a [`Map`] for field-inspecting
+    /// transports; framed transports override it to frame raw bytes.
+    fn request_many_bytes(
+        &mut self,
+        requests: &[(String, Vec<u8>)],
+        deadline_unix_ms: u64,
+    ) -> TransportResult<Vec<Option<WireResponse>>> {
+        let mut decoded: Vec<(String, Map<String, Value>)> = Vec::with_capacity(requests.len());
+        for (operation, payload_bytes) in requests {
+            let payload: Map<String, Value> = serde_json::from_slice(payload_bytes)
+                .map_err(|error| TransportError::Codec(format!("TypeError: {error}")))?;
+            decoded.push((operation.clone(), payload));
+        }
+        self.request_many(&decoded, deadline_unix_ms)
+    }
     /// A handle that wakes an in-flight exchange; `None` when the transport
     /// cannot be interrupted (an in-process execute runs to completion).
     fn interrupt_handle(&mut self) -> Option<InterruptSocket>;
@@ -121,12 +152,30 @@ impl SessionTransport for Session {
         Session::request(self, operation, payload, command_id, deadline_unix_ms)
     }
 
+    fn request_bytes(
+        &mut self,
+        operation: &str,
+        payload_bytes: &[u8],
+        command_id: Option<&str>,
+        deadline_unix_ms: u64,
+    ) -> TransportResult<WireResponse> {
+        Session::request_payload_bytes(self, operation, payload_bytes, command_id, deadline_unix_ms)
+    }
+
     fn request_many(
         &mut self,
         requests: &[(String, Map<String, Value>)],
         deadline_unix_ms: u64,
     ) -> TransportResult<Vec<Option<WireResponse>>> {
         Session::request_many(self, requests, deadline_unix_ms)
+    }
+
+    fn request_many_bytes(
+        &mut self,
+        requests: &[(String, Vec<u8>)],
+        deadline_unix_ms: u64,
+    ) -> TransportResult<Vec<Option<WireResponse>>> {
+        Session::request_many_bytes(self, requests, deadline_unix_ms)
     }
 
     fn interrupt_handle(&mut self) -> Option<InterruptSocket> {
@@ -569,9 +618,21 @@ impl Session {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
-        let correlation_id = self.next_correlation();
         let payload_bytes = serde_json::to_vec(payload)
             .map_err(|error| TransportError::Codec(format!("TypeError: {error}")))?;
+        self.request_payload_bytes(operation, &payload_bytes, command_id, deadline_unix_ms)
+    }
+
+    /// Sends an already-serialized payload object without re-serializing a
+    /// [`Map`] tree: the framed transport only frames and chunks raw bytes.
+    pub fn request_payload_bytes(
+        &mut self,
+        operation: &str,
+        payload_bytes: &[u8],
+        command_id: Option<&str>,
+        deadline_unix_ms: u64,
+    ) -> TransportResult<WireResponse> {
+        let correlation_id = self.next_correlation();
         let wire_payload = if payload_bytes.len() > MAX_PAYLOAD_BYTES {
             let chunk_count = payload_bytes.len().div_ceil(MAX_BLOB_CHUNK_BYTES);
             if chunk_count as u64 > 1 << 32 {
@@ -597,7 +658,7 @@ impl Session {
             }
             Vec::new()
         } else {
-            payload_bytes
+            payload_bytes.to_vec()
         };
         let message = self.request_message(
             correlation_id,
@@ -621,11 +682,25 @@ impl Session {
         requests: &[(String, Map<String, Value>)],
         deadline_unix_ms: u64,
     ) -> TransportResult<Vec<Option<WireResponse>>> {
-        let mut frames: Vec<([u8; 16], Vec<u8>)> = Vec::new();
-        let mut slots: Vec<Option<usize>> = Vec::new();
+        let mut serialized: Vec<(String, Vec<u8>)> = Vec::with_capacity(requests.len());
         for (operation, payload) in requests {
             let payload_bytes = serde_json::to_vec(payload)
                 .map_err(|error| TransportError::Codec(format!("TypeError: {error}")))?;
+            serialized.push((operation.clone(), payload_bytes));
+        }
+        self.request_many_bytes(&serialized, deadline_unix_ms)
+    }
+
+    /// Pipelined reads over already-serialized payloads (see
+    /// [`Self::request_many`]): frames raw bytes without re-serializing.
+    pub fn request_many_bytes(
+        &mut self,
+        requests: &[(String, Vec<u8>)],
+        deadline_unix_ms: u64,
+    ) -> TransportResult<Vec<Option<WireResponse>>> {
+        let mut frames: Vec<([u8; 16], Vec<u8>)> = Vec::new();
+        let mut slots: Vec<Option<usize>> = Vec::new();
+        for (operation, payload_bytes) in requests {
             if payload_bytes.len() > MAX_PAYLOAD_BYTES {
                 slots.push(None);
                 continue;
@@ -636,7 +711,7 @@ impl Session {
                 operation,
                 None,
                 deadline_unix_ms,
-                payload_bytes,
+                payload_bytes.clone(),
             );
             let mut frame = Vec::new();
             write_frame(&mut frame, &message).map_err(write_error)?;

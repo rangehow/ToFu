@@ -58,14 +58,14 @@ pub const RESUME_OPERATIONS: [&str; 2] = ["continue", "checkpoint_resume"];
 
 /// `_apiform_tool_rounds`: half-open spans of an assistant message carrying
 /// tool calls plus every immediately following tool message.
-pub fn tool_round_spans(messages: &[Message]) -> Vec<(usize, usize)> {
+pub fn tool_round_spans<M: std::borrow::Borrow<Message>>(messages: &[M]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut index = 0;
     while index < messages.len() {
-        let message = &messages[index];
+        let message = messages[index].borrow();
         if message.role == Role::Assistant && !message.tool_calls.is_empty() {
             let mut end = index + 1;
-            while end < messages.len() && messages[end].role == Role::Tool {
+            while end < messages.len() && messages[end].borrow().role == Role::Tool {
                 end += 1;
             }
             spans.push((index, end));
@@ -80,15 +80,20 @@ pub fn tool_round_spans(messages: &[Message]) -> Vec<(usize, usize)> {
 /// `adjacent_tool_call_result_pairs` restricted to one span: how many calls
 /// of `messages[start]` have a result in the contiguous tool run after it.
 /// Duplicate ids pair by occurrence; blank ids never pair.
-fn paired_calls(messages: &[Message], start: usize, end: usize) -> usize {
+fn paired_calls<M: std::borrow::Borrow<Message>>(
+    messages: &[M],
+    start: usize,
+    end: usize,
+) -> usize {
     let mut results: HashMap<&str, VecDeque<usize>> = HashMap::new();
     for (position, result) in messages.iter().enumerate().take(end).skip(start + 1) {
-        let id = result.tool_call_id.as_deref().unwrap_or("").trim();
+        let id = result.borrow().tool_call_id.as_deref().unwrap_or("").trim();
         if !id.is_empty() {
             results.entry(id).or_default().push_back(position);
         }
     }
     messages[start]
+        .borrow()
         .tool_calls
         .iter()
         .filter(|call| {
@@ -103,21 +108,25 @@ fn paired_calls(messages: &[Message], start: usize, end: usize) -> usize {
 
 /// `has_open_tool_batch`: some batch lacks a result for one of its calls, or
 /// a tool message stands outside every closed batch.
-pub fn has_open_tool_batch(messages: &[Message]) -> bool {
+pub fn has_open_tool_batch<M: std::borrow::Borrow<Message>>(messages: &[M]) -> bool {
     let mut closed_results = 0;
     for (start, end) in tool_round_spans(messages) {
-        let calls = messages[start].tool_calls.len();
+        let calls = messages[start].borrow().tool_calls.len();
         if !(paired_calls(messages, start, end) == calls && calls == end - start - 1) {
             return true;
         }
         closed_results += end - start - 1;
     }
-    closed_results != messages.iter().filter(|m| m.role == Role::Tool).count()
+    closed_results
+        != messages
+            .iter()
+            .filter(|m| m.borrow().role == Role::Tool)
+            .count()
 }
 
 /// A protocol-valid boundary: no assistant tool call without its result and
 /// no orphan result. A checkpoint is taken only here.
-pub fn is_protocol_valid_boundary(messages: &[Message]) -> bool {
+pub fn is_protocol_valid_boundary<M: std::borrow::Borrow<Message>>(messages: &[M]) -> bool {
     !messages.is_empty() && !has_open_tool_batch(messages)
 }
 
@@ -135,10 +144,10 @@ pub struct Rewound {
 /// result). A trailing unfinished batch and its partial results are dropped;
 /// nothing is appended. `None` when no such boundary exists (an open batch
 /// that is not the last span, or one left open after the rewind).
-pub fn rewind(messages: &[Message]) -> Option<Rewound> {
+pub fn rewind<M: std::borrow::Borrow<Message>>(messages: &[M]) -> Option<Rewound> {
     if !has_open_tool_batch(messages) {
         return Some(Rewound {
-            messages: messages.to_vec(),
+            messages: messages.iter().map(|m| m.borrow().clone()).collect(),
             dropped_call_ids: Vec::new(),
         });
     }
@@ -146,13 +155,17 @@ pub fn rewind(messages: &[Message]) -> Option<Rewound> {
     if end != messages.len() {
         return None;
     }
-    let view = messages[..start].to_vec();
+    let view: Vec<Message> = messages[..start]
+        .iter()
+        .map(|m| m.borrow().clone())
+        .collect();
     if has_open_tool_batch(&view) {
         return None;
     }
     Some(Rewound {
         messages: view,
         dropped_call_ids: messages[start]
+            .borrow()
             .tool_calls
             .iter()
             .map(|call| call.id.clone())
@@ -188,11 +201,11 @@ impl NotSaved {
 
 /// What the loop knows when it checkpoints.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CheckpointInput<'a> {
+pub struct CheckpointInput<'a, M = Message> {
     pub turn_id: &'a str,
     pub attempt_id: &'a str,
     /// The working messages, including this run's rounds.
-    pub messages: &'a [Message],
+    pub messages: &'a [M],
     /// False while `messages` are still only the Turn's input.
     pub includes_current_run: bool,
     /// An inbox carrier (steer, peer, background) was appended after the
@@ -266,8 +279,8 @@ pub fn message_json(message: &Message) -> Value {
 /// `preserve_suspended_working_view` for an uncompacted view: the payload
 /// for `DurableStore::save_checkpoint`, or why none is saved.
 /// `abort_reason` is the cancel reason (`None` while running).
-pub fn build_checkpoint(
-    input: &CheckpointInput,
+pub fn build_checkpoint<M: std::borrow::Borrow<Message>>(
+    input: &CheckpointInput<M>,
     abort_reason: Option<&str>,
 ) -> Result<Value, NotSaved> {
     if !input.includes_current_run {
@@ -280,6 +293,7 @@ pub fn build_checkpoint(
             .last()
             .ok_or(NotSaved::RestartCutBatchNotLast)?;
         let announced: BTreeSet<&str> = messages[start]
+            .borrow()
             .tool_calls
             .iter()
             .map(|c| c.id.as_str())

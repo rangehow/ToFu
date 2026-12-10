@@ -14,11 +14,11 @@ crate-type = ["rlib"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-regex = "1"
-serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
+regex.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
 tofu-contracts = { path = "../tofu-contracts" }
 tofu-tasks = { path = "../tofu-tasks" }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

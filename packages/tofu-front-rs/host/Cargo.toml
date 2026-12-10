@@ -41,36 +41,36 @@ tofu-core-utils = { path = "../../tofu-core-utils" }
 tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
 tofu-media-studio = { path = "../../tofu-media-studio" }
 tofu-search-native = { path = "../../tofu-search/rust" }
-flate2 = "1"
+flate2.workspace = true
 tar = "0.4"
-tempfile = "3"
+tempfile.workspace = true
 rustix = { version = "1", features = ["fs", "process", "system"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "gzip", "brotli", "deflate", "http2", "socks"] }
+reqwest = { workspace = true, default-features = false, features = ["rustls", "stream", "gzip", "brotli", "deflate", "http2", "socks"] }
 tofu-memory = { path = "../../tofu-memory" }
-tokio = { version = "1.51", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal", "process"] }
 socket2 = "0.6"
 hyper = { version = "1.12", features = ["server", "http1", "client"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "server-graceful", "http1"] }
-http-body-util = "0.1.5"
+http-body-util.workspace = true
 bytes = "1"
 http = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 serde_yaml = "0.9"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-thiserror = "2"
-url = "2"
-hmac = "0.12"
+thiserror.workspace = true
+url.workspace = true
+hmac.workspace = true
 ring = "0.17"
-sha2 = "0.10"
+sha2.workspace = true
 sha1 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-regex = "1"
-base64 = "0.22"
-hex = "0.4"
+regex.workspace = true
+base64.workspace = true
+hex.workspace = true
 fs2 = "0.4"
 
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

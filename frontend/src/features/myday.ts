@@ -2,6 +2,7 @@
 import '../runtime/myday-presenters.generated.js';
 import '../styles/application/16-my-day-goals.css';
 import '../styles/application/16-my-day-token-costs.css';
+import '../styles/application/16-my-day-context-indicators.css';
 import { createDayTokenCostDisclosure } from './myday/token-costs';
 import { featureRegistry } from '../feature-registry';
 import { t } from '../i18n';

@@ -80,30 +80,49 @@ fn collect_chunks(
             continue;
         };
         let text = field_text(value);
-        let mut start = 0;
-        while start < text.len() {
-            let remaining = &text[start..];
-            let end = remaining
-                .char_indices()
-                .nth(CHUNK_CHARACTERS)
-                .map_or(remaining.len(), |(byte, _)| byte);
+        // One decoding pass collects the byte offset of every candidate
+        // chunk start (each STEP characters) and every full chunk end
+        // (CHUNK characters after its start). The previous implementation
+        // re-scanned from each chunk head to find the next start, decoding
+        // CHUNK + STEP characters per STEP of progress (2.14x at the
+        // generated 4096/512 constants). A candidate start is real only
+        // when the previous chunk was full, matching the original break
+        // on a short final chunk.
+        let step = CHUNK_CHARACTERS - CHUNK_OVERLAP_CHARACTERS;
+        let mut starts: Vec<usize> = Vec::new();
+        let mut ends: Vec<usize> = Vec::new();
+        // Countdowns to the next start (every STEP chars) and next full
+        // chunk end (first at char CHUNK, then every STEP chars).
+        let mut until_start = 0usize;
+        let mut until_end = CHUNK_CHARACTERS;
+        for (byte, _) in text.char_indices() {
+            if until_start == 0 {
+                starts.push(byte);
+            }
+            until_start += 1;
+            if until_start == step {
+                until_start = 0;
+            }
+            if until_end == 0 {
+                ends.push(byte);
+                until_end = step;
+            }
+            until_end -= 1;
+        }
+        for (slot, start) in starts.iter().enumerate() {
+            if slot > ends.len() {
+                break;
+            }
+            let end = ends.get(slot).copied().unwrap_or(text.len());
             output.push(TurnSearchDocument {
                 turn_id: turn_id.to_owned(),
                 ordinal,
                 chunk_index,
                 role: role.to_owned(),
                 match_field: field.to_owned(),
-                search_text: remaining[..end].to_owned(),
+                search_text: text[*start..end].to_owned(),
             });
             chunk_index += 1;
-            if end == remaining.len() {
-                break;
-            }
-            start += remaining
-                .char_indices()
-                .nth(CHUNK_CHARACTERS - CHUNK_OVERLAP_CHARACTERS)
-                .unwrap()
-                .0;
         }
     }
 }

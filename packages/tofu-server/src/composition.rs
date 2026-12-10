@@ -292,6 +292,18 @@ pub fn compose_with_resident(
             ))
         }))
     };
+    #[cfg(unix)]
+    let routes = {
+        let install_data = config.data_dir.clone();
+        let install_network = resource_network.clone();
+        routes.with_opencode_installer(Arc::new(move |owner| {
+            Box::pin(crate::opencode_install::install(
+                install_data.clone(),
+                install_network.clone(),
+                owner,
+            ))
+        }))
+    };
     let protected_hosts = tofu_front_host::storage_auth::ProtectedHosts::default();
     let remote_access_supervisor = Arc::new(
         tofu_front_host::routes::remote_access::RemoteAccessSupervisor::new(

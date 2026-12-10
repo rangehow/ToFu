@@ -127,6 +127,11 @@ impl AcpRuntime {
         &self.binding
     }
 
+    /// Models from the most recent session-open response (vendor catalog).
+    pub fn models(&self) -> &[RuntimeModel] {
+        &self.models
+    }
+
     /// Observe a fresh child's whole lifetime, before the initialize request.
     pub fn observe_cancellation(
         mut self,
@@ -911,6 +916,7 @@ fn resolve_executable(binding: &RuntimeBinding) -> Option<PathBuf> {
         .collect();
     if let Ok(home) = std::env::var("HOME") {
         search.push(Path::new(&home).join(".local/bin"));
+        search.push(Path::new(&home).join(".opencode/bin"));
     }
     let executable = if binding.driver == OPENCODE_DRIVER {
         "opencode"

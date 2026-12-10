@@ -1091,7 +1091,8 @@ fn visible_tool_metadata_is_typed_and_retained_after_public_sync_and_replay() {
     assert_eq!(tools[0]["result"]["modelContent"], "model evidence");
     assert_eq!(tools[1]["roundNum"], 7);
     assert_eq!(tools[1]["result"]["status"], "done");
-    assert_eq!(tools[1]["result"]["content"], "display evidence");
+    // Thin segment: `display evidence` is carried by the round's toolContent.
+    assert!(tools[1]["result"].get("content").is_none(), "{tools:?}");
     let before = flow.snapshot(&mut database);
     execute(&mut database, &request).unwrap();
     assert_eq!(flow.snapshot(&mut database), before);

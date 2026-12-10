@@ -12,13 +12,12 @@ name = "tofu_model_routing"
 crate-type = ["rlib"]
 
 [dependencies]
-hex = "0.4"
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 ipnet = "2"
 percent-encoding = "2"
-regex = "1"
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-sha2 = "0.10"
-url = "2"
+regex.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+url.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

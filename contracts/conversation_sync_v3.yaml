@@ -1369,7 +1369,13 @@ components:
         input: {}
         llmRound:
           oneOf: [{type: integer, minimum: 0}, {type: 'null'}]
-        result: {$ref: '#/components/schemas/TurnToolResult'}
+        result:
+          $ref: '#/components/schemas/TurnToolResult'
+          description: >-
+            Thin by construction: producers omit `result.content` when the
+            sibling TurnToolRound carries `toolContent`; readers resolve the
+            body from that round by segment `id` (or `roundRef`) and only
+            fall back to inline content on legacy stored segments.
         roundRef:
           type: string
           description: >-

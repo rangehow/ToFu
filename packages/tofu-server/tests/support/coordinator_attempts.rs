@@ -435,11 +435,14 @@ fn interrupt_with_checkpoint(
         name: "read_file".into(),
         arguments: "{}".into(),
     });
-    let messages = [
+    let messages: Vec<std::sync::Arc<ModelMessage>> = [
         ModelMessage::text(Role::User, MESSAGE),
         assistant,
         ModelMessage::tool_result("retained", TOOL_RESULT),
-    ];
+    ]
+    .into_iter()
+    .map(std::sync::Arc::new)
+    .collect();
     let checkpoint = build_checkpoint(
         &CheckpointInput {
             turn_id: &id.turn_id,

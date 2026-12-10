@@ -4,14 +4,9 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{Number, Value};
-use sha2::{Digest, Sha256};
 
-/// Compute lowercase hex SHA-256 of arbitrary bytes.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
+/// Compute lowercase hex SHA-256 of arbitrary bytes (shared implementation).
+pub use tofu_bytes_util::sha256_hex;
 
 /// Constant-time byte-slice comparison (timing-safe for CSRF state & digests).
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

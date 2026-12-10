@@ -186,6 +186,19 @@ async function runBundleBudget(manifest, artifactDir) {
       });
     }
   }
+  // Critical CSS ships to every session but historically sat outside the
+  // JS startup accounting above; report its gzip size in the same log so
+  // growth is visible. Enforcement stays with the raw-byte sheet budgets
+  // in scripts/check_style_tokens.mjs — no second ceiling is invented here.
+  for (const sheet of ['styles.css', 'settings.css']) {
+    try {
+      const bytes = gzipSync(await readFile(join(root, 'static', sheet)), { level: 9 }).length;
+      process.stdout.write(`bundle budget: ${sheet} = ${(bytes / 1024).toFixed(1)} KiB gzip `
+        + `(critical CSS, reported)\n`);
+    } catch {
+      // Sheet not composed in this invocation; nothing to report.
+    }
+  }
   if (!failures.length) return;
   const detail = 'frontend bundle budget rejected the published graph: '
     + failures.map(row => `${row.entry} is ${row.overKiB} KiB over the build ceiling`)

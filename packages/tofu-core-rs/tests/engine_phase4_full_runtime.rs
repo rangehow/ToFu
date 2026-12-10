@@ -486,15 +486,15 @@ fn gemini_native_streaming_thoughts_function_calls_usage_and_safety_refusal() {
         None,
     );
 
-    let req = ProviderRequest {
-        allow_tools: true,
-        model: "gemini-2.5-pro".into(),
-        messages: vec![
+    let req = ProviderRequest::new(
+        "gemini-2.5-pro".into(),
+        vec![
             Message::text(Role::System, "Be concise."),
             Message::text(Role::User, "Read README.md"),
         ],
-        round: 1,
-    };
+        1,
+        true,
+    );
     let mut items = Vec::new();
     let out1 = provider.stream(&req, &mut |it| items.push(it), &CancelToken::new());
     match out1 {
@@ -670,12 +670,12 @@ fn openai_compat_vendors_openrouter_deepseek_minimax_and_keyless_local_serve() {
         let provider = make_resilient(model_id, vec![target], None, None);
         let mut thoughts = String::new();
         let out = provider.stream(
-            &ProviderRequest {
-                allow_tools: true,
-                model: model_id.into(),
-                messages: vec![Message::text(Role::User, "hi")],
-                round: 1,
-            },
+            &ProviderRequest::new(
+                model_id.into(),
+                vec![Message::text(Role::User, "hi")],
+                1,
+                true,
+            ),
             &mut |it| {
                 if let StreamItem::Thinking(t) = it {
                     thoughts.push_str(&t);
@@ -811,12 +811,12 @@ fn kimi_oauth_keeps_the_saved_device_on_refresh_and_inference() {
     let target = WireEndpointTarget::from_resolved(route, 1024);
     let provider = make_resilient("fixture-kimi", vec![target], None, None);
     let reply = provider.stream(
-        &ProviderRequest {
-            allow_tools: false,
-            model: "fixture-kimi".into(),
-            messages: vec![Message::text(Role::User, "fixture")],
-            round: 1,
-        },
+        &ProviderRequest::new(
+            "fixture-kimi".into(),
+            vec![Message::text(Role::User, "fixture")],
+            1,
+            false,
+        ),
         &mut |_| {},
         &CancelToken::new(),
     );
@@ -1063,12 +1063,12 @@ fn circuit_breaker_opens_routes_around_primary_and_recovers_after_cooldown() {
         None,
         Some(Arc::clone(&breaker)),
     );
-    let req = ProviderRequest {
-        allow_tools: true,
-        model: "gpt-4.1".into(),
-        messages: vec![Message::text(Role::User, "ping")],
-        round: 1,
-    };
+    let req = ProviderRequest::new(
+        "gpt-4.1".into(),
+        vec![Message::text(Role::User, "ping")],
+        1,
+        true,
+    );
 
     // Call 1: primary fails once (count=1 < 2), immediately fails over to secondary.
     let r1 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
@@ -1208,6 +1208,7 @@ impl StorageProjection for SimpleProjection {
         Ok(PreparedTurnEvent {
             projection: json!({"content": ""}).as_object().unwrap().clone(),
             patch_operations: None,
+            segments_stable: false,
             base_revision: self.rev.fetch_add(1, Ordering::SeqCst),
             status: status.to_owned(),
             settlement: if terminal.is_some() {

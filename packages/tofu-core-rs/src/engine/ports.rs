@@ -4,6 +4,8 @@
 //! (`packages/tofu-storage-client`), `memory_store` and `replay` bind them to
 //! a scripted session for tests and the parity harness.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::cancel::CancelToken;
@@ -11,14 +13,28 @@ use super::types::{EffectClass, Message, ProviderOutcome, ToolCall, ToolRun};
 
 /// One provider request as the loop issues it. The wire bytes are produced
 /// by the provider adapter (the P4-wire layer of this crate), never here.
+/// Messages are shared (`Arc`) so the loop can hand the full history to the
+/// provider — and keep it for trace/replay evidence — without deep-cloning
+/// every message body on every round.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderRequest {
     pub model: String,
-    pub messages: Vec<Message>,
+    pub messages: Vec<Arc<Message>>,
     /// 1-based model round inside the attempt.
     pub round: u32,
     /// Whether this exchange offers the session tool catalog.
     pub allow_tools: bool,
+}
+
+impl ProviderRequest {
+    pub fn new(model: String, messages: Vec<Message>, round: u32, allow_tools: bool) -> Self {
+        Self {
+            model,
+            messages: messages.into_iter().map(Arc::new).collect(),
+            round,
+            allow_tools,
+        }
+    }
 }
 
 /// The exact managed section and its admission callback for one provider request.
@@ -305,7 +321,7 @@ pub trait DurableStore: Send + Sync {
         _turn_id: &str,
         _model: &str,
         _content: &str,
-        _messages: &[Message],
+        _messages: &[Arc<Message>],
         _compacted: bool,
         _applied_scheduled_request: Option<&str>,
     ) {

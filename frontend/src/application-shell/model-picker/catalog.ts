@@ -19,7 +19,7 @@ export function projectExternalRuntimeCatalog(
       if (!model_id || seen.has(model_id)) continue;
       seen.add(model_id);
       rows.push({
-        model_id, display_name: m.name?.trim() || model_id,
+        model_id, display_name: (m.name?.trim() || model_id) + (m.free ? ' · Free' : ''),
         provider_id: `local_cli:${e.subscription}`, provider_name, brand,
         external_runtime, availability: e.availability, capabilities: ['text', 'thinking'],
       });

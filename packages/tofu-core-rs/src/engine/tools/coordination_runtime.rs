@@ -491,7 +491,8 @@ pub(super) fn tool_delegate_project_work(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let worker_model = explicit_model
+    let mut worker_model = explicit_model
+        .clone()
         .or_else(|| {
             resolve_conversation_model(
                 cc.storage.client,
@@ -502,6 +503,82 @@ pub(super) fn tool_delegate_project_work(
             )
         })
         .unwrap_or_else(|| "default".to_owned());
+
+    // External ACP worker: honored only when the parent conversation's own
+    // settings selected it (`workerRuntime`), so a lead model cannot widen
+    // execution authority to a vendor runtime on its own argument alone.
+    const OPENCODE_SELECTION: &str = r#"{"runtime":"opencode_acp","subscription":"opencode"}"#;
+    let opencode_selection: Value = serde_json::from_str(OPENCODE_SELECTION).unwrap();
+    let runtime_arg = args
+        .get("runtime")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let settings_runtime = read_conversation_doc(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        cc.storage.conversation_id,
+        false,
+    )
+    .ok()
+    .and_then(|doc| {
+        doc.get("settings")
+            .and_then(Value::as_object)
+            .and_then(|settings| settings.get("workerRuntime").cloned())
+    });
+    let settings_opencode = settings_runtime.as_ref() == Some(&opencode_selection);
+    let use_opencode = match runtime_arg {
+        Some("opencode_acp") => true,
+        Some(other) => {
+            return ToolRun::Finished {
+                output: format!("Error: unsupported worker runtime `{other}`"),
+                is_error: true,
+            };
+        }
+        None => settings_opencode,
+    };
+    if use_opencode {
+        if !settings_opencode {
+            return ToolRun::Finished {
+                output: "Error: OpenCode worker runtime is not configured for this conversation (set workerRuntime to {\"runtime\":\"opencode_acp\",\"subscription\":\"opencode\"} in conversation settings first)".into(),
+                is_error: true,
+            };
+        }
+        if read_only {
+            return ToolRun::Finished {
+                output: "Error: read-only workers cannot run on OpenCode ACP yet".into(),
+                is_error: true,
+            };
+        }
+        let chosen = explicit_model.or_else(|| {
+            cc.data_root.and_then(|root| {
+                let path = root
+                    .join("runtime-catalog-cache")
+                    .join(format!("opencode_u{}.json", cc.storage.owner_user_id));
+                let doc: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+                doc["models"]
+                    .as_array()?
+                    .iter()
+                    .find(|row| row["free"].as_bool() == Some(true))
+                    .and_then(|row| row["id"].as_str().map(str::to_owned))
+            })
+        });
+        let Some(chosen) = chosen else {
+            return ToolRun::Finished {
+                output: "Error: no OpenCode model supplied and no free model in the runtime catalog cache; open Settings → Subscription Login → OpenCode to probe the catalog first".into(),
+                is_error: true,
+            };
+        };
+        if !chosen.starts_with("opencode/") && !chosen.starts_with("opencode-go/") {
+            return ToolRun::Finished {
+                output: format!(
+                    "Error: OpenCode worker model must be an opencode/* or opencode-go/* catalog id, got `{chosen}`"
+                ),
+                is_error: true,
+            };
+        }
+        worker_model = chosen;
+    }
 
     let acceptance = args
         .get("acceptance_criteria")
@@ -548,6 +625,9 @@ pub(super) fn tool_delegate_project_work(
 
     let mut worker_cfg = Map::new();
     worker_cfg.insert("model".into(), json!(worker_model));
+    if use_opencode {
+        worker_cfg.insert("externalRuntime".into(), opencode_selection.clone());
+    }
     worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
     worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
     worker_cfg.insert("workspace".into(), json!(worker_workspace_str));
@@ -556,17 +636,21 @@ pub(super) fn tool_delegate_project_work(
     worker_cfg.insert("workerReadOnly".into(), json!(read_only));
     worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope.clone());
 
+    let mut defaults_settings = json!({
+        "model": worker_model,
+        "projectPath": worker_workspace_str,
+        "canonicalProjectPath": project_path,
+        "sessionRole": "task_worker_l2",
+        "workerAssignmentId": assignment_id,
+        "parentConversationId": cc.storage.conversation_id,
+    });
+    if use_opencode {
+        defaults_settings["externalRuntime"] = opencode_selection.clone();
+    }
     let defaults = json!({
         "title": title,
         "createdAt": now_ms,
-        "settings": {
-            "model": worker_model,
-            "projectPath": worker_workspace_str,
-            "canonicalProjectPath": project_path,
-            "sessionRole": "task_worker_l2",
-            "workerAssignmentId": assignment_id,
-            "parentConversationId": cc.storage.conversation_id,
-        }
+        "settings": defaults_settings,
     });
 
     let turn_cmd = cc.storage.cmd_id(&format!("delegate-turn:{assignment_id}"));
@@ -618,6 +702,8 @@ pub(super) fn tool_delegate_project_work(
         "role": role_label,
         "tier": tier,
         "model": worker_model,
+        "runtime": if use_opencode { "opencode_acp" } else { "tofu" },
+        "external_runtime": if use_opencode { opencode_selection.clone() } else { Value::Null },
         "read_only": read_only,
         "status": "running",
         "turn_id": turn_id,
@@ -645,21 +731,24 @@ pub(super) fn tool_delegate_project_work(
         };
     }
 
+    let mut tool_output = json!({
+        "ok": true,
+        "assignment_id": assignment_id,
+        "worker_conversation_id": worker_conv_id,
+        "workspace": worker_workspace_str,
+        "branch": branch,
+        "model": worker_model,
+        "status": "running",
+        "turn_id": turn_id,
+        "attempt_id": attempt_id,
+        "task_id": task_id,
+        "note": "Worker is executing asynchronously with full workspace/shell tools and will automatically wake you upon completion; you may also check status via poll or get_project_workers."
+    });
+    if use_opencode {
+        tool_output["runtime"] = json!("opencode_acp");
+    }
     ToolRun::Finished {
-        output: json!({
-            "ok": true,
-            "assignment_id": assignment_id,
-            "worker_conversation_id": worker_conv_id,
-            "workspace": worker_workspace_str,
-            "branch": branch,
-            "model": worker_model,
-            "status": "running",
-            "turn_id": turn_id,
-            "attempt_id": attempt_id,
-            "task_id": task_id,
-            "note": "Worker is executing asynchronously with full workspace/shell tools and will automatically wake you upon completion; you may also check status via poll or get_project_workers."
-        })
-        .to_string(),
+        output: tool_output.to_string(),
         is_error: false,
     }
 }

@@ -35,6 +35,42 @@ fn exact_integer(value: &Value) -> Option<i64> {
     }
 }
 
+/// The injections one attempt needs on top of the caller's payload: the
+/// owner field (unless the operation's strict contract omits it and the
+/// payload does not already carry it) and the bounded-progress limit
+/// clamped to one native maintenance transaction.
+fn request_injections(
+    operation: &str,
+    payload: Option<&Map<String, Value>>,
+) -> StorageResult<(bool, Option<(String, i64)>)> {
+    let contract = contract();
+    let inject_user_id = !contract.owner_omitted_operations.contains(operation)
+        && !payload.is_some_and(|body| body.contains_key("user_id"));
+    let limit_override = match contract.bounded_progress_operations.get(operation) {
+        None => None,
+        Some(rule) => {
+            let limit = match payload.and_then(|body| body.get(&rule.request_limit_field)) {
+                None => Some(rule.default_limit),
+                Some(value) => exact_integer(value),
+            };
+            let limit = match limit {
+                Some(limit) if (1..=rule.maximum_limit).contains(&limit) => limit,
+                _ => {
+                    return Err(StorageError::new(
+                        "database_protocol_error",
+                        format!("Invalid {operation} limit"),
+                    ))
+                }
+            };
+            Some((
+                rule.request_limit_field.clone(),
+                limit.min(rule.native_maximum_limit),
+            ))
+        }
+    };
+    Ok((inject_user_id, limit_override))
+}
+
 /// The request body for one attempt: the owner field injected unless the
 /// operation's strict contract omits it, and bounded-progress limits clamped
 /// to one native maintenance transaction.
@@ -43,31 +79,67 @@ pub fn request_payload(
     payload: Option<&Map<String, Value>>,
     owner_id: u64,
 ) -> StorageResult<Map<String, Value>> {
-    let contract = contract();
+    let (inject_user_id, limit_override) = request_injections(operation, payload)?;
     let mut body = payload.cloned().unwrap_or_default();
-    if !contract.owner_omitted_operations.contains(operation) && !body.contains_key("user_id") {
+    if inject_user_id {
         body.insert("user_id".to_owned(), Value::from(owner_id));
     }
-    if let Some(rule) = contract.bounded_progress_operations.get(operation) {
-        let limit = match body.get(&rule.request_limit_field) {
-            None => Some(rule.default_limit),
-            Some(value) => exact_integer(value),
-        };
-        let limit = match limit {
-            Some(limit) if (1..=rule.maximum_limit).contains(&limit) => limit,
-            _ => {
-                return Err(StorageError::new(
-                    "database_protocol_error",
-                    format!("Invalid {operation} limit"),
-                ))
-            }
-        };
-        body.insert(
-            rule.request_limit_field.clone(),
-            Value::from(limit.min(rule.native_maximum_limit)),
-        );
+    if let Some((field, limit)) = limit_override {
+        body.insert(field, Value::from(limit));
     }
     Ok(body)
+}
+
+/// Serialized form of [`request_payload`] written directly from the caller's
+/// payload: the injected fields are appended (the clamped limit field is
+/// replaced, never duplicated) without cloning the payload tree. The parsed
+/// object is identical to `request_payload`'s result; only key order for
+/// the replaced limit field may differ, which JSON object consumers do not
+/// observe.
+pub fn request_payload_bytes(
+    operation: &str,
+    payload: Option<&Map<String, Value>>,
+    owner_id: u64,
+) -> StorageResult<Vec<u8>> {
+    let (inject_user_id, limit_override) = request_injections(operation, payload)?;
+    let empty = Map::new();
+    let map = payload.unwrap_or(&empty);
+    let capacity = map
+        .iter()
+        .map(|(key, _)| key.len() + 2)
+        .sum::<usize>()
+        .saturating_add(64);
+    let mut out: Vec<u8> = Vec::with_capacity(capacity);
+    let codec_error = |error: serde_json::Error| {
+        StorageError::new("database_protocol_error", format!("TypeError: {error}"))
+    };
+    out.push(b'{');
+    let mut first = true;
+    let mut write_entry = |out: &mut Vec<u8>, key: &str, value: &Value| -> StorageResult<()> {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        serde_json::to_writer(&mut *out, key).map_err(codec_error)?;
+        out.push(b':');
+        serde_json::to_writer(&mut *out, value).map_err(codec_error)
+    };
+    for (key, value) in map {
+        if let Some((field, _)) = &limit_override {
+            if key == field {
+                continue;
+            }
+        }
+        write_entry(&mut out, key, value)?;
+    }
+    if inject_user_id {
+        write_entry(&mut out, "user_id", &Value::from(owner_id))?;
+    }
+    if let Some((field, limit)) = &limit_override {
+        write_entry(&mut out, field, &Value::from(*limit))?;
+    }
+    out.push(b'}');
+    Ok(out)
 }
 
 /// The application-facing result shape for one operation.
@@ -231,6 +303,46 @@ mod tests {
                     .is_none(),
                 "{operation}"
             );
+        }
+    }
+
+    #[test]
+    fn request_payload_bytes_matches_request_payload() {
+        let cases: Vec<(&str, Option<Map<String, Value>>, u64)> = vec![
+            ("conversation.get", Some(object(json!({"id": "c"}))), 7),
+            ("conversation.get", Some(object(json!({"user_id": 9}))), 7),
+            ("conversation.get", None, 7),
+            ("system.schema_version", None, 7),
+            ("turn.cleanup", None, 1),
+            ("turn.cleanup", Some(object(json!({"limit": 5000}))), 1),
+            (
+                "turn.cleanup",
+                Some(object(json!({"limit": 3, "x": [1, {"a": "b"}]}))),
+                1,
+            ),
+            (
+                "record.put",
+                Some(object(
+                    json!({"namespace": "n", "value": {"t": "v", "n": [true, null]}}),
+                )),
+                42,
+            ),
+        ];
+        for (operation, payload, owner) in &cases {
+            let parsed: Value = serde_json::from_slice(
+                &request_payload_bytes(operation, payload.as_ref(), *owner).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                parsed,
+                Value::Object(request_payload(operation, payload.as_ref(), *owner).unwrap()),
+                "{operation}"
+            );
+        }
+        for bad in [json!(0), json!(true), json!("3")] {
+            let payload = object(json!({"limit": bad}));
+            assert!(request_payload_bytes("turn.cleanup", Some(&payload), 1).is_err());
+            assert!(request_payload("turn.cleanup", Some(&payload), 1).is_err());
         }
     }
 

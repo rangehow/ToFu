@@ -332,6 +332,13 @@ these payloads (text, thinking and status deltas) returns the patched
 projection itself. Rejected: a refs-form live patch (a second patch
 representation for every authority and replay to produce), and interning every
 parsed string (hashing all streamed text plus a retained intern table).
+Stored segments are additionally thin by construction (2026-12-09): both
+authorities synthesize `tool_use` segments without `result.content` when
+the sibling round carries `toolContent` (the SQL codec already
+deduplicated `input`/`result.content` at rest), so snapshots, patches and
+stored projections carry each tool body once; readers resolve the body
+from the round by segment identity and keep legacy inline content as a
+fallback.
 Measured with the provider replay view below (2026-11-09, isolated
 Coordinator-shaped stress, two concurrent 45-minute arms in Chrome for Testing
 155): duplicated large strings (at least 8 KB) fell from 14.6 to 0.08 MB, all

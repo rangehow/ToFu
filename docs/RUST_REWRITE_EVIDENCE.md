@@ -49,6 +49,41 @@ typed `409`/`503` conflict instead of falling through to a missing upstream.
   remains allowed only for behavioral oracles, fixtures, generators and build
   tooling that verify or derive a Rust path, and every such exception is named.
 
+## Cross-layer tool presentation contract
+
+The streaming tool-round chain has exactly one owner per hop; a second copy
+of any hop drifts (the resident `LiveProjection` in
+`packages/tofu-core-rs/src/engine/serve/adapters.rs` is the only Turn
+projection — process recovery reuses it, never a stripped sibling):
+
+- Producer (`engine/session.rs`): every `tool_start`/`tool_complete` carries
+  `toolCallId`, serialized `toolArgs`, a bounded display `query`
+  (`tool_display_query`), `roundNum`, and zero-based `llmRound`. ReadOnly
+  tools emit no `tool_effect` settlement, so `tool_complete` alone must
+  settle their row.
+- Gateway (`engine/tools/mod.rs`): `execute` children execute in-process but
+  publish `tool_start`/`tool_complete` through the session live channel with
+  `parentToolCallId`; JS programs additionally publish the synthetic parent
+  (`_programSynthetic`/`_programCallId`, no `toolCallId`). A child that runs
+  without publishing is invisible downstream by construction.
+- Projection (`serve/adapters.rs`): rows are built and merged by the
+  `TOOL_PRESENTATION_FIELDS` whitelist — never a per-branch hand-picked
+  subset — and synthetic parents only merge with synthetic rows.
+- Frontend: batch shells hide only when classified from preserved
+  `toolArgs` (`execution-gateway.ts`, shared by the retained runtime
+  sections); unknown/unclassifiable rows stay visible.
+
+Any change to engine tool events, the gateway, the projection, or frontend
+tool-round classification must run `make test-tool-presentation-contract`:
+real session events (no hand-written mocks) through the real projection into
+the frontend fixture test. Per-layer unit tests alone do not cover the hops.
+
+Housekeeping invariants: land work from worktrees, not the shared checkout;
+`git worktree prune` removes only entries whose directories are already
+gone; orphan test engines (parent PID 1, scratch storage configs) may be
+killed, but the manager-owned engine (`--manager-pid`) and the `tofu-db`
+authority process must never be touched.
+
 ## Native read-only import tranche: source-only admission boundary
 
 The read-only import path admits a source snapshot without granting write or

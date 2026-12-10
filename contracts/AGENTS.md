@@ -86,7 +86,6 @@ Authority by surface:
 | `contracts/artifact_review_v1.schema.json` | `frontend/src/api/artifact-review.generated.ts` |
 | `contracts/working_facts_v1.schema.json` | `frontend/src/api/working-facts.generated.ts` |
 | `contracts/paper_build_v1.schema.json` + `contracts/project_file_receipts_v1.schema.json` | `frontend/src/api/paper-build.generated.ts`, `contracts/generated/paper_build_v1.json`, `contracts/generated/file_receipts_v1.json` |
-| `contracts/research_progress_v1.schema.json` | `frontend/src/api/research-progress.generated.ts` |
 | `contracts/model_context_v1.schema.json` | `packages/tofu-db/src/generated_model_context_projection.rs` |
 | `contracts/task_event_delivery_v1.json` | `packages/tofu-db/src/generated_task_event_delivery.rs` |
 | `contracts/worker_control_v1.json` + `contracts/conversation_control_v1.json` | `packages/tofu-db/src/generated_worker_control.rs`, `contracts/native_commit_watch_abi_v1.h` |

@@ -19,20 +19,20 @@ path = "src/lib.rs"
 tofu-paper = { path = "../tofu-paper" }
 tofu-resource-fabric = { path = "../tofu-resource-fabric" }
 tofu-runtime-ops = { path = "../tofu-runtime-ops" }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-sha2 = "0.10"
-uuid = { version = "1", features = ["v4"] }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha2.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 # Project grep/find: the regex and glob dialects ripgrep uses (pure Rust).
-regex = "1"
+regex.workspace = true
 globset = { version = "0.4", default-features = false }
 # GUI: screenshot encoding, locate template matching, clipboard (pure Rust).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rustfft = "6"
 arboard = { version = "3", default-features = false }
 # Egress frames, gzip/deflate bodies (also SyncTeX gzip), adapter archives, Codex config.
-base64 = "0.22"
-flate2 = "1"
-crc32fast = "1"
+base64.workspace = true
+flate2.workspace = true
+crc32fast.workspace = true
 tar = { version = "0.4", default-features = false }
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
 
@@ -68,4 +68,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 tray-icon = { version = "0.24", default-features = false }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
+
+# Uses unsafe code; intentionally does not inherit the workspace
+# unsafe_code = "forbid" lint.
+[lints]

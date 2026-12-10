@@ -480,15 +480,15 @@ impl ProviderCompactionSummarizer {
         covered: (u64, u64),
         era: bool,
     ) -> Option<Value> {
-        let request = ProviderRequest {
-            allow_tools: false,
-            model: self.model.clone(),
-            messages: vec![
+        let request = ProviderRequest::new(
+            self.model.clone(),
+            vec![
                 Message::text(Role::System, system_prompt),
                 Message::text(Role::User, prompt),
             ],
-            round: 1,
-        };
+            1,
+            false,
+        );
         let mut streamed = String::new();
         let outcome = self.provider.stream(
             &request,

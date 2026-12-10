@@ -1,6 +1,6 @@
 /** Optional page entry: shared dependencies load before plugin initialization. */
 import './styles/fonts.css';
-import { createPluginHost } from './plugins/ports';
+import { createPluginHost } from './plugins/markdown-host';
 import { mountPluginPage } from './plugins/page';
 
 void mountPluginPage(document, createPluginHost(document),

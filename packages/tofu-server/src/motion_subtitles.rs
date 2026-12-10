@@ -860,16 +860,12 @@ fn author_scene(
     cancel: &CancelToken,
 ) -> io::Result<String> {
     let provider = provider.ok_or_else(|| io::Error::other("scene author is unavailable"))?;
-    let prompt = ProviderRequest {
-        allow_tools: true,
-        model: model.to_owned(), round: 1,
-        messages: vec![
+    let prompt = ProviderRequest::new(model.to_owned(), vec![
             Message::text(Role::System, "Edit a single HyperFrames composition. Return the complete index.html only. Keep the composition ID, duration, frame size, timeline registration, and local asset references. Keep required captions legible. Apply the requested visual changes and keep external networking out of the composition."),
             Message::text(Role::User, json!({
                 "instruction": input.instruction, "storyboard": input.scene, "html": input.current_html,
             }).to_string()),
-        ],
-    };
+        ], 1, true);
     match provider.stream(&prompt, &mut |_| {}, cancel) {
         ProviderOutcome::Completed {
             text,

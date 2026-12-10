@@ -62,6 +62,11 @@ pub fn tokenize(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
+    // ASCII is NFKC-stable and never contains CJK: tokenize the raw bytes
+    // directly instead of materializing a full `Vec<char>` via NFKC.
+    if text.is_ascii() {
+        return tokenize_ascii(text.as_bytes());
+    }
 
     let chars: Vec<char> = text.nfkc().collect();
     let mut tokens = Vec::new();
@@ -238,7 +243,8 @@ fn split_camel_case(seg: &[char]) -> Vec<&[char]> {
 }
 
 fn lowercase_chars(chars: &[char]) -> String {
-    let mut out = String::with_capacity(chars.len());
+    let byte_len: usize = chars.iter().map(|c| c.len_utf8()).sum();
+    let mut out = String::with_capacity(byte_len);
     for &ch in chars {
         for lc in ch.to_lowercase() {
             if lc != '\0' {
@@ -247,6 +253,134 @@ fn lowercase_chars(chars: &[char]) -> String {
         }
     }
     out
+}
+
+/// Byte-level equivalent of the `Vec<char>` pipeline for ASCII input, where
+/// NFKC is the identity, no CJK run can start, and case mapping is ASCII-only.
+fn tokenize_ascii(bytes: &[u8]) -> Vec<String> {
+    #[inline]
+    fn is_word(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+    }
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_word(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if is_word(bytes[i]) {
+                    i += 1;
+                } else if is_single_connector(bytes[i] as char)
+                    && i + 1 < bytes.len()
+                    && is_word(bytes[i + 1])
+                {
+                    i += 2;
+                } else if bytes[i] == b':'
+                    && i + 2 < bytes.len()
+                    && bytes[i + 1] == b':'
+                    && is_word(bytes[i + 2])
+                {
+                    i += 3;
+                } else {
+                    break;
+                }
+            }
+            emit_compound_span_ascii(&bytes[start..i], &mut tokens);
+        } else {
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn lowercase_ascii(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let lc = b.to_ascii_lowercase();
+        if lc != 0 {
+            out.push(lc as char);
+        }
+    }
+    out
+}
+
+fn split_camel_case_ascii(seg: &[u8]) -> Vec<&[u8]> {
+    if seg.len() <= 1 {
+        return vec![seg];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for i in 1..seg.len() {
+        let curr = seg[i];
+        let prev = seg[i - 1];
+        let next = seg.get(i + 1).copied();
+        let split_before = curr.is_ascii_uppercase()
+            && (prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next.is_some_and(|b| b.is_ascii_lowercase())));
+        if split_before {
+            parts.push(&seg[start..i]);
+            start = i;
+        }
+    }
+    parts.push(&seg[start..]);
+    parts
+}
+
+fn emit_compound_span_ascii(span: &[u8], out: &mut Vec<String>) {
+    let mut segments: Vec<&[u8]> = Vec::new();
+    let mut seg_start = 0;
+    let mut idx = 0;
+    while idx < span.len() {
+        if is_single_connector(span[idx] as char) {
+            if idx > seg_start {
+                segments.push(&span[seg_start..idx]);
+            }
+            idx += 1;
+            seg_start = idx;
+        } else if span[idx] == b':' && idx + 1 < span.len() && span[idx + 1] == b':' {
+            if idx > seg_start {
+                segments.push(&span[seg_start..idx]);
+            }
+            idx += 2;
+            seg_start = idx;
+        } else {
+            idx += 1;
+        }
+    }
+    if seg_start < span.len() {
+        segments.push(&span[seg_start..]);
+    }
+
+    let mut total_subtokens = 0usize;
+    let multi_segment = segments.len() > 1;
+
+    for seg in &segments {
+        let camel_parts = split_camel_case_ascii(seg);
+        let had_camel_split = camel_parts.len() > 1;
+        for part in camel_parts {
+            let lowered = lowercase_ascii(part);
+            if !lowered.is_empty() {
+                out.push(lowered);
+                total_subtokens += 1;
+            }
+        }
+        if had_camel_split {
+            let exact_seg = lowercase_ascii(seg);
+            if !exact_seg.is_empty() {
+                out.push(exact_seg);
+            }
+        }
+    }
+
+    if multi_segment && total_subtokens >= 2 {
+        let exact_compound = lowercase_ascii(span);
+        if !exact_compound.is_empty() {
+            out.push(exact_compound);
+        }
+    }
 }
 
 #[cfg(test)]

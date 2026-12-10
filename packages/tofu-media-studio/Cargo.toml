@@ -13,17 +13,17 @@ crate-type = ["rlib"]
 
 
 [dependencies]
-crc32fast = "1"
-flate2 = "1"
+crc32fast.workspace = true
+flate2.workspace = true
 fs2 = "0.4"
-hex = "0.4"
+hex.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-regex = "1"
+regex.workspace = true
 rustfft = "6"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-sha2 = "0.10"
-url = "2"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha2.workspace = true
+url.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

@@ -24,6 +24,9 @@ use crate::IndexError;
 /// Key-value pair returned by ordered prefix scans.
 pub type KvEntry = (Vec<u8>, Vec<u8>);
 
+/// Visitor invoked per streamed entry by [`KvRead::scan_prefix_each`].
+pub type KvScanVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<(), IndexError>;
+
 /// Read-only ordered key-value view (e.g., an MVCC snapshot or read transaction).
 pub trait KvRead {
     /// Retrieves the value associated with `key`, or `None` if absent.
@@ -31,6 +34,19 @@ pub trait KvRead {
 
     /// Scans all key-value pairs whose key begins with `prefix`, ordered lexicographically by key.
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError>;
+
+    /// Streams every key-value pair whose key begins with `prefix`, in the
+    /// same lexicographic order as [`KvRead::scan_prefix`], invoking `f`
+    /// per entry without materializing the whole scan. The default
+    /// implementation delegates to `scan_prefix`, so existing implementors
+    /// keep compiling unchanged; backends with cursor iteration override it
+    /// to avoid a full-corpus clone during snapshot loads.
+    fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
+        for (key, value) in self.scan_prefix(prefix)? {
+            f(&key, &value)?;
+        }
+        Ok(())
+    }
 }
 
 /// Read-write ordered key-value view (e.g., an ACID write transaction).
@@ -52,6 +68,11 @@ impl<T: KvRead + ?Sized> KvRead for &T {
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
         (**self).scan_prefix(prefix)
     }
+
+    #[inline]
+    fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
+        (**self).scan_prefix_each(prefix, f)
+    }
 }
 
 impl<T: KvRead + ?Sized> KvRead for &mut T {
@@ -63,6 +84,11 @@ impl<T: KvRead + ?Sized> KvRead for &mut T {
     #[inline]
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
         (**self).scan_prefix(prefix)
+    }
+
+    #[inline]
+    fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
+        (**self).scan_prefix_each(prefix, f)
     }
 }
 
@@ -179,6 +205,19 @@ impl KvRead for MemKv {
             out.push((k.clone(), v.clone()));
         }
         Ok(out)
+    }
+
+    fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
+        for (k, v) in self
+            .inner
+            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+        {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            f(k, v)?;
+        }
+        Ok(())
     }
 }
 

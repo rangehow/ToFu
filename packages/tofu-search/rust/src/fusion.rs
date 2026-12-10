@@ -277,7 +277,8 @@ pub fn group_candidates_by_content(
         .iter()
         .map(|r| format!("{} {}", r.title.trim(), r.snippet.trim()))
         .collect();
-    dedup::group_indices(&texts, threshold)
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    dedup::group_indices(&refs, threshold)
 }
 
 fn merge_duplicate_evidence(kept: &mut SearchCandidate, duplicate: &SearchCandidate) {
@@ -320,7 +321,7 @@ pub fn dedup_candidates_by_full_content(
     if candidates.len() <= 1 {
         return candidates;
     }
-    let texts: Vec<String> = candidates.iter().map(|r| r.full_content.clone()).collect();
+    let texts: Vec<&str> = candidates.iter().map(|r| r.full_content.as_str()).collect();
     let decisions = dedup::full_content_duplicates(&texts, threshold);
     let mut kept: Vec<SearchCandidate> = Vec::with_capacity(candidates.len());
     for (row, dup_of) in candidates.into_iter().zip(decisions) {

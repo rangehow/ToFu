@@ -25,8 +25,8 @@
 //! - `contracts/project_*` + `contracts/router_v1.schema.json` ->
 //!   `frontend/src/api/{project-dispatch,project-continuity,project-coordination,router}.generated.ts`,
 //!   `packages/tofu-db/src/generated_project_dispatch_storage.rs`
-//! - `contracts/{channels,artifact_review,working_facts,paper_build,project_file_receipts,research_progress}_v1.schema.json` ->
-//!   `frontend/src/api/{channels,artifact-review,working-facts,paper-build,research-progress}.generated.ts`,
+//! - `contracts/{channels,artifact_review,working_facts,paper_build,project_file_receipts}_v1.schema.json` ->
+//!   `frontend/src/api/{channels,artifact-review,working-facts,paper-build}.generated.ts`,
 //!   `contracts/generated/{paper_build_v1,file_receipts_v1}.json`
 //! - `contracts/{model_context,task_event_delivery,worker_control,conversation_control,request_inspector_projection,native_checkpoint_control}*` ->
 //!   `packages/tofu-db/src/generated_{model_context_projection,task_event_delivery,worker_control,request_inspector_projection,checkpoint_transport}.rs`,
@@ -287,13 +287,6 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         Output::borrowed(schema_ts::PAPER_BUILD_TS_OUTPUT, paper_ts),
         Output::borrowed(schema_ts::PAPER_BUILD_MCP_OUTPUT, paper_json),
         Output::borrowed(schema_ts::FILE_RECEIPTS_MCP_OUTPUT, file_receipts_json),
-        Output::borrowed(
-            schema_ts::RESEARCH_PROGRESS_TS_OUTPUT,
-            schema_ts::render_research_progress_ts(&read(
-                root,
-                schema_ts::RESEARCH_PROGRESS_CONTRACT,
-            )?)?,
-        ),
         // Storage & replay contracts
         Output::borrowed(
             storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,

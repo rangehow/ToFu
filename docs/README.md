@@ -8,7 +8,7 @@ is [`catalog.json`](catalog.json); the generated crate inventory is
 
 ## Runtime status
 
-The application is **Rust-only** (one unified root Cargo workspace in `Cargo.toml` + `Cargo.lock`: 38 crates under `packages/` plus `plugins/tofu-trading`). `tofu-server` is the serving process, `tofu-front-host` is the HTTP/SSE/WS front door, `packages/tofu-server/src/execution_host/` is the resident task owner and `tofu-engine` runs the resident engine, `tofu-core-rs` executes agent rounds and in-process domain tools, `tofu-db` is the personal default storage authority, `tofu-sql-authority` is the SQL sidecar, and `tofu` (`tofu-cli`) with `tofu-manager` is the operator and lifecycle surface.
+The application is **Rust-only** (one unified root Cargo workspace in `Cargo.toml` + `Cargo.lock`: 39 crates under `packages/` plus `plugins/tofu-trading`). `tofu-server` is the serving process, `tofu-front-host` is the HTTP/SSE/WS front door, `packages/tofu-server/src/execution_host/` is the resident task owner and `tofu-engine` runs the resident engine, `tofu-core-rs` executes agent rounds and in-process domain tools, `tofu-db` is the personal default storage authority, `tofu-sql-authority` is the SQL sidecar, and `tofu` (`tofu-cli`) with `tofu-manager` is the operator and lifecycle surface.
 
 ```text
 tofu (CLI) ──> tofu-manager ──> tofu-server
@@ -65,7 +65,7 @@ tofu (CLI) ──> tofu-manager ──> tofu-server
 See [`WORKSPACE_HYGIENE.md`](WORKSPACE_HYGIENE.md) for current source trees, retained data under `lib/`, and local caches.
 
 - Edit browser behavior in `frontend/src/` and styles in `frontend/src/styles/`. `frontend/src/runtime/app-runtime.js`, `static/*.css`, `*.generated.ts`, and `contracts/api_endpoint_index_v1.json` are generator outputs — never hand-edit them.
-- Edit wire contracts under `contracts/` first, then run `make contracts` (`make contracts-check` checks all 153 generated files).
+- Edit wire contracts under `contracts/` first, then run `make contracts` (`make contracts-check` checks all 152 generated files).
 - Tracked files under `lib/` are retained runtime data (model facts, capability taxonomy, design-system data, longform calibration). `docs/evidence/` retains only the retirement ledger.
 - `data/`, `logs/`, `uploads/`, `output/`, and `target/` are runtime or build state and are never edited as source.
 

@@ -238,12 +238,12 @@ fn run(
         return Err("research_survey_deadline_elapsed".into());
     }
     let outcome = provider.stream_metered_chat_once(
-        &ProviderRequest {
-            allow_tools: true,
-            model: request.model.clone(),
+        &ProviderRequest::new(
+            request.model.clone(),
             messages,
-            round: phase.ordinal().try_into().expect("Survey ordinal"),
-        },
+            phase.ordinal().try_into().expect("Survey ordinal"),
+            true,
+        ),
         cancel,
     );
     let ProviderOutcome::Completed {

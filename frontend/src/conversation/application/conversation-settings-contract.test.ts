@@ -42,6 +42,7 @@ const storedComposerChoices: Settings = {
   model: 'model-a', modelRef: { provider_id: 'provider-a', offering_id: 'offering-a' },
   preferredProviderId: 'provider-a',
   externalRuntime: { runtime: 'acp', subscription: 'antigravity' },
+  workerRuntime: { runtime: 'opencode_acp', subscription: 'opencode' },
   thinkingDepth: 'high', searchMode: 'single',
   fetchEnabled: false, codeExecEnabled: true, browserEnabled: true, desktopEnabled: true,
   memoryEnabled: false, schedulerEnabled: true, autopilotEnabled: true, activeFlow: 'review',

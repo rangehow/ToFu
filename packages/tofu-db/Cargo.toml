@@ -45,31 +45,35 @@ tofu-contracts = { path = "../tofu-contracts" }
 tofu-harness-index = { path = "../tofu-harness-index" }
 tofu-runtime = { path = "../tofu-runtime", optional = true, default-features = false }
 memmap2 = "0.9"
-tempfile = "3"
+tempfile.workspace = true
 aes-gcm = "0.10"
-base64 = "0.22"
+base64.workspace = true
 blake3 = "1"
 crc32c = "0.6"
 # Signed release packaging: Ed25519 detached signatures over the release
 # checksum manifest (default-features off; no pkcs8/serde/std extras needed).
 ed25519-dalek = { version = "2", default-features = false, features = ["rand_core", "zeroize"] }
 fs2 = "0.4"
-flate2 = "1"
+flate2.workspace = true
 rand_core = { version = "0.6", features = ["getrandom"] }
-sha2 = { version = "0.10", features = ["compress"] }
-hmac = "0.12"
+sha2 = { workspace = true, features = ["compress"] }
+hmac.workspace = true
 subtle = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
-memchr = "2"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
+memchr.workspace = true
 
-regex = "1"
-uuid = { version = "1", features = ["v4", "v5"] }
+regex.workspace = true
+uuid = { workspace = true, features = ["v4", "v5"] }
 zeroize = "1"
 zstd = { version = "0.13", default-features = false }
 libc = "0.2"
 mimalloc = "0.1.52"
 
 [build-dependencies]
-sha2 = "0.10"
-toml = "1.1"
+sha2.workspace = true
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
+
+# Uses unsafe code; intentionally does not inherit the workspace
+# unsafe_code = "forbid" lint.
+[lints]

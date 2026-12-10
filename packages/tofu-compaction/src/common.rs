@@ -1,11 +1,8 @@
 //! Shared pure-Rust primitives matching Python compaction semantics bit-for-bit.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::OnceLock;
 
-use regex::Regex;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 pub const IMAGE_TOKENS_LOW: usize = 85;
 pub const IMAGE_TOKENS_HIGH: usize = 800;
@@ -253,12 +250,8 @@ pub fn py_round(val: f64, ndigits: i32) -> f64 {
     }
 }
 
-/// SHA-256 hex digest (lowercase).
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}
+/// SHA-256 hex digest (lowercase; shared implementation).
+pub use tofu_bytes_util::sha256_hex;
 
 fn write_json_str(s: &str, out: &mut String) {
     // serde_json::to_string uses ensure_ascii=False and standard JSON escapes
@@ -561,39 +554,50 @@ pub fn val_to_py_str_or_empty(v: Option<&Value>) -> String {
     }
 }
 
-fn dense_run_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/=]{40,}").expect("valid regex"))
-}
-
 /// Exact port of `lib.token_counter.heuristic.cheap_estimate_text`.
+///
+/// One pass over the characters: the previous implementation ran the
+/// `[A-Za-z0-9+/=]{40,}` regex over the whole text and then decoded every
+/// character a second time to count totals. The regex character class is
+/// plain ASCII, so a hand-written run tracker reproduces it exactly: a run
+/// of class characters with length >= 40 and >= 16 distinct characters
+/// contributes its full length to `dense_chars`.
 pub fn cheap_estimate_text(text: &str) -> usize {
     if text.is_empty() {
         return 0;
     }
     let mut dense_chars: usize = 0;
-    for m in dense_run_re().find_iter(text) {
-        let run = m.as_str();
-        // Pure ASCII, so byte length == char length.
-        let mut seen = [false; 128];
-        let mut distinct = 0usize;
-        for &b in run.as_bytes() {
-            if (b as usize) < 128 && !seen[b as usize] {
-                seen[b as usize] = true;
-                distinct += 1;
-            }
-        }
-        if distinct >= 16 {
-            dense_chars += run.len();
-        }
-    }
     let mut total_chars: usize = 0;
     let mut cjk: usize = 0;
+    // Current dense-run state. `seen` is reset by clearing only the bytes
+    // the run actually touched.
+    let mut run_len: usize = 0;
+    let mut seen = [false; 128];
+    let mut touched: Vec<u8> = Vec::new();
     for ch in text.chars() {
         total_chars += 1;
         if ('\u{3000}'..='\u{ffef}').contains(&ch) {
             cjk += 1;
         }
+        if ch.is_ascii_alphanumeric() || ch == '+' || ch == '/' || ch == '=' {
+            let byte = ch as u8;
+            if !seen[byte as usize] {
+                seen[byte as usize] = true;
+                touched.push(byte);
+            }
+            run_len += 1;
+        } else if run_len > 0 {
+            if run_len >= 40 && touched.len() >= 16 {
+                dense_chars += run_len;
+            }
+            for byte in touched.drain(..) {
+                seen[byte as usize] = false;
+            }
+            run_len = 0;
+        }
+    }
+    if run_len >= 40 && touched.len() >= 16 {
+        dense_chars += run_len;
     }
     let other = total_chars.saturating_sub(cjk + dense_chars);
     cjk + dense_chars + if other > 0 { other / 3 + 1 } else { 0 }
@@ -616,6 +620,9 @@ pub fn image_block_tokens(block: &Value) -> usize {
 }
 
 /// Probe WAV duration in seconds (pure Rust RIFF/WAVE header parser, zero I/O).
+/// Retained as the executable specification for [`StreamingWavProbe`]: the
+/// streaming parser must reach the same byte-rate/data-size decision.
+#[cfg(test)]
 fn probe_wav_duration_s(raw: &[u8]) -> Option<f64> {
     if raw.len() < 44 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
         return None;
@@ -657,6 +664,170 @@ fn probe_wav_duration_s(raw: &[u8]) -> Option<f64> {
     }
 }
 
+/// Streaming equivalent of the slice-based WAV header probe: consumes
+/// decoded bytes in order, retaining only chunk headers and the `fmt `
+/// body's byte-rate field and skipping chunk bodies by count. Mirrors the
+/// slice probe exactly, including the `fmt ` minimum size, the odd-size
+/// padding byte, ignoring a truncated `fmt ` body, and stopping once both
+/// the byte rate and the `data` size are known.
+struct StreamingWavProbe {
+    state: WavProbeState,
+    byte_rate: Option<u32>,
+    data_size: Option<u32>,
+    dead: bool,
+}
+
+enum WavProbeState {
+    Riff {
+        pos: u8,
+    },
+    ChunkHeader {
+        buf: [u8; 8],
+        filled: u8,
+    },
+    FmtBody {
+        captured: u8,
+        rate: [u8; 4],
+        skip_after: u64,
+    },
+    Skip {
+        remaining: u64,
+    },
+    Done,
+}
+
+impl StreamingWavProbe {
+    fn new() -> Self {
+        Self {
+            state: WavProbeState::Riff { pos: 0 },
+            byte_rate: None,
+            data_size: None,
+            dead: false,
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.byte_rate.is_some() && self.data_size.is_some()
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() && !self.dead {
+            match &mut self.state {
+                WavProbeState::Done => return,
+                WavProbeState::Riff { pos } => {
+                    let p = *pos;
+                    let expected = match p {
+                        0..=3 => b"RIFF"[p as usize],
+                        4..=7 => bytes[0],
+                        _ => b"WAVE"[(p - 8) as usize],
+                    };
+                    if bytes[0] != expected {
+                        self.dead = true;
+                        return;
+                    }
+                    *pos += 1;
+                    bytes = &bytes[1..];
+                    if *pos == 12 {
+                        self.state = WavProbeState::ChunkHeader {
+                            buf: [0; 8],
+                            filled: 0,
+                        };
+                    }
+                }
+                WavProbeState::ChunkHeader { buf, filled } => {
+                    let take = (8 - *filled as usize).min(bytes.len());
+                    buf[*filled as usize..*filled as usize + take].copy_from_slice(&bytes[..take]);
+                    *filled += take as u8;
+                    bytes = &bytes[take..];
+                    if *filled == 8 {
+                        let chunk_id = [buf[0], buf[1], buf[2], buf[3]];
+                        let chunk_size = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                        let skip_total = u64::from(chunk_size) + u64::from(chunk_size % 2 == 1);
+                        if &chunk_id == b"fmt " && chunk_size >= 16 {
+                            self.state = WavProbeState::FmtBody {
+                                captured: 0,
+                                rate: [0; 4],
+                                skip_after: skip_total - 16,
+                            };
+                        } else {
+                            if &chunk_id == b"data" {
+                                self.data_size = Some(chunk_size);
+                            }
+                            self.state = if self.complete() {
+                                WavProbeState::Done
+                            } else if skip_total == 0 {
+                                WavProbeState::ChunkHeader {
+                                    buf: [0; 8],
+                                    filled: 0,
+                                }
+                            } else {
+                                WavProbeState::Skip {
+                                    remaining: skip_total,
+                                }
+                            };
+                        }
+                    }
+                }
+                WavProbeState::FmtBody {
+                    captured,
+                    rate,
+                    skip_after,
+                } => {
+                    let take = (16 - *captured as usize).min(bytes.len());
+                    let start_pos = *captured as usize;
+                    for (i, &b) in bytes[..take].iter().enumerate() {
+                        let body_pos = start_pos + i;
+                        if (8..12).contains(&body_pos) {
+                            rate[body_pos - 8] = b;
+                        }
+                    }
+                    *captured += take as u8;
+                    bytes = &bytes[take..];
+                    if *captured == 16 {
+                        let br = u32::from_le_bytes(*rate);
+                        if br > 0 {
+                            self.byte_rate = Some(br);
+                        }
+                        let rest = *skip_after;
+                        self.state = if self.complete() {
+                            WavProbeState::Done
+                        } else if rest == 0 {
+                            WavProbeState::ChunkHeader {
+                                buf: [0; 8],
+                                filled: 0,
+                            }
+                        } else {
+                            WavProbeState::Skip { remaining: rest }
+                        };
+                    }
+                }
+                WavProbeState::Skip { remaining } => {
+                    let take = (*remaining as usize).min(bytes.len());
+                    *remaining -= take as u64;
+                    bytes = &bytes[take..];
+                    if *remaining == 0 {
+                        self.state = WavProbeState::ChunkHeader {
+                            buf: [0; 8],
+                            filled: 0,
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
 /// Pure-Rust port of `_tokens._estimate_audio_tokens` (WAV duration probe + len/4 fallback).
 pub fn estimate_audio_tokens(block: &Value) -> usize {
     let Some(obj) = block.as_object() else {
@@ -691,15 +862,105 @@ pub fn estimate_audio_tokens(block: &Value) -> usize {
     if payload.is_empty() {
         return 0;
     }
-    use base64::Engine as _;
-    let cleaned: String = payload
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&cleaned) {
-        if let Some(dur) = probe_wav_duration_s(&raw) {
-            if dur > 0.0 {
-                return ((dur * 10.0).ceil() as usize).max(1);
+    // Streaming equivalent of the previous whole-payload decode: clean the
+    // base64 text on the fly (ASCII whitespace skipped, exactly as the
+    // retired `chars().filter().collect()` + `STANDARD.decode` pair saw it),
+    // decode quanta straight into the WAV header probe, and keep only
+    // validating the tail once the probe is complete. Canonical STANDARD
+    // rules are reproduced exactly: total cleaned length a multiple of 4,
+    // `=` only as one or two trailing pads with no alphabet after them, and
+    // zero discarded trailing bits in the last alphabet character before
+    // the pads. Any violation falls back to the same `char_len(payload)/4`
+    // estimate the decode-error path produced; the decoded-length >= 44
+    // gate reproduces the slice probe's upfront length check.
+    let mut probe = StreamingWavProbe::new();
+    let mut quantum = [0u8; 4];
+    let mut slots = 0usize;
+    let mut cleaned_total = 0usize;
+    let mut pad_count = 0usize;
+    let mut last_alpha_value = 0u8;
+    let mut pre_pad_value: Option<u8> = None;
+    let mut invalid = false;
+    let mut decoding = true;
+    for &byte in payload.as_bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        cleaned_total += 1;
+        if byte == b'=' {
+            if pad_count == 0 {
+                pre_pad_value = Some(last_alpha_value);
+            }
+            pad_count += 1;
+            if pad_count > 2 {
+                invalid = true;
+                break;
+            }
+            slots += 1;
+            if slots == 4 {
+                if decoding {
+                    let decoded = [
+                        (quantum[0] << 2) | (quantum[1] >> 4),
+                        ((quantum[1] & 0x0f) << 4) | (quantum[2] >> 2),
+                        ((quantum[2] & 0x03) << 6) | quantum[3],
+                    ];
+                    let keep = 3 - pad_count;
+                    probe.feed(&decoded[..keep]);
+                    if probe.complete() {
+                        decoding = false;
+                    }
+                }
+                slots = 0;
+            }
+            continue;
+        }
+        let Some(value) = base64_value(byte) else {
+            invalid = true;
+            break;
+        };
+        if pad_count > 0 {
+            invalid = true;
+            break;
+        }
+        last_alpha_value = value;
+        quantum[slots] = value;
+        slots += 1;
+        if slots == 4 {
+            if decoding {
+                let decoded = [
+                    (quantum[0] << 2) | (quantum[1] >> 4),
+                    ((quantum[1] & 0x0f) << 4) | (quantum[2] >> 2),
+                    ((quantum[2] & 0x03) << 6) | quantum[3],
+                ];
+                probe.feed(&decoded);
+                if probe.complete() {
+                    decoding = false;
+                }
+            }
+            slots = 0;
+        }
+    }
+    if !invalid && cleaned_total % 4 != 0 {
+        invalid = true;
+    }
+    if !invalid && pad_count > 0 {
+        let trailing_bits_ok = match pad_count {
+            1 => pre_pad_value.is_some_and(|v| v & 0x03 == 0),
+            2 => pre_pad_value.is_some_and(|v| v & 0x0f == 0),
+            _ => false,
+        };
+        if !trailing_bits_ok {
+            invalid = true;
+        }
+    }
+    if !invalid {
+        if let (Some(byte_rate), Some(data_size)) = (probe.byte_rate, probe.data_size) {
+            let decoded_len = (cleaned_total / 4) * 3 - pad_count;
+            if decoded_len >= 44 && byte_rate > 0 && data_size > 0 {
+                let dur = f64::from(data_size) / f64::from(byte_rate);
+                if dur > 0.0 {
+                    return ((dur * 10.0).ceil() as usize).max(1);
+                }
             }
         }
     }
@@ -788,4 +1049,247 @@ pub fn extract_distinct_strings(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    /// The retired whole-payload implementation, kept as the oracle the
+    /// streaming decoder must match token-for-token.
+    fn reference_estimate(payload: &str) -> usize {
+        if payload.is_empty() {
+            return 0;
+        }
+        let cleaned: String = payload
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&cleaned) {
+            if let Some(dur) = probe_wav_duration_s(&raw) {
+                if dur > 0.0 {
+                    return ((dur * 10.0).ceil() as usize).max(1);
+                }
+            }
+        }
+        (char_len(payload) / 4).max(1)
+    }
+
+    fn estimate(payload: &str) -> usize {
+        estimate_audio_tokens(&serde_json::json!({
+            "input_audio": {"data": payload, "format": "wav"}
+        }))
+    }
+
+    fn assert_matches_reference(payload: &str) {
+        assert_eq!(
+            estimate(payload),
+            reference_estimate(payload),
+            "payload prefix: {:?}",
+            &payload[..payload.len().min(48)]
+        );
+    }
+
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn fmt_body(byte_rate: u32, extra: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8; 16];
+        body[8..12].copy_from_slice(&byte_rate.to_le_bytes());
+        body.extend_from_slice(extra);
+        body
+    }
+
+    fn wav(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for c in chunks {
+            body.extend_from_slice(c);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn encode(raw: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(raw)
+    }
+
+    #[test]
+    fn streaming_audio_estimate_matches_whole_decode_on_wav_shapes() {
+        // Standard fmt -> data (body present, duration from headers).
+        let standard = wav(&[
+            chunk(b"fmt ", &fmt_body(8000, &[])),
+            chunk(b"data", &vec![0u8; 16_000]),
+        ]);
+        assert_matches_reference(&encode(&standard));
+        assert_eq!(estimate(&encode(&standard)), 20);
+
+        // Data header before fmt; odd-sized data chunk (padding byte).
+        let data_first = wav(&[
+            chunk(b"data", &[1, 2, 3, 4, 5]),
+            chunk(b"fmt ", &fmt_body(8000, &[])),
+        ]);
+        // Declared data size (5) drives duration even though fmt follows.
+        assert_matches_reference(&encode(&data_first));
+
+        // LIST chunk with odd size before fmt.
+        let listy = wav(&[
+            chunk(b"LIST", &[9u8; 5]),
+            chunk(b"fmt ", &fmt_body(4000, &[])),
+            chunk(b"data", &vec![0u8; 4000]),
+        ]);
+        assert_matches_reference(&encode(&listy));
+        assert_eq!(estimate(&encode(&listy)), 10);
+
+        // fmt with extension bytes (size 18).
+        let fmt18 = wav(&[
+            chunk(b"fmt ", &fmt_body(8000, &[7, 7])),
+            chunk(b"data", &vec![0u8; 8000]),
+        ]);
+        assert_matches_reference(&encode(&fmt18));
+
+        // Headers only: declared data size, no body bytes. Encoded length
+        // exercises both padding shapes (46 bytes -> "==", 44 -> "=").
+        let mut headers_46 = wav(&[
+            chunk(b"fmt ", &fmt_body(8000, &[7, 7])),
+            chunk(b"data", &[]),
+        ]);
+        out_data_size(&mut headers_46, 8000);
+        assert_matches_reference(&encode(&headers_46));
+        let headers_44 = wav(&[chunk(b"fmt ", &fmt_body(8000, &[])), chunk(b"data", &[])]);
+        assert_matches_reference(&encode(&headers_44));
+
+        // fmt too small (< 16), zero byte rate, zero data size: fallbacks.
+        let fmt14 = wav(&[chunk(b"fmt ", &[0u8; 14]), chunk(b"data", &vec![0u8; 8000])]);
+        assert_matches_reference(&encode(&fmt14));
+        let rate0 = wav(&[
+            chunk(b"fmt ", &fmt_body(0, &[])),
+            chunk(b"data", &vec![0u8; 8000]),
+        ]);
+        assert_matches_reference(&encode(&rate0));
+        let data0 = wav(&[chunk(b"fmt ", &fmt_body(8000, &[])), chunk(b"data", &[])]);
+        assert_matches_reference(&encode(&data0));
+
+        // Truncated fmt body and truncated file.
+        let full = wav(&[
+            chunk(b"fmt ", &fmt_body(8000, &[])),
+            chunk(b"data", &vec![0u8; 8000]),
+        ]);
+        assert_matches_reference(&encode(&full[..30]));
+        assert_matches_reference(&encode(&full[..43]));
+
+        // Non-WAV and invalid inputs.
+        assert_matches_reference(&encode(b"hello world hello world"));
+        assert_matches_reference(&encode(&[0xff, 0xfb, 0x90, 0x00, 0x01, 0x02]));
+        assert_matches_reference("not base64 * at all");
+        assert_matches_reference(" \n\t ");
+        assert_matches_reference("");
+    }
+
+    fn out_data_size(raw: &mut [u8], size: u32) {
+        // fmt(18) chunk ends at 12 + 8 + 18 = 38; data size field at 42.
+        raw[42..46].copy_from_slice(&size.to_le_bytes());
+    }
+
+    #[test]
+    fn streaming_audio_estimate_matches_on_whitespace_and_padding_mutations() {
+        let raw = wav(&[
+            chunk(b"fmt ", &fmt_body(8000, &[])),
+            chunk(b"data", &vec![0u8; 8000]),
+        ]);
+        let encoded = encode(&raw);
+        // ASCII whitespace interspersed (mirrors the retired filter).
+        let mut spaced = String::new();
+        for (i, c) in encoded.chars().enumerate() {
+            if i % 7 == 0 {
+                spaced.push('\n');
+            }
+            spaced.push(c);
+        }
+        assert_matches_reference(&spaced);
+        assert_eq!(estimate(&spaced), estimate(&encoded));
+
+        // Trailing-bit corruption of the final padded quantum, padding
+        // stripped, valid quantum appended after padding, '=' moved early:
+        // every mutation must fall back exactly as the reference decode does.
+        let mut cases: Vec<String> = Vec::new();
+        if let Some(stripped) = encoded.strip_suffix('=') {
+            cases.push(stripped.to_string());
+        }
+        cases.push(format!("{encoded}QUJD"));
+        cases.push(format!("{}*{}", &encoded[..10], &encoded[10..]));
+        cases.push(format!("QUJD={}", &encoded[5..]));
+        // Non-zero discarded bits when the payload ends in "==".
+        let mut padded = encode(&raw[..raw.len() - 1]);
+        if padded.ends_with("==") {
+            let idx = padded.len() - 3;
+            let b = padded.as_bytes()[idx];
+            let replacement = if b == b'A' { b'B' } else { b'A' };
+            padded.replace_range(idx..idx + 1, &(replacement as char).to_string());
+            cases.push(padded);
+        }
+        for case in &cases {
+            assert_matches_reference(case);
+        }
+    }
+
+    #[test]
+    fn streaming_audio_estimate_matches_reference_on_deterministic_fuzz() {
+        // LCG-driven byte strings, encodings, and single-char mutations:
+        // a broad equivalence sweep over parser and validation branches.
+        let mut state = 0x5eed_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        for trial in 0..240 {
+            let len = (next() as usize * 7) % 300;
+            let mut raw: Vec<u8> = (0..len).map(|_| next()).collect();
+            if trial % 3 == 0 && len >= 36 {
+                // Splice a plausible RIFF header so probe branches engage.
+                raw[0..4].copy_from_slice(b"RIFF");
+                raw[8..12].copy_from_slice(b"WAVE");
+                raw[12..16].copy_from_slice(b"fmt ");
+                raw[16..20].copy_from_slice(&16u32.to_le_bytes());
+                raw[28..32].copy_from_slice(&8000u32.to_le_bytes());
+                raw[36..40].copy_from_slice(b"data");
+                if len >= 44 {
+                    raw[40..44].copy_from_slice(&16000u32.to_le_bytes());
+                }
+            }
+            let mut payload = encode(&raw);
+            match trial % 5 {
+                1 if !payload.is_empty() => {
+                    let at = (next() as usize) % payload.len();
+                    payload.replace_range(at..at + 1, "*");
+                }
+                2 if !payload.is_empty() => {
+                    let at = (next() as usize) % payload.len();
+                    payload.replace_range(at..at + 1, "=");
+                }
+                3 => payload = payload[..payload.len() / 2].to_string(),
+                4 => {
+                    for i in (0..payload.len()).step_by(11) {
+                        payload.insert(i, ' ');
+                    }
+                }
+                _ => {}
+            }
+            assert_matches_reference(&payload);
+        }
+    }
 }

@@ -28,12 +28,29 @@ export interface AntigravityInstallResult {
 export type AntigravityPromptResult = {state: 'ready'; text: string}
   | {state: Exclude<AntigravityState, 'ready'>; browser_login_available?: boolean};
 const ANTIGRAVITY_PATH = '/api/v4/oauth/antigravity';
+export interface OpencodeModel { id: string; name: string; free?: boolean; }
+export type OpencodeState = 'unsupported' | 'missing_cli' | 'login_required' | 'ready' | 'unavailable';
+export interface OpencodeStatus {
+  state: OpencodeState;
+  models?: OpencodeModel[];
+}
+export interface OpencodeInstallResult {
+  provider: string;
+  status: 'installed' | 'already' | 'unsupported' | 'failed';
+  executable?: string;
+  version?: string;
+  reason?: string;
+}
+const OPENCODE_PATH = '/api/v4/oauth/opencode';
 
 export function createOauthEndpoints(ports: EndpointPorts) {
   const { request, get, post } = ports;
   const oauth = {
     status:      (options: Pick<RequestOptions, 'signal' | 'query'> = {}) => get('/api/v4/oauth/status', { ...options, onError: 'null' }),
     antigravityStatus: (options: Pick<RequestOptions, 'signal'>) => get<AntigravityStatus>(ANTIGRAVITY_PATH, options),
+    opencodeStatus: (options: Pick<RequestOptions, 'signal'>) => get<OpencodeStatus>(OPENCODE_PATH, options),
+    opencodeInstall: (options: Pick<RequestOptions, 'signal'> = {}) =>
+      post<OpencodeInstallResult>(`${OPENCODE_PATH}/install`, undefined, {timeout: 900_000, ...options}),
     antigravityLogin: (options: Pick<RequestOptions, 'signal'>) =>
       post<AntigravityStatus>(`${ANTIGRAVITY_PATH}/login`, undefined, options),
     antigravityVerify: (options: Pick<RequestOptions, 'signal'>) =>

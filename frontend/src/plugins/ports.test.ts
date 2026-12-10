@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
-import { createPluginHost } from './ports';
+import { createPluginHost } from './markdown-host';
 
 afterEach(() => vi.unstubAllGlobals());
 

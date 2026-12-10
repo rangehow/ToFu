@@ -6,6 +6,9 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use std::io::{Read, Write};
+use tofu_bytes_util::zip::{
+    read_u16_le, read_u32_le, CENTRAL_DIR_HEADER_SIG, EOCD_SIG, LOCAL_FILE_HEADER_SIG,
+};
 
 #[derive(Debug, Clone)]
 pub struct ZipEntryOut {
@@ -21,10 +24,6 @@ pub struct ParsedZip {
     pub comment: Vec<u8>,
     pub entries: Vec<(String, Vec<u8>)>,
 }
-
-const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
-const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
-const EOCD_SIG: u32 = 0x0605_4b50;
 
 /// DOS time/date for (1980, 1, 1, 0, 0, 0): time = 0x0000, date = 0x0021.
 const DOS_TIME_1980: u16 = 0x0000;
@@ -139,16 +138,6 @@ pub fn build_deterministic_zip(entries: &[ZipEntryOut]) -> ResearchResult<Vec<u8
     out.extend_from_slice(&0u16.to_le_bytes()); // comment len
 
     Ok(out)
-}
-
-fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
-    let slice = data.get(off..off + 2)?;
-    Some(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
-    let slice = data.get(off..off + 4)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 /// Read a standard ZIP archive (STORED or DEFLATED) into comment + ordered entries.

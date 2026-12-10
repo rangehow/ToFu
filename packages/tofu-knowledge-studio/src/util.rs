@@ -4,7 +4,6 @@
 use crate::error::{StudioError, StudioResult};
 use base64::Engine as _;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -34,12 +33,8 @@ pub fn py_fmt_fixed(value: f64, digits: usize) -> String {
     format!("{r:.digits$}")
 }
 
-/// Compute lowercase hex SHA-256 of bytes.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
+/// Compute lowercase hex SHA-256 of bytes (shared implementation).
+pub use tofu_bytes_util::sha256_hex;
 
 /// Slice a string by Unicode scalar indices (like Python `s[start:end]`).
 pub fn char_slice(s: &str, start: usize, end: Option<usize>) -> &str {

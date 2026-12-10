@@ -190,7 +190,7 @@ pub(crate) fn wikipedia_reference_rows(
             rows.push((relevance, row));
         }
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
     rows.into_iter().take(limit).map(|(_, row)| row).collect()
 }
 

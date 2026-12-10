@@ -1817,8 +1817,9 @@ fn dispatch_dedup(payload: &JsonValue) -> Result<JsonValue, String> {
         }
         "group_indices" => {
             let texts = json_str_list(payload.get("texts"));
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             let threshold = payload.get_f64("threshold").unwrap_or(0.45);
-            let groups = dedup::group_indices(&texts, threshold);
+            let groups = dedup::group_indices(&refs, threshold);
             Ok(JsonValue::Array(
                 groups
                     .into_iter()
@@ -1828,8 +1829,9 @@ fn dispatch_dedup(payload: &JsonValue) -> Result<JsonValue, String> {
         }
         "full_content_duplicates" => {
             let texts = json_str_list(payload.get("texts"));
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             let threshold = payload.get_f64("threshold").unwrap_or(0.78);
-            let decisions = dedup::full_content_duplicates(&texts, threshold);
+            let decisions = dedup::full_content_duplicates(&refs, threshold);
             Ok(JsonValue::Array(
                 decisions
                     .into_iter()

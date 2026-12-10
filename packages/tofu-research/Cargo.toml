@@ -13,16 +13,16 @@ crate-type = ["rlib"]
 
 
 [dependencies]
-base64 = "0.22"
-crc32fast = "1.5"
-flate2 = "1.1"
-hex = "0.4"
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+base64.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+hex.workspace = true
 percent-encoding = "2"
-regex = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-sha2 = "0.10"
-url = "2"
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+url.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

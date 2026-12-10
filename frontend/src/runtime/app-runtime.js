@@ -30,7 +30,7 @@ import { renderMotionCard } from '../conversation/ui/motion-card';
 import { createCinemaDirectorController } from '../conversation/ui/cinema-director/controller';
 import { createWorkUnitTracker } from '../conversation/ui/work-unit/tracker';
 import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
-import { observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
+import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as resolveWorkUnitResourceUrl } from '../api/transport';
 
 import { inspectorReference } from '../features/inspector-evidence';
 
@@ -921,6 +921,14 @@ const storageAvailabilityMonitor = createStorageAvailabilityMonitor({
 // which always returns ready:true while avoiding blocking on a fenced RPC).
 observeStorageUnavailable(() => { storageAvailabilityMonitor.reportUnavailable(); });
 retainedCompositionLifecycle.add(() => observeStorageUnavailable(null));
+// Confirmed-offline verdict gates the shared transport: while the monitor
+// owns its single health-probe loop, other callers fail fast locally instead
+// of each minting a browser connection-refused line. The monitor's recovery
+// callbacks refire the revalidation reads on reconnect.
+observeBackendUnavailable(
+  () => backendAvailabilityMonitor.snapshot().phase === 'offline',
+);
+retainedCompositionLifecycle.add(() => observeBackendUnavailable(null));
 retainedCompositionLifecycle.add(() => backendAvailabilityMonitor.destroy());
 retainedCompositionLifecycle.add(() => storageAvailabilityMonitor.destroy());
 
@@ -1169,6 +1177,16 @@ const {
 // The ESM entry exposes only selected functions through TofuModules v3.
 runtimeScope.nativeVisibility = nativeVisibility;
 runtimeScope.BackendAvailabilityRestartScope = backendAvailabilityRestartScope;
+// Narrow offline predicate for the retained push section: while the monitor
+// holds a confirmed-offline verdict, push reconnect attempts only mint
+// browser-refused WebSocket lines. Recovery nudges pushConnect() after the
+// phase is already back online, so the gate cannot strand the socket.
+runtimeScope.BackendAvailabilityGate = Object.freeze({
+  isOffline: () => backendAvailabilityMonitor.snapshot().phase === 'offline',
+});
+retainedCompositionLifecycle.add(() => {
+  delete runtimeScope.BackendAvailabilityGate;
+});
 retainedCompositionLifecycle.add(() => {
   if (runtimeScope.BackendAvailabilityRestartScope ===
       backendAvailabilityRestartScope) {
@@ -2766,6 +2784,9 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
   if (settings.externalRuntime !== undefined)
     conv.externalRuntime = settings.externalRuntime && typeof settings.externalRuntime === 'object'
       ? Object.assign({}, settings.externalRuntime) : null;
+  if (settings.workerRuntime !== undefined)
+    conv.workerRuntime = settings.workerRuntime && typeof settings.workerRuntime === 'object'
+      ? Object.assign({}, settings.workerRuntime) : null;
   for (const key of ['provider_id', 'thinkingDepth', 'searchMode', 'imageGenModel', 'source', 'clonedFrom']) {
     if (settings[key]) conv[key] = settings[key];
   }
@@ -3429,7 +3450,8 @@ const Api = runtimeScope.Api;
 /* Responsibility: multiplex non-conversation events over one /api/push socket.
    Entries: pushSubscribe, pushUnsubscribe, pushOnReconnect, pushOnBuildId,
    pushRpcRequest.
-   Dependencies: WebSocket, page visibility, apiUrl, and bounded timers.
+   Dependencies: WebSocket, page visibility, apiUrl, bounded timers, and
+   the backend-availability offline gate (runtimeScope bridge).
    Conversation turns retain resumable SSE; handlers receive wire events. */
 
 const _push = (() => {
@@ -3472,6 +3494,20 @@ const _push = (() => {
   function _pingTimeoutMs() {
     const foreground = _foregroundPingTimeoutMs();
     return _pageHidden() ? Math.max(PING_HIDDEN_TIMEOUT_MS, foreground) : foreground;
+  }
+
+  // While the availability monitor holds a confirmed-offline verdict, a
+  // reconnect attempt can only mint a browser connection-refused line; the
+  // monitor's single health-probe loop owns detection and its recovery path
+  // nudges pushConnect() once the phase is online again. Fail open when the
+  // bridge is absent (boot order, isolated tests).
+  function _backendOffline() {
+    try {
+      return typeof runtimeScope !== 'undefined'
+        && runtimeScope.BackendAvailabilityGate?.isOffline() === true;
+    } catch (error) {
+      return false;
+    }
   }
 
   function _pageHidden() {
@@ -3890,6 +3926,7 @@ const _push = (() => {
       return;
     }
     if (_suspendedForHidden) return;
+    if (_backendOffline()) return;
     if (_ws && (_ws.readyState === WebSocket.OPEN || _ws.readyState === WebSocket.CONNECTING)) {
       // Already connected/connecting. If the socket is OPEN, onopen has
       // already fired (and won't fire again), so a late caller — e.g. the
@@ -4061,7 +4098,7 @@ const _push = (() => {
   }
 
   function _scheduleReconnect() {
-    if (_suspendedForHidden || _reconnectTimer) return;
+    if (_suspendedForHidden || _reconnectTimer || _backendOffline()) return;
     // Full jitter (decorrelated): pick a random delay in [0, base], where
     // base grows exponentially up to 30 s. Jitter is essential when many
     // tabs / windows reconnect after the server bounces — without it they
@@ -14649,6 +14686,7 @@ if (typeof window !== 'undefined') runtimeScope._deriveChatModeFromFlags = _deri
 let _modelPickerUi = null;
 let _extRuntimes = [];
 let _extWarmed = false;
+let _extWarmedOpencode = false;
 function _getModelPickerUi(list = document.getElementById('presetDropdownList') || document.getElementById('presetDropdown')) {
   if (_modelPickerUi) return _modelPickerUi;
   _modelPickerUi = createModelPicker({
@@ -14809,6 +14847,11 @@ const _modelPickerStartup = createModelPickerStartup({
         if (p && Api?.oauth?.antigravityStatus) {
           _extWarmed = true;
           Api.oauth.antigravityStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...p, refreshing: false, models: r.models })).catch(() => {});
+        }
+        const oc = !_extWarmedOpencode && _extRuntimes.find(e => e?.subscription === 'opencode' && e.connected && e.availability !== 'no_route' && e.refreshing && !e.models?.length);
+        if (oc && Api?.oauth?.opencodeStatus) {
+          _extWarmedOpencode = true;
+          Api.oauth.opencodeStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...oc, refreshing: false, models: r.models })).catch(() => {});
         }
       }
       const _configModels = _modelRoutingDropdownModels(_modelPickerLastRouting);

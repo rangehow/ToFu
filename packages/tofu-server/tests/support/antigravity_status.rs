@@ -134,7 +134,17 @@ fn verify_bound_catalog(sqlite: bool) {
             ["external_runtimes"]
             .clone()
     };
-    assert_eq!(config(), json!([]));
+    // No bound Antigravity account: no antigravity entry may be projected.
+    // (An OpenCode entry may appear when the host has the CLI installed.)
+    assert!(
+        config()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["subscription"] != "antigravity"),
+        "unbound antigravity must not project: {}",
+        config()
+    );
 
     let account = json!({
         "provider":"antigravity","account_id":format!("oa_{}", "1".repeat(32)),
@@ -175,8 +185,15 @@ fn verify_bound_catalog(sqlite: bool) {
         .to_string(),
     )
     .unwrap();
+    let antigravity_entries: Vec<Value> = config()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["subscription"] == "antigravity")
+        .cloned()
+        .collect();
     assert_eq!(
-        config(),
+        Value::Array(antigravity_entries),
         json!([{
             "runtime":"acp","subscription":"antigravity","label":"Antigravity (CLI)","brand":"antigravity",
             "connected":true,"availability":"no_route","refreshing":false,"models":models,
@@ -184,6 +201,10 @@ fn verify_bound_catalog(sqlite: bool) {
     );
 
     write_binding(2, json!([]), "remove-verified-legacy-binding");
-    assert_eq!(config(), json!([]));
+    assert!(config()
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|entry| entry["subscription"] != "antigravity"));
     assert!(!marker.exists());
 }

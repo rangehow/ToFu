@@ -5,6 +5,7 @@
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -18,16 +19,28 @@ fn unicode_escape_re() -> &'static Regex {
     })
 }
 
+fn decode_unicode_escapes_cow(s: &str) -> Cow<'_, str> {
+    unicode_escape_re().replace_all(s, |caps: &regex::Captures<'_>| {
+        let full = caps.get(0).expect("full").as_str();
+        u32::from_str_radix(&full[2..], 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map_or_else(|| full.to_owned(), |c| c.to_string())
+    })
+}
+
 pub fn decode_unicode_escapes(s: &str) -> String {
-    unicode_escape_re()
-        .replace_all(s, |caps: &regex::Captures<'_>| {
-            let full = caps.get(0).expect("full").as_str();
-            u32::from_str_radix(&full[2..], 16)
-                .ok()
-                .and_then(char::from_u32)
-                .map_or_else(|| full.to_owned(), |c| c.to_string())
-        })
-        .into_owned()
+    decode_unicode_escapes_cow(s).into_owned()
+}
+
+/// CRLF→LF normalization that borrows the input unchanged when it contains
+/// no CRLF (the overwhelmingly common case for edited files).
+fn normalize_crlf(s: &str) -> Cow<'_, str> {
+    if s.contains("\r\n") {
+        Cow::Owned(s.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -88,9 +101,15 @@ pub fn find_closest_match(content: &str, search: &str, threshold: f64) -> Option
     let search_chars: Vec<char> = search.chars().collect();
     let mut best_ratio = 0.0f64;
     let mut best_start = 0usize;
+    let mut window_chars: Vec<char> = Vec::new();
     for start in candidate_starts {
-        let window = content_lines[start..start + n].join("\n");
-        let window_chars: Vec<char> = window.chars().collect();
+        window_chars.clear();
+        for (k, line) in content_lines[start..start + n].iter().enumerate() {
+            if k > 0 {
+                window_chars.push('\n');
+            }
+            window_chars.extend(line.chars());
+        }
         let ratio = SequenceMatcher::new(&search_chars, &window_chars).ratio();
         if ratio > best_ratio {
             best_ratio = ratio;
@@ -168,22 +187,34 @@ pub fn uniform_indent_offset(
     content_lines: &[String],
     decode: bool,
 ) -> Option<(String, String)> {
+    let search_refs: Vec<&str> = search_lines.iter().map(String::as_str).collect();
+    let content_refs: Vec<&str> = content_lines.iter().map(String::as_str).collect();
+    uniform_indent_offset_ref(&search_refs, &content_refs, decode)
+}
+
+fn uniform_indent_offset_ref(
+    search_lines: &[&str],
+    content_lines: &[&str],
+    decode: bool,
+) -> Option<(String, String)> {
+    fn body(line: &str, decode: bool) -> Cow<'_, str> {
+        let trimmed = line.trim_start_matches([' ', '\t']).trim_end();
+        if decode {
+            decode_unicode_escapes_cow(trimmed)
+        } else {
+            Cow::Borrowed(trimmed)
+        }
+    }
+
     let mut offset: Option<(String, String)> = None;
     for (search, content) in search_lines.iter().zip(content_lines.iter()) {
-        let mut search_body = search.trim_start_matches([' ', '\t']).trim_end().to_owned();
-        let mut content_body = content
-            .trim_start_matches([' ', '\t'])
-            .trim_end()
-            .to_owned();
+        let search_body = body(search, decode);
+        let content_body = body(content, decode);
         if search_body.is_empty() && content_body.is_empty() {
             continue;
         }
         if search_body.is_empty() || content_body.is_empty() {
             return None;
-        }
-        if decode {
-            search_body = decode_unicode_escapes(&search_body);
-            content_body = decode_unicode_escapes(&content_body);
         }
         if search_body != content_body {
             return None;
@@ -202,7 +233,10 @@ pub fn uniform_indent_offset(
         }
         let (removed, added) = offset.as_ref().expect("set above");
         let rest = search_prefix.strip_prefix(removed.as_str())?;
-        if format!("{added}{rest}") != content_prefix {
+        if added.len() + rest.len() != content_prefix.len()
+            || !content_prefix.starts_with(added.as_str())
+            || &content_prefix[added.len()..] != rest
+        {
             return None;
         }
     }
@@ -210,11 +244,16 @@ pub fn uniform_indent_offset(
 }
 
 pub fn reindent_block(lines: &[String], from_prefix: &str, to_prefix: &str) -> Vec<String> {
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    reindent_block_ref(&refs, from_prefix, to_prefix)
+}
+
+fn reindent_block_ref(lines: &[&str], from_prefix: &str, to_prefix: &str) -> Vec<String> {
     lines
         .iter()
         .map(|line| {
             if line.trim().is_empty() {
-                line.clone()
+                (*line).to_owned()
             } else if from_prefix.is_empty() {
                 format!("{to_prefix}{line}")
             } else if let Some(rest) = line.strip_prefix(from_prefix) {
@@ -244,6 +283,55 @@ fn rstrip_lines(s: &str) -> String {
         .join("\n")
 }
 
+/// Trailing-whitespace-stripped view of `s` that borrows when no line
+/// actually carries trailing whitespace.
+fn rstrip_lines_cow(s: &str) -> Cow<'_, str> {
+    if s.split('\n').any(|l| l.len() != l.trim_end().len()) {
+        Cow::Owned(rstrip_lines(s))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// Comparison form of one line for the indent-tolerant rung: trimmed,
+/// borrowing the line itself when no decoding is requested.
+fn cmp_form<'a>(line: &'a str, decode: bool) -> Cow<'a, str> {
+    if decode {
+        Cow::Owned(decode_unicode_escapes(line).trim().to_owned())
+    } else {
+        Cow::Borrowed(line.trim())
+    }
+}
+
+/// One line of the unicode-escape rung's comparison form: escape-decoded and
+/// trailing-whitespace-trimmed, borrowing whenever neither step changes it.
+fn esc_line(line: &str) -> Cow<'_, str> {
+    match decode_unicode_escapes_cow(line) {
+        Cow::Borrowed(b) => Cow::Borrowed(b.trim_end()),
+        Cow::Owned(mut o) => {
+            let keep = o.trim_end().len();
+            o.truncate(keep);
+            Cow::Owned(o)
+        }
+    }
+}
+
+/// Allocation-free round-trip check for the reverse patch: true iff applying
+/// `search` for the first `replace` occurrence in `new_content` reproduces
+/// `pre_edit_text` exactly (the `replacen` result without materializing it).
+fn reverse_roundtrip_matches(new_content: &str, replace: &str, search: &str, pre: &str) -> bool {
+    match new_content.find(replace) {
+        None => new_content == pre,
+        Some(idx) => {
+            let suffix_start = idx + replace.len();
+            pre.len() == idx + search.len() + (new_content.len() - suffix_start)
+                && pre.starts_with(&new_content[..idx])
+                && pre[idx..].starts_with(search)
+                && pre[idx + search.len()..] == new_content[suffix_start..]
+        }
+    }
+}
+
 pub fn indent_tolerant_splice(
     norm_content: &str,
     norm_search: &str,
@@ -255,27 +343,22 @@ pub fn indent_tolerant_splice(
     if norm_search.trim().is_empty() {
         return json!({"ok": false});
     }
-    let form = |line: &str| -> String {
-        if decode {
-            decode_unicode_escapes(line).trim().to_owned()
-        } else {
-            line.trim().to_owned()
-        }
-    };
-    let content_lines: Vec<String> = norm_content.split('\n').map(str::to_owned).collect();
-    let search_lines: Vec<String> = norm_search.split('\n').map(str::to_owned).collect();
+    let content_lines: Vec<&str> = norm_content.split('\n').collect();
+    let search_lines: Vec<&str> = norm_search.split('\n').collect();
     let n = search_lines.len();
     if n == 0 || content_lines.len() < n {
         return json!({"ok": false});
     }
-    let cmp_content: Vec<String> = content_lines.iter().map(|l| form(l)).collect();
-    let cmp_search: Vec<String> = search_lines.iter().map(|l| form(l)).collect();
+    let cmp_content: Vec<Cow<'_, str>> =
+        content_lines.iter().map(|l| cmp_form(l, decode)).collect();
+    let cmp_search: Vec<Cow<'_, str>> = search_lines.iter().map(|l| cmp_form(l, decode)).collect();
     let mut offsets: BTreeMap<usize, (String, String)> = BTreeMap::new();
     for i in 0..=(cmp_content.len() - n) {
         if cmp_content[i..i + n] != cmp_search[..] {
             continue;
         }
-        if let Some(offset) = uniform_indent_offset(&search_lines, &content_lines[i..i + n], decode)
+        if let Some(offset) =
+            uniform_indent_offset_ref(&search_lines, &content_lines[i..i + n], decode)
         {
             offsets.insert(i, offset);
         }
@@ -290,8 +373,17 @@ pub fn indent_tolerant_splice(
         "indentation"
     };
     if starts.len() > 1 && !replace_all {
-        let locs =
-            describe_duplicate_matches(&cmp_content.join("\n"), &cmp_search.join("\n"), 2, 5);
+        let cmp_content_text = cmp_content
+            .iter()
+            .map(|c| c.as_ref())
+            .collect::<Vec<&str>>()
+            .join("\n");
+        let cmp_search_text = cmp_search
+            .iter()
+            .map(|c| c.as_ref())
+            .collect::<Vec<&str>>()
+            .join("\n");
+        let locs = describe_duplicate_matches(&cmp_content_text, &cmp_search_text, 2, 5);
         let mut error_msg = format!(
             "Search text matches {} locations (after {note} normalization). Make it more specific (add surrounding lines so it matches exactly once), or set replace_all=true to replace all occurrences.",
             starts.len()
@@ -308,8 +400,8 @@ pub fn indent_tolerant_splice(
             "errorKind": EK_AMBIGUOUS_MATCH,
         });
     }
-    let replace_norm = replace.replace("\r\n", "\n");
-    let replace_lines: Vec<String> = replace_norm.split('\n').map(str::to_owned).collect();
+    let replace_norm = normalize_crlf(replace);
+    let replace_lines: Vec<&str> = replace_norm.split('\n').collect();
     for (removed, _added) in offsets.values() {
         if !removed.is_empty()
             && replace_lines
@@ -319,14 +411,14 @@ pub fn indent_tolerant_splice(
             return json!({"ok": false});
         }
     }
-    let mut work = content_lines.clone();
+    let mut work: Vec<String> = content_lines.iter().map(|l| (*l).to_owned()).collect();
     let mut first_matched: Option<String> = None;
     for &start in starts.iter().rev() {
         if first_matched.is_none() {
             first_matched = Some(content_lines[start..start + n].join("\n"));
         }
         let (removed, added) = &offsets[&start];
-        let reindented = reindent_block(&replace_lines, removed, added);
+        let reindented = reindent_block_ref(&replace_lines, removed, added);
         work.splice(start..start + n, reindented);
         if !replace_all {
             break;
@@ -354,19 +446,22 @@ pub fn compute_diff(
     replace_all: bool,
 ) -> Value {
     let pre_edit_text = content_in;
-    let mut content = content_in.to_owned();
-    let mut search = search_in.to_owned();
+    // Output buffers are filled only on the path that needs them; the
+    // normalization rungs below borrow the inputs directly instead of
+    // cloning both strings up front.
+    let mut content = String::new();
+    let mut search = String::new();
     let mut tw_replaced = false;
     let mut norm_content_opt: Option<String> = None;
-    let mut count = count_non_overlapping(&content, &search);
+    let mut count = count_non_overlapping(content_in, search_in);
 
     if count == 0 {
-        let norm_content = content.replace("\r\n", "\n");
-        let norm_search = search.replace("\r\n", "\n");
+        let norm_content = normalize_crlf(content_in);
+        let norm_search = normalize_crlf(search_in);
         count = count_non_overlapping(&norm_content, &norm_search);
         if count == 0 {
-            let tw_content = rstrip_lines(&norm_content);
-            let tw_search = rstrip_lines(&norm_search);
+            let tw_content = rstrip_lines_cow(&norm_content);
+            let tw_search = rstrip_lines_cow(&norm_search);
             let mut tw_count = count_non_overlapping(&tw_content, &tw_search);
 
             if tw_count >= 1 {
@@ -390,8 +485,6 @@ pub fn compute_diff(
                 let tw_lines: Vec<&str> = tw_content.split('\n').collect();
                 let search_lines: Vec<&str> = tw_search.split('\n').collect();
                 let n_sl = search_lines.len();
-                let mut content_lines: Vec<String> =
-                    norm_content.split('\n').map(str::to_owned).collect();
                 let matched_starts: Vec<usize> = if tw_lines.len() >= n_sl {
                     (0..=(tw_lines.len() - n_sl))
                         .filter(|&i| tw_lines[i..i + n_sl] == search_lines[..])
@@ -400,17 +493,28 @@ pub fn compute_diff(
                     Vec::new()
                 };
                 if !matched_starts.is_empty() {
-                    let replace_norm = replace.replace("\r\n", "\n");
-                    let replace_lines: Vec<String> =
-                        replace_norm.split('\n').map(str::to_owned).collect();
-                    for &start_idx in matched_starts.iter().rev() {
-                        content_lines.splice(start_idx..start_idx + n_sl, replace_lines.clone());
+                    let mut content_lines: Vec<String> =
+                        norm_content.split('\n').map(str::to_owned).collect();
+                    let replace_norm = normalize_crlf(replace);
+                    let mut replace_owned: Option<Vec<String>> =
+                        Some(replace_norm.split('\n').map(str::to_owned).collect());
+                    for (idx, &start_idx) in matched_starts.iter().rev().enumerate() {
+                        let last = idx + 1 == matched_starts.len();
+                        let items = if last {
+                            replace_owned.take().expect("replacement lines present")
+                        } else {
+                            replace_owned
+                                .as_ref()
+                                .expect("replacement lines present")
+                                .clone()
+                        };
+                        content_lines.splice(start_idx..start_idx + n_sl, items);
                         if !replace_all {
                             break;
                         }
                     }
                     content = content_lines.join("\n");
-                    search = norm_search.clone();
+                    search = (*norm_search).to_owned();
                     count = tw_count;
                     tw_replaced = true;
                 } else {
@@ -419,14 +523,10 @@ pub fn compute_diff(
             }
 
             if tw_count == 0 {
-                let esc_content_lines: Vec<String> = norm_content
-                    .split('\n')
-                    .map(|l| decode_unicode_escapes(l).trim_end().to_owned())
-                    .collect();
-                let esc_search_lines: Vec<String> = norm_search
-                    .split('\n')
-                    .map(|l| decode_unicode_escapes(l).trim_end().to_owned())
-                    .collect();
+                let esc_content_lines: Vec<Cow<'_, str>> =
+                    norm_content.split('\n').map(esc_line).collect();
+                let esc_search_lines: Vec<Cow<'_, str>> =
+                    norm_search.split('\n').map(esc_line).collect();
                 let n_el = esc_search_lines.len();
                 let esc_starts: Vec<usize> = if esc_content_lines.len() >= n_el {
                     (0..=(esc_content_lines.len() - n_el))
@@ -437,12 +537,18 @@ pub fn compute_diff(
                 };
                 if !esc_starts.is_empty() {
                     if esc_starts.len() > 1 && !replace_all {
-                        let locs = describe_duplicate_matches(
-                            &esc_content_lines.join("\n"),
-                            &esc_search_lines.join("\n"),
-                            2,
-                            5,
-                        );
+                        let esc_content_text = esc_content_lines
+                            .iter()
+                            .map(|c| c.as_ref())
+                            .collect::<Vec<&str>>()
+                            .join("\n");
+                        let esc_search_text = esc_search_lines
+                            .iter()
+                            .map(|c| c.as_ref())
+                            .collect::<Vec<&str>>()
+                            .join("\n");
+                        let locs =
+                            describe_duplicate_matches(&esc_content_text, &esc_search_text, 2, 5);
                         let mut error_msg = format!(
                             "Search text matches {} locations (after unicode-escape normalization). Make it more specific (add surrounding lines so it matches exactly once), or set replace_all=true to replace all occurrences.",
                             esc_starts.len()
@@ -461,24 +567,33 @@ pub fn compute_diff(
                     }
                     let mut content_lines: Vec<String> =
                         norm_content.split('\n').map(str::to_owned).collect();
-                    let replace_norm = replace.replace("\r\n", "\n");
-                    let replace_lines: Vec<String> =
-                        replace_norm.split('\n').map(str::to_owned).collect();
-                    for &start_idx in esc_starts.iter().rev() {
-                        content_lines.splice(start_idx..start_idx + n_el, replace_lines.clone());
+                    let replace_norm = normalize_crlf(replace);
+                    let mut replace_owned: Option<Vec<String>> =
+                        Some(replace_norm.split('\n').map(str::to_owned).collect());
+                    for (idx, &start_idx) in esc_starts.iter().rev().enumerate() {
+                        let last = idx + 1 == esc_starts.len();
+                        let items = if last {
+                            replace_owned.take().expect("replacement lines present")
+                        } else {
+                            replace_owned
+                                .as_ref()
+                                .expect("replacement lines present")
+                                .clone()
+                        };
+                        content_lines.splice(start_idx..start_idx + n_el, items);
                         if !replace_all {
                             break;
                         }
                     }
                     content = content_lines.join("\n");
-                    search = norm_search.clone();
+                    search = (*norm_search).to_owned();
                     count = esc_starts.len();
                     tw_replaced = true;
                 }
             }
 
             if tw_count == 0 && !tw_replaced {
-                let outcome = indent_tolerant_splice(
+                let mut outcome = indent_tolerant_splice(
                     &norm_content,
                     &norm_search,
                     replace,
@@ -487,8 +602,14 @@ pub fn compute_diff(
                     rel_path,
                 );
                 if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
-                    content = outcome["new_content"].as_str().unwrap_or("").to_owned();
-                    search = outcome["matched_search"].as_str().unwrap_or("").to_owned();
+                    content = match outcome["new_content"].take() {
+                        Value::String(s) => s,
+                        _ => String::new(),
+                    };
+                    search = match outcome["matched_search"].take() {
+                        Value::String(s) => s,
+                        _ => String::new(),
+                    };
                     count = outcome["count"].as_u64().unwrap_or(0) as usize;
                     tw_replaced = true;
                 } else if outcome.get("errorKind").and_then(Value::as_str).is_some() {
@@ -497,7 +618,7 @@ pub fn compute_diff(
             }
 
             if tw_count == 0 && !tw_replaced {
-                let outcome = indent_tolerant_splice(
+                let mut outcome = indent_tolerant_splice(
                     &norm_content,
                     &norm_search,
                     replace,
@@ -506,8 +627,14 @@ pub fn compute_diff(
                     rel_path,
                 );
                 if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
-                    content = outcome["new_content"].as_str().unwrap_or("").to_owned();
-                    search = outcome["matched_search"].as_str().unwrap_or("").to_owned();
+                    content = match outcome["new_content"].take() {
+                        Value::String(s) => s,
+                        _ => String::new(),
+                    };
+                    search = match outcome["matched_search"].take() {
+                        Value::String(s) => s,
+                        _ => String::new(),
+                    };
                     count = outcome["count"].as_u64().unwrap_or(0) as usize;
                     tw_replaced = true;
                 } else if outcome.get("errorKind").and_then(Value::as_str).is_some() {
@@ -517,7 +644,7 @@ pub fn compute_diff(
 
             if tw_count == 0 && !tw_replaced {
                 let hint = find_closest_match(&norm_content, &norm_search, 0.35);
-                let line_count = content.matches('\n').count() + 1;
+                let line_count = content_in.matches('\n').count() + 1;
                 let mut error_msg = format!(
                     "Search text not found in {rel_path}. File has {line_count} lines. Use read_files to verify the exact content first."
                 );
@@ -533,15 +660,18 @@ pub fn compute_diff(
                     "action": "apply_diff",
                     "path": rel_path,
                     "error": error_msg,
-                    "searchLen": search.chars().count(),
+                    "searchLen": search_in.chars().count(),
                     "errorKind": EK_MATCH_NOT_FOUND,
                 });
             }
-            norm_content_opt = Some(norm_content);
+            norm_content_opt = Some(norm_content.into_owned());
         } else {
-            content = norm_content;
-            search = norm_search;
+            content = norm_content.into_owned();
+            search = norm_search.into_owned();
         }
+    } else {
+        content = content_in.to_owned();
+        search = search_in.to_owned();
     }
 
     if count > 1 && !replace_all {
@@ -563,8 +693,13 @@ pub fn compute_diff(
     }
 
     let (new_content, orig_line_count) = if tw_replaced {
-        let norm_ref = norm_content_opt.as_deref().unwrap_or(&content);
-        (content.clone(), norm_ref.matches('\n').count() + 1)
+        let orig = norm_content_opt
+            .as_deref()
+            .unwrap_or(&content)
+            .matches('\n')
+            .count()
+            + 1;
+        (std::mem::take(&mut content), orig)
     } else {
         let nc = if replace_all {
             content.replace(&search, replace)
@@ -575,7 +710,7 @@ pub fn compute_diff(
     };
 
     let mut reverse_patch = json!({"search": replace, "replace": search});
-    if new_content.replacen(replace, &search, 1) != pre_edit_text {
+    if !reverse_roundtrip_matches(&new_content, replace, &search, pre_edit_text) {
         reverse_patch = json!({"search": new_content, "replace": pre_edit_text});
     }
     if replace_all && count > 1 {
@@ -644,6 +779,38 @@ pub fn invalid_edit_entry_msg(i: usize, is_str: bool, type_name: &str, expected:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_roundtrip_matches_replacen() {
+        // (new_content, replace, search, pre_edit_text)
+        let cases = [
+            ("hello world", "world", "there", "hello there"),
+            ("hello there", "there", "world", "hello world"),
+            ("abc", "", "X", "Xabc"),
+            ("abc", "z", "y", "abc"),
+            ("aXbXc", "X", "Y", "aYbXc"),
+            ("aaa", "aa", "b", "ba"),
+            ("short", "longer-replace", "s", "short"),
+        ];
+        for (new_content, replace, search, pre) in cases {
+            let expected = new_content.replacen(replace, search, 1) == pre;
+            assert_eq!(
+                reverse_roundtrip_matches(new_content, replace, search, pre),
+                expected,
+                "case new={new_content:?} replace={replace:?} search={search:?} pre={pre:?}"
+            );
+        }
+        // False cases: round-trip does not reproduce the original.
+        assert!(!reverse_roundtrip_matches(
+            "hello world",
+            "world",
+            "there",
+            "hello world"
+        ));
+        assert!(reverse_roundtrip_matches("abc", "b", "x", "axc"));
+        assert!(!reverse_roundtrip_matches("abc", "b", "x", "axcc"));
+        assert!(!reverse_roundtrip_matches("abc", "b", "x", "abc"));
+    }
 
     #[test]
     fn decode_and_reindent() {

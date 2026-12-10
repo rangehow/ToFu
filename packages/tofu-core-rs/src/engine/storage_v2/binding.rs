@@ -38,6 +38,12 @@ pub struct CheckpointArchive {
 pub struct PreparedTurnEvent {
     pub projection: Map<String, Value>,
     pub patch_operations: Option<Vec<Value>>,
+    /// Producer attestation that `patch_operations` targets the stable
+    /// segment view: the authority repairs segments on the stored base
+    /// (still `running`) before applying field patches, so a terminal
+    /// record preserves synthesized live tool segments instead of
+    /// replacing the whole document and erasing them.
+    pub segments_stable: bool,
     pub base_revision: u64,
     pub status: String,
     pub settlement: Map<String, Value>,
@@ -57,6 +63,16 @@ pub trait StorageProjection: Send + Sync {
         event: &Value,
         terminal_summary: Option<&Value>,
     ) -> Result<PreparedTurnEvent, StoreError>;
+}
+
+/// Field-level `set` operations covering every key of a full projection.
+/// Unlike a root replacement, field patches preserve stored keys the
+/// producer does not carry (notably the authority-synthesized segments).
+pub(crate) fn field_patch_operations(projection: &Map<String, Value>) -> Vec<Value> {
+    projection
+        .iter()
+        .map(|(key, value)| json!({"op": "set", "path": [key], "value": value}))
+        .collect()
 }
 
 pub trait SteerRequeue: Send + Sync {
@@ -1043,6 +1059,9 @@ impl StorageV2DurableStore {
                 "event": event, "user_id": self.identity.owner_user_id,
             },
         });
+        if prepared.segments_stable {
+            payload["projection_segments_stable"] = Value::Bool(true);
+        }
         if let Some(claim) = &self.worker_claim {
             payload["worker_claim"] = claim.clone();
         }

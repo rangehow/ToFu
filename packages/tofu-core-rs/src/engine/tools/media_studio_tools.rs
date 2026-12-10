@@ -540,18 +540,18 @@ mod tests {
         assert!(caption.contains("plate.png"));
 
         // Verify the staged image encodes cleanly into Protocol::OpenAi (OpenCode Go DeepSeek wire)
-        let req = ProviderRequest {
-            allow_tools: true,
-            model: "deepseek-v4.1-flash".into(),
-            messages: vec![Message {
+        let req = ProviderRequest::new(
+            "deepseek-v4.1-flash".into(),
+            vec![Message {
                 role: Role::User,
                 content: format!("[Visual inspection output]\n{caption}"),
                 images: vec![msg_img],
                 is_meta: true,
                 ..Message::default()
             }],
-            round: 2,
-        };
+            2,
+            true,
+        );
         let opts = RequestOptions {
             protocol: Protocol::OpenAi,
             route: RouteSpec::plain("https://opencode.ai/zen/go/v1", "test-key"),

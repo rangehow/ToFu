@@ -492,10 +492,14 @@ async fn handle_get_server_config(
     context_policy.insert("per_model".to_owned(), json!({}));
 
     let feature_flags = read_features_flags(routes);
-    let external_runtimes: Vec<_> = super::oauth::antigravity_runtime_catalog(routes, principal)
-        .await
-        .into_iter()
-        .collect();
+    let mut external_runtimes: Vec<_> =
+        super::oauth::antigravity_runtime_catalog(routes, principal)
+            .await
+            .into_iter()
+            .collect();
+    if let Some(opencode) = super::oauth::opencode_runtime_catalog(routes, principal).await {
+        external_runtimes.push(opencode);
+    }
 
     let payload = json!({
         "providers": [],

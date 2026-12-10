@@ -1,4 +1,5 @@
 import '../styles/settings/settings.generated.css';
+import '../styles/application/06-settings-modal-shell.css';
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
 import './settings/tools-inventory.css';
 import './settings/settings-comfort.css';

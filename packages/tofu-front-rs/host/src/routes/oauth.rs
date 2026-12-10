@@ -27,6 +27,7 @@ use tofu_oauth::antigravity::find_cli;
 
 const EGRESS_AGENT_PATH: &str = "/api/v4/oauth/egress-agent";
 const ANTIGRAVITY_PATH: &str = "/api/v4/oauth/antigravity";
+const OPENCODE_PATH: &str = "/api/v4/oauth/opencode";
 // Settings handshake and logout request deadlines in docs/modules/auth_providers_billing.md.
 const ANTIGRAVITY_ACP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const ANTIGRAVITY_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -36,6 +37,9 @@ const MAX_AGENT_ID_CHARS: usize = 128;
 const MAX_LEGACY_STORE_BYTES: usize = 1024 * 1024;
 
 pub type AntigravityInstaller =
+    dyn Fn(u64) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send + Sync;
+
+pub type OpencodeInstaller =
     dyn Fn(u64) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send + Sync;
 
 pub(super) fn antigravity_cache_path(data_dir: &Path) -> PathBuf {
@@ -78,6 +82,60 @@ pub(super) async fn antigravity_turn_ready(routes: &NativeRoutes) -> bool {
     tokio::task::spawn_blocking(move || execution.antigravity_turn_ready())
         .await
         .unwrap_or(false)
+}
+
+pub(super) async fn opencode_turn_ready(routes: &NativeRoutes) -> bool {
+    let Some(execution) = routes.task_execution().cloned() else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || execution.opencode_turn_ready())
+        .await
+        .unwrap_or(false)
+}
+
+pub(super) fn opencode_cache_path(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("runtime-catalog-cache")
+        .join(format!("opencode_u{PERSONAL_USER_ID}.json"))
+}
+
+pub(super) async fn read_cached_opencode_models(data_dir: &Path) -> Vec<Value> {
+    let cached = tokio::fs::read(opencode_cache_path(data_dir))
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    cached
+        .as_ref()
+        .filter(|value| value.get("subscription").and_then(Value::as_str) == Some("opencode"))
+        .and_then(|entry| entry.get("models"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Project the installed OpenCode CLI and its cached catalog for the composer.
+/// Free labels come from the probe-time vendor cost join, never from id shape.
+pub(super) async fn opencode_runtime_catalog(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+) -> Option<Value> {
+    principal.filter(|ctx| ctx.has_scope("admin") && supports_antigravity(routes, ctx))?;
+    tofu_oauth::opencode::find_cli()?;
+    let available = opencode_turn_ready(routes).await;
+    let models = read_cached_opencode_models(&routes.data_dir()).await;
+    // Empty cache projects as `refreshing`, mirroring Antigravity: the
+    // browser warms it once via GET /api/v4/oauth/opencode, never here
+    // (server-config must not spawn the CLI).
+    Some(json!({
+        "runtime": "opencode_acp",
+        "subscription": "opencode",
+        "label": "OpenCode (CLI)",
+        "brand": "opencode",
+        "connected": true,
+        "availability": if available { "available" } else { "no_route" },
+        "refreshing": models.is_empty(),
+        "models": models,
+    }))
 }
 
 /// Project the existing personal CLI binding and its reconstructible catalog for the composer.
@@ -270,6 +328,104 @@ pub(super) async fn run_antigravity_cli(
     .unwrap_or_else(|_| json!({"state": "unsupported", "detail": "native Antigravity ACP handshake not composed"}))
 }
 
+fn run_opencode_cli_at(
+    executable: &Path,
+    data_dir: &Path,
+    free_ids: &std::collections::BTreeSet<String>,
+) -> Value {
+    let Some(executable) = executable.to_str() else {
+        return json!({"state":"unavailable"});
+    };
+    let Ok(workspace) = tempfile::tempdir() else {
+        return json!({"state":"unavailable"});
+    };
+    let Some(cwd) = workspace.path().to_str() else {
+        return json!({"state":"unavailable"});
+    };
+    let Ok(mut runtime) = AcpRuntime::new(RuntimeBinding {
+        runtime_instance_id: "opencode-settings-status".into(),
+        driver: "opencode_acp".into(),
+        environment_id: "local".into(),
+        executable: executable.into(),
+        cwd: cwd.into(),
+        model_provider: "opencode".into(),
+        options: std::collections::BTreeMap::new(),
+    }) else {
+        return json!({"state":"unavailable"});
+    };
+    let probe = runtime.probe_until(Instant::now() + ANTIGRAVITY_ACP_CONNECT_TIMEOUT);
+    let mut status = json!({"state": probe.state});
+    if status["state"] == "ready" && !probe.models.is_empty() {
+        let models: Vec<Value> = probe
+            .models
+            .iter()
+            .map(|model| {
+                let base = model.id.rsplit('/').next().unwrap_or(&model.id);
+                json!({
+                    "id": model.id,
+                    "name": if model.name.is_empty() { model.id.clone() } else { model.name.clone() },
+                    "free": free_ids.contains(base),
+                })
+            })
+            .collect();
+        let path = opencode_cache_path(data_dir);
+        let cache = json!({
+            "runtime":"opencode_acp","subscription":"opencode","updated_at":now_seconds() as u64,
+            "models":models,
+        });
+        let _ = tofu_core_utils::json_store::replace_json_atomically(&path, &cache);
+        status["models"] = json!(models);
+    }
+    status
+}
+
+/// Vendor cost evidence for free labeling: models whose input price is 0.
+/// Any failure yields an empty set (nothing is labeled free).
+async fn fetch_opencode_free_ids() -> std::collections::BTreeSet<String> {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return std::collections::BTreeSet::new(),
+    };
+    let Ok(response) = client
+        .get("https://opencode.ai/inference/v1/models")
+        .send()
+        .await
+    else {
+        return std::collections::BTreeSet::new();
+    };
+    let Ok(doc) = response.json::<Value>().await else {
+        return std::collections::BTreeSet::new();
+    };
+    let zero = |value: &Value| value.as_f64().is_some_and(|price| price == 0.0);
+    doc.get("data")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    zero(&row["cost"]["text"]["input"]["price"])
+                        || zero(&row["cost"]["input"]["price"])
+                        || zero(&row["cost"]["input"])
+                })
+                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) async fn run_opencode_cli(routes: &NativeRoutes) -> Value {
+    let Some(executable) = tofu_oauth::opencode::find_cli() else {
+        return json!({"state": "missing_cli"});
+    };
+    let data_dir = routes.data_dir().to_path_buf();
+    let free_ids = fetch_opencode_free_ids().await;
+    tokio::task::spawn_blocking(move || run_opencode_cli_at(&executable, &data_dir, &free_ids))
+        .await
+        .unwrap_or_else(|_| json!({"state": "unavailable"}))
+}
+
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == EGRESS_AGENT_PATH
 }
@@ -328,6 +484,32 @@ pub(crate) async fn handle(
             ));
         }
         let status = run_antigravity_cli(routes, AntigravityCliOperation::Probe).await;
+        return Some(v4_conditional_read_response(
+            method, headers, &status, request_id,
+        ));
+    }
+
+    if path == OPENCODE_PATH && matches!(method, &Method::GET | &Method::HEAD) {
+        let Some(ctx) = principal else {
+            return Some(v4_unauthorized(method, path, request_id));
+        };
+        if !ctx.has_scope("admin") {
+            return Some(v4_forbidden(
+                method,
+                "Missing required scope: admin",
+                path,
+                request_id,
+            ));
+        }
+        if !supports_antigravity(routes, ctx) {
+            return Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({"state": "unsupported"}),
+                request_id,
+            ));
+        }
+        let status = run_opencode_cli(routes).await;
         return Some(v4_conditional_read_response(
             method, headers, &status, request_id,
         ));

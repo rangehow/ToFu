@@ -39,6 +39,23 @@ mod tests {
         assert_eq!(common::cheap_estimate_text(&repeated), 100 / 3 + 1);
         let dense = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         assert_eq!(common::cheap_estimate_text(dense), dense.len());
+        // Dense-run boundaries of the single-pass scanner: length >= 40 and
+        // distinct >= 16 over the `[A-Za-z0-9+/=]` class, matching the
+        // retired regex `[A-Za-z0-9+/=]{40,}` semantics exactly.
+        let fifteen_distinct: String = "abcdefghijklmno".repeat(3)[..40].to_string();
+        assert_eq!(common::cheap_estimate_text(&fifteen_distinct), 40 / 3 + 1);
+        let sixteen_distinct: String = "abcdefghijklmnop".repeat(3)[..40].to_string();
+        assert_eq!(common::cheap_estimate_text(&sixteen_distinct), 40);
+        let thirty_nine = &dense[..39];
+        assert_eq!(common::cheap_estimate_text(thirty_nine), 39 / 3 + 1);
+        assert_eq!(
+            common::cheap_estimate_text(&format!("hello {dense}")),
+            64 + (6 / 3 + 1)
+        );
+        assert_eq!(
+            common::cheap_estimate_text(&format!("{sixteen_distinct}界{sixteen_distinct}")),
+            81
+        );
     }
 
     #[test]

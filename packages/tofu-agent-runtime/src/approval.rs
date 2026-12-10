@@ -26,12 +26,17 @@ pub enum ApprovalDecision {
 pub enum ApprovalMode {
     Deny,
     Forward,
+    /// Auto-allow every vendor permission request. Only for delegated
+    /// worker attempts whose scope already bounds the workspace; never a
+    /// default, and never for interactive turns.
+    Allow,
 }
 
 impl ApprovalMode {
     pub fn from_option(value: Option<&str>) -> Self {
         match value {
             Some("forward") => Self::Forward,
+            Some("allow") => Self::Allow,
             _ => Self::Deny,
         }
     }

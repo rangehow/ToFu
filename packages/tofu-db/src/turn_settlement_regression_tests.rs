@@ -517,5 +517,6 @@ fn continued_tool_round_patch_repairs_replays_and_settles() {
     assert_eq!(settled["projection"]["toolRounds"],rounds);
     assert_eq!(settled["projection"]["segments"][0]["text"],"failure recorded");
     assert_eq!(settled["projection"]["segments"][1]["id"],"old-call");
-    assert_eq!(settled["projection"]["segments"][1]["result"]["content"],"durable result");
+    // Thin segment: the body lives only on the round (asserted above).
+    assert!(settled["projection"]["segments"][1]["result"].get("content").is_none());
 }

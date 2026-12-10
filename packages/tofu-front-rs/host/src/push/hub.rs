@@ -46,7 +46,13 @@ pub enum RegisterRefusal {
 struct HubState {
     sockets: HashMap<SocketId, Arc<PushClient>>,
     subscriptions: HashMap<String, HashMap<String, HashSet<SocketId>>>,
-    mirror: HashMap<(String, String, String), usize>,
+    // Reverse index socket -> (channel -> tasks), kept in lockstep with
+    // `subscriptions` so `unregister` touches only the disconnecting
+    // socket's own subscriptions instead of retaining over every bucket.
+    socket_subs: HashMap<SocketId, HashMap<String, HashSet<String>>>,
+    // Nested (channel -> task -> owner -> count) so `has_subscriber` can
+    // look up with borrowed keys instead of allocating a tuple key.
+    mirror: HashMap<String, HashMap<String, HashMap<String, usize>>>,
     draining: bool,
     generation: u64,
     next_socket: SocketId,
@@ -115,9 +121,20 @@ impl PushHub {
         if !inserted {
             return None;
         }
+        state
+            .socket_subs
+            .entry(id)
+            .or_default()
+            .entry(channel.to_string())
+            .or_default()
+            .insert(task_id.to_string());
         let count = state
             .mirror
-            .entry((channel.to_string(), task_id.to_string(), user_id.clone()))
+            .entry(channel.to_string())
+            .or_default()
+            .entry(task_id.to_string())
+            .or_default()
+            .entry(user_id.clone())
             .or_default();
         *count += 1;
         (*count == 1).then(|| MirrorChange::Subscribed {
@@ -141,27 +158,44 @@ impl PushHub {
                 state.subscriptions.remove(channel);
             }
         }
-        Self::release_mirror(&mut state, channel, task_id, user_id)
+        if let Some(channels) = state.socket_subs.get_mut(&id) {
+            if let Some(tasks) = channels.get_mut(channel) {
+                tasks.remove(task_id);
+                if tasks.is_empty() {
+                    channels.remove(channel);
+                }
+            }
+            if channels.is_empty() {
+                state.socket_subs.remove(&id);
+            }
+        }
+        Self::release_mirror(&mut state, channel, task_id, &user_id)
     }
 
     fn release_mirror(
         state: &mut HubState,
         channel: &str,
         task_id: &str,
-        user_id: String,
+        user_id: &str,
     ) -> Option<MirrorChange> {
-        let key = (channel.to_string(), task_id.to_string(), user_id);
-        let count = state.mirror.get_mut(&key)?;
+        let owners = state.mirror.get_mut(channel)?.get_mut(task_id)?;
+        let count = owners.get_mut(user_id)?;
         *count -= 1;
         if *count > 0 {
             return None;
         }
-        state.mirror.remove(&key);
-        let (channel, task_id, user_id) = key;
+        owners.remove(user_id);
+        if owners.is_empty() {
+            let tasks = state.mirror.get_mut(channel).expect("mirror channel");
+            tasks.remove(task_id);
+            if tasks.is_empty() {
+                state.mirror.remove(channel);
+            }
+        }
         Some(MirrorChange::Unsubscribed {
-            channel,
-            task_id,
-            user_id,
+            channel: channel.to_string(),
+            task_id: task_id.to_string(),
+            user_id: user_id.to_string(),
         })
     }
 
@@ -171,21 +205,37 @@ impl PushHub {
         let Some(client) = state.sockets.remove(&id) else {
             return Vec::new();
         };
-        let mut held = Vec::new();
-        state.subscriptions.retain(|channel, channel_subs| {
-            channel_subs.retain(|task_id, task_clients| {
-                if task_clients.remove(&id) {
-                    held.push((channel.clone(), task_id.clone()));
+        // Walk only this socket's reverse-index entry, pruning the forward
+        // buckets it actually held (the previous implementation retained
+        // over every channel/task bucket on each disconnect).
+        let held = state.socket_subs.remove(&id).unwrap_or_default();
+        let mut changes = Vec::new();
+        for (channel, tasks) in held {
+            for task_id in tasks {
+                let prune_channel = {
+                    let Some(channel_subs) = state.subscriptions.get_mut(&channel) else {
+                        continue;
+                    };
+                    let Some(task_clients) = channel_subs.get_mut(&task_id) else {
+                        continue;
+                    };
+                    task_clients.remove(&id);
+                    if task_clients.is_empty() {
+                        channel_subs.remove(&task_id);
+                    }
+                    channel_subs.is_empty()
+                };
+                if prune_channel {
+                    state.subscriptions.remove(&channel);
                 }
-                !task_clients.is_empty()
-            });
-            !channel_subs.is_empty()
-        });
-        held.into_iter()
-            .filter_map(|(channel, task_id)| {
-                Self::release_mirror(&mut state, &channel, &task_id, client.user_id.clone())
-            })
-            .collect()
+                if let Some(change) =
+                    Self::release_mirror(&mut state, &channel, &task_id, &client.user_id)
+                {
+                    changes.push(change);
+                }
+            }
+        }
+        changes
     }
 
     /// Deliver one published frame (already-encoded `text`) to this hub's
@@ -258,6 +308,7 @@ impl PushHub {
             let mut state = self.state();
             state.generation += 1;
             state.subscriptions.clear();
+            state.socket_subs.clear();
             state.mirror.clear();
             state.sockets.drain().map(|(_, client)| client).collect()
         };
@@ -273,7 +324,9 @@ impl PushHub {
             && [task_id, "*"].into_iter().any(|task| {
                 state
                     .mirror
-                    .contains_key(&(channel.to_owned(), task.to_owned(), owner.to_owned()))
+                    .get(channel)
+                    .and_then(|tasks| tasks.get(task))
+                    .is_some_and(|owners| owners.contains_key(owner))
             })
     }
 

@@ -13,11 +13,10 @@ crate-type = ["rlib"]
 
 
 [dependencies]
-base64 = "0.22"
-hex = "0.4"
-regex = "1"
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-sha2 = "0.10"
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+base64.workspace = true
+regex.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

@@ -6,6 +6,8 @@
 //! the resolved [`AuthContext`](crate::auth::AuthContext).
 
 use crate::auth::AuthContext;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use tofu_contracts::generated_api_v1::{Operation, Transport, OPERATIONS};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,6 +24,12 @@ pub fn decide(method: &str, path: &str, context: Option<&AuthContext>) -> AuthDe
     let Some(operation) = operation_for(method, path) else {
         return AuthDecision::NotFound;
     };
+    decide_for_operation(operation, context)
+}
+
+/// Decide one HTTP request whose operation the caller already resolved, so
+/// the gate does not repeat the operation-table lookup per request.
+pub fn decide_for_operation(operation: &Operation, context: Option<&AuthContext>) -> AuthDecision {
     if operation.public == Some(true) {
         return AuthDecision::Allow;
     }
@@ -43,40 +51,159 @@ pub fn decide(method: &str, path: &str, context: Option<&AuthContext>) -> AuthDe
 /// dynamic Flask rules are matched second. `HEAD` falls back to `GET`,
 /// matching Flask/Quart's automatic HEAD registration.
 pub fn operation_for(method: &str, path: &str) -> Option<&'static Operation> {
-    let method = method.to_ascii_uppercase();
-    find_operation(&method, path).or_else(|| {
-        if method == "HEAD" {
-            find_operation("GET", path)
-        } else {
-            None
+    let index = operation_index();
+    if let Some(canonical) = index.canonical_method(method) {
+        if let Some(operation) = index.find(canonical, path) {
+            return Some(operation);
         }
-    })
-}
-
-fn find_operation(method: &str, path: &str) -> Option<&'static Operation> {
-    OPERATIONS
-        .iter()
-        .filter(|operation| operation.path.is_some())
-        .filter(|operation| operation.transport == Transport::Http)
-        .filter(|operation| operation.method.eq_ignore_ascii_case(method))
-        .find(|operation| operation.path == Some(path))
-        .or_else(|| {
-            OPERATIONS.iter().find(|operation| {
-                operation.path.is_some()
-                    && operation.transport == Transport::Http
-                    && operation.method.eq_ignore_ascii_case(method)
-                    && rule_matches(operation.rule, path)
-            })
-        })
+    }
+    if method.eq_ignore_ascii_case("HEAD") {
+        let get = index.canonical_method("GET")?;
+        index.find(get, path)
+    } else {
+        None
+    }
 }
 
 /// Whether `path` matches any published HTTP operation regardless of method
 /// (used to distinguish `405 Method Not Allowed` from `404 Not Found`).
 pub fn path_has_any_operation(path: &str) -> bool {
-    OPERATIONS.iter().any(|operation| {
-        operation.path.is_some()
-            && operation.transport == Transport::Http
-            && (operation.path == Some(path) || rule_matches(operation.rule, path))
+    let index = operation_index();
+    if index.exact_paths.contains(path) {
+        return true;
+    }
+    let segments = path_segment_count(path);
+    index.dynamic_all.iter().any(|entry| {
+        shape_allows(entry.shape, segments) && rule_matches(entry.operation.rule, path)
+    })
+}
+
+/// Lookup index derived once from the generated `OPERATIONS` table. This is
+/// not a second scope table: entries borrow the generated operations, keep
+/// table order within each method bucket, and preserve exact-before-dynamic
+/// precedence. The generated methods are canonical uppercase (pinned by a
+/// unit test), so a request method resolves to a canonical bucket name by
+/// case-insensitive comparison over the handful of distinct methods.
+struct OperationIndex {
+    methods: Vec<&'static str>,
+    exact: HashMap<&'static str, HashMap<&'static str, &'static Operation>>,
+    dynamic_by_method: HashMap<&'static str, Vec<DynamicEntry>>,
+    exact_paths: HashSet<&'static str>,
+    dynamic_all: Vec<DynamicEntry>,
+}
+
+#[derive(Clone, Copy)]
+struct DynamicEntry {
+    operation: &'static Operation,
+    shape: RuleShape,
+}
+
+/// Segment-count prefilter for a rule. `Fixed(n)` rules can only match paths
+/// with exactly `n` segments; `PathFrom(i)` rules (`<path:...>` at segment
+/// `i`) can only match paths with more than `i` segments, mirroring
+/// [`rule_matches`], which returns at the path converter.
+#[derive(Clone, Copy)]
+enum RuleShape {
+    Fixed(usize),
+    PathFrom(usize),
+}
+
+fn rule_shape(rule: &str) -> RuleShape {
+    let mut count = 0;
+    for segment in rule.trim_matches('/').split('/') {
+        if is_path_converter(segment) {
+            return RuleShape::PathFrom(count);
+        }
+        count += 1;
+    }
+    RuleShape::Fixed(count)
+}
+
+fn shape_allows(shape: RuleShape, path_segments: usize) -> bool {
+    match shape {
+        RuleShape::Fixed(count) => count == path_segments,
+        RuleShape::PathFrom(index) => path_segments > index,
+    }
+}
+
+fn is_path_converter(rule_segment: &str) -> bool {
+    rule_segment.starts_with('<')
+        && rule_segment.ends_with('>')
+        && rule_segment.len() >= 2
+        && rule_segment[1..rule_segment.len() - 1].starts_with("path:")
+}
+
+/// Segment count under the same `trim_matches('/')` + `split('/')` semantics
+/// as [`rule_matches`] (an empty trimmed path is one empty segment), without
+/// allocating the segment vector.
+fn path_segment_count(path: &str) -> usize {
+    path.trim_matches('/').split('/').count()
+}
+
+impl OperationIndex {
+    fn canonical_method(&self, method: &str) -> Option<&'static str> {
+        self.methods
+            .iter()
+            .copied()
+            .find(|candidate| candidate.eq_ignore_ascii_case(method))
+    }
+
+    fn find(&self, method: &'static str, path: &str) -> Option<&'static Operation> {
+        if let Some(by_path) = self.exact.get(method) {
+            if let Some(operation) = by_path.get(path) {
+                return Some(operation);
+            }
+        }
+        let bucket = self.dynamic_by_method.get(method)?;
+        let segments = path_segment_count(path);
+        bucket
+            .iter()
+            .find(|entry| {
+                shape_allows(entry.shape, segments) && rule_matches(entry.operation.rule, path)
+            })
+            .map(|entry| entry.operation)
+    }
+}
+
+fn operation_index() -> &'static OperationIndex {
+    static INDEX: OnceLock<OperationIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut index = OperationIndex {
+            methods: Vec::new(),
+            exact: HashMap::new(),
+            dynamic_by_method: HashMap::new(),
+            exact_paths: HashSet::new(),
+            dynamic_all: Vec::new(),
+        };
+        for operation in OPERATIONS {
+            let Some(path) = operation.path else {
+                continue;
+            };
+            if operation.transport != Transport::Http {
+                continue;
+            }
+            if !index.methods.contains(&operation.method) {
+                index.methods.push(operation.method);
+            }
+            index.exact_paths.insert(path);
+            index
+                .exact
+                .entry(operation.method)
+                .or_default()
+                .entry(path)
+                .or_insert(operation);
+            let entry = DynamicEntry {
+                operation,
+                shape: rule_shape(operation.rule),
+            };
+            index.dynamic_all.push(entry);
+            index
+                .dynamic_by_method
+                .entry(operation.method)
+                .or_default()
+                .push(entry);
+        }
+        index
     })
 }
 
@@ -109,34 +236,37 @@ fn segment_matches_placeholder(rule_segment: &str, path_segment: &str) -> bool {
 }
 
 /// Match a Flask rule (`/a/<int:id>`, `/a/<path:rest>`, `/a/<int:n>.png`) against a request path.
+/// Iterates both segment streams in lockstep without materializing them.
 pub fn rule_matches(rule: &str, path: &str) -> bool {
-    let rule_segments: Vec<&str> = rule.trim_matches('/').split('/').collect();
-    let path_segments: Vec<&str> = path.trim_matches('/').split('/').collect();
-    let mut index = 0;
-    while index < rule_segments.len() {
-        let rule_segment = rule_segments[index];
-        if rule_segment.starts_with('<') && rule_segment.ends_with('>') {
+    let mut rule_segments = rule.trim_matches('/').split('/');
+    let mut path_segments = path.trim_matches('/').split('/');
+    loop {
+        let Some(rule_segment) = rule_segments.next() else {
+            return path_segments.next().is_none();
+        };
+        if rule_segment.starts_with('<') && rule_segment.ends_with('>') && rule_segment.len() >= 2 {
             let converter = &rule_segment[1..rule_segment.len() - 1];
             if converter.starts_with("path:") {
-                return index < path_segments.len()
-                    && path_segments[index..]
-                        .iter()
-                        .all(|segment| !segment.is_empty());
+                let Some(first) = path_segments.next() else {
+                    return false;
+                };
+                return !first.is_empty() && path_segments.all(|segment| !segment.is_empty());
             }
-            if index >= path_segments.len() || path_segments[index].is_empty() {
+            let Some(path_segment) = path_segments.next() else {
+                return false;
+            };
+            if path_segment.is_empty() {
                 return false;
             }
-            index += 1;
             continue;
         }
-        if index >= path_segments.len()
-            || !segment_matches_placeholder(rule_segment, path_segments[index])
-        {
+        let Some(path_segment) = path_segments.next() else {
+            return false;
+        };
+        if !segment_matches_placeholder(rule_segment, path_segment) {
             return false;
         }
-        index += 1;
     }
-    index == path_segments.len()
 }
 
 #[cfg(test)]
@@ -278,6 +408,129 @@ mod tests {
             "/api/v4/slides/<task_id>/pages/<int:n>.png",
             "/api/v4/slides/sld_1/pages/abc.png"
         ));
+    }
+
+    /// The pre-index linear scan, kept as the executable specification the
+    /// indexed lookup must match operation-for-operation.
+    fn brute_force_operation_for(method: &str, path: &str) -> Option<&'static Operation> {
+        fn find(method: &str, path: &str) -> Option<&'static Operation> {
+            OPERATIONS
+                .iter()
+                .filter(|operation| operation.path.is_some())
+                .filter(|operation| operation.transport == Transport::Http)
+                .filter(|operation| operation.method.eq_ignore_ascii_case(method))
+                .find(|operation| operation.path == Some(path))
+                .or_else(|| {
+                    OPERATIONS.iter().find(|operation| {
+                        operation.path.is_some()
+                            && operation.transport == Transport::Http
+                            && operation.method.eq_ignore_ascii_case(method)
+                            && rule_matches(operation.rule, path)
+                    })
+                })
+        }
+        let upper = method.to_ascii_uppercase();
+        find(&upper, path).or_else(|| {
+            if upper == "HEAD" {
+                find("GET", path)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn brute_force_path_has_any_operation(path: &str) -> bool {
+        OPERATIONS.iter().any(|operation| {
+            operation.path.is_some()
+                && operation.transport == Transport::Http
+                && (operation.path == Some(path) || rule_matches(operation.rule, path))
+        })
+    }
+
+    fn sample_path_for_rule(rule: &str) -> String {
+        let mut out = String::new();
+        for segment in rule.trim_matches('/').split('/') {
+            out.push('/');
+            let placeholder = segment.find('<').and_then(|open| {
+                segment[open + 1..]
+                    .find('>')
+                    .map(|close| (open, open + 1 + close))
+            });
+            if let Some((open, close)) = placeholder {
+                let converter = &segment[open + 1..close];
+                let inner = if converter.starts_with("int:") {
+                    "7"
+                } else if converter.starts_with("path:") {
+                    "a/b"
+                } else {
+                    "x"
+                };
+                out.push_str(&segment[..open]);
+                out.push_str(inner);
+                out.push_str(&segment[close + 1..]);
+                continue;
+            }
+            out.push_str(segment);
+        }
+        if out.is_empty() {
+            out.push('/');
+        }
+        out
+    }
+
+    #[test]
+    fn generated_methods_are_canonical_uppercase() {
+        // The indexed lookup resolves a request method to one canonical
+        // bucket by case-insensitive comparison; if the generator ever emits
+        // mixed-case methods this pin fails instead of silently misrouting.
+        for operation in OPERATIONS {
+            assert!(
+                operation.method.bytes().all(|b| !b.is_ascii_lowercase()),
+                "method {} is not canonical uppercase",
+                operation.method
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_lookup_matches_linear_scan_for_every_operation() {
+        for operation in OPERATIONS
+            .iter()
+            .filter(|operation| operation.path.is_some() && operation.transport == Transport::Http)
+        {
+            let sample = sample_path_for_rule(operation.rule);
+            let mut paths = vec![
+                sample.clone(),
+                format!("{sample}/extra"),
+                "/no/such/route".to_string(),
+            ];
+            if let Some(published) = operation.path {
+                paths.push(published.to_string());
+            }
+            for path in &paths {
+                for method in [operation.method, &operation.method.to_lowercase()] {
+                    assert_eq!(
+                        operation_for(method, path),
+                        brute_force_operation_for(method, path),
+                        "{method} {path}"
+                    );
+                }
+                assert_eq!(
+                    path_has_any_operation(path),
+                    brute_force_path_has_any_operation(path),
+                    "{path}"
+                );
+            }
+            if operation.method == "GET" {
+                for method in ["HEAD", "head"] {
+                    assert_eq!(
+                        operation_for(method, &sample),
+                        brute_force_operation_for(method, &sample),
+                        "{method} {sample}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

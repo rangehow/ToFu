@@ -772,3 +772,61 @@ async fn unrendered_index_template_returns_not_found_without_native_routes() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The strong-validator cache must serve repeat conditional requests without
+/// changing semantics: unchanged bytes keep the same ETag (304), and a
+/// same-size rewrite with a newer mtime invalidates to the new ETag (200).
+/// Range requests after the validator is cached stream the exact slice.
+#[tokio::test]
+async fn validator_cache_revalidates_and_invalidates_on_mtime_change() {
+    let root = temp_static_dir("validator-cache");
+    std::fs::create_dir_all(root.join("vite/assets")).unwrap();
+    let index_file = root.join("index.html");
+    std::fs::write(&index_file, b"<!doctype html><title>x</title>").unwrap();
+    let asset = root.join("vite/assets/main-cachetest.js");
+    // 4 KiB payload so the streaming body crosses chunk boundaries.
+    let payload_v1 = vec![b'a'; 4096];
+    std::fs::write(&asset, &payload_v1).unwrap();
+
+    let address = start_host(root.clone(), index_file).await;
+    let path = "/static/vite/assets/main-cachetest.js";
+
+    let first = send(address, "GET", path).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(first.body, payload_v1);
+    let etag_v1 = first.headers.get("etag").expect("etag").clone();
+
+    // Repeat conditional request: same identity, still 304.
+    let second = send_with_headers(address, "GET", path, &[("If-None-Match", &etag_v1)]).await;
+    assert_eq!(second.status, 304);
+    assert!(second.body.is_empty());
+
+    // Range after caching: exact streamed slice.
+    let ranged = send_with_headers(address, "GET", path, &[("Range", "bytes=10-19")]).await;
+    assert_eq!(ranged.status, 206);
+    assert_eq!(ranged.body, vec![b'a'; 10]);
+    assert_eq!(
+        ranged.headers.get("content-range").map(String::as_str),
+        Some("bytes 10-19/4096")
+    );
+
+    // Same-size rewrite with a strictly newer mtime: validator must change.
+    let payload_v2 = vec![b'b'; 4096];
+    std::fs::write(&asset, &payload_v2).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    std::fs::File::open(&asset)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+
+    let stale = send_with_headers(address, "GET", path, &[("If-None-Match", &etag_v1)]).await;
+    assert_eq!(stale.status, 200);
+    assert_eq!(stale.body, payload_v2);
+    let etag_v2 = stale.headers.get("etag").expect("etag").clone();
+    assert_ne!(etag_v1, etag_v2);
+
+    let fresh = send_with_headers(address, "GET", path, &[("If-None-Match", &etag_v2)]).await;
+    assert_eq!(fresh.status, 304);
+
+    let _ = std::fs::remove_dir_all(root);
+}

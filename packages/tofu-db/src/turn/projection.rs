@@ -994,10 +994,17 @@ fn is_superseded_provider_attempt_round(round: &Map<String, Value>) -> bool {
 pub(crate) fn visible_tool_segment(round: &Map<String, Value>, position: usize) -> Value {
     // Match the public segment constructor in tasks_pkg/segments/_assemble.py.
     // Missing/non-string verdicts are omitted, never serialized as status:null.
-    let mut result = Map::from_iter([(
-        "content".to_owned(),
-        round.get("toolContent").cloned().unwrap_or(Value::Null),
-    )]);
+    // The segment is thin: when the round carries `toolContent`, the body
+    // lives only there (the browser's rich-body authority) and readers
+    // resolve it by the segment's call identity instead of storing the
+    // same payload twice in every stored projection and snapshot.
+    let mut result = Map::new();
+    if !matches!(round.get("toolContent"), Some(value) if !value.is_null()) {
+        result.insert(
+            "content".to_owned(),
+            round.get("toolContent").cloned().unwrap_or(Value::Null),
+        );
+    }
     if let Some(Value::String(status)) = round.get("status") {
         if !status.is_empty() {
             result.insert("status".to_owned(), json!(status));

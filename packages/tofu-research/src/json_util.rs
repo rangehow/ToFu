@@ -3,14 +3,9 @@
 
 use crate::error::{ResearchError, ResearchResult};
 use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
 
-/// Compute lowercase hex SHA-256 of raw bytes.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
+/// Compute lowercase hex SHA-256 of raw bytes (shared implementation).
+pub use tofu_bytes_util::sha256_hex;
 
 /// Recursively sort all JSON object keys (UTF-8 / Unicode codepoint order).
 pub fn sort_json_value(value: &Value) -> Value {

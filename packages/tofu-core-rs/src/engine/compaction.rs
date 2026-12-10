@@ -434,11 +434,15 @@ impl ChecklistSnapshot {
 
 /// `_evidence_scan` for carriers and direct todo results: whether the model
 /// can see the complete current checklist in `messages`.
-pub fn checklist_visible(messages: &[Message], snapshot: &ChecklistSnapshot) -> bool {
+pub fn checklist_visible<M: std::borrow::Borrow<Message>>(
+    messages: &[M],
+    snapshot: &ChecklistSnapshot,
+) -> bool {
     let carrier = snapshot.carrier_text();
     let mut open: Vec<(String, String)> = Vec::new();
     let mut visible = false;
     for message in messages {
+        let message = message.borrow();
         match message.role {
             Role::Assistant => {
                 open = message
@@ -469,8 +473,8 @@ pub fn checklist_visible(messages: &[Message], snapshot: &ChecklistSnapshot) -> 
 /// required user-role carrier when the visible history lost it. Never
 /// truncated; only appends, so sent bytes stay identical. Call before every
 /// final measurement (initial, after compaction, reactive retry).
-pub fn restore_checklist(
-    messages: &mut Vec<Message>,
+pub fn restore_checklist<M: From<Message> + std::borrow::Borrow<Message>>(
+    messages: &mut Vec<M>,
     snapshot: Option<&ChecklistSnapshot>,
 ) -> bool {
     let Some(snapshot) = snapshot else {
@@ -479,7 +483,7 @@ pub fn restore_checklist(
     if checklist_visible(messages, snapshot) {
         return false;
     }
-    messages.push(Message::text(Role::User, snapshot.carrier_text()));
+    messages.push(M::from(Message::text(Role::User, snapshot.carrier_text())));
     true
 }
 
@@ -542,12 +546,12 @@ impl PendingAdoption {
         self,
         archived: Result<(), E>,
         fits: bool,
-        live: &mut Vec<Message>,
+        live: &mut Vec<std::sync::Arc<Message>>,
     ) -> CompactionResult {
         if archived.is_err() || !fits {
             return CompactionResult::Kept { failure: None };
         }
-        *live = self.view;
+        *live = self.view.into_iter().map(std::sync::Arc::new).collect();
         CompactionResult::Adopted
     }
 }
@@ -704,7 +708,8 @@ mod tests {
     fn joint_candidate_is_detached_and_adopted_only_after_a_durable_ack() {
         let candidate = candidate();
         assert_eq!(candidate.summary_input(), &history()[0..2]);
-        let mut live = history();
+        let mut live: Vec<std::sync::Arc<Message>> =
+            history().into_iter().map(std::sync::Arc::new).collect();
         for failure in [
             SummaryFailure::Empty,
             SummaryFailure::Incomplete,
@@ -724,7 +729,11 @@ mod tests {
             pending.clone().commit(Ok::<(), ()>(()), false, &mut live),
             CompactionResult::Kept { failure: None }
         );
-        assert_eq!(live, history(), "failure keeps the sources");
+        assert_eq!(
+            live.iter().map(|m| (**m).clone()).collect::<Vec<_>>(),
+            history(),
+            "failure keeps the sources"
+        );
         assert_eq!(
             pending.commit(Ok::<(), ()>(()), true, &mut live),
             CompactionResult::Adopted

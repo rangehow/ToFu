@@ -983,16 +983,14 @@ impl NativeExecution {
     }
 }
 
-impl TaskExecutionPort for NativeExecution {
-    fn antigravity_turn_ready(&self) -> bool {
+impl NativeExecution {
+    fn resident_turn_ready(&self, capability: &str) -> bool {
         let (Some(path), Some((storage, _))) = (&self.resident_control, &self.compaction_storage)
         else {
             return false;
         };
-        let Some(endpoint) = ControlEndpoint::current_service_with_capability(
-            path,
-            tofu_oauth::antigravity::RESIDENT_CAPABILITY,
-        ) else {
+        let Some(endpoint) = ControlEndpoint::current_service_with_capability(path, capability)
+        else {
             return false;
         };
         let Ok(health) = CommandControlClient::call(
@@ -1009,6 +1007,16 @@ impl TaskExecutionPort for NativeExecution {
         health["state"] == "ready"
             && health["durableJobs"]["storageEndpoint"] == json!([host, port])
             && health["durableJobs"]["storageTenantId"] == json!(storage.tenant_id())
+    }
+}
+
+impl TaskExecutionPort for NativeExecution {
+    fn antigravity_turn_ready(&self) -> bool {
+        self.resident_turn_ready(tofu_oauth::antigravity::RESIDENT_CAPABILITY)
+    }
+
+    fn opencode_turn_ready(&self) -> bool {
+        self.resident_turn_ready(tofu_oauth::opencode::RESIDENT_CAPABILITY)
     }
 
     fn run_local_paper_build(

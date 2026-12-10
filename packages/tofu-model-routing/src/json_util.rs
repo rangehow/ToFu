@@ -8,7 +8,6 @@
 //! the admitted representation.
 
 use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
 
 use crate::error::RoutingError;
 
@@ -194,12 +193,8 @@ pub fn py_int_or(v: Option<&Value>, default: i64) -> i64 {
     }
 }
 
-/// Deterministic SHA-256 hex digest of UTF-8 bytes.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
+/// Deterministic SHA-256 hex digest of UTF-8 bytes (shared implementation).
+pub use tofu_bytes_util::sha256_hex;
 
 /// Deterministic `f"{prefix}_{sha256('\0'.join(parts))[:24]}"` identifier.
 pub fn stable_id(prefix: &str, parts: &[&str]) -> String {

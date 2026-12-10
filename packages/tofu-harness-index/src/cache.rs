@@ -178,20 +178,31 @@ impl HybridReadCache {
         None
     }
 
-    fn insert_snapshot(
-        &self,
-        key: CacheKey,
-        snapshot: Arc<LoadedBranchIndex>,
-    ) -> Arc<LoadedBranchIndex> {
+    /// Returns the shared snapshot for `key`, atomically reserving a fresh
+    /// branch under the write lock on first sight. Concurrent first-callers
+    /// therefore share one `LoadedBranchIndex` (and its single-flight
+    /// sub-index loads) instead of each building a private branch, loading
+    /// the full corpus, and discarding all but one copy at insert time.
+    /// Hit/miss accounting matches the previous get-then-insert flow: a
+    /// caller that finds an existing entry (fast path or after waiting on
+    /// the write lock) is a hit; the reserving caller is the single miss.
+    /// With capacity 0 every call gets a fresh, unstored branch.
+    fn get_or_create_snapshot(&self, key: &CacheKey) -> Arc<LoadedBranchIndex> {
         if self.max_entries == 0 {
-            return snapshot;
+            self.misses.fetch_add(1, AtomicOrdering::Relaxed);
+            return Arc::new(LoadedBranchIndex::new());
+        }
+        if let Some(existing) = self.get_snapshot(key) {
+            return existing;
         }
         let tick = self.clock.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.get(&key) {
+        if let Some(existing) = guard.get(key) {
             existing.last_access.store(tick, AtomicOrdering::Relaxed);
+            self.hits.fetch_add(1, AtomicOrdering::Relaxed);
             return Arc::clone(&existing.snapshot);
         }
+        self.misses.fetch_add(1, AtomicOrdering::Relaxed);
         while guard.len() >= self.max_entries {
             let lru_key = guard
                 .iter()
@@ -204,8 +215,9 @@ impl HybridReadCache {
                 None => break,
             }
         }
+        let snapshot = Arc::new(LoadedBranchIndex::new());
         guard.insert(
-            key,
+            key.clone(),
             CacheEntry {
                 snapshot: Arc::clone(&snapshot),
                 last_access: AtomicU64::new(tick),
@@ -236,18 +248,9 @@ impl HybridReadCache {
             scope: index.scope().clone(),
             root_fingerprint,
         };
-        let (snapshot, was_miss) = match self.get_snapshot(&key) {
-            Some(s) => (s, false),
-            None => {
-                self.misses.fetch_add(1, AtomicOrdering::Relaxed);
-                (Arc::new(LoadedBranchIndex::new()), true)
-            }
-        };
+        let snapshot = self.get_or_create_snapshot(&key);
 
         let bm25_snap = snapshot.get_or_load_bm25(index, kv)?;
-        if was_miss {
-            let _ = self.insert_snapshot(key, Arc::clone(&snapshot));
-        }
 
         let ranked = bm25_snap.search_ranked_terms(&query_terms, filter, limit);
         let mut hits = Vec::with_capacity(ranked.len());
@@ -283,18 +286,9 @@ impl HybridReadCache {
             scope: index.scope().clone(),
             root_fingerprint,
         };
-        let (snapshot, was_miss) = match self.get_snapshot(&key) {
-            Some(s) => (s, false),
-            None => {
-                self.misses.fetch_add(1, AtomicOrdering::Relaxed);
-                (Arc::new(LoadedBranchIndex::new()), true)
-            }
-        };
+        let snapshot = self.get_or_create_snapshot(&key);
 
         let vec_snap = snapshot.get_or_load_vector(index, kv)?;
-        if was_miss {
-            let _ = self.insert_snapshot(key, Arc::clone(&snapshot));
-        }
 
         let slots = vec_snap.search_slots(index.metric(), query, limit)?;
         let Some(meta) = vec_snap.meta else {
@@ -361,13 +355,7 @@ impl HybridReadCache {
             scope: index.scope().clone(),
             root_fingerprint,
         };
-        let (snapshot, was_miss) = match self.get_snapshot(&key) {
-            Some(s) => (s, false),
-            None => {
-                self.misses.fetch_add(1, AtomicOrdering::Relaxed);
-                (Arc::new(LoadedBranchIndex::new()), true)
-            }
-        };
+        let snapshot = self.get_or_create_snapshot(&key);
 
         // Always load BM25 metadata for HybridIndex so both BM25 scoring and vector-hit DocMeta
         // enrichment + predicate filtering execute completely in memory with zero KV reads.
@@ -394,10 +382,6 @@ impl HybridReadCache {
             }
             None => None,
         };
-
-        if was_miss {
-            let _ = self.insert_snapshot(key, Arc::clone(&snapshot));
-        }
 
         let vec_to_bm25_opt = vec_snap_opt
             .as_ref()
@@ -636,11 +620,15 @@ impl LoadedBranchIndex {
         if let Some(existing) = self.bm25.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(Arc::clone(existing));
         }
-        let loaded = Arc::new(LoadedBm25::load(index, kv)?);
+        // Single-flight: the first caller loads under the write lock while
+        // concurrent first-callers wait and then reuse the snapshot, instead
+        // of each loading the full corpus and discarding all but one copy.
+        // The load only reads `kv`; it never re-enters this lock.
         let mut guard = self.bm25.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.as_ref() {
             return Ok(Arc::clone(existing));
         }
+        let loaded = Arc::new(LoadedBm25::load(index, kv)?);
         *guard = Some(Arc::clone(&loaded));
         Ok(loaded)
     }
@@ -658,11 +646,12 @@ impl LoadedBranchIndex {
         {
             return Ok(Arc::clone(existing));
         }
-        let loaded = Arc::new(LoadedVector::load(index, kv)?);
+        // Single-flight, as in `get_or_load_bm25`.
         let mut guard = self.vector.write().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.as_ref() {
             return Ok(Arc::clone(existing));
         }
+        let loaded = Arc::new(LoadedVector::load(index, kv)?);
         *guard = Some(Arc::clone(&loaded));
         Ok(loaded)
     }
@@ -680,6 +669,12 @@ impl LoadedBranchIndex {
         {
             return Arc::clone(existing);
         }
+        // Single-flight: build under the write lock so concurrent callers
+        // share one map instead of each building and discarding copies.
+        let mut guard = self.vec_to_bm25.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Arc::clone(existing);
+        }
         let mut map = Vec::with_capacity(vec.doc_ids.len());
         if bm25.docs.is_empty() {
             map.resize(vec.doc_ids.len(), None);
@@ -694,10 +689,6 @@ impl LoadedBranchIndex {
             }
         }
         let built = Arc::new(map);
-        let mut guard = self.vec_to_bm25.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.as_ref() {
-            return Arc::clone(existing);
-        }
         *guard = Some(Arc::clone(&built));
         built
     }
@@ -763,15 +754,15 @@ impl LoadedBm25 {
             });
         }
 
-        // 1. Load and parse all DocMeta records (already ordered lexicographically by doc_id).
+        // 1. Load and parse all DocMeta records (already ordered lexicographically by doc_id),
+        // streamed so the whole corpus is never materialized as cloned rows first.
         let doc_prefix = index.doc_prefix();
-        let doc_rows = kv.scan_prefix(&doc_prefix)?;
-        let mut docs: Vec<LoadedDoc> = Vec::with_capacity(doc_rows.len());
-        for (key, val) in doc_rows {
+        let mut docs: Vec<LoadedDoc> = Vec::new();
+        kv.scan_prefix_each(&doc_prefix, &mut |key, val| {
             let doc_id_bytes = &key[doc_prefix.len()..];
             let doc_id_key = std::str::from_utf8(doc_id_bytes)
                 .map_err(|e| IndexError::Codec(format!("non-UTF8 doc_id in doc key: {e}")))?;
-            let meta: DocMeta = serde_json::from_slice(&val).map_err(|e| {
+            let meta: DocMeta = serde_json::from_slice(val).map_err(|e| {
                 IndexError::Codec(format!("failed to decode DocMeta for '{doc_id_key}': {e}"))
             })?;
             docs.push(LoadedDoc {
@@ -781,7 +772,8 @@ impl LoadedBm25 {
                 metadata: meta.metadata,
                 created_at_ms: meta.created_at_ms,
             });
-        }
+            Ok(())
+        })?;
         // Guarantee ascending `doc_id` order even if a custom KvRead violates sort invariant.
         docs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
         if docs.len() > u32::MAX as usize {
@@ -804,31 +796,30 @@ impl LoadedBm25 {
             doc_length_norms.push(BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl)));
         }
 
-        // 2. Load exact document frequencies (`df/<term>`).
+        // 2. Load exact document frequencies (`df/<term>`), streamed.
         let df_prefix = index.df_prefix();
-        let df_rows = kv.scan_prefix(&df_prefix)?;
-        let mut df_map: HashMap<String, u64> = HashMap::with_capacity(df_rows.len());
-        for (key, val) in df_rows {
+        let mut df_map: HashMap<String, u64> = HashMap::new();
+        kv.scan_prefix_each(&df_prefix, &mut |key, val| {
             let term_bytes = &key[df_prefix.len()..];
             let term = std::str::from_utf8(term_bytes)
                 .map_err(|e| IndexError::Codec(format!("non-UTF8 term in df key: {e}")))?;
-            let df = decode_u64_le(&val, "df")?;
+            let df = decode_u64_le(val, "df")?;
             if df > 0 {
                 df_map.insert(term.to_string(), df);
             }
-        }
+            Ok(())
+        })?;
 
         // 3. Single streaming pass over `post/<term>\0<doc_id>` building flat CSR postings.
         let post_prefix = index.post_all_prefix();
-        let post_rows = kv.scan_prefix(&post_prefix)?;
         let mut terms: HashMap<String, TermEntry> = HashMap::with_capacity(df_map.len());
-        let mut postings: Vec<CompactPosting> = Vec::with_capacity(post_rows.len());
+        let mut postings: Vec<CompactPosting> = Vec::new();
 
         let mut current_term: Option<String> = None;
         let mut current_df: u64 = 0;
         let mut current_offset: u32 = 0;
 
-        for (key, val) in post_rows {
+        kv.scan_prefix_each(&post_prefix, &mut |key, val| {
             let suffix = &key[post_prefix.len()..];
             let Some(nul_pos) = suffix.iter().position(|&b| b == 0) else {
                 return Err(IndexError::Codec(
@@ -863,16 +854,16 @@ impl LoadedBm25 {
                     })?;
                 } else {
                     current_df = 0;
-                    continue;
+                    return Ok(());
                 }
             }
             if current_df == 0 {
-                continue;
+                return Ok(());
             }
 
-            let (tf, doc_len_opt) = decode_posting(&val)?;
+            let (tf, doc_len_opt) = decode_posting(val)?;
             if tf == 0 {
-                continue;
+                return Ok(());
             }
             let Some(&doc_idx) = doc_id_to_idx.get(doc_id) else {
                 return Err(IndexError::Codec(format!(
@@ -885,7 +876,8 @@ impl LoadedBm25 {
                 tf,
                 doc_len,
             });
-        }
+            Ok(())
+        })?;
 
         if let Some(prev_term) = current_term.take() {
             let len = (postings.len() as u32).saturating_sub(current_offset);
@@ -1255,18 +1247,11 @@ impl LoadedVector {
         }
         let dim = meta.dim as usize;
 
-        // 1. Scan `vdoc/<u64_be>` -> strictly ascending `internal_ids` + `doc_ids`.
+        // 1. Scan `vdoc/<u64_be>` -> strictly ascending `internal_ids` + `doc_ids`, streamed.
         let vdoc_prefix = index.vdoc_prefix();
-        let vdoc_rows = kv.scan_prefix(&vdoc_prefix)?;
-        if vdoc_rows.len() > u32::MAX as usize {
-            return Err(IndexError::Codec(
-                "vector node count exceeds u32::MAX".to_string(),
-            ));
-        }
-        let num_nodes = vdoc_rows.len();
-        let mut internal_ids: Vec<u64> = Vec::with_capacity(num_nodes);
-        let mut doc_ids: Vec<String> = Vec::with_capacity(num_nodes);
-        for (key, val) in vdoc_rows {
+        let mut internal_ids: Vec<u64> = Vec::new();
+        let mut doc_ids: Vec<String> = Vec::new();
+        kv.scan_prefix_each(&vdoc_prefix, &mut |key, val| {
             if key.len() != vdoc_prefix.len() + 8 {
                 return Err(IndexError::Codec(
                     "malformed vdoc key length while loading cache snapshot".to_string(),
@@ -1275,21 +1260,28 @@ impl LoadedVector {
             let mut id_bytes = [0u8; 8];
             id_bytes.copy_from_slice(&key[vdoc_prefix.len()..]);
             let id = u64::from_be_bytes(id_bytes);
-            let doc_id = String::from_utf8(val)
+            let doc_id = String::from_utf8(val.to_vec())
                 .map_err(|e| IndexError::Codec(format!("non-UTF8 vdoc for id {id}: {e}")))?;
             internal_ids.push(id);
             doc_ids.push(doc_id);
+            Ok(())
+        })?;
+        if internal_ids.len() > u32::MAX as usize {
+            return Err(IndexError::Codec(
+                "vector node count exceeds u32::MAX".to_string(),
+            ));
         }
+        let num_nodes = internal_ids.len();
 
-        // 2. Scan `vvec/<u64_be>` and pack into a contiguous `VectorSlab` (Sq8 / Fp32 / Mixed).
+        // 2. Scan `vvec/<u64_be>` and pack into a contiguous `VectorSlab` (Sq8 / Fp32 / Mixed),
+        // streamed.
         let vvec_prefix = index.vvec_prefix();
-        let vvec_rows = kv.scan_prefix(&vvec_prefix)?;
         let mut decoded_slots: Vec<Option<StoredVector>> = vec![None; num_nodes];
         let mut all_sq8 = num_nodes > 0;
         let mut all_fp32 = num_nodes > 0;
         let mut loaded_count = 0usize;
 
-        for (key, val) in vvec_rows {
+        kv.scan_prefix_each(&vvec_prefix, &mut |key, val| {
             if key.len() != vvec_prefix.len() + 8 {
                 return Err(IndexError::Codec(
                     "malformed vvec key length while loading cache snapshot".to_string(),
@@ -1303,7 +1295,7 @@ impl LoadedVector {
                     "missing vdoc entry for internal vector id {id}"
                 )));
             };
-            let stored = decode_stored_vector(&val, dim)?;
+            let stored = decode_stored_vector(val, dim)?;
             match &stored {
                 StoredVector::Sq8 { .. } => {
                     all_fp32 = false;
@@ -1320,7 +1312,8 @@ impl LoadedVector {
                 loaded_count += 1;
             }
             decoded_slots[slot as usize] = Some(stored);
-        }
+            Ok(())
+        })?;
 
         let slab = if num_nodes == 0 {
             VectorSlab::Empty
@@ -1362,7 +1355,6 @@ impl LoadedVector {
         // 3. Load CSR HNSW adjacency lists only when HNSW traversal is active (> EXACT_SCAN_THRESHOLD).
         let (l0_offsets, l0_neighbors, upper_layers) = if meta.count > EXACT_SCAN_THRESHOLD {
             let vnode_prefix = index.vnode_prefix();
-            let vnode_rows = kv.scan_prefix(&vnode_prefix)?;
             let mut l0_lists: Vec<Vec<u32>> = vec![Vec::new(); num_nodes];
             let mut upper: Vec<UpperLayerCsr> = (0..meta.max_level as usize)
                 .map(|_| UpperLayerCsr::default())
@@ -1370,7 +1362,7 @@ impl LoadedVector {
             let mut raw_nb: Vec<u64> = Vec::with_capacity(64);
             let mut total_l0_edges = 0usize;
 
-            for (key, val) in vnode_rows {
+            kv.scan_prefix_each(&vnode_prefix, &mut |key, val| {
                 if key.len() != vnode_prefix.len() + 10 || key[vnode_prefix.len() + 8] != b'/' {
                     return Err(IndexError::Codec(
                         "malformed vnode key length while loading cache snapshot".to_string(),
@@ -1381,9 +1373,9 @@ impl LoadedVector {
                 let id = u64::from_be_bytes(id_bytes);
                 let level = key[vnode_prefix.len() + 9];
                 let Some(slot) = resolve_slot(&internal_ids, id) else {
-                    continue;
+                    return Ok(());
                 };
-                decode_neighbors_into(&val, &mut raw_nb)?;
+                decode_neighbors_into(val, &mut raw_nb)?;
 
                 if level == 0 {
                     let list = &mut l0_lists[slot as usize];
@@ -1413,7 +1405,8 @@ impl LoadedVector {
                     let len = (layer.neighbors.len() as u32).saturating_sub(off);
                     layer.nodes.push((slot, off, len));
                 }
-            }
+                Ok(())
+            })?;
 
             let mut l0_offsets = Vec::with_capacity(num_nodes + 1);
             let mut l0_neighbors = Vec::with_capacity(total_l0_edges);
@@ -2069,5 +2062,78 @@ mod tests {
 
         assert_eq!(cache.len(), 1);
         assert!(cache.hits() >= 190);
+    }
+
+    #[test]
+    fn concurrent_first_search_loads_snapshot_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        // Counts full prefix scans. `scan_prefix_each` is deliberately not
+        // overridden, so the trait default routes through `scan_prefix`:
+        // one BM25 snapshot load costs 3 scans (doc/df/post) and one vector
+        // load below the HNSW threshold costs 2 (vdoc/vvec).
+        struct CountingKv {
+            inner: MemKv,
+            scans: Arc<AtomicUsize>,
+        }
+        impl KvRead for CountingKv {
+            fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
+                self.inner.get(key)
+            }
+            fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<crate::KvEntry>, IndexError> {
+                self.scans.fetch_add(1, Ordering::SeqCst);
+                self.inner.scan_prefix(prefix)
+            }
+        }
+
+        let mut kv = MemKv::new();
+        let idx = HybridIndex::cosine(IndexScope::for_tenant("singleflight", "mem").unwrap());
+        for i in 0..40usize {
+            let mut emb = vec![0.0_f32; 8];
+            emb[i % 8] = 1.0;
+            idx.upsert(
+                &mut kv,
+                HybridDoc {
+                    id: format!("doc_{i:02}"),
+                    text: format!("single flight loading topic_{}", i % 5),
+                    embedding: Some(emb),
+                    namespace: "ns".into(),
+                    metadata: json!({}),
+                    created_at_ms: 1_000 + i as u64,
+                },
+            )
+            .unwrap();
+        }
+        let root = kv.root_fingerprint();
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counting = CountingKv {
+            inner: kv,
+            scans: Arc::clone(&scans),
+        };
+        let cache = Arc::new(HybridReadCache::new());
+        let q = HybridQuery::hybrid("single flight", vec![0.5; 8], 5);
+        let barrier = Arc::new(Barrier::new(8));
+
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let counting_ref = &counting;
+                let idx_ref = &idx;
+                let cache_ref = Arc::clone(&cache);
+                let q_ref = &q;
+                let barrier_ref = Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    let got = idx_ref
+                        .search_cached(counting_ref, &cache_ref, root, q_ref)
+                        .unwrap();
+                    assert_eq!(got.len(), 5);
+                });
+            }
+        });
+
+        // Exactly one BM25 load (3 scans) + one vector load (2 scans),
+        // however the eight first-callers raced.
+        assert_eq!(scans.load(Ordering::SeqCst), 5);
     }
 }

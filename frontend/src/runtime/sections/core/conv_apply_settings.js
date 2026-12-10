@@ -25,6 +25,9 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
   if (settings.externalRuntime !== undefined)
     conv.externalRuntime = settings.externalRuntime && typeof settings.externalRuntime === 'object'
       ? Object.assign({}, settings.externalRuntime) : null;
+  if (settings.workerRuntime !== undefined)
+    conv.workerRuntime = settings.workerRuntime && typeof settings.workerRuntime === 'object'
+      ? Object.assign({}, settings.workerRuntime) : null;
   for (const key of ['provider_id', 'thinkingDepth', 'searchMode', 'imageGenModel', 'source', 'clonedFrom']) {
     if (settings[key]) conv[key] = settings[key];
   }

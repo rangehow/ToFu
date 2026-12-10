@@ -33,6 +33,19 @@ const PAD_BOT = 120;
 const CONTENT_W = PAGE_W - PAD_X * 2;
 const CONTENT_H = PAGE_H - PAD_TOP - PAD_BOT;
 const SCALE = 2;
+/** Pause between automatic downloads of multi-page exports: browsers pace
+ * consecutive programmatic downloads, and back-to-back clicks get dropped
+ * or permission-prompted. Named for that external constraint. */
+const DOWNLOAD_PACING_MS = 300;
+
+/** Resolve after the next two animation frames: the cloned export subtree
+ * has been laid out and painted, so html2canvas reads settled boxes
+ * instead of guessing with a fixed sleep. */
+function afterNextPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  });
+}
 
 const THEME = {
   bg: '#0a0a0c',
@@ -235,7 +248,7 @@ async function downloadImages(canvases: HTMLCanvasElement[]): Promise<void> {
   }
   for (let i = 0; i < canvases.length; i++) {
     downloadBlob(await canvasToBlob(canvases[i]), `${prefix}-${String(i + 1).padStart(2, '0')}.png`);
-    if (i < canvases.length - 1) await new Promise(r => setTimeout(r, 300));
+    if (i < canvases.length - 1) await new Promise(r => setTimeout(r, DOWNLOAD_PACING_MS));
   }
 }
 
@@ -408,7 +421,7 @@ async function renderTurnCanvases(
     const clonedContent = mdEl.cloneNode(true) as HTMLElement;
     clonedContent.classList.remove('user-content');
     offscreen.contentDiv.appendChild(clonedContent);
-    await new Promise(r => setTimeout(r, 200));
+    await afterNextPaint();
 
     const pages = splitIntoPages(offscreen.contentDiv);
     updateProgress(toastId, `Rendering ${pages.length} page(s)…`, 10);

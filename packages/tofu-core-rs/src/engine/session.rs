@@ -248,7 +248,11 @@ struct Loop<'a> {
     settlement: TurnSettlement,
     pending_events: Vec<Value>,
     /// The ledger-compiled request view for the next provider call.
-    request_messages: Option<Vec<Message>>,
+    request_messages: Option<Vec<std::sync::Arc<Message>>>,
+    /// Full model-visible history with shared message bodies: rounds clone
+    /// the `Arc` list (refcounts) instead of deep-cloning every message.
+    /// Materialized into `trace.messages` once at return.
+    history: Vec<std::sync::Arc<Message>>,
     turn_retries: u32,
     stall_nudges: u32,
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
@@ -315,6 +319,7 @@ pub fn run_with_runtime(
         settlement: TurnSettlement::new(),
         pending_events: Vec::new(),
         request_messages: None,
+        history: messages.into_iter().map(std::sync::Arc::new).collect(),
         turn_retries: 0,
         stall_nudges: 0,
         live_text: content.clone(),
@@ -342,10 +347,11 @@ pub fn run_with_runtime(
             usage_rounds: Vec::new(),
             usage_totals: TurnUsageTotals::default(),
             events: Vec::new(),
-            messages,
+            messages: Vec::new(),
         },
     };
     state.drive();
+    state.trace.messages = state.history.iter().map(|m| (**m).clone()).collect();
     state.trace
 }
 
@@ -452,7 +458,7 @@ impl Loop<'_> {
                             && applied_scheduled_request.is_none()
                     });
                     if let Some(source) = boundary {
-                        source.begin_reply_retry(&self.trace.messages);
+                        source.begin_reply_retry(&self.history);
                     }
                     self.emit("round_end", json!({"roundNum": round, "reason": "resend"}));
                     self.flush_events();
@@ -507,9 +513,9 @@ impl Loop<'_> {
                         if let StallDecision::Nudge(nudge) = decision {
                             canonical_text_retry = false;
                             self.stall_nudges += 1;
-                            let before = self.trace.messages.len();
-                            self.trace.messages.push(nudge.assistant);
-                            self.trace.messages.push(nudge.nudge);
+                            let before = self.history.len();
+                            self.history.push(std::sync::Arc::new(nudge.assistant));
+                            self.history.push(std::sync::Arc::new(nudge.nudge));
                             if let Err(error) = self.append_ledger_delta_tagged(
                                 before,
                                 &format!(
@@ -528,8 +534,8 @@ impl Loop<'_> {
                                 json!({"roundNum": round, "reason": "intent_stall"}),
                             );
                         } else {
-                            let before = self.trace.messages.len();
-                            self.trace.messages.push(Message {
+                            let before = self.history.len();
+                            self.history.push(std::sync::Arc::new(Message {
                                 retained_user_history: Vec::new(),
                                 images: Vec::new(),
                                 videos: Vec::new(),
@@ -539,7 +545,7 @@ impl Loop<'_> {
                                 tool_call_id: None,
                                 reasoning_blocks: reasoning_blocks.clone(),
                                 ..Message::default()
-                            });
+                            }));
                             if let Err(error) = self.append_ledger_delta(before, round) {
                                 return self.settle_storage_failure(&error);
                             }
@@ -556,7 +562,7 @@ impl Loop<'_> {
                                     &self.config.turn_id,
                                     self.fallback.model_for_request(false),
                                     &self.trace.content,
-                                    &self.trace.messages,
+                                    &self.history,
                                     compacted || publishes_scheduled_retry,
                                     applied_scheduled_request.as_deref(),
                                 );
@@ -567,8 +573,8 @@ impl Loop<'_> {
                         continue;
                     }
                     canonical_text_retry = false;
-                    let before = self.trace.messages.len();
-                    self.trace.messages.push(Message {
+                    let before = self.history.len();
+                    self.history.push(std::sync::Arc::new(Message {
                         retained_user_history: Vec::new(),
                         images: Vec::new(),
                         videos: Vec::new(),
@@ -578,7 +584,7 @@ impl Loop<'_> {
                         tool_call_id: None,
                         reasoning_blocks: reasoning_blocks.clone(),
                         ..Message::default()
-                    });
+                    }));
                     if let Some(reason) = self.tool_limit.and_then(|limit| {
                         attended_tool_budget::refusal(limit, self.admitted_tool_calls, &tool_calls)
                     }) {
@@ -625,9 +631,9 @@ impl Loop<'_> {
             items.push(item);
         }
         let steered = !items.is_empty();
-        let before = self.trace.messages.len();
-        inject_steers(&mut self.trace.messages, items, &mut self.ledger);
-        if steered && self.trace.messages.len() > before {
+        let before = self.history.len();
+        inject_steers(&mut self.history, items, &mut self.ledger);
+        if steered && self.history.len() > before {
             self.append_ledger_delta_tagged(
                 before,
                 &format!("{}:{round}:steer", self.config.attempt_id),
@@ -646,8 +652,7 @@ impl Loop<'_> {
     }
 
     fn system_prompt(&self) -> String {
-        self.trace
-            .messages
+        self.history
             .iter()
             .filter(|message| message.role == Role::System)
             .map(|message| message.content.clone())
@@ -684,14 +689,13 @@ impl Loop<'_> {
             // Backfill all pre-existing non-system messages grouped by user
             // turn boundaries so a conversation migrating onto the ledger
             // preserves its prior history instead of only the final turn.
-            let non_system: Vec<Message> = self
-                .trace
-                .messages
+            let non_system: Vec<std::sync::Arc<Message>> = self
+                .history
                 .iter()
                 .filter(|message| message.role != Role::System)
                 .cloned()
                 .collect();
-            let mut group: Vec<Message> = Vec::new();
+            let mut group: Vec<std::sync::Arc<Message>> = Vec::new();
             let mut group_idx: u32 = 0;
             for message in non_system {
                 if message.role == Role::User && !group.is_empty() {
@@ -716,13 +720,12 @@ impl Loop<'_> {
             }
         } else if binding.append_initial {
             let trailing_start = self
-                .trace
-                .messages
+                .history
                 .iter()
                 .rposition(|message| message.role != Role::User)
                 .map(|index| index + 1)
                 .unwrap_or(0);
-            let pending: Vec<Message> = self.trace.messages[trailing_start..]
+            let pending: Vec<std::sync::Arc<Message>> = self.history[trailing_start..]
                 .iter()
                 .filter(|message| message.role == Role::User)
                 .cloned()
@@ -745,8 +748,7 @@ impl Loop<'_> {
         if compiled.is_empty() {
             self.request_messages = None;
         } else {
-            self.request_messages =
-                Some(messages_from_compiled_view(&compiled, &self.trace.messages));
+            self.request_messages = Some(messages_from_compiled_view(&compiled, &self.history));
         }
         Ok(())
     }
@@ -760,8 +762,8 @@ impl Loop<'_> {
         from: usize,
         group_token: &str,
     ) -> Result<(), StoreError> {
-        let pending: Vec<Message> =
-            self.trace.messages[from.min(self.trace.messages.len())..].to_vec();
+        let pending: Vec<std::sync::Arc<Message>> =
+            self.history[from.min(self.history.len())..].to_vec();
         if pending.is_empty() {
             return Ok(());
         }
@@ -772,7 +774,7 @@ impl Loop<'_> {
 
     fn append_ledger_messages(
         &mut self,
-        messages: &[Message],
+        messages: &[std::sync::Arc<Message>],
         round: u32,
     ) -> Result<(), StoreError> {
         self.append_ledger_messages_tagged(messages, &format!("{}:{round}", self.config.attempt_id))
@@ -780,7 +782,7 @@ impl Loop<'_> {
 
     fn append_ledger_messages_tagged(
         &mut self,
-        messages: &[Message],
+        messages: &[std::sync::Arc<Message>],
         group_token: &str,
     ) -> Result<(), StoreError> {
         let Some(binding) = self.runtime.ledger.as_ref() else {
@@ -944,7 +946,7 @@ impl Loop<'_> {
             budget,
             model,
             round,
-            &mut self.trace.messages,
+            &mut self.history,
             self.ports.provider,
             self.ports.store,
             self.cancel,
@@ -988,7 +990,7 @@ impl Loop<'_> {
         let mut resend_on_fallback = false;
         for attempt in 0.. {
             let in_refused_tool_loop =
-                resend_on_fallback || self.fallback.take_refused_tool_loop(&self.trace.messages);
+                resend_on_fallback || self.fallback.take_refused_tool_loop(&self.history);
             if let Some(event) = self.fallback.switch_back_event(python_round) {
                 if self.fallback.model_for_request(in_refused_tool_loop) == event.fallback_model {
                     self.publish_fallback(event);
@@ -1005,7 +1007,7 @@ impl Loop<'_> {
                 messages: self
                     .request_messages
                     .clone()
-                    .unwrap_or_else(|| self.trace.messages.clone()),
+                    .unwrap_or_else(|| self.history.clone()),
                 round,
             };
             let fact_input = {
@@ -1041,7 +1043,9 @@ impl Loop<'_> {
                 } else {
                     request.messages.len()
                 };
-                request.messages.insert(insert_at, input.message.clone());
+                request
+                    .messages
+                    .insert(insert_at, std::sync::Arc::new(input.message.clone()));
                 insert_at
             });
             self.trace.requests.push(request.clone());
@@ -1353,7 +1357,7 @@ impl Loop<'_> {
                     let refusal = event.fallback_kind == super::fallback::CONTENT_FILTER_KIND;
                     self.publish_fallback(*event);
                     if refusal {
-                        self.fallback.record_refused_history(&self.trace.messages);
+                        self.fallback.record_refused_history(&self.history);
                     }
                     resend_on_fallback = true;
                 }
@@ -1881,7 +1885,7 @@ impl Loop<'_> {
                                 && prompt.response_type == "free_text"
                                 && self.config.resumed_accepted_model.is_none()
                             {
-                                if let Some(assistant) = self.trace.messages.last().filter(|message| {
+                                if let Some(assistant) = self.history.last().filter(|message| {
                                     message.role == Role::Assistant
                                         && matches!(message.tool_calls.as_slice(), [original] if original == call)
                                 }) {
@@ -2138,13 +2142,13 @@ impl Loop<'_> {
                 captions.push(caption);
                 images.push(img);
             }
-            self.trace.messages.push(Message {
+            self.history.push(std::sync::Arc::new(Message {
                 role: Role::User,
                 content: format!("[Visual inspection output]\n{}", captions.join("\n")),
                 images,
                 is_meta: true,
                 ..Message::default()
-            });
+            }));
             self.request_messages = None;
         }
     }
@@ -2380,9 +2384,10 @@ impl Loop<'_> {
             complete_obj.insert("_rejected".into(), Value::Object(rej.clone()));
         }
         self.emit("tool_complete", Value::Object(complete_obj));
-        self.trace
-            .messages
-            .push(Message::tool_result(&call.id, result.clone()));
+        self.history.push(std::sync::Arc::new(Message::tool_result(
+            &call.id,
+            result.clone(),
+        )));
         self.trace.tools.push(ToolRecord {
             round,
             call: call.clone(),
@@ -2475,20 +2480,20 @@ impl Loop<'_> {
         if !abort_reason.is_some_and(super::abort::is_pause) {
             return Vec::new();
         }
-        let spans = super::checkpoint::tool_round_spans(&self.trace.messages);
+        let spans = super::checkpoint::tool_round_spans(&self.history);
         let Some(&(start, end)) = spans.last() else {
             return Vec::new();
         };
-        if end != self.trace.messages.len() {
+        if end != self.history.len() {
             return Vec::new();
         }
-        let announced = &self.trace.messages[start].tool_calls;
+        let announced = &self.history[start].tool_calls;
         if announced.is_empty() {
             return Vec::new();
         }
         // Only treat the final batch as cut if at least one call did not finish
         // cleanly (missing tool result, non-Returned effect, or pause/cancel error).
-        let answered_ids: std::collections::HashSet<&str> = self.trace.messages[start + 1..end]
+        let answered_ids: std::collections::HashSet<&str> = self.history[start + 1..end]
             .iter()
             .filter_map(|m| m.tool_call_id.as_deref())
             .collect();
@@ -2556,7 +2561,7 @@ impl Loop<'_> {
         let input = CheckpointInput {
             turn_id: &self.config.turn_id,
             attempt_id: &self.config.attempt_id,
-            messages: &self.trace.messages,
+            messages: &self.history,
             includes_current_run: true,
             unverified_inbox_delivery: !self.ledger.pending().is_empty(),
             repeatable_cut_call_ids: &repeatable_cut,
@@ -2777,7 +2782,10 @@ impl Loop<'_> {
 
 /// Retry only the retained terminal event/projection, without executing the
 /// model, tools, checkpoint or terminal observers again.
-fn messages_from_compiled_view(messages: &[Value], verified_history: &[Message]) -> Vec<Message> {
+fn messages_from_compiled_view(
+    messages: &[Value],
+    verified_history: &[std::sync::Arc<Message>],
+) -> Vec<std::sync::Arc<Message>> {
     let mut verified_images: HashMap<(String, String), MessageImage> = HashMap::new();
     let mut verified_videos: HashMap<(String, String), MessageVideo> = HashMap::new();
     let mut pending_steers: Vec<(&str, &Vec<String>)> = Vec::new();
@@ -2822,7 +2830,7 @@ fn messages_from_compiled_view(messages: &[Value], verified_history: &[Message])
                 if !content.is_empty() || has_system_message {
                     let mut parsed = Message::text(Role::System, content);
                     parsed.cache_breakpoint = breakpoint;
-                    out.push(parsed);
+                    out.push(std::sync::Arc::new(parsed));
                 }
             }
             "user" => {
@@ -2876,7 +2884,7 @@ fn messages_from_compiled_view(messages: &[Value], verified_history: &[Message])
                         }
                     }
                 }
-                out.push(parsed);
+                out.push(std::sync::Arc::new(parsed));
             }
             "assistant" => {
                 let tool_calls = message
@@ -2929,7 +2937,7 @@ fn messages_from_compiled_view(messages: &[Value], verified_history: &[Message])
                             .collect()
                     })
                     .unwrap_or_default();
-                out.push(Message {
+                out.push(std::sync::Arc::new(Message {
                     role: Role::Assistant,
                     content,
                     images: Vec::new(),
@@ -2941,7 +2949,7 @@ fn messages_from_compiled_view(messages: &[Value], verified_history: &[Message])
                     cache_breakpoint: breakpoint,
                     is_meta: false,
                     steer_blocks: Vec::new(),
-                });
+                }));
             }
             "tool_result" => {
                 let call_id = message
@@ -2950,7 +2958,7 @@ fn messages_from_compiled_view(messages: &[Value], verified_history: &[Message])
                     .unwrap_or("");
                 let mut parsed = Message::tool_result(call_id, content);
                 parsed.cache_breakpoint = breakpoint;
-                out.push(parsed);
+                out.push(std::sync::Arc::new(parsed));
             }
             _ => {}
         }

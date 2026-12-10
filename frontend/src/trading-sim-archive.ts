@@ -1,7 +1,7 @@
 /** Retained simulator sessions and decision journal, scoped by the plugin API. */
 
 import { t } from './i18n';
-import type { PluginHostV1 } from './plugins/ports';
+import type { PluginApiHostV1 } from './plugins/ports';
 
 const STATUS_LABEL = {
   running: 'projectCoordination.status.running',
@@ -10,7 +10,7 @@ const STATUS_LABEL = {
   cancelled: 'projectCoordination.status.cancelled',
 } as const;
 
-export function mountTradingSimArchive(root: HTMLElement, host: PluginHostV1): void {
+export function mountTradingSimArchive(root: HTMLElement, host: PluginApiHostV1): void {
   const panel = root.querySelector<HTMLDetailsElement>('#tradingSimArchive');
   const form = panel?.querySelector<HTMLFormElement>('#tradingSimQuery');
   const input = form?.querySelector<HTMLInputElement>('input[name="session_id"]');

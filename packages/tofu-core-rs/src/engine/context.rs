@@ -114,7 +114,7 @@ pub struct ScheduledSummary<'a> {
 
 pub trait ScheduledSummarySource: Send + Sync {
     fn claim(&self) -> Option<ScheduledSummary<'_>>;
-    fn begin_reply_retry(&self, _messages: &[Message]) {}
+    fn begin_reply_retry(&self, _messages: &[std::sync::Arc<Message>]) {}
     fn end_reply_retry(&self) {}
 }
 
@@ -150,8 +150,12 @@ pub fn estimate_message_tokens(msg: &Message) -> u64 {
 }
 
 /// Estimate total tokens across a message history.
-pub fn estimate_messages_tokens(messages: &[Message]) -> u64 {
-    messages.iter().map(estimate_message_tokens).sum::<u64>() + 3
+pub fn estimate_messages_tokens<M: std::borrow::Borrow<Message>>(messages: &[M]) -> u64 {
+    messages
+        .iter()
+        .map(|message| estimate_message_tokens(message.borrow()))
+        .sum::<u64>()
+        + 3
 }
 
 /// Estimate tokens consumed by provider tool schemas.
@@ -208,14 +212,14 @@ pub fn maybe_offload_large_tool_result(
 /// protocol-valid turn boundaries (never splitting an assistant `tool_calls`
 /// message from its following `Role::Tool` results), preserving system messages
 /// at the head and recent messages within `preserve_budget_tokens` at the tail.
-pub fn plan_compaction_candidate(
-    messages: &[Message],
+pub fn plan_compaction_candidate<M: std::borrow::Borrow<Message>>(
+    messages: &[M],
     preserve_budget_tokens: u64,
     history_budget_tokens: u64,
 ) -> Option<CompactionCandidate> {
     let prefix_end = messages
         .iter()
-        .take_while(|m| m.role == Role::System)
+        .take_while(|m| m.borrow().role == Role::System)
         .count();
     if messages.len() <= prefix_end + 2 {
         return None;
@@ -226,11 +230,13 @@ pub fn plan_compaction_candidate(
     let mut i = prefix_end;
     while i < messages.len() {
         let start = i;
-        let mut tokens = estimate_message_tokens(&messages[i]);
-        if messages[i].role == Role::Assistant && !messages[i].tool_calls.is_empty() {
+        let mut tokens = estimate_message_tokens(messages[i].borrow());
+        if messages[i].borrow().role == Role::Assistant
+            && !messages[i].borrow().tool_calls.is_empty()
+        {
             i += 1;
-            while i < messages.len() && messages[i].role == Role::Tool {
-                tokens += estimate_message_tokens(&messages[i]);
+            while i < messages.len() && messages[i].borrow().role == Role::Tool {
+                tokens += estimate_message_tokens(messages[i].borrow());
                 i += 1;
             }
         } else {
@@ -267,7 +273,8 @@ pub fn plan_compaction_candidate(
     }
 
     // Build deterministic L1 projection (compact older large tool results outside the newest tail).
-    let mut l1 = messages.to_vec();
+    let source: Vec<Message> = messages.iter().map(|m| m.borrow().clone()).collect();
+    let mut l1 = source.clone();
     for msg in l1.iter_mut().take(summary_end) {
         if msg.role == Role::Tool && msg.content.chars().count() > L1_OLD_TOOL_PREVIEW_CHARS {
             let head: String = msg
@@ -281,7 +288,7 @@ pub fn plan_compaction_candidate(
 
     Some(retain_folded_human_history(
         CompactionCandidate {
-            source: messages.to_vec(),
+            source,
             l1_projection: l1,
             summarized: (summary_start, summary_end),
             source_units: (summary_start, summary_end),
@@ -354,19 +361,20 @@ pub fn build_summary_prompt(source_units: &[Message]) -> Vec<Message> {
 /// A scheduled text view folds whole request/reply pairs. The latest
 /// request and its role boundary survive even if the requested retention
 /// budget only fits a smaller tail.
-fn scheduled_text_candidate(
-    messages: &[Message],
+fn scheduled_text_candidate<M: std::borrow::Borrow<Message>>(
+    messages: &[M],
     budget: &AdmissionBudget,
 ) -> Option<CompactionCandidate> {
     let opening = messages
         .iter()
-        .take_while(|message| message.role == Role::System)
+        .take_while(|message| message.borrow().role == Role::System)
         .count();
     let history = messages.get(opening..)?;
-    if history.is_empty() || history.last()?.role != Role::User {
+    if history.is_empty() || history.last()?.borrow().role != Role::User {
         return None;
     }
     for (index, message) in history.iter().enumerate() {
+        let message = message.borrow();
         let role = if index % 2 == 0 {
             Role::User
         } else {
@@ -397,10 +405,11 @@ fn scheduled_text_candidate(
     if boundary <= opening {
         return None;
     }
+    let source: Vec<Message> = messages.iter().map(|m| m.borrow().clone()).collect();
     Some(retain_folded_human_history(
         CompactionCandidate {
-            source: messages.to_vec(),
-            l1_projection: messages.to_vec(),
+            l1_projection: source.clone(),
+            source,
             summarized: (opening, boundary),
             source_units: (opening, boundary),
         },
@@ -428,7 +437,7 @@ pub fn enforce_context_before_round(
     cfg: &ContextBudgetConfig,
     model: &str,
     round_num: u32,
-    messages: &mut Vec<Message>,
+    messages: &mut Vec<std::sync::Arc<Message>>,
     provider: &dyn ProviderPort,
     store: &dyn DurableStore,
     cancel: &CancelToken,
@@ -490,12 +499,7 @@ pub fn enforce_context_before_round(
     } else {
         "window"
     };
-    let summary_req = ProviderRequest {
-        allow_tools: false,
-        model: model.to_owned(),
-        messages: prompt,
-        round: round_num,
-    };
+    let summary_req = ProviderRequest::new(model.to_owned(), prompt, round_num, false);
     {
         if cancel.is_cancelled() {
             return ContextEnforcement::Cancelled;
@@ -655,8 +659,8 @@ pub fn enforce_context_before_round(
     }
 }
 
-fn scheduled_summary_prompt(
-    messages: &[Message],
+fn scheduled_summary_prompt<M: std::borrow::Borrow<Message>>(
+    messages: &[M],
     budget: &AdmissionBudget,
 ) -> Option<(CompactionCandidate, Vec<Message>)> {
     let candidate = scheduled_text_candidate(messages, budget)?;
@@ -665,7 +669,10 @@ fn scheduled_summary_prompt(
     (estimate_messages_tokens(&prompt) <= input_window).then_some((candidate, prompt))
 }
 
-pub(super) fn can_schedule_summary(cfg: &ContextBudgetConfig, messages: &[Message]) -> bool {
+pub(super) fn can_schedule_summary<M: std::borrow::Borrow<Message>>(
+    cfg: &ContextBudgetConfig,
+    messages: &[M],
+) -> bool {
     let budget = cfg.admission_budget();
     let measured = PromptMeasurement {
         total_tokens: estimate_messages_tokens(messages) + cfg.tool_schema_tokens,

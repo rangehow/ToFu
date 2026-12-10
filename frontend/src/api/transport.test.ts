@@ -1,0 +1,101 @@
+// @vitest-environment jsdom
+/**
+ * Backend-availability gate: once the availability monitor has confirmed the
+ * backend is offline, transport fails fast locally instead of firing fetch
+ * attempts that each surface as a browser ERR_CONNECTION_REFUSED line.
+ * The health probe stays exempt so recovery can always be detected, and a
+ * throwing predicate fails open to the plain fetch path.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  ApiError,
+  observeBackendUnavailable,
+  request,
+} from './transport';
+
+function stubFetchOk(payload: unknown = { ok: true }) {
+  const fetchMock = vi.fn(async () => new Response(
+    JSON.stringify(payload),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  ));
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+describe('backend-unavailable transport gate', () => {
+  afterEach(() => {
+    observeBackendUnavailable(null);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('fails fast without calling fetch while the backend is confirmed offline', async () => {
+    observeBackendUnavailable(() => true);
+    const fetchMock = stubFetchOk();
+
+    await expect(request('/api/v4/conversations')).rejects.toMatchObject({
+      status: 0,
+      code: 'network',
+      message: 'backend unavailable',
+      body: { backendUnavailable: true },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('resolves null silently for onError:null callers without touching the network', async () => {
+    observeBackendUnavailable(() => true);
+    const fetchMock = stubFetchOk();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await expect(
+      request('/api/v4/features', { onError: 'null' }),
+    ).resolves.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('keeps the health probe exempt so recovery stays detectable', async () => {
+    observeBackendUnavailable(() => true);
+    const fetchMock = stubFetchOk({ ok: true });
+
+    await expect(request('/api/health')).resolves.toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('fails open to fetch when the predicate throws', async () => {
+    observeBackendUnavailable(() => { throw new Error('predicate broken'); });
+    const fetchMock = stubFetchOk({ ok: true });
+
+    await expect(request('/api/v4/features')).resolves.toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('passes through normally when the backend is available', async () => {
+    observeBackendUnavailable(() => false);
+    const fetchMock = stubFetchOk({ ok: true });
+
+    await expect(request('/api/v4/features')).resolves.toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('honours an already-aborted caller signal over the gate', async () => {
+    observeBackendUnavailable(() => true);
+    const fetchMock = stubFetchOk();
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(request('/api/v4/features', {
+      signal: controller.signal,
+    })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('gated failures stay transient network failures for retry classification', async () => {
+    observeBackendUnavailable(() => true);
+    stubFetchOk();
+
+    const failure = await request('/api/v4/features').catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ApiError);
+    expect((failure as ApiError).code).toBe('network');
+  });
+});

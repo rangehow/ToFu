@@ -13,25 +13,26 @@ crate-type = ["rlib"]
 
 
 [dependencies]
-base64 = "0.22"
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-crc32fast = "1.5"
+crc32fast.workspace = true
 encoding_rs = "0.8"
 fancy-regex = "0.17"
-flate2 = "1.1"
-hex = "0.4"
+flate2.workspace = true
+hex.workspace = true
 indexmap = { version = "2", features = ["serde"] }
-memchr = "2"
+memchr.workspace = true
 percent-encoding = "2"
-regex = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 serde_yaml = "0.9"
-sha2 = "0.10"
-uuid = { version = "1", features = ["v4"] }
+sha2.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

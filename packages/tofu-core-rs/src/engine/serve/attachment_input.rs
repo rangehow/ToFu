@@ -83,6 +83,10 @@ impl OwnedAttachmentProvider<'_> {
         let mut hydrated = request.clone();
         let mut inline_video_budget = GEMINI_INLINE_VIDEO_REQUEST_BYTES;
         for message in &mut hydrated.messages {
+            if message.images.is_empty() && message.videos.is_empty() {
+                continue;
+            }
+            let message = std::sync::Arc::make_mut(message);
             for image in &mut message.images {
                 if cancel.is_cancelled() {
                     return Err(ProviderOutcome::Cancelled {

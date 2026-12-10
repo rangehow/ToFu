@@ -551,7 +551,10 @@ impl FallbackState {
     /// (only for a content_filter refusal — not for availability fallbacks).
     /// Only the refused PREFIX is remembered — comparing the whole growing
     /// list would always differ and probe the primary every tool round.
-    pub fn record_refused_history(&mut self, messages: &[crate::engine::types::Message]) {
+    pub fn record_refused_history<M: std::borrow::Borrow<crate::engine::types::Message>>(
+        &mut self,
+        messages: &[M],
+    ) {
         let new_episode = self.refused_history_length.is_none();
         self.refused_history_length = Some(messages.len());
         self.refused_history_digest = Some(history_digest(messages));
@@ -568,7 +571,10 @@ impl FallbackState {
     /// Call it exactly once per request; preparation and transport must share
     /// this request-owned decision. A primary probe spends any remaining skip
     /// and a repeated refusal cannot re-arm it.
-    pub fn take_refused_tool_loop(&mut self, messages: &[crate::engine::types::Message]) -> bool {
+    pub fn take_refused_tool_loop<M: std::borrow::Borrow<crate::engine::types::Message>>(
+        &mut self,
+        messages: &[M],
+    ) -> bool {
         if self.refusal_skip_left && !self.retry_primary_for_messages(messages) {
             self.refusal_skip_left = false;
             return true;
@@ -579,7 +585,10 @@ impl FallbackState {
 
     /// `_switch.retry_primary_for_messages`: false only for exactly the
     /// refused prefix plus this attempt's own appended tool rows.
-    pub fn retry_primary_for_messages(&self, messages: &[crate::engine::types::Message]) -> bool {
+    pub fn retry_primary_for_messages<M: std::borrow::Borrow<crate::engine::types::Message>>(
+        &self,
+        messages: &[M],
+    ) -> bool {
         let (Some(length), Some(refused)) = (
             self.refused_history_length,
             self.refused_history_digest.as_deref(),
@@ -671,10 +680,11 @@ pub(super) fn is_empty_stop(text: &str, no_tool_calls: bool, finish_reason: &str
 /// `_switch._history_digest`: sha256 over the JSON of the messages. The
 /// refused stamp is process-local, so the digest needs internal consistency
 /// (same history ⇒ same digest), not byte parity with the Python serializer.
-fn history_digest(messages: &[crate::engine::types::Message]) -> String {
+fn history_digest<M: std::borrow::Borrow<crate::engine::types::Message>>(messages: &[M]) -> String {
     let rows: Vec<serde_json::Value> = messages
         .iter()
         .map(|message| {
+            let message = message.borrow();
             serde_json::json!({
                 "role": message.role.as_str(),
                 "content": message.content,
@@ -695,9 +705,12 @@ fn history_digest(messages: &[crate::engine::types::Message]) -> String {
 
 /// `_switch._appended_rows_are_tool_rounds`: the served assistant tool-call
 /// row and its tool results — anything else ends the refusal's exemption.
-fn appended_rows_are_tool_rounds(rows: &[crate::engine::types::Message]) -> bool {
+fn appended_rows_are_tool_rounds<M: std::borrow::Borrow<crate::engine::types::Message>>(
+    rows: &[M],
+) -> bool {
     !rows.is_empty()
         && rows.iter().all(|row| {
+            let row = row.borrow();
             row.role == crate::engine::types::Role::Tool
                 || (row.role == crate::engine::types::Role::Assistant && !row.tool_calls.is_empty())
         })
@@ -898,7 +911,7 @@ mod tests {
             "a different, compacted history"
         )]));
         // A shorter (replaced) history probes the primary.
-        assert!(state.retry_primary_for_messages(&[]));
+        assert!(state.retry_primary_for_messages::<Message>(&[]));
         // No recorded prefix (legacy stamp) probes the primary.
         let mut legacy = state.clone();
         legacy.refused_history_digest = None;

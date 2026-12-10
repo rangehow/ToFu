@@ -13,17 +13,18 @@ crate-type = ["rlib"]
 
 
 [dependencies]
-base64 = "0.22"
+tofu-bytes-util = { path = "../tofu-bytes-util" }
+base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 getrandom = "0.2"
-hex = "0.4"
+hex.workspace = true
 percent-encoding = "2"
-regex = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
-url = "2"
-uuid = { version = "1", features = ["v4"] }
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
+url.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

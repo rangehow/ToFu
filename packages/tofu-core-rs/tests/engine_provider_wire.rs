@@ -19,12 +19,12 @@ fn options(protocol: Protocol) -> RequestOptions<'static> {
 }
 
 fn request() -> ProviderRequest {
-    ProviderRequest {
-        allow_tools: true,
-        model: "gpt-4.1".into(),
-        messages: vec![Message::text(Role::User, "hello")],
-        round: 1,
-    }
+    ProviderRequest::new(
+        "gpt-4.1".into(),
+        vec![Message::text(Role::User, "hello")],
+        1,
+        true,
+    )
 }
 
 #[test]
@@ -112,7 +112,8 @@ fn openai_round_preserves_the_resolved_chat_endpoint() {
 #[test]
 fn seals_canonical_history_and_selected_protocol() {
     let mut req = request();
-    req.messages.push(Message::text(Role::User, "world"));
+    req.messages
+        .push(std::sync::Arc::new(Message::text(Role::User, "world")));
     for (protocol, suffix) in [
         (Protocol::OpenAi, "chat/completions"),
         (Protocol::Anthropic, "messages"),
@@ -137,8 +138,9 @@ fn seals_canonical_history_and_selected_protocol() {
     };
     let mut message = Message::text(Role::Assistant, String::new());
     message.tool_calls = vec![call.clone()];
-    req.messages.push(message);
-    req.messages.push(Message::tool_result(&call.id, "found"));
+    req.messages.push(std::sync::Arc::new(message));
+    req.messages
+        .push(std::sync::Arc::new(Message::tool_result(&call.id, "found")));
     let prepared = prepare(&req, &options(Protocol::OpenAi)).unwrap();
     let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
     assert_eq!(
@@ -1420,12 +1422,12 @@ fn anthropic_ledger_breakpoints_are_capped_and_never_land_on_empty_text() {
     let tool = Message::tool_result("call-1", "file body");
     let mut live = Message::text(Role::User, "live question");
     live.cache_breakpoint = true;
-    let request = ProviderRequest {
-        allow_tools: true,
-        model: "claude-sonnet-4".into(),
-        messages: vec![system, archive, assistant, tool, live],
-        round: 1,
-    };
+    let request = ProviderRequest::new(
+        "claude-sonnet-4".into(),
+        vec![system, archive, assistant, tool, live],
+        1,
+        true,
+    );
     let options = RequestOptions {
         protocol: Protocol::Anthropic,
         route: RouteSpec::plain("http://127.0.0.1:1/v1", "scratch-key"),
@@ -1492,16 +1494,16 @@ fn gemini_tool_continuation_keeps_the_thought_signature() {
         redacted_data: None,
         provider_hint: Some("gemini".into()),
     }];
-    let request = ProviderRequest {
-        allow_tools: true,
-        model: "gemini-2.5-pro".into(),
-        messages: vec![
+    let request = ProviderRequest::new(
+        "gemini-2.5-pro".into(),
+        vec![
             Message::text(Role::User, "go"),
             assistant,
             Message::tool_result("call-g", "file body"),
         ],
-        round: 1,
-    };
+        1,
+        true,
+    );
     let prepared = prepare(&request, &options(Protocol::Gemini)).unwrap();
     let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
     let parts = payload["contents"][1]["parts"].as_array().unwrap();
@@ -1522,12 +1524,7 @@ fn anthropic_compiler_breakpoints_preserve_tools_under_cap_and_honor_extended_tt
     system.cache_breakpoint = true;
     let mut live = Message::text(Role::User, "hello");
     live.cache_breakpoint = true;
-    let request = ProviderRequest {
-        allow_tools: true,
-        model: "claude-sonnet-4".into(),
-        messages: vec![system, live],
-        round: 1,
-    };
+    let request = ProviderRequest::new("claude-sonnet-4".into(), vec![system, live], 1, true);
     let mut route = RouteSpec::plain("http://127.0.0.1:1/v1", "scratch-key");
     route.extended_cache_ttl = true;
     let options = RequestOptions {
@@ -1576,12 +1573,12 @@ fn openai_compat_cache_honoring_routes_preserve_breakpoints_and_replay_reasoning
     }];
     let mut tool = Message::tool_result("call-1", "body");
     tool.cache_breakpoint = true;
-    let request = ProviderRequest {
-        allow_tools: false,
-        model: "deepseek-v4-flash".into(),
-        messages: vec![system, Message::text(Role::User, "go"), assistant, tool],
-        round: 2,
-    };
+    let request = ProviderRequest::new(
+        "deepseek-v4-flash".into(),
+        vec![system, Message::text(Role::User, "go"), assistant, tool],
+        2,
+        false,
+    );
     let prepared = prepare(&request, &options(Protocol::OpenAi))
         .expect("OpenAI/DeepSeek reasoning_content replay must succeed");
     let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();

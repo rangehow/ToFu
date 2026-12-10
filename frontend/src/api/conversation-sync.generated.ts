@@ -6434,7 +6434,8 @@ export const CONVERSATION_SYNC_SCHEMAS = {
         "type": "string"
       },
       "result": {
-        "$ref": "#/components/schemas/TurnToolResult"
+        "$ref": "#/components/schemas/TurnToolResult",
+        "description": "Thin by construction: producers omit `result.content` when the sibling TurnToolRound carries `toolContent`; readers resolve the body from that round by segment `id` (or `roundRef`) and only fall back to inline content on legacy stored segments."
       },
       "roundNum": {
         "maximum": 9007199254740991,

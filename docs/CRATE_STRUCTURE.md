@@ -7,11 +7,11 @@
 
 ## Shape
 
-- **39 first-party crates in ONE unified root Cargo workspace** (`Cargo.toml` +
-  single root `Cargo.lock`, **0 standalone lockfiles**): **38 crates under
+- **40 first-party crates in ONE unified root Cargo workspace** (`Cargo.toml` +
+  single root `Cargo.lock`, **0 standalone lockfiles**): **39 crates under
   `packages/`** (mapped in [`PACKAGE_MAP.md`](PACKAGE_MAP.md)) plus the optional
   plugin crate `plugins/tofu-trading`.
-- **100% owner-guide coverage**: all 38 crates under `packages/` (and
+- **100% owner-guide coverage**: all 39 crates under `packages/` (and
   `plugins/tofu-trading`) ship an `AGENTS.md` or `README.md` owner guide.
   `docs/crate_guides_baseline.json` is empty.
 - **Automated structural gates**:

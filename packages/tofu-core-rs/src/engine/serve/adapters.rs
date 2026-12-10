@@ -124,6 +124,7 @@ impl StorageProjection for LiveProjection {
                 return Ok(PreparedTurnEvent {
                     projection: Map::new(),
                     patch_operations: Some(ops),
+                    segments_stable: false,
                     base_revision,
                     status: "running".to_owned(),
                     settlement: Map::new(),
@@ -826,6 +827,7 @@ impl StorageProjection for LiveProjection {
         Ok(PreparedTurnEvent {
             projection,
             patch_operations: None,
+            segments_stable: false,
             base_revision,
             status,
             settlement,
@@ -1193,7 +1195,7 @@ fn build_projection_segments(
     segments
 }
 
-pub(super) struct NoopRequeue;
+pub(crate) struct NoopRequeue;
 
 impl SteerRequeue for NoopRequeue {
     fn confirm(&self, _: &StorageIdentity, _: &[Value]) -> Result<(), StoreError> {
@@ -1498,7 +1500,7 @@ impl DurableStore for ResidentDurableStore {
         turn_id: &str,
         model: &str,
         content: &str,
-        messages: &[Message],
+        messages: &[std::sync::Arc<Message>],
         compacted: bool,
         applied_scheduled_request: Option<&str>,
     ) {

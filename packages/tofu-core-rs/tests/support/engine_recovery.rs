@@ -74,7 +74,7 @@ impl ProviderPort for OfflinePorts<'_> {
             &self.0.join("dispatch.jsonl"),
             &json!({
                 "model": request.model, "round": request.round,
-                "messages": request.messages.iter().map(message_json).collect::<Vec<_>>(),
+                "messages": request.messages.iter().map(|m| message_json(m)).collect::<Vec<_>>(),
             }),
         );
         assert_eq!(request.round, 1, "the cut must precede dispatch two");
@@ -199,7 +199,7 @@ impl ProviderPort for ContinueOfflinePorts<'_> {
             &self.0.join("dispatch.jsonl"),
             &json!({
                 "model": request.model, "round": request.round,
-                "messages": request.messages.iter().map(message_json).collect::<Vec<_>>(),
+                "messages": request.messages.iter().map(|m| message_json(m)).collect::<Vec<_>>(),
             }),
         );
         let text = "Completed after SIGKILL recovery.";

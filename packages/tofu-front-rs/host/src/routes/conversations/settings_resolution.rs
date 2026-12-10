@@ -38,7 +38,10 @@ fn normalize_external_runtime(raw: Option<&Value>) -> Option<Value> {
     let obj = raw?.as_object()?;
     let runtime = py_truthy_str(obj.get("runtime")).trim().to_owned();
     let subscription = py_truthy_str(obj.get("subscription")).trim().to_owned();
-    if (runtime.as_str(), subscription.as_str()) == ("acp", "antigravity") {
+    if matches!(
+        (runtime.as_str(), subscription.as_str()),
+        ("acp", "antigravity") | ("opencode_acp", "opencode")
+    ) {
         Some(json!({"runtime": runtime, "subscription": subscription}))
     } else {
         None
@@ -212,6 +215,14 @@ pub(super) fn resolve_conv_config_map(
         is_active,
         ov.get("externalRuntime"),
         conv.get("externalRuntime"),
+    ));
+    // Delegated-worker runtime selection for project conversations; read by
+    // the engine's delegate path from stored settings, echoed here so it
+    // round-trips through settings resolution like externalRuntime.
+    let worker_runtime = normalize_external_runtime(pick_val(
+        is_active,
+        ov.get("workerRuntime"),
+        conv.get("workerRuntime"),
     ));
     if external_runtime.is_some() {
         model_ref = None;
@@ -416,7 +427,11 @@ pub(super) fn resolve_conv_config_map(
     );
     out.insert(
         "externalRuntime".to_owned(),
-        external_runtime.unwrap_or(Value::Null),
+        external_runtime.clone().unwrap_or(Value::Null),
+    );
+    out.insert(
+        "workerRuntime".to_owned(),
+        worker_runtime.unwrap_or(Value::Null),
     );
     out.insert(
         "routing".to_owned(),

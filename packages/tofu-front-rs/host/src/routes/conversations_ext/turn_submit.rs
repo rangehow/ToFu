@@ -13,7 +13,7 @@ use tofu_conversation_sync::command_policy::{
 };
 use tofu_conversation_sync::execution_identity::{
     capture_execution_identity, validate_restore_execution_identity, CapabilityIssuance,
-    IdentityContract, ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
+    IdentityContract, ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION, OPENCODE_EXTERNAL_RUNTIME_ACTION,
 };
 use tofu_conversation_sync::workspace::resolve_workspace_config;
 
@@ -21,6 +21,14 @@ use super::turn_references::owned_references;
 use super::*;
 use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code};
 use tofu_oauth::antigravity;
+
+/// A validated external-runtime Turn selection admitted by turn submit.
+#[derive(Clone, Debug)]
+pub(super) struct ExternalTurnSelection {
+    pub(super) action: &'static str,
+    pub(super) selection: Value,
+    pub(super) account: Option<String>,
+}
 
 fn identity_contract() -> &'static IdentityContract {
     static CONTRACT: OnceLock<IdentityContract> = OnceLock::new();
@@ -389,7 +397,7 @@ pub(super) fn ordinary_config(
     tenant: Option<&str>,
     config: &Map<String, Value>,
     stored_settings: Option<&Map<String, Value>>,
-    external_account: Option<&str>,
+    external: Option<&ExternalTurnSelection>,
 ) -> Result<Map<String, Value>, AdmissionError> {
     let subject_id = if principal.account_user_id.is_empty() {
         format!("user:{owner}")
@@ -458,9 +466,9 @@ pub(super) fn ordinary_config(
         .and_then(Value::as_str)
         .is_none_or(|model| model.trim().is_empty())
     {
-        if external_account.is_some() {
+        if external.is_some() {
             return Err(AdmissionError::BadRequest(
-                "An Antigravity model is required",
+                "An external runtime model is required",
             ));
         }
         let default = crate::routes::server_config::default_conversation_model(routes);
@@ -471,12 +479,9 @@ pub(super) fn ordinary_config(
         }
         ordinary.insert("model".into(), json!(default));
     }
-    if external_account.is_some() {
+    if let Some(external) = external {
         ordinary.remove("preferredProviderId");
-        ordinary.insert(
-            "externalRuntime".into(),
-            json!({"runtime":"acp","subscription":"antigravity"}),
-        );
+        ordinary.insert("externalRuntime".into(), external.selection.clone());
     } else if let Some(reference) = setting("modelRef").filter(|reference| meaningful(reference)) {
         let Some(reference) = super::super::conversations::normalize_model_ref(Some(reference))
         else {
@@ -517,8 +522,8 @@ pub(super) fn ordinary_config(
         &subject_id,
         tenant,
         &principal.scopes.iter().cloned().collect::<Vec<_>>(),
-        if external_account.is_some() {
-            CapabilityIssuance::Only(ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION)
+        if let Some(external) = external {
+            CapabilityIssuance::Only(external.action)
         } else {
             CapabilityIssuance::None
         },
@@ -544,7 +549,7 @@ pub(super) fn ordinary_config(
     let Some(mut config) = resolved["config"].as_object().cloned() else {
         return Err(AdmissionError::Unavailable);
     };
-    if let Some(account) = external_account {
+    if let Some(account) = external.and_then(|external| external.account.as_deref()) {
         config.insert(antigravity::ATTEMPT_ACCOUNT.into(), json!(account));
     }
     let Some(workspace) = config.get("projectPath").and_then(Value::as_str) else {
@@ -759,11 +764,18 @@ pub(super) async fn submit(
     if plan_mode && (coordinator_required || external.is_some() || text.trim().is_empty()) {
         return unsupported("Plan Mode requires a managed text Turn");
     }
-    let external_account = if let Some(selection) = external {
+    let external_selection: Option<ExternalTurnSelection> = if let Some(selection) = external {
         use crate::auth_mode::AuthMode;
-        if selection != &json!({"runtime":"acp","subscription":"antigravity"}) {
+        let is_antigravity = selection == &json!({"runtime":"acp","subscription":"antigravity"});
+        let is_opencode = selection == &json!({"runtime":"opencode_acp","subscription":"opencode"});
+        if !is_antigravity && !is_opencode {
             return bad_request("Invalid externalRuntime selection");
         }
+        let vendor = if is_opencode {
+            "OpenCode"
+        } else {
+            "Antigravity"
+        };
         if !cfg!(unix)
             || owner != crate::auth::PERSONAL_USER_ID
             || principal.tenant_id.is_some()
@@ -776,7 +788,7 @@ pub(super) async fn submit(
         {
             return v4_forbidden(
                 method,
-                "Antigravity requires the personal administrator",
+                &format!("{vendor} requires the personal administrator"),
                 path,
                 request_id,
             );
@@ -800,30 +812,57 @@ pub(super) async fn submit(
                             .is_some_and(|mode| meaningful(mode) && mode != "chat")
                 })
         {
-            return unsupported("Antigravity requires an interactive standard text Turn");
+            return unsupported(&format!(
+                "{vendor} requires an interactive standard text Turn"
+            ));
         }
-        let routing = match routes
-            .query(
-                "model_routing.get",
-                super::super::model_routing::model_routing_boundary(owner, ""),
-            )
-            .await
-        {
-            Ok(routing) => routing,
-            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-        };
-        let Some(account) = antigravity::verified_account(&routing) else {
-            return v4_forbidden(
-                method,
-                "A verified Antigravity CLI account is required",
-                path,
-                request_id,
-            );
-        };
-        if !super::super::oauth::antigravity_turn_ready(routes).await {
-            return unavailable();
+        if is_opencode {
+            // The CLI owns its credential (or anonymous free tier); Tofu only
+            // requires the binary and a resident that can execute the turn.
+            if tofu_oauth::opencode::find_cli().is_none() {
+                return v4_forbidden(
+                    method,
+                    "An installed OpenCode CLI is required",
+                    path,
+                    request_id,
+                );
+            }
+            if !super::super::oauth::opencode_turn_ready(routes).await {
+                return unavailable();
+            }
+            Some(ExternalTurnSelection {
+                action: OPENCODE_EXTERNAL_RUNTIME_ACTION,
+                selection: selection.clone(),
+                account: None,
+            })
+        } else {
+            let routing = match routes
+                .query(
+                    "model_routing.get",
+                    super::super::model_routing::model_routing_boundary(owner, ""),
+                )
+                .await
+            {
+                Ok(routing) => routing,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            };
+            let Some(account) = antigravity::verified_account(&routing) else {
+                return v4_forbidden(
+                    method,
+                    "A verified Antigravity CLI account is required",
+                    path,
+                    request_id,
+                );
+            };
+            if !super::super::oauth::antigravity_turn_ready(routes).await {
+                return unavailable();
+            }
+            Some(ExternalTurnSelection {
+                action: ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
+                selection: selection.clone(),
+                account: Some(account.to_owned()),
+            })
         }
-        Some(account.to_owned())
     } else {
         None
     };
@@ -929,7 +968,7 @@ pub(super) async fn submit(
         tenant.as_deref(),
         config,
         stored_settings,
-        external_account.as_deref(),
+        external_selection.as_ref(),
     ) {
         Ok(config) => config,
         Err(error) => return error.response(method, path, request_id),

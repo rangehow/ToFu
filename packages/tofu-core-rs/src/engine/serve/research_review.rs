@@ -192,12 +192,7 @@ fn run(
         if deadline.is_some_and(|deadline| now_unix_ms() as f64 / 1000.0 >= deadline) {
             return Err("research_review_deadline_elapsed".into());
         }
-        let request = ProviderRequest {
-            allow_tools: true,
-            model: judge.model.clone(),
-            messages,
-            round: 1,
-        };
+        let request = ProviderRequest::new(judge.model.clone(), messages, 1, true);
         let response = provider.stream_metered_chat_once(&request, cancel);
         let ProviderOutcome::Completed {
             text,

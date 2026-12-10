@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
 import shell from './application-shell/trading-replays.html?raw';
-import { createPluginHost } from './plugins/ports';
+import { createPluginApiHost } from './plugins/ports';
 import { mountTradingReplay } from './trading-replays';
 
 afterEach(() => {
@@ -26,7 +26,7 @@ it('opens an owner replay and renders its retained day from a proxied deep link'
   });
   vi.stubGlobal('fetch', fetch);
 
-  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginApiHost(document));
 
   await vi.waitFor(() => expect(document.getElementById('tradingReplayResult')?.hidden).toBe(false));
   expect(document.getElementById('tradingReplayCash')?.textContent).toBe('940');
@@ -56,7 +56,7 @@ it('loads and safely renders the owner portfolio under the app mount', async () 
   });
   vi.stubGlobal('fetch', fetch);
 
-  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginApiHost(document));
   expect(fetch).not.toHaveBeenCalled();
   document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
 
@@ -85,7 +85,7 @@ it('submits a cash edit with the last accepted version under the proxy mount', a
     });
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginApiHost(document));
   document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
   const form = document.querySelector<HTMLFormElement>('#tradingPortfolioCashForm')!;
   const cash = form.querySelector<HTMLInputElement>('#tradingPortfolioCash')!;
@@ -114,7 +114,7 @@ it('reads the owned transaction history when its disclosure opens', async () => 
     });
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginApiHost(document));
   expect(fetch).not.toHaveBeenCalled();
   document.querySelector<HTMLDetailsElement>('#tradingTransactions')!.open = true;
 
@@ -158,7 +158,7 @@ it('retries a new holding with the same idempotency key and reloads the book', a
     });
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginApiHost(document));
   document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
   await vi.waitFor(() => expect(document.getElementById('tradingPortfolioContent')?.hidden).toBe(false));
 
@@ -201,7 +201,7 @@ it('edits a retained holding with its original version and reloads the new posit
     });
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginApiHost(document));
   document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
   const edit = (): HTMLButtonElement | null => document.querySelector('#tradingPortfolioRows button');
   await vi.waitFor(() => expect(edit()).not.toBeNull());
@@ -256,7 +256,7 @@ it('uses the same removal key after a lost response and refreshes the owner book
     });
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginApiHost(document));
   document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
   document.querySelector<HTMLDetailsElement>('#tradingTransactions')!.open = true;
   const rows = document.getElementById('tradingPortfolioRows')!;
@@ -297,7 +297,7 @@ it('searches public assets through the app mount and fills the unsaved holding d
     });
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginApiHost(document));
   document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
   await vi.waitFor(() => expect(document.getElementById('tradingPortfolioContent')?.hidden).toBe(false));
 
@@ -338,7 +338,7 @@ it('reads and renders terminal performance on disclosure for the selected proxie
     });
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginApiHost(document));
 
   const panel = document.querySelector<HTMLDetailsElement>('#tradingReplayPerformance')!;
   await vi.waitFor(() => expect(panel.hidden).toBe(false));
@@ -378,7 +378,7 @@ it('loads the benchmark separately and ignores a response for the previous repla
     });
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginApiHost(document));
 
   const panel = document.querySelector<HTMLDetailsElement>('#tradingReplayBenchmark')!;
   await vi.waitFor(() => expect(panel.hidden).toBe(false));

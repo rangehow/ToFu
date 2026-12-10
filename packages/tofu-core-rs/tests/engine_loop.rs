@@ -659,7 +659,7 @@ fn ledger_session_skips_cold_resume_on_normal_turn_preserves_steers_nudges_and_d
 
     struct CapturingScript {
         steps: Mutex<Vec<ProviderOutcome>>,
-        seen: Mutex<Vec<Vec<Message>>>,
+        seen: Mutex<Vec<Vec<std::sync::Arc<Message>>>>,
     }
 
     impl ProviderPort for CapturingScript {
@@ -765,4 +765,134 @@ fn ledger_session_skips_cold_resume_on_normal_turn_preserves_steers_nudges_and_d
         1,
         "mid-turn steer carried via ledger compiled view must still be confirmed consumed"
     );
+}
+
+/// Cross-layer contract (the "Execute shell" regression): a real session
+/// driving the real `ProductionToolPort` gateway must publish child rounds
+/// that the real `LiveProjection` turns into preserved `toolRounds` rows —
+/// outer shell with `toolArgs`, child with `parentToolCallId`/`toolArgs`/
+/// `query`. Per-layer mocks on both sides hid this break for a week; this
+/// test runs the composed producer -> projection path with no hand-written
+/// event JSON. Set `TOFU_TOOL_ROUNDS_FIXTURE_OUT` to dump the projected
+/// rounds JSON consumed by the frontend fixture test.
+#[test]
+fn execute_batch_children_reach_the_live_projection_as_real_rounds() {
+    use tofu_core_rs::engine::serve::LiveProjection;
+    use tofu_core_rs::engine::storage_v2::{StorageIdentity, StorageProjection};
+    use tofu_core_rs::engine::tools::ProductionToolPort;
+
+    let ws = std::env::temp_dir().join(format!(
+        "tofu-exec-loop-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("hello.txt"), "hello body").unwrap();
+    let tools = ProductionToolPort::new(ws.clone(), 7, "t", None, None);
+    let execute_call = ToolCall {
+        id: "call-exec".into(),
+        name: "execute".into(),
+        arguments: json!({
+            "calls": [{"name": "read_files", "arguments": {"paths": ["hello.txt"]}}]
+        })
+        .to_string(),
+    };
+    let provider = Script(Mutex::new(vec![
+        ProviderOutcome::Completed {
+            text: String::new(),
+            tool_calls: vec![execute_call],
+            finish_reason: "tool_calls".into(),
+            usage: json!({}),
+            reasoning_blocks: Vec::new(),
+        },
+        answer("done"),
+    ]));
+    let store = MemoryStore::new();
+    let (outcome, published) = drive(&provider, &tools, &store, &ExactValueRedactor::new([]));
+    assert!(
+        outcome
+            .tools
+            .iter()
+            .any(|tool| tool.call.name == "execute" && !tool.is_error),
+        "{outcome:?}"
+    );
+    assert!(
+        published.iter().any(|event| {
+            event["type"] == "tool_start"
+                && event["toolName"] == "read_files"
+                && event["parentToolCallId"] == "call-exec"
+        }),
+        "child tool_start missing from published events: {published:?}"
+    );
+
+    let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+    let identity = StorageIdentity {
+        owner_user_id: 7,
+        conversation_id: "conv".into(),
+        task_id: "t".into(),
+        turn_id: "turn".into(),
+        attempt_id: "a".into(),
+    };
+    for event in &published {
+        projection.prepare(&identity, event, None).unwrap();
+    }
+    let terminal = projection
+        .prepare(
+            &identity,
+            &json!({"type": "done", "finishReason": "stop", "error": null}),
+            Some(&json!({"status": "completed"})),
+        )
+        .unwrap();
+    let rounds = terminal.projection["toolRounds"]
+        .as_array()
+        .expect("toolRounds array")
+        .clone();
+    let shell = rounds
+        .iter()
+        .find(|round| round["toolCallId"] == "call-exec")
+        .expect("execute shell row");
+    assert!(
+        shell["toolArgs"]
+            .as_str()
+            .is_some_and(|args| args.contains("\"calls\"")),
+        "shell lost toolArgs (frontend cannot classify batch): {shell:?}"
+    );
+    assert_eq!(shell["llmRound"], 0);
+    let child = rounds
+        .iter()
+        .find(|round| round["toolName"] == "read_files")
+        .expect("read_files child row");
+    assert_eq!(child["parentToolCallId"], "call-exec");
+    assert_eq!(child["status"], "done");
+    assert_eq!(child["query"], "hello.txt");
+    assert!(
+        child["toolContent"]
+            .as_str()
+            .is_some_and(|body| body.contains("hello body")),
+        "{child:?}"
+    );
+    assert_eq!(
+        rounds
+            .iter()
+            .filter(|round| round["toolName"] == "execute")
+            .count(),
+        1,
+        "exactly one execute shell row: {rounds:?}"
+    );
+
+    if let Ok(path) = std::env::var("TOFU_TOOL_ROUNDS_FIXTURE_OUT") {
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "toolRounds": rounds,
+                "content": terminal.projection["content"],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&ws);
 }

@@ -1272,12 +1272,12 @@ fn read_provider_response(
         wire_extras: None,
     };
     let (outcome, attempts) = provider.stream_metered_chat_with_stats(
-        &ProviderRequest {
-            allow_tools: true,
+        &ProviderRequest::new(
             model,
-            messages: vec![ProviderMessage::text(Role::User, "Check readiness")],
-            round: 1,
-        },
+            vec![ProviderMessage::text(Role::User, "Check readiness")],
+            1,
+            true,
+        ),
         &CancelToken::new(),
     );
     endpoint.join().unwrap();

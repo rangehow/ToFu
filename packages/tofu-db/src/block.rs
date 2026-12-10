@@ -4659,12 +4659,15 @@ impl BlockStore {
         });
         drop(published);
         if let Some(replaced) = replaced {
-            // Drop the previous catalog location table outside the lock rather
-            // than parking a full second copy in `retired_catalog_locations`
-            // indefinitely between derivations, keeping steady-state RSS lean.
-            drop(replaced);
+            // Park the replaced table as the derivation spare: the next
+            // derivation writes into its allocation once no reader holds
+            // it (`Arc::try_unwrap` in `advance_catalog_locations`), so the
+            // published table and its spare alternate between two
+            // allocations instead of mapping a fresh one per publication
+            // (docs/TOFUDB_BLOCK_READ_PATH.md). The previous spare, if any,
+            // is released here outside the catalog lock.
             if let Ok(mut retired) = self.retired_catalog_locations.lock() {
-                drop(retired.take());
+                *retired = Some(replaced.table);
             }
         }
         crate::engine_log::info(

@@ -12,6 +12,7 @@
 import { featureRegistry } from '../../feature-registry';
 import {activateIndependentSettingsTab} from './tab-activation';
 import {syncAntigravityAccountTab} from './antigravity-card';
+import {syncOpencodeAccountTab} from './opencode-card';
 import {syncAntigravityPromptTab} from './antigravity-prompt-card';
 import {syncSubscriptionTab} from './subscription-navigation';
 import {isMessagingPlatform, openMessagingPlatform} from './messaging-platforms';
@@ -222,6 +223,7 @@ function switchSettingsTab(tabId: string): void {
   });
   notifyMcpSettingsVisibility();
   syncAntigravityAccountTab(tabId);
+  syncOpencodeAccountTab(tabId);
   syncAntigravityPromptTab(tabId);
   syncSubscriptionTab(tabId);
   activateIndependentSettingsTab(tabId);

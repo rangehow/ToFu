@@ -2324,3 +2324,157 @@ fn wave2_prefix_preserving_lifecycle_mcp_search_only_and_ptc_gateway() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+fn capturing_publisher() -> (
+    super::super::ports::ToolEventPublisher,
+    Arc<Mutex<Vec<(String, Value)>>>,
+) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    (
+        Arc::new(move |kind, fields| {
+            sink.lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push((kind.to_owned(), fields));
+            None
+        }),
+        captured,
+    )
+}
+
+/// Regression: gateway children used to run invisibly inside the port, so
+/// the frontend only ever saw the outer `execute` shell. Batch children
+/// must publish start/complete with parent edge + args through the live
+/// publisher the session hands to `run_with_live_events`.
+#[test]
+fn execute_batch_publishes_child_live_events() {
+    let ws = temp_workspace("gw-batch-live");
+    fs::write(ws.join("hello.txt"), "hello body").unwrap();
+    let port = ProductionToolPort::new(ws.clone(), 7, "t-gw-live", None, None);
+    let (publish, captured) = capturing_publisher();
+    let call = ToolCall {
+        id: "call-exec".into(),
+        name: "execute".into(),
+        arguments: json!({
+            "calls": [
+                {"name": "read_files", "arguments": {"paths": ["hello.txt"]}},
+                {"name": "list_dir", "arguments": {"path": "."}},
+            ],
+            "execution": "sequential",
+        })
+        .to_string(),
+    };
+    let run = port.run_with_live_events(&call, 2, "op-1", publish, &CancelToken::new());
+    assert!(
+        matches!(
+            run,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ),
+        "{run:?}"
+    );
+    let events = captured.lock().unwrap().clone();
+    let starts: Vec<&Value> = events
+        .iter()
+        .filter(|(kind, _)| kind == "tool_start")
+        .map(|(_, fields)| fields)
+        .collect();
+    let completes: Vec<&Value> = events
+        .iter()
+        .filter(|(kind, _)| kind == "tool_complete")
+        .map(|(_, fields)| fields)
+        .collect();
+    assert_eq!(starts.len(), 2, "{events:?}");
+    assert_eq!(completes.len(), 2, "{events:?}");
+    assert_eq!(starts[0]["toolName"], "read_files");
+    assert_eq!(starts[0]["parentToolCallId"], "call-exec");
+    assert_eq!(starts[0]["toolCallId"], "call-exec__gw_0");
+    assert!(
+        starts[0]["toolArgs"]
+            .as_str()
+            .is_some_and(|args| args.contains("hello.txt")),
+        "{starts:?}"
+    );
+    assert_eq!(starts[0]["query"], "hello.txt");
+    assert_eq!(starts[0]["llmRound"], 1);
+    assert_eq!(completes[0]["toolCallId"], "call-exec__gw_0");
+    assert!(
+        completes[0]["toolContent"]
+            .as_str()
+            .is_some_and(|body| body.contains("hello body")),
+        "{completes:?}"
+    );
+    assert_eq!(starts[1]["toolName"], "list_dir");
+    assert_eq!(completes[1]["isError"], false);
+    let _ = fs::remove_dir_all(&ws);
+}
+
+/// Program mode must additionally publish the synthetic parent the
+/// frontend replaces the gateway shell with (`_programCallId` identity,
+/// `llmRound`, code, terminal status/result, child ids).
+#[test]
+fn execute_program_publishes_synthetic_parent_and_children() {
+    let ws = temp_workspace("gw-prog-live");
+    fs::write(ws.join("hello.txt"), "hello body").unwrap();
+    let port = ProductionToolPort::new(ws.clone(), 7, "t-gw-prog", None, None);
+    let (publish, captured) = capturing_publisher();
+    let program = "const r = await tools.invoke('read_files', {paths: ['hello.txt']}); return r;";
+    let call = ToolCall {
+        id: "call-prog".into(),
+        name: "execute".into(),
+        arguments: json!({"input": program}).to_string(),
+    };
+    let run = port.run_with_live_events(&call, 3, "op-2", publish, &CancelToken::new());
+    assert!(
+        matches!(
+            run,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ),
+        "{run:?}"
+    );
+    let events = captured.lock().unwrap().clone();
+    let synthetic_starts: Vec<&Value> = events
+        .iter()
+        .filter(|(kind, fields)| kind == "tool_start" && fields["_programSynthetic"] == true)
+        .map(|(_, fields)| fields)
+        .collect();
+    let synthetic_completes: Vec<&Value> = events
+        .iter()
+        .filter(|(kind, fields)| kind == "tool_complete" && fields["_programSynthetic"] == true)
+        .map(|(_, fields)| fields)
+        .collect();
+    assert_eq!(synthetic_starts.len(), 1, "{events:?}");
+    assert_eq!(synthetic_completes.len(), 1, "{events:?}");
+    assert_eq!(synthetic_starts[0]["_programCallId"], "call-prog");
+    assert_eq!(synthetic_starts[0]["programCode"], program);
+    assert_eq!(synthetic_starts[0]["programStatus"], "running");
+    assert_eq!(synthetic_starts[0]["llmRound"], 2);
+    assert!(
+        synthetic_starts[0].get("toolCallId").is_none(),
+        "synthetic parent must not masquerade as the gateway call: {events:?}"
+    );
+    let done = synthetic_completes[0];
+    assert_eq!(done["programStatus"], "completed");
+    assert_eq!(done["childCallIds"], json!(["call-prog__gw_0"]));
+    assert_eq!(done["childToolNames"], json!(["read_files"]));
+    assert_eq!(done["programStats"]["tool_calls"], 1);
+    assert_eq!(done["programStats"]["successful_tool_calls"], 1);
+    // The child itself is a normal parented live round.
+    assert!(
+        events.iter().any(|(kind, fields)| {
+            kind == "tool_complete"
+                && fields["parentToolCallId"] == "call-prog"
+                && fields["toolName"] == "read_files"
+                && fields["toolContent"]
+                    .as_str()
+                    .is_some_and(|body| body.contains("hello body"))
+        }),
+        "{events:?}"
+    );
+    let _ = fs::remove_dir_all(&ws);
+}

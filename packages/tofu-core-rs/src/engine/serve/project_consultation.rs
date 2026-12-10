@@ -134,7 +134,8 @@ impl ProviderPort for SingleCall<'_> {
         if self.attempted.swap(true, Ordering::AcqRel)
             || request.round != 1
             || request.model != admission.model
-            || request.messages != [Message::text(Role::User, admission.brief)]
+            || request.messages.len() != 1
+            || *request.messages[0] != Message::text(Role::User, admission.brief)
         {
             return ProviderOutcome::Internal {
                 detail: "Project consultation model allowance refused".into(),

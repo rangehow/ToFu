@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bm25::{Bm25Index, DocMeta, SearchFilter};
+use crate::bm25::{Bm25Index, LightDocMeta, SearchFilter};
 use crate::cache::HybridReadCache;
 use crate::kv::{KvRead, KvWrite};
 use crate::vector::{
@@ -387,7 +387,7 @@ impl HybridIndex {
         // 2. Vector HNSW / exact-scan retrieval leg.
         // Fast-path unfiltered search avoids per-visited-node DocMeta JSON decodes during traversal.
         if let Some(emb) = vec_query {
-            let mut doc_cache: HashMap<String, Option<DocMeta>> = HashMap::new();
+            let mut doc_cache: HashMap<String, Option<LightDocMeta>> = HashMap::new();
             let vec_hits = if filter.is_empty() {
                 self.vector.search_vectors(kv, emb, candidate_limit)?
             } else {
@@ -396,7 +396,7 @@ impl HybridIndex {
                         let doc_opt = match doc_cache.get(doc_id) {
                             Some(cached) => cached.as_ref(),
                             None => {
-                                let loaded = self.bm25.get_document(kv, doc_id)?;
+                                let loaded = self.bm25.get_document_light(kv, doc_id)?;
                                 doc_cache.insert(doc_id.to_string(), loaded);
                                 doc_cache.get(doc_id).and_then(Option::as_ref)
                             }
@@ -434,7 +434,7 @@ impl HybridIndex {
                 } else {
                     let doc_opt = match doc_cache.remove(&vhit.doc_id) {
                         Some(cached) => cached,
-                        None => self.bm25.get_document(kv, &vhit.doc_id)?,
+                        None => self.bm25.get_document_light(kv, &vhit.doc_id)?,
                     };
                     let (namespace, metadata, created_at_ms) = match doc_opt {
                         Some(doc) => (doc.namespace, doc.metadata, doc.created_at_ms),
@@ -490,7 +490,7 @@ impl HybridIndex {
             let (namespace, metadata, created_at_ms) = if acc.doc_loaded {
                 (acc.namespace, acc.metadata, acc.created_at_ms)
             } else {
-                match self.bm25.get_document(kv, &doc_id)? {
+                match self.bm25.get_document_light(kv, &doc_id)? {
                     Some(doc) => (doc.namespace, doc.metadata, doc.created_at_ms),
                     None if acc.bm25_rank.is_some() => {
                         return Err(IndexError::Codec(format!(

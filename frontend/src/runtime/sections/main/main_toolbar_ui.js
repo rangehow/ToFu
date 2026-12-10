@@ -216,6 +216,7 @@ if (typeof window !== 'undefined') runtimeScope._deriveChatModeFromFlags = _deri
 let _modelPickerUi = null;
 let _extRuntimes = [];
 let _extWarmed = false;
+let _extWarmedOpencode = false;
 function _getModelPickerUi(list = document.getElementById('presetDropdownList') || document.getElementById('presetDropdown')) {
   if (_modelPickerUi) return _modelPickerUi;
   _modelPickerUi = createModelPicker({
@@ -376,6 +377,11 @@ const _modelPickerStartup = createModelPickerStartup({
         if (p && Api?.oauth?.antigravityStatus) {
           _extWarmed = true;
           Api.oauth.antigravityStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...p, refreshing: false, models: r.models })).catch(() => {});
+        }
+        const oc = !_extWarmedOpencode && _extRuntimes.find(e => e?.subscription === 'opencode' && e.connected && e.availability !== 'no_route' && e.refreshing && !e.models?.length);
+        if (oc && Api?.oauth?.opencodeStatus) {
+          _extWarmedOpencode = true;
+          Api.oauth.opencodeStatus({}).then(r => r?.state === 'ready' && r.models?.length && _setExtRuntime({ ...oc, refreshing: false, models: r.models })).catch(() => {});
         }
       }
       const _configModels = _modelRoutingDropdownModels(_modelPickerLastRouting);

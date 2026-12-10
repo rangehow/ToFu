@@ -11,7 +11,7 @@ export interface ExternalRuntimeCatalogEntry {
   connected?: boolean;
   availability?: ChatAvailability;
   refreshing?: boolean;
-  models?: ReadonlyArray<{ id: string; name?: string }>;
+  models?: ReadonlyArray<{ id: string; name?: string; free?: boolean }>;
 }
 export interface ProviderOption { provider_id: string; provider_name: string; offering_id?: string; brand?: string; availability?: ChatAvailability }
 export interface PickerModel extends FoldableModelEntry {

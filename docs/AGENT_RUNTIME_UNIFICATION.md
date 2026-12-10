@@ -238,9 +238,10 @@ be selected in the picker.
 
 Not yet wired in this change:
 
-* Non-Antigravity external runtimes (Codex app-server, OpenCode ACP) still
-  await interactive composer admission. Flow, Goal Mode, scheduled work,
-  child Workers and non-text Antigravity input are outside this native path.
+* Codex app-server still awaits interactive composer admission. OpenCode ACP
+  is wired per the design below (Phase 1 chat, Phase 2 delegated workers).
+  Flow, Goal Mode, scheduled work and non-text external-runtime input remain
+  outside this native path.
 * Durable runtime-session binding persistence across process restarts must be
   implemented by the Rust conversation/storage owner; `tofu-agent-runtime`
   retains warm sessions in process and rebuilds lost sessions from a bounded
@@ -254,12 +255,244 @@ Not yet wired in this change:
 * Approval forwarding covers Codex command/file approval and ACP permission
   options. Permission-profile upgrades and dynamic tool-call results still need
   dedicated bridges.
-* No live signed-in Codex/Antigravity/OpenCode model turn was executed in tests.
-  Real probes cover initialize, model catalog, Antigravity handshake and
-  (OpenCode) session create/list/delete only; account entitlement and vendor
-  policy remain adapter acceptance criteria.
+* No live Codex or Antigravity model turn was executed in tests. Real probes
+  cover initialize, model catalog, Antigravity handshake and (OpenCode) session
+  create/list/delete. A manual live OpenCode ACP probe (2026-12-09) completed
+  one prompt on a free model (`opencode/muse-ember-1.1-free`, reported cost
+  0 USD); account entitlement and vendor policy remain adapter acceptance
+  criteria until a scripted-peer turn test lands with the wiring below.
 * Claude Code is not adapted yet; no installed CLI or verified protocol was
   available in this change.
+
+## Design: OpenCode free models through ACP (chat, lead, workers)
+
+**Problem.** OpenCode's free models are served only to the OpenCode client:
+signed-out installs run with a literal `apiKey: "public"` and only zero-cost
+models enabled, the server enforces a free-usage quota (`FreeUsageLimitError`),
+and other harnesses receive HTTP 403 even with a Console key. Tofu must not
+call the inference endpoints directly on the free models' behalf (not even by
+imitating OpenCode request headers), and must not register them as ordinary
+model-routing Offerings, because then model identity, prices and consent
+would be asserted by Tofu instead of the serving client. The supported route
+is the one already used for Antigravity: the installed vendor CLI owns its
+login, catalog, quota and native tools, and Tofu delegates whole agent turns
+over ACP.
+
+**Decision.** Generalize the Antigravity external-runtime path into a
+registry-driven ACP path, then admit OpenCode (`opencode_acp`) for three
+purposes in phases: interactive chat (Phase 1), delegated project workers
+(Phase 2), and project leads (Phase 3). One selection shape everywhere:
+
+```jsonc
+// conversation / worker config
+{ "externalRuntime": { "runtime": "opencode_acp", "subscription": "opencode" },
+  "model": "opencode/muse-ember-1.1-free" }   // ACP configOptions value, verbatim
+```
+
+The existing Antigravity shape (`runtime: "acp"`) remains valid and means
+exactly what it means today.
+
+### Registry and selection
+
+- `packages/tofu-oauth/` stays the single catalogue of subscription
+  vocabulary. Add one row: subscription `opencode`, driver `opencode_acp`,
+  executable `opencode`, transport ACP, credential owner `local_cli`,
+  resident capability `opencode_text_turn`, allowed purposes
+  `[interactive_chat, delegated_worker, lead_turn]`. Antigravity's row gains
+  the same purpose list (currently effectively interactive chat only).
+- `normalize_external_runtime` (front host) and the engine's `selected()`
+  stop comparing against one literal JSON object and instead parse
+  `{runtime, subscription}` against the registry. Unknown pairs stay invalid.
+- The identity contract (`contracts/conversation_execution_identity_v1.json`)
+  gains capability action `external_runtime.local_cli.opencode` alongside the
+  Antigravity action. Admission generalizes from
+  `has_external_runtime_antigravity_admission` to a parameterized check
+  (action + optional account fingerprint). OpenCode needs no account
+  fingerprint — Tofu never reads the CLI's credential store; free models work
+  signed-out and Go models simply appear in the vendor catalog only when the
+  CLI holds a Go credential. The capability is still bound to
+  `(conversationId, turnId, attemptId)` and the attended principal.
+
+### Catalog (server-config projection)
+
+Mirror the Antigravity catalog, do not invent a second one:
+
+- `GET /api/v4/oauth/opencode` runs the same cancellable `AcpRuntime` probe
+  (initialize → `session/new` in a temp workspace) and returns the vendor
+  `configOptions` model list; results cache to
+  `runtime-catalog-cache/opencode_u{owner}.json` on probe/verify, exactly
+  like `antigravity_u{owner}.json`. `GET /api/v4/server-config` never spawns
+  `opencode`; it projects the cache plus resident availability
+  (`opencode_text_turn` advertised, signed-in health confirmed), as it does
+  for Antigravity.
+- Catalog entry shape matches `ExternalRuntimeCatalogEntry`:
+  `{runtime:"opencode_acp", subscription:"opencode", label:"OpenCode (CLI)",
+  connected:<cli resolvable>, availability, models:[{id,name,free}]}`.
+  `connected` for free models means only "CLI found"; Go models appear only
+  when the vendor catalog lists them.
+- `free:true` is supply evidence, joined from the vendor models endpoint
+  (`GET https://opencode.ai/inference/v1/models`, `cost.text.input.price==0`)
+  at probe time. Prefix or `-free` suffix heuristics are not labeling
+  authority — signed-in Console catalogs also contain paid `opencode/*`
+  models. Unknown cost ⇒ not labeled free.
+- The picker already renders runtime models generically; each OpenCode model
+  row carries `external_runtime:{runtime:"opencode_acp",subscription:"opencode"}`
+  and the full ACP model id (e.g. `opencode/big-pickle`).
+
+### Purpose admission replaces the interactive-only boolean
+
+`check_external_runtime_interactive_only` becomes a purpose check driven by
+the registry row, evaluated at turn submit and again in the engine:
+
+| Purpose | Who | ACP admission |
+|---|---|---|
+| `interactive_chat` | user turn, main lane | Phase 1. Same exclusions as Antigravity today (no quotes/references/attachments beyond what the adapter maps, no protected selections). |
+| `delegated_worker` | `delegate_project_work` workers | Phase 2. Derived from the parent lead turn's capability; bound to assignment id + worker attempt. Watchdog/L2 roles still cannot delegate. |
+| `lead_turn` | project-mode coordinator main lane | Phase 3, two sub-modes below. |
+| `model_round` / support (title, embedding, L2 summary) | engine internals | Always refused — ACP declares `supports_model_round:false`. |
+| scheduled / automation | unattended | Refused until a standing-delegation record exists (principle 4); never implied by a chat selection. |
+
+`ExecutionPurpose::MultiAgentWorker` in `tofu-agent-runtime::routing` also
+refuses ACP today (`supports_background_execution:false`). Delegated workers
+are synchronous from the lead's perspective (the ACP `session/prompt` blocks
+inside the worker attempt), so Phase 2 admits them under a new
+`DelegatedWorker` purpose requiring `AgentTurn` support plus cancellation —
+not background execution. True background/swarm execution stays refused.
+
+### Execution generalization
+
+- `engine/serve/antigravity.rs` becomes the generic external-runtime executor
+  (driver dispatch only): Antigravity → driver `acp`, executable resolved by
+  the existing `agy` lookup, model via `session/set_model`; OpenCode → driver
+  `opencode_acp`, executable `opencode` (PATH, then `~/.local/bin` /
+  `~/.opencode/bin` — extend `resolve_executable` search dirs), model via
+  `session/set_config_option` (already implemented in the ACP adapter).
+  Verification differs per subscription: Antigravity re-verifies the account
+  fingerprint; OpenCode verifies only CLI presence and catalog membership of
+  the requested model id.
+- Phase 1 keeps today's session pattern (fresh ACP session per turn, bounded
+  handoff prepended, one-shot replay) for both vendors. Phase 2 adds durable
+  binding persistence (`conversation → external_session_id, generation`) in
+  the conversation/storage owner and resumes native sessions, so long
+  conversations and worker follow-ups stop re-paying handoff tokens against
+  the free quota.
+- Event projection forwards `ToolCall` and `Plan` runtime events into the
+  Turn as runtime-native tool rows (title/status only; never raw args,
+  output, or command text, per the adapter boundary). Today the Antigravity
+  executor drops them; OpenCode sessions are tool-heavy, so this is required
+  for a usable lead/worker transcript. Cancellation already flows through
+  `observe_cancellation` → `session/cancel`.
+- Usage reporting: capture ACP `usage_update` and prompt-result usage into
+  turn metadata (tokens; vendor-reported cost amount/currency — `0 USD` for
+  free models). The UI may display "Free — reported by OpenCode" but Tofu
+  never invents a price. `supports_usage` flips only with a capability-audit
+  evidence entry.
+
+### Project mode: three execution modes
+
+- **Mode A — Tofu lead, ACP workers (Phase 2, the default ask).**
+  `delegate_project_work` gains optional `runtime: "opencode_acp"` plus the
+  existing `model` argument validated against the cached runtime catalog.
+  The worker config carries the selection shape above instead of a native
+  `model`; the worktree/scratch workspace, assignment record, settlement and
+  lead wake-up are unchanged (worker settlement already consumes terminal
+  content generically). Constraints that must hold before admission:
+  `read_only` workers are refused on ACP until the read-only mapping to
+  OpenCode permissions is verified (native edit tools must not write), and
+  ACP workers may not spawn further Tofu delegations (their native subagent
+  tool, if any, is outside Tofu accounting — approval policy for workers is
+  `deny` on permission escalation).
+- **Mode B — ACP lead, native orchestration (Phase 3a).** The conversation
+  selection applies to the coordinator main lane. Tofu sends one bounded
+  project brief (objective, paths, acceptance) as the first prompt; all
+  decomposition happens inside OpenCode with its native tools. No Tofu
+  assignment records are created and the UI labels the turn
+  runtime-native. This is honest delegation, not simulated Tofu dispatch.
+- **Mode C — ACP lead with Tofu tools via MCP (Phase 3b).** A localhost MCP
+  endpoint owned by the tool-authorization owner exposes
+  `delegate_project_work`, worker polling and inspection, scoped by the
+  same capability envelope; the binding passes it via `mcpServers` at
+  `session/new`. Only then does an ACP lead drive real Tofu dispatch DAGs.
+  Mode C is blocked on the MCP tool bridge noted above and is not claimed
+  before it exists.
+
+### Errors and quota
+
+New typed kinds in `map_external_runtime_error`, vendor-neutral detail text:
+`opencode_cli_missing` (exists in the adapter), `free_limit_exceeded`
+(vendor `FreeUsageLimitError`/429 — terminal for the attempt, hint: switch
+model, wait for reset, or subscribe to Go; never silently fall back to a
+paid route, which would change the cost authority the user selected), and
+`runtime_auth_required` for Go models absent from the catalog. No automatic
+retry on quota errors.
+
+### Alternatives rejected
+
+- **Direct inference provider with `apiKey:"public"`** — impersonates the
+  OpenCode client, contradicts the documented OpenCode-only gate (403 for
+  other harnesses), and breaks when the server tightens client checks.
+- **Registering free models as Tofu Offerings** — asserts prices/contexts
+  Tofu cannot honour, and admission would fail for stealth models with no
+  official creator facts anyway.
+- **One-shot `opencode run` subprocess per turn** — duplicates the ACP
+  driver and loses session resume, cancellation, catalog and event mapping
+  that already exist.
+
+### Landing phases and acceptance
+
+1. **Phase 1 — chat.** Registry row + selection parser generalization;
+   identity-contract action; catalog probe/cache/projection; turn-submit
+   admission for `opencode` interactive chat; executor driver dispatch;
+   tool-event forwarding; free-limit error kind. Tests: selection/admission
+   units, catalog free-label join, scripted ACP peer (`opencode_acp` driver,
+   asserts `set_config_option` model), picker projection test. Antigravity
+   behavior unchanged (existing suites are the regression gate).
+2. **Phase 2 — workers.** `delegated_worker` purpose; delegate arguments and
+   worker-config carriage; parent-bound capability derivation; assignment
+   record runtime fields; durable session binding + resume. Tests: fake-ACP
+   worker turn settles and wakes the lead; read-only/scheduled/support
+   refusals; quota error surfaces in assignment outcome.
+3. **Phase 3 — leads.** Mode B purpose admission for the coordinator lane
+   with runtime-native labeling; then Mode C behind the MCP bridge
+   capability. Tests: project-mode ACP lead completes a worktree-scoped
+   assignment; Mode C lead creates a real Tofu assignment via MCP tool.
+
+**Implementation status (2026-12-09).** Phase 1 and Phase 2 have landed:
+the `tofu-oauth` registry row (`opencode_acp`/`opencode`, CLI discovery
+including `~/.opencode/bin`), the `external_runtime.local_cli.opencode`
+identity action, generalized selection parsing and admission, the
+`GET /api/v4/oauth/opencode` catalog probe with vendor-cost free labeling
+and owner-scoped disk cache, server-config projection with the same
+browser warming pattern as Antigravity, executor driver dispatch with
+tool-event forwarding and vendor-reported usage, quota error kinds
+(`free_limit_exceeded`, `go_limit_exceeded`, `budget_limit_exceeded`),
+`delegate_project_work` `runtime:"opencode_acp"` gated by the parent
+conversation's `workerRuntime` setting, ACP worker settlement waking the
+lead through the existing assignment path, and `approval_mode:"allow"`
+bound only to delegated worker attempts. A scripted-peer ACP test proves
+catalog parsing, `set_config_option` selection and a completed turn; the
+opt-in real-CLI probe covers the live handshake. Remaining from the design:
+durable native-session resume across restarts (Phase 2 item), read-only ACP
+workers, scheduled admission, and all of Phase 3. There is no dedicated
+settings UI entry for setting `workerRuntime` yet — it is a conversation
+settings key (`contracts/conversation_settings_v1.json`) until a picker or
+settings control owns it.
+
+**Zero-config discovery and one-click install (2026-12-09).** Detection is
+automatic: the server probes for the `opencode` binary on PATH,
+`~/.local/bin` and `~/.opencode/bin` with no Tofu configuration, and the
+model picker warms the catalog once when the resident advertises
+`opencode_text_turn`. When the CLI is missing, Settings → Subscription
+Login → OpenCode (`oauthDetailOpencode`, backed by the `opencode` local_cli
+spec) auto-installs on open and offers a retry button on failure. The
+installer (`POST /api/v4/oauth/opencode/install`, composition-owned in
+`tofu-server`) resolves the latest official GitHub release per host
+platform (Linux tar.gz in-process; macOS zip via system `unzip`; Windows
+unsupported because ACP execution is unix-gated), verifies the asset
+against the release `SHA256SUMS`, and publishes `~/.opencode/bin/opencode`
+atomically under an exclusive lock — never executing a downloaded script.
+After install the card re-probes and publishes the fresh catalog to the
+picker via `tofu:ext-models`, so no restart or manual config is needed.
 
 ## Verification
 

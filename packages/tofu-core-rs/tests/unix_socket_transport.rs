@@ -22,8 +22,12 @@ use tofu_storage_client::{ClientConfig, StorageV2Client, WriteRedactor};
 
 struct IdentityRedactor;
 impl WriteRedactor for IdentityRedactor {
-    fn redact(&self, payload: &Map<String, Value>, _owner_user_id: u64) -> Map<String, Value> {
-        payload.clone()
+    fn redact<'a>(
+        &self,
+        payload: &'a Map<String, Value>,
+        _owner_user_id: u64,
+    ) -> std::borrow::Cow<'a, Map<String, Value>> {
+        std::borrow::Cow::Borrowed(payload)
     }
 }
 

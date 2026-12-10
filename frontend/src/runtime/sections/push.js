@@ -2,7 +2,8 @@
 /* Responsibility: multiplex non-conversation events over one /api/push socket.
    Entries: pushSubscribe, pushUnsubscribe, pushOnReconnect, pushOnBuildId,
    pushRpcRequest.
-   Dependencies: WebSocket, page visibility, apiUrl, and bounded timers.
+   Dependencies: WebSocket, page visibility, apiUrl, bounded timers, and
+   the backend-availability offline gate (runtimeScope bridge).
    Conversation turns retain resumable SSE; handlers receive wire events. */
 
 const _push = (() => {
@@ -45,6 +46,20 @@ const _push = (() => {
   function _pingTimeoutMs() {
     const foreground = _foregroundPingTimeoutMs();
     return _pageHidden() ? Math.max(PING_HIDDEN_TIMEOUT_MS, foreground) : foreground;
+  }
+
+  // While the availability monitor holds a confirmed-offline verdict, a
+  // reconnect attempt can only mint a browser connection-refused line; the
+  // monitor's single health-probe loop owns detection and its recovery path
+  // nudges pushConnect() once the phase is online again. Fail open when the
+  // bridge is absent (boot order, isolated tests).
+  function _backendOffline() {
+    try {
+      return typeof runtimeScope !== 'undefined'
+        && runtimeScope.BackendAvailabilityGate?.isOffline() === true;
+    } catch (error) {
+      return false;
+    }
   }
 
   function _pageHidden() {
@@ -463,6 +478,7 @@ const _push = (() => {
       return;
     }
     if (_suspendedForHidden) return;
+    if (_backendOffline()) return;
     if (_ws && (_ws.readyState === WebSocket.OPEN || _ws.readyState === WebSocket.CONNECTING)) {
       // Already connected/connecting. If the socket is OPEN, onopen has
       // already fired (and won't fire again), so a late caller — e.g. the
@@ -634,7 +650,7 @@ const _push = (() => {
   }
 
   function _scheduleReconnect() {
-    if (_suspendedForHidden || _reconnectTimer) return;
+    if (_suspendedForHidden || _reconnectTimer || _backendOffline()) return;
     // Full jitter (decorrelated): pick a random delay in [0, base], where
     // base grows exponentially up to 30 s. Jitter is essential when many
     // tabs / windows reconnect after the server bounces — without it they

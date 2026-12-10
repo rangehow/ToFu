@@ -567,16 +567,17 @@ const preloadBackground = (): void => {
     console.warn('[modules] background feature preload failed', error);
   });
 };
-const preloadUtilityPanels = (): void => {
-  window.TofuModules?.prepareFeature('openUpdateDialog').catch((error: unknown) => {
-    console.warn('[modules] utility panels preload failed', error);
-  });
-};
 const idleCallback = (window as Window & {
   requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
 }).requestIdleCallback;
-// Idle owners carry subscription/day notices and automatic update checks.
-// Routed UI features load through their explicit action or workspace intent.
+/** Idle-preload bounds: the requestIdleCallback timeout guarantees the
+ * background owners start even on a continuously busy page; the fallback
+ * delay applies where requestIdleCallback does not exist. */
+const IDLE_PRELOAD_TIMEOUT_MS = 5000;
+const IDLE_PRELOAD_FALLBACK_MS = 2000;
+// Idle owners carry subscription/day notices. Routed UI features —
+// including the update/timer utility panels — load through their explicit
+// action or workspace intent instead of an unconditional idle download.
 const mountDevicesPill = (): void => {
   import('./features/devices-pill').then(module => module.mountDevicesPill()).catch((error: unknown) => {
     console.warn('[modules] devices pill load failed', error);
@@ -584,7 +585,6 @@ const mountDevicesPill = (): void => {
 };
 const preloadIdleFeatures = (): void => {
   preloadBackground();
-  preloadUtilityPanels();
   mountDevicesPill();
 };
 const WORKSPACE_PRELOAD_ENTRIES: Readonly<Record<string, string>> = {
@@ -594,8 +594,11 @@ const WORKSPACE_PRELOAD_ENTRIES: Readonly<Record<string, string>> = {
   paper: 'togglePaperMode',
 };
 const installIntentFeaturePreload = (): void => {
-  // Warm lazy feature JS+CSS chunks on explicit pointer hover or keyboard
-  // focus so clicks open panels immediately without blanket idle loading.
+  // Warm lazy feature JS+CSS chunks on explicit pointer hover so clicks
+  // open panels immediately without blanket idle loading. Keyboard focus
+  // is deliberately not an intent signal: Tab traversal would otherwise
+  // download heavy chunks (e.g. Settings) for domains never opened; the
+  // routed click path loads them on activation instead.
   const preloaded = new WeakSet<() => Promise<DomainModule>>();
   const warmFromTarget = (target: EventTarget | null): void => {
     if (!(target instanceof Element)) return;
@@ -620,9 +623,6 @@ const installIntentFeaturePreload = (): void => {
     if ((event as PointerEvent).pointerType === 'touch') return;
     warmFromTarget(event.target);
   }, { capture: true, passive: true });
-  document.addEventListener('focusin', event => {
-    warmFromTarget(event.target);
-  }, { passive: true });
 };
 export function startApplication(): Promise<void> {
   // Wire desktop browser session-expiry UX (outer gateway 401/403 + push 1008)
@@ -697,9 +697,9 @@ export function startApplication(): Promise<void> {
     }));
     // Idle network work must not compete with localization or shell readiness.
     if (idleCallback) {
-      idleCallback(preloadIdleFeatures, { timeout: 5000 });
+      idleCallback(preloadIdleFeatures, { timeout: IDLE_PRELOAD_TIMEOUT_MS });
     } else {
-      globalThis.setTimeout(preloadIdleFeatures, 2000);
+      globalThis.setTimeout(preloadIdleFeatures, IDLE_PRELOAD_FALLBACK_MS);
     }
     const pendingFeature = featureLoadRecovery.consumePendingFeature();
     if (pendingFeature && routedFeatureEntries.has(pendingFeature)) {

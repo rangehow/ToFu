@@ -24,6 +24,21 @@ pub const DEFAULT_NOTIFICATION_BUFFER: usize = 1024;
 const TERMINATE_GRACE: Duration = Duration::from_millis(1000);
 const TERMINATE_POLL: Duration = Duration::from_millis(10);
 
+/// Map a vendor JSON-RPC error to a typed local error. Quota errors become
+/// `Unavailable` kinds callers can render; the raw message is discarded.
+fn classify_rpc_error(code: i64, message: &str) -> RuntimeError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("freeusagelimit") || lower.contains("free usage limit") {
+        RuntimeError::unavailable("free_limit_exceeded")
+    } else if lower.contains("gousagelimit") || lower.contains("go usage limit") {
+        RuntimeError::unavailable("go_limit_exceeded")
+    } else if lower.contains("budgetlimit") || lower.contains("budget limit") {
+        RuntimeError::unavailable("budget_limit_exceeded")
+    } else {
+        RuntimeError::Rpc { code }
+    }
+}
+
 #[derive(Clone)]
 pub struct CancelHandle {
     cancel_tx: SyncSender<Incoming>,
@@ -614,7 +629,10 @@ fn read_loop(stdout: std::process::ChildStdout, shared: Arc<ReaderShared>) {
         };
         let result = if let Some(error) = object.get("error") {
             let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-            Err(RuntimeError::Rpc { code })
+            // Classify quota exhaustion locally into a typed kind; the vendor
+            // message itself is never forwarded (diagnostics boundary).
+            let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+            Err(classify_rpc_error(code, message))
         } else if let Some(result) = object.get("result") {
             Ok(result.clone())
         } else {
@@ -683,6 +701,9 @@ fn forward_approval(
 ) -> Value {
     if mode == ApprovalMode::Deny {
         return spec.response(&ApprovalDecision::Deny);
+    }
+    if mode == ApprovalMode::Allow {
+        return spec.response(&ApprovalDecision::Allow);
     }
     let (approval_id, receiver) = approvals.register();
     let event = ApprovalEvent {
@@ -802,4 +823,29 @@ fn terminate_group(child: &mut Child) {
 fn terminate_group(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_messages_classify_without_forwarding_text() {
+        assert_eq!(
+            classify_rpc_error(-32000, "FreeUsageLimitError: Free usage limit reached"),
+            RuntimeError::unavailable("free_limit_exceeded")
+        );
+        assert_eq!(
+            classify_rpc_error(429, "GoUsageLimitError"),
+            RuntimeError::unavailable("go_limit_exceeded")
+        );
+        assert_eq!(
+            classify_rpc_error(429, "BudgetLimitError: workspace budget"),
+            RuntimeError::unavailable("budget_limit_exceeded")
+        );
+        assert_eq!(
+            classify_rpc_error(-32601, "Method not supported"),
+            RuntimeError::Rpc { code: -32601 }
+        );
+    }
 }

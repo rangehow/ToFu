@@ -17,15 +17,15 @@ path = "src/bin/tofu_project_cli.rs"
 
 [dependencies]
 tofu-contracts = { path = "../tofu-contracts" }
-base64 = "0.22"
-hex = "0.4"
+base64.workspace = true
+hex.workspace = true
 fs2 = "0.4"
-regex = "1"
+regex.workspace = true
 rustix = { version = "1", features = ["fs"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-sha2 = "0.10"
-url = "2"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha2.workspace = true
+url.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

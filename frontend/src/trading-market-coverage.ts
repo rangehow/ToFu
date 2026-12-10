@@ -1,9 +1,9 @@
 /** Archived data coverage from the same owned trading API as replay. */
 
 import { t } from './i18n';
-import type { PluginHostV1 } from './plugins/ports';
+import type { PluginApiHostV1 } from './plugins/ports';
 
-export function mountTradingCoverage(root: HTMLElement, host: PluginHostV1): void {
+export function mountTradingCoverage(root: HTMLElement, host: PluginApiHostV1): void {
   const panel = root.querySelector<HTMLDetailsElement>('#tradingCoverage');
   const form = panel?.querySelector<HTMLFormElement>('#tradingCoverageQuery');
   const symbols = form?.querySelector<HTMLInputElement>('input[name=symbols]');

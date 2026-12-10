@@ -9,6 +9,16 @@ use serde_json::{json, Map, Value};
 
 pub const MANUAL_DETECT_ACTION: &str = "schedule_manage.run.provider_probe_daily";
 pub const ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.antigravity";
+pub const OPENCODE_EXTERNAL_RUNTIME_ACTION: &str = "external_runtime.local_cli.opencode";
+
+/// The `(runtime, subscription)` selection an external-runtime action requires.
+pub fn external_runtime_selection_for_action(action: &str) -> Option<(&'static str, &'static str)> {
+    match action {
+        ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION => Some(("acp", "antigravity")),
+        OPENCODE_EXTERNAL_RUNTIME_ACTION => Some(("opencode_acp", "opencode")),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct IdentityContract {
@@ -201,7 +211,7 @@ pub fn bind_accepted_capabilities(
 
 /// Only issue request-conditioned execution grants when the attempt selects them.
 pub fn capability_applicable(action: &str, config: &Map<String, Value>) -> bool {
-    if action == ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION {
+    if let Some((want_runtime, want_sub)) = external_runtime_selection_for_action(action) {
         let Some(raw) = config.get("externalRuntime").and_then(Value::as_object) else {
             return false;
         };
@@ -215,7 +225,7 @@ pub fn capability_applicable(action: &str, config: &Map<String, Value>) -> bool 
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        return runtime == "acp" && sub == "antigravity";
+        return runtime == want_runtime && sub == want_sub;
     }
     true
 }
@@ -630,6 +640,25 @@ pub fn has_external_runtime_antigravity_admission(
     expected_principal: &Value,
     conversation_id: &str,
 ) -> bool {
+    has_external_runtime_admission(
+        contract,
+        config,
+        owner,
+        expected_principal,
+        conversation_id,
+        ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
+    )
+}
+
+/// Check whether `config` carries a valid bound grant for `action` matching `principal`.
+pub fn has_external_runtime_admission(
+    contract: &IdentityContract,
+    config: &Map<String, Value>,
+    owner: i64,
+    expected_principal: &Value,
+    conversation_id: &str,
+    action: &str,
+) -> bool {
     if config.contains_key("_projectDispatchAdmission") {
         return false;
     }
@@ -639,10 +668,7 @@ pub fn has_external_runtime_antigravity_admission(
     let has_cap = envelope
         .get(&contract.capability_field)
         .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|x| x.as_str() == Some(ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION))
-        });
+        .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(action)));
     if !has_cap {
         return false;
     }
@@ -695,6 +721,7 @@ mod tests {
             "capabilityBindingFields": ["conversationId", "turnId", "attemptId"],
             "capabilityGrants": {
                 "external_runtime.local_cli.antigravity": "admin",
+                "external_runtime.local_cli.opencode": "admin",
                 "schedule_manage.run.provider_probe_daily": "agents:scheduler"
             },
             "reservedConfigFields": ["_conversationExecutionIdentity", "_turnOwnerUserId", "_turnPrincipalTenantId"]
@@ -733,6 +760,78 @@ mod tests {
             validate_restore_execution_identity(&contract, bound.as_object().unwrap(), 7).unwrap();
         assert_eq!(restored["owner_user_id"], 7);
         assert_eq!(restored["tenant_id"], "t1");
+    }
+
+    #[test]
+    fn opencode_selection_issues_only_opencode_grant_and_admits() {
+        let contract = test_contract();
+        let cfg = json!({
+            "model": "opencode/big-pickle",
+            "externalRuntime": {"runtime": "opencode_acp", "subscription": "opencode"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(capability_applicable(
+            OPENCODE_EXTERNAL_RUNTIME_ACTION,
+            &cfg
+        ));
+        assert!(!capability_applicable(
+            ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
+            &cfg
+        ));
+        let captured = capture_execution_identity(
+            &contract,
+            &cfg,
+            1,
+            "user",
+            "user:1",
+            None,
+            &["admin".to_owned()],
+            CapabilityIssuance::Only(OPENCODE_EXTERNAL_RUNTIME_ACTION),
+        )
+        .unwrap();
+        let (bound, changed) = bind_accepted_capabilities(
+            &Value::Object(captured),
+            &contract.config_key,
+            &contract.binding_field,
+            &contract.binding_fields,
+            &[json!("c1"), json!("t1"), json!("a1")],
+        );
+        assert!(changed);
+        let bound_obj = bound.as_object().unwrap().clone();
+        let mut with_ids = bound_obj.clone();
+        with_ids.insert("_turnId".into(), json!("t1"));
+        with_ids.insert("_attemptId".into(), json!("a1"));
+        let principal = validate_restore_execution_identity(&contract, &with_ids, 1).unwrap();
+        assert!(has_external_runtime_admission(
+            &contract,
+            &with_ids,
+            1,
+            &principal,
+            "c1",
+            OPENCODE_EXTERNAL_RUNTIME_ACTION,
+        ));
+        assert!(!has_external_runtime_admission(
+            &contract,
+            &with_ids,
+            1,
+            &principal,
+            "c1",
+            ANTIGRAVITY_EXTERNAL_RUNTIME_ACTION,
+        ));
+        // Wrong selection never issues the grant.
+        let other = json!({
+            "model": "x",
+            "externalRuntime": {"runtime": "acp", "subscription": "antigravity"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(!capability_applicable(
+            OPENCODE_EXTERNAL_RUNTIME_ACTION,
+            &other
+        ));
     }
 
     #[test]

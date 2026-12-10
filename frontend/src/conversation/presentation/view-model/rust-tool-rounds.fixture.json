@@ -1,0 +1,26 @@
+{
+  "toolRounds": [
+    {
+      "toolCallId": "call-exec",
+      "toolName": "execute",
+      "toolArgs": "{\"calls\":[{\"name\":\"read_files\",\"arguments\":{\"paths\":[\"hello.txt\"]}}]}",
+      "query": "",
+      "roundNum": 1,
+      "llmRound": 0,
+      "status": "done",
+      "toolContent": "{\"status\":\"ok\",\"execution\":\"sequential\",\"results\":[{\"call_id\":\"call-exec__gw_0\",\"name\":\"read_files\",\"status\":\"ok\",\"is_error\":false,\"output\":\"=== hello.txt ===\\nhello body\"}]}"
+    },
+    {
+      "toolCallId": "call-exec__gw_0",
+      "toolName": "read_files",
+      "toolArgs": "{\"paths\":[\"hello.txt\"]}",
+      "query": "hello.txt",
+      "roundNum": 1,
+      "llmRound": 0,
+      "parentToolCallId": "call-exec",
+      "status": "done",
+      "toolContent": "=== hello.txt ===\nhello body"
+    }
+  ],
+  "content": ""
+}

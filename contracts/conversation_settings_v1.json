@@ -22,6 +22,7 @@
     "modelRef": {"author": "composer", "adopt": true, "cache": true},
     "preferredProviderId": {"author": "composer", "adopt": true, "cache": true},
     "externalRuntime": {"author": "composer", "adopt": true, "cache": true},
+    "workerRuntime": {"author": "composer", "adopt": true, "cache": true},
     "thinkingDepth": {"author": "composer", "adopt": true, "cache": true},
     "searchMode": {"author": "composer", "adopt": true, "cache": true},
     "fetchEnabled": {"author": "composer", "adopt": true, "cache": true},

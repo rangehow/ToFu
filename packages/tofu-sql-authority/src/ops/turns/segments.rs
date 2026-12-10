@@ -252,7 +252,12 @@ fn round_block_suffix(round: &Obj, position: usize) -> String {
 /// `tool_use_segment_from_round(round_dict, position)`.
 fn tool_use_segment_from_round(round: &Obj, position: usize) -> Obj {
     let mut result = Obj::new();
-    result.insert("content".into(), get(round, "toolContent").clone());
+    // Thin segment: the round carries `toolContent` authoritatively;
+    // duplicating it into `result.content` doubled every stored
+    // projection and snapshot payload (readers resolve it by call id).
+    if get(round, "toolContent").is_null() {
+        result.insert("content".into(), get(round, "toolContent").clone());
+    }
     if let Some(Value::String(status)) = round.get("status") {
         if !status.is_empty() {
             result.insert("status".into(), Value::String(status.clone()));

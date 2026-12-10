@@ -27,6 +27,7 @@
  * beyond canvas calls. No DOM, reads or timers.
  * Entry: createLeadOfficeScene.
  */
+import { BEAT_MS } from '../office-game/engine/loop';
 import { PALETTE } from '../office-game/engine/paint';
 import type { Scene, SceneFrame, StageTarget } from '../office-game/engine/stage';
 import {
@@ -40,8 +41,6 @@ import {
 } from './art';
 import type { DeskState, LeadState, OfficeDesk, OfficeLead, OfficeProject, OfficeView } from './projection';
 
-/** Art cadence of looping poses (typing, thinking dots, the hourglass): 8 beats a second. */
-const BEAT_MS = 125;
 /** Walking pace and stride, room units. */
 const WALK_PER_MS = .052, STRIDE = 15;
 const SIT_MS = 300, DOOR_MS = 280, CHEER_MS = 1300, SPARKLE_MS = 1400;

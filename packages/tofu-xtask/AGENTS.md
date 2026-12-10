@@ -7,7 +7,7 @@ Cargo workspace (`packages/tofu-xtask`).
 
 - `tofu-xtask contracts [--check] [--root DIR]` (`make contracts` /
   `make contracts-check`): validates the canonical machine-readable contracts in
-  `contracts/` and renders all 149 retained non-Python outputs (Rust,
+  `contracts/` and renders all 148 retained non-Python outputs (Rust,
   TypeScript, Kotlin, Swift, C headers, embedded JSON mirrors, and golden wire
   fixtures). Fails on any stale output or orphan file under
   `contracts/fixtures/`. Python emitters were retired with the Python tree; no
@@ -47,7 +47,7 @@ See `contracts/AGENTS.md` for the full contract -> consumer table.
   - `src/automation.rs`: `contracts/automation_v1.schema.json` (+ actions, management) -> `frontend/src/api/automation.generated.ts`
   - `src/oauth.rs`: `contracts/oauth_{accounts,usage}_v1.schema.json` -> `frontend/src/api/oauth-{accounts,usage}.generated.ts`
   - `src/project_contracts.rs`: `contracts/project_*` + `contracts/router_v1.schema.json` -> `frontend/src/api/{project-dispatch,project-continuity,project-coordination,router}.generated.ts`, `packages/tofu-db/src/generated_project_dispatch_storage.rs`
-  - `src/schema_ts.rs` (+ `src/json_schema_ts.rs`): `contracts/{channels,artifact_review,working_facts,paper_build,project_file_receipts,research_progress}_v1.schema.json` -> `frontend/src/api/*.generated.ts`, `contracts/generated/{paper_build_v1,file_receipts_v1}.json`
+  - `src/schema_ts.rs` (+ `src/json_schema_ts.rs`): `contracts/{channels,artifact_review,working_facts,paper_build,project_file_receipts}_v1.schema.json` -> `frontend/src/api/*.generated.ts`, `contracts/generated/{paper_build_v1,file_receipts_v1}.json`
   - `src/storage_and_replay.rs`: model context, task event delivery, worker control, request inspector, and checkpoint control contracts -> `packages/tofu-db/src/generated_*.rs`, `contracts/native_commit_watch_abi_v1.h`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json`
   - `src/policy_and_abi.rs`: tool result surfaces and native checkpoint-storage ABI -> `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts`, `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs`, `contracts/native_checkpoint_storage_abi_v1.h`
 - **Shared infrastructure**: `src/names.rs` (identifier spelling), `src/json.rs` (contract JSON accessors), `src/yaml_json.rs` (duplicate-key-rejecting YAML loader and deterministic JSON formatters), `src/output.rs` (`rustfmt` invocation and atomic publication).

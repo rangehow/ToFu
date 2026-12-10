@@ -22,26 +22,26 @@ tofu-paper = { path = "../tofu-paper" }
 tofu-storage-client = { path = "../tofu-storage-client" }
 fs2 = "0.4"
 http = "1"
-reqwest = { version = "0.13", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+reqwest = { workspace = true, default-features = false }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 serde_yaml = "0.9"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time", "fs", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time", "fs", "io-util"] }
 tofu-core-rs = { path = "../tofu-core-rs" }
 tofu-core-utils = { path = "../tofu-core-utils" }
 tofu-mcp = { path = "../tofu-mcp", features = ["provider-streaming"] }
 tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-knowledge-studio = { path = "../tofu-knowledge-studio" }
 tofu-model-routing = { path = "../tofu-model-routing" }
-sha2 = "0.10"
+sha2.workspace = true
 tofu-browser = { path = "../tofu-browser" }
 tofu-media-studio = { path = "../tofu-media-studio" }
 tofu-compaction = { path = "../tofu-compaction" }
 tofu-tasks = { path = "../tofu-tasks" }
 tofu-project = { path = "../tofu-project" }
-uuid = { version = "1", features = ["v4"] }
-base64 = "0.22"
-tempfile = "3"
+uuid = { workspace = true, features = ["v4"] }
+base64.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 flate2 = "1"
@@ -53,12 +53,12 @@ rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 bytes = "1"
-http-body-util = "0.1"
+http-body-util.workspace = true
 tofu-research = { path = "../tofu-research" }
 tofu-sql-authority = { path = "../tofu-sql-authority" }
 # The black-box storage-backed route test speaks the same storage.v2 framing
 # as the real authority. Test-only: the server never links the engine.
 tofu-db = { path = "../tofu-db", default-features = false }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true

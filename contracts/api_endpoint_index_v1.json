@@ -9607,6 +9607,54 @@
       "legacyOwner": "routes/api_v1/oauth.py"
     },
     {
+      "method": "GET",
+      "path": "/api/v4/oauth/opencode",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Check the local OpenCode CLI and its ACP model catalog",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/oauth.rs",
+      "handler": "oauth_opencode_status",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/oauth.rs",
+        "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
+        "packages/tofu-front-rs/host/src/routes/oauth_device.rs"
+      ],
+      "legacyOwner": "routes/api_v1/oauth.py"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/oauth/opencode/install",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Install the official OpenCode CLI on the Tofu host",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/oauth.rs",
+      "handler": "oauth_opencode_install",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/oauth.rs",
+        "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
+        "packages/tofu-front-rs/host/src/routes/oauth_device.rs"
+      ],
+      "legacyOwner": "routes/api_v1/oauth.py"
+    },
+    {
       "method": "POST",
       "path": "/api/v4/oauth/reset-offer/consume",
       "transport": "http",

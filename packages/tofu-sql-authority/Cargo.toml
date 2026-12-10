@@ -21,18 +21,22 @@ tofu-contracts = { path = "../tofu-contracts" }
 tofu-process-identity = { path = "../tofu-process-identity" }
 tofu-runtime = { path = "../tofu-runtime", features = ["checkpoint-storage-abi"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "functions", "hooks"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-sha2 = "0.10"
-aes = "0.8.4"
-hmac = "0.12.1"
-hex = "0.4"
-flate2 = "1"
-base64 = "0.22"
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha2.workspace = true
+aes.workspace = true
+hmac.workspace = true
+hex.workspace = true
+flate2.workspace = true
+base64.workspace = true
 libc = "0.2"
-uuid = { version = "1", features = ["v4"] }
-regex = "1"
+uuid = { workspace = true, features = ["v4"] }
+regex.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
+
+# Uses unsafe code; intentionally does not inherit the workspace
+# unsafe_code = "forbid" lint.
+[lints]

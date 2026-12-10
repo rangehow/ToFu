@@ -340,7 +340,7 @@ impl<'a> ProcessScriptedProvider<'a> {
             == Some("completed");
         if !archive_ready {
             let content = ctx.projection.current_content();
-            let pre_request = [ctx.user_message.clone()];
+            let pre_request = [std::sync::Arc::new(ctx.user_message.clone())];
             let checkpoint = build_checkpoint(
                 &CheckpointInput {
                     turn_id: &ctx.store.identity().turn_id,
@@ -385,7 +385,7 @@ impl<'a> ProcessScriptedProvider<'a> {
                 json!({
                     "model": req.model,
                     "round": req.round,
-                    "messages": req.messages.iter().map(message_part).collect::<Vec<_>>(),
+                    "messages": req.messages.iter().map(|m| message_part(m)).collect::<Vec<_>>(),
                 })
             })
             .collect();

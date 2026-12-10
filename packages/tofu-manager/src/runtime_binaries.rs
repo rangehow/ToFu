@@ -98,25 +98,12 @@ impl PreparedRuntime {
                 ENGINE_SOURCE_ROOT_ENV.to_owned(),
                 root.to_string_lossy().into_owned(),
             );
-            // Serve the generation snapshot's own frontend assets so the
-            // browser bundle can never skew ahead of (or behind) the
-            // server/engine binaries it talks to. Explicit operator env
-            // (TOFU_FRONT_STATIC/INDEX in the base environment) still wins
-            // for direct launches that bypass generation preparation.
-            let static_root = root.join("static");
-            if static_root.is_dir() && !env.contains_key("TOFU_FRONT_STATIC") {
-                env.insert(
-                    "TOFU_FRONT_STATIC".to_owned(),
-                    static_root.to_string_lossy().into_owned(),
-                );
-            }
-            let index_file = root.join("index.html");
-            if index_file.is_file() && !env.contains_key("TOFU_FRONT_INDEX") {
-                env.insert(
-                    "TOFU_FRONT_INDEX".to_owned(),
-                    index_file.to_string_lossy().into_owned(),
-                );
-            }
+            // NOTE: frontend assets intentionally stay owned by the
+            // prepare-frontend preflight on the live checkout. Pinning the
+            // snapshot's committed static/ here would freeze yesterday's
+            // bundle into every generation and silently hide freshly built
+            // frontend changes; skew is instead surfaced via the update
+            // panel's code-pending/prepared state and server-config runtime.
         }
         env
     }
@@ -885,35 +872,6 @@ done
             .binary
             .starts_with(root.join("target/tofu-managed-server")));
         assert!(runtime.verify().is_ok());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn apply_pins_generation_frontend_assets_unless_overridden() {
-        let root = repository("static-pins");
-        fake_cargo(&root);
-        let runtime = prepare(&root, &root, &env_with_cargo(&root)).unwrap();
-        let snapshot = runtime.source_root.clone().expect("generation snapshot");
-        fs::create_dir_all(snapshot.join("static")).unwrap();
-        fs::write(snapshot.join("index.html"), "<html></html>").unwrap();
-
-        let env = runtime.apply(&Env::new());
-        assert_eq!(
-            env.get("TOFU_FRONT_STATIC").map(String::as_str),
-            Some(snapshot.join("static").to_string_lossy().as_ref())
-        );
-        assert_eq!(
-            env.get("TOFU_FRONT_INDEX").map(String::as_str),
-            Some(snapshot.join("index.html").to_string_lossy().as_ref())
-        );
-
-        let mut operator = Env::new();
-        operator.insert("TOFU_FRONT_STATIC".into(), "/operator/static".into());
-        let env = runtime.apply(&operator);
-        assert_eq!(
-            env.get("TOFU_FRONT_STATIC").map(String::as_str),
-            Some("/operator/static")
-        );
         let _ = fs::remove_dir_all(root);
     }
 

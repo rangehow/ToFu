@@ -149,6 +149,7 @@ fn native_execution(
         Some(path) => execution.with_resident_control(path),
         None => execution,
     });
+    execution.log_capability_handshake();
     (execution, factory)
 }
 

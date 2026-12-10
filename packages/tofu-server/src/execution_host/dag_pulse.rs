@@ -108,7 +108,27 @@ fn read_node(
     )))
 }
 
+fn is_file_write_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "write_file"
+            | "edit_file"
+            | "multi_edit"
+            | "delete_file"
+            | "move_file"
+            | "apply_patch"
+            | "create_file"
+            | "patch_file"
+    )
+}
+
+/// Compute the touched-files delta for one tool step pulse.
+pub(crate) fn touched_files_delta_for_pulse(pulse: &ToolStepPulse) -> u32 {
+    u32::from(!pulse.is_error && is_file_write_tool(&pulse.tool_name))
+}
+
 /// Publish one heartbeat. `Ok(false)` means no bound running node was found.
+#[allow(clippy::too_many_arguments)]
 fn heartbeat_once(
     client: &StorageV2Client,
     owner: i64,
@@ -116,6 +136,7 @@ fn heartbeat_once(
     node_id: &str,
     conversation_id: &str,
     tool_name: Option<String>,
+    touched_files_delta: u32,
     now_ms: i64,
 ) -> Result<bool, String> {
     for attempt in 1..=MAX_HEAD_CAS_RETRIES {
@@ -123,7 +144,13 @@ fn heartbeat_once(
             return Ok(false);
         };
         let documents = [(node_id.to_owned(), version, value)];
-        let Some(plan) = plan_heartbeat(&documents, conversation_id, tool_name.clone(), 0, now_ms)?
+        let Some(plan) = plan_heartbeat(
+            &documents,
+            conversation_id,
+            tool_name.clone(),
+            touched_files_delta,
+            now_ms,
+        )?
         else {
             return Ok(false);
         };
@@ -156,7 +183,7 @@ fn heartbeat_once(
 /// Per-worker pulse sink. Sending is non-blocking; one dedicated thread drains
 /// the channel and publishes at most one heartbeat per batch of tool steps.
 pub struct DispatchLeasePulse {
-    tx: Option<Sender<String>>,
+    tx: Option<Sender<(String, u32)>>,
     conversation_id: String,
 }
 
@@ -168,7 +195,7 @@ impl DispatchLeasePulse {
         node_id: String,
         conversation_id: String,
     ) -> Arc<Self> {
-        let (tx, rx): (Sender<String>, Receiver<String>) = mpsc::channel();
+        let (tx, rx): (Sender<(String, u32)>, Receiver<(String, u32)>) = mpsc::channel();
         let thread_conversation = conversation_id.clone();
         let tx = match std::thread::Builder::new()
             .name("tofu-dag-lease".to_owned())
@@ -206,6 +233,7 @@ impl DispatchLeasePulse {
         conversation_id: &str,
         tool_name: Option<String>,
     ) -> Result<bool, String> {
+        let delta = u32::from(tool_name.as_deref().is_some_and(is_file_write_tool));
         heartbeat_once(
             client,
             owner_user_id,
@@ -213,25 +241,28 @@ impl DispatchLeasePulse {
             node_id,
             conversation_id,
             tool_name,
+            delta,
             now_ms(),
         )
     }
 }
 
 fn drain_pulses(
-    rx: Receiver<String>,
+    rx: Receiver<(String, u32)>,
     client: Arc<StorageV2Client>,
     owner_user_id: i64,
     project_path: String,
     node_id: String,
     conversation_id: String,
 ) {
-    while let Ok(first) = rx.recv() {
-        // Coalesce a burst: a lease only needs one renewal per window, so the
-        // last tool name in the batch is the meaningful one.
-        let mut last = first;
-        while let Ok(next) = rx.try_recv() {
-            last = next;
+    while let Ok((first_tool, first_delta)) = rx.recv() {
+        // Coalesce a burst: keep the last tool name and sum the touched-file
+        // deltas across every pulse in the batch so no file edit is lost.
+        let mut last = first_tool;
+        let mut total_delta = first_delta;
+        while let Ok((next_tool, next_delta)) = rx.try_recv() {
+            last = next_tool;
+            total_delta = total_delta.saturating_add(next_delta);
         }
         if let Err(error) = heartbeat_once(
             &client,
@@ -240,6 +271,7 @@ fn drain_pulses(
             &node_id,
             &conversation_id,
             Some(last),
+            total_delta,
             now_ms(),
         ) {
             eprintln!("tofu-server execution_host: DAG lease pulse failed: {error}");
@@ -255,7 +287,8 @@ impl DagPulseSink for DispatchLeasePulse {
         if let Some(tx) = &self.tx {
             // Unbounded send: dropping a pulse would be worse than queueing it, and
             // the drain thread coalesces bursts into one commit.
-            let _ = tx.send(pulse.tool_name.clone());
+            let delta = touched_files_delta_for_pulse(pulse);
+            let _ = tx.send((pulse.tool_name.clone(), delta));
         }
     }
 }
@@ -358,5 +391,31 @@ mod tests {
     fn plan_rejects_a_corrupt_node_document() {
         let documents = vec![("bad".to_string(), 1, json!({"nodeId": "bad"}))];
         assert!(plan_heartbeat(&documents, "conv-1", None, 0, 1).is_err());
+    }
+
+    #[test]
+    fn touched_files_delta_counts_successful_writes_and_ignores_reads_and_errors() {
+        let pulse = |tool: &str, is_error: bool| ToolStepPulse {
+            owner_user_id: 7,
+            task_id: "t-1".into(),
+            conversation_id: "conv-1".into(),
+            tool_name: tool.into(),
+            is_error,
+        };
+        assert_eq!(
+            touched_files_delta_for_pulse(&pulse("write_file", false)),
+            1
+        );
+        assert_eq!(touched_files_delta_for_pulse(&pulse("edit_file", false)), 1);
+        assert_eq!(
+            touched_files_delta_for_pulse(&pulse("apply_patch", false)),
+            1
+        );
+        assert_eq!(touched_files_delta_for_pulse(&pulse("write_file", true)), 0);
+        assert_eq!(touched_files_delta_for_pulse(&pulse("read_file", false)), 0);
+        assert_eq!(
+            touched_files_delta_for_pulse(&pulse("grep_search", false)),
+            0
+        );
     }
 }

@@ -87,10 +87,10 @@ mod resource_context;
 mod signals_and_leases;
 
 use adapters::{
-    ConversationWakeSink, HeartbeatGuard, NoopRequeue, ResidentApprovalGate, ResidentDurableStore,
+    ConversationWakeSink, HeartbeatGuard, ResidentApprovalGate, ResidentDurableStore,
     ResidentStreamingProvider,
 };
-pub use adapters::{LiveProjection, StorageArtifactOffloader};
+pub use adapters::{LiveProjection, StorageArtifactOffloader, StorageQueueSteerRequeue};
 use bootstrap_turn::{
     attended_recovery_usage, build_lookup_from_config, build_provider_from_config,
     build_provider_with_context_window, finish_worker_job, is_attended_checkpoint_recovery,
@@ -338,7 +338,7 @@ fn random_hex(byte_len: usize) -> String {
     out
 }
 
-pub(super) fn read_proc_start_ticks(pid: u32) -> Option<u64> {
+pub fn read_proc_start_ticks(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -809,6 +809,29 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         let _ = out.flush();
     }
 
+    let wake_hook_for_ctx: Arc<dyn Fn() + Send + Sync> = {
+        let wake_ref = Arc::clone(&watch_wake);
+        Arc::new(move || wake_ref.wake())
+    };
+    let channel_outbox_wake_for_ctx: Arc<dyn Fn(u64) + Send + Sync> = {
+        let handler_ref = Arc::clone(&handler);
+        let client_ref = Arc::clone(&authority.client);
+        Arc::new(move |owner: u64| {
+            let _ = handler_ref.wake_channel_outbox_for_owner(owner);
+            let now = now_unix_ms();
+            let wake_payload = json!({
+                "namespace": "channels.v1",
+                "user_id": owner,
+                "key": format!("u{owner}/outbox-wake"),
+                "value": {
+                    "owner": owner,
+                    "updatedAtMs": now,
+                },
+            });
+            let cmd_id = format!("channel-outbox-wake:{owner}:{now}");
+            let _ = client_ref.command("record.put", wake_payload.as_object(), Some(&cmd_id), None);
+        })
+    };
     let ctx = Arc::new(ServeContext {
         client: Arc::clone(&authority.client),
         owner_user_id: authority.owner_user_id,
@@ -859,6 +882,8 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         skill_transfer_scratch: std::sync::OnceLock::new(),
         compaction_pool: std::sync::OnceLock::new(),
         auto_resume_pause_guard,
+        wake_hook: Some(wake_hook_for_ctx),
+        channel_outbox_wake: Some(channel_outbox_wake_for_ctx),
         shutdown: Arc::clone(&shutdown),
     });
 
@@ -1058,6 +1083,159 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
 
     authority.client.close();
     Ok(())
+}
+
+/// Public tool specifications for `report_to_user` and `update_task_progress`,
+/// shared by `tofu-server`'s embedded execution host for parity with `serve`.
+pub fn coordinator_report_specifications() -> Vec<Value> {
+    vec![
+        super::tools::coordinator_report::specification(false).clone(),
+        super::tools::coordinator_board::specification().clone(),
+    ]
+}
+
+/// Public tool specification for background `poll`, shared by embedded host.
+pub fn background_poll_specification() -> Value {
+    super::tools::command_background::poll_specification()
+}
+
+/// Bind `report_to_user` / `update_task_progress` on an embedded
+/// `ProductionToolPort` when the Turn carries a matching Coordinator report
+/// scope (or can resolve the bound project coordinator scope from storage).
+pub fn attach_embedded_coordinator_report(
+    tools: ProductionToolPort,
+    client: Option<&StorageV2Client>,
+    config: &Map<String, Value>,
+    owner: u64,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+) -> ProductionToolPort {
+    let explicit_scope = config
+        .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+        .and_then(|scope| {
+            serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(scope.clone())
+                .ok()
+        })
+        .filter(|scope| scope.owner == owner && scope.coordinator_id == conversation_id);
+    let resolved_scope = explicit_scope.or_else(|| {
+        let client = client?;
+        let project = config
+            .get("projectPath")
+            .or_else(|| config.get("workspace"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())?;
+        let norm = project.trim_end_matches('/');
+        let digest = format!("{:x}", Sha256::digest(norm.as_bytes()));
+        let key = format!("{owner}:{digest}");
+        let query = json!({
+            "namespace": "project.coordination.binding.v1",
+            "user_id": owner,
+            "key": key,
+        });
+        let row = client
+            .query("record.get", query.as_object(), None, None)
+            .ok()?;
+        let version = row
+            .get("version")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)?;
+        let val = row.get("value")?;
+        if val["conversationId"].as_str() != Some(conversation_id) {
+            return None;
+        }
+        let project_path = val["projectPath"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(norm)
+            .to_owned();
+        Some(tofu_contracts::coordinator_report::ReportScope {
+            owner,
+            project_path,
+            coordinator_id: conversation_id.to_owned(),
+            binding_revision: version,
+        })
+    });
+    let Some(scope) = resolved_scope else {
+        return tools;
+    };
+    tools.with_coordinator_report(super::tools::coordinator_report::Binding {
+        accepts_files: false,
+        accepts_board_updates: true,
+        accepts_board_deadlines: true,
+        scope,
+        turn_id: turn_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
+        worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+            worker_id: format!("embedded-host-{}", std::process::id()),
+            fencing_token: 1,
+        },
+    })
+}
+
+/// Bind owner background-command / worker `poll` support on an embedded
+/// `ProductionToolPort`.
+pub fn attach_embedded_background_poll(
+    tools: ProductionToolPort,
+    config: &Map<String, Value>,
+    data_root: &Path,
+    attempt_id: &str,
+) -> ProductionToolPort {
+    tools.with_owner_command_background(
+        config,
+        data_root,
+        attempt_id,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Drain pending `watchdog_message` advisories for `conversation_id` (Layer 4
+/// tail injection), shared by embedded `NativeExecutionHost`.
+pub fn drain_pending_watchdog_messages(
+    client: &StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+) -> Option<String> {
+    super::tools::router_channel_watchdog::drain_pending_watchdog_messages(
+        client,
+        owner,
+        conversation_id,
+    )
+}
+
+/// Emit a structured Watchdog fault signal into `watchdog.signals.v1`, shared
+/// by embedded `NativeExecutionHost`.
+pub fn emit_watchdog_fault_signal(
+    client: &StorageV2Client,
+    owner: u64,
+    kind: &str,
+    conversation_id: &str,
+    code: &str,
+    detail: &str,
+) {
+    super::tools::router_channel_watchdog::emit_watchdog_fault_signal(
+        client,
+        owner,
+        kind,
+        conversation_id,
+        code,
+        detail,
+    );
+}
+
+/// Reconstruct prior conversation history turns for `turn_id` (works across
+/// TofuDB, SQLite, and Postgres so embedded wakes never run with zero history).
+pub fn load_turn_history_messages(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    turn_id: &str,
+    config: &Map<String, Value>,
+) -> Result<Vec<Message>, String> {
+    let turn = read_turn_record(client, owner_user_id, conversation_id, turn_id)
+        .map_err(|err| format!("read turn {turn_id}: {}", err.message))?;
+    load_initial_messages(client, owner_user_id, conversation_id, &turn, config)
 }
 
 #[cfg(test)]

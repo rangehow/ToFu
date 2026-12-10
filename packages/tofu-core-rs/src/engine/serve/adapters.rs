@@ -1195,14 +1195,108 @@ fn build_projection_segments(
     segments
 }
 
-pub(crate) struct NoopRequeue;
+/// Requeues undelivered committed steers into the durable conversation queue
+/// (`queue.enqueue`) so steers pending at abort/error are never silently lost.
+pub struct StorageQueueSteerRequeue {
+    client: Arc<StorageV2Client>,
+    config: Value,
+}
 
-impl SteerRequeue for NoopRequeue {
+impl StorageQueueSteerRequeue {
+    pub fn new(client: Arc<StorageV2Client>, config: Value) -> Self {
+        Self { client, config }
+    }
+}
+
+impl SteerRequeue for StorageQueueSteerRequeue {
     fn confirm(&self, _: &StorageIdentity, _: &[Value]) -> Result<(), StoreError> {
         Ok(())
     }
-    fn requeue(&self, _: &StorageIdentity, _: &Value, _: &str) -> Result<(), StoreError> {
-        Ok(())
+
+    fn requeue(
+        &self,
+        identity: &StorageIdentity,
+        committed_record: &Value,
+        command_id: &str,
+    ) -> Result<(), StoreError> {
+        let text = committed_record
+            .pointer("/author/text")
+            .or_else(|| committed_record.get("text"))
+            .or_else(|| committed_record.pointer("/previews/0/text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if text.is_empty() || identity.conversation_id.is_empty() {
+            return Ok(());
+        }
+        let author = committed_record.get("author").and_then(Value::as_object);
+        let is_human = author
+            .and_then(|a| a.get("actor"))
+            .and_then(Value::as_str)
+            .is_none_or(|actor| actor == "human");
+        let kind = if is_human { "real" } else { "peer_msg" };
+        let digest = {
+            let mut hasher = Sha256::new();
+            hasher.update(identity.conversation_id.as_bytes());
+            hasher.update(b"\n");
+            hasher.update(identity.attempt_id.as_bytes());
+            hasher.update(b"\n");
+            hasher.update(command_id.as_bytes());
+            format!("{:x}", hasher.finalize())
+        };
+        let queue_id = format!("steer-rq-{}", &digest[..32]);
+        let now_ms = now_unix_ms();
+        let mut message = Map::new();
+        message.insert("role".into(), json!("user"));
+        message.insert("content".into(), json!(text));
+        message.insert("text".into(), json!(text));
+        message.insert("timestamp".into(), json!(now_ms));
+        message.insert("_msgId".into(), json!(command_id));
+        if !is_human {
+            message.insert("_isVirtualUser".into(), json!(true));
+        }
+        if let Some(block_id) = committed_record.get("blockId").and_then(Value::as_str) {
+            message.insert("_requeuedFromSteer".into(), json!(block_id));
+        }
+        if let Some(author) = author {
+            message.insert("author".into(), Value::Object(author.clone()));
+            if let Some(origin) = author.get("origin") {
+                message.insert("origin".into(), origin.clone());
+            }
+        }
+        if let Some(images) = committed_record
+            .get("images")
+            .and_then(Value::as_array)
+            .filter(|images| !images.is_empty())
+        {
+            message.insert("images".into(), Value::Array(images.clone()));
+        }
+        let config_obj = self.config.as_object().cloned().unwrap_or_default();
+        let payload = json!({
+            "user_id": identity.owner_user_id,
+            "conv_id": identity.conversation_id,
+            "queue_id": queue_id,
+            "kind": kind,
+            "priority": if is_human { 50 } else { 100 },
+            "message": Value::Object(message),
+            "config": Value::Object(config_obj),
+            "created_at_ms": now_ms,
+        });
+        let enqueue_cmd = format!("steer-requeue-enqueue:{}", &digest[..32]);
+        self.client
+            .command(
+                "queue.enqueue",
+                payload.as_object(),
+                Some(&enqueue_cmd),
+                None,
+            )
+            .map(|_| ())
+            .map_err(|err| StoreError {
+                code: err.code,
+                message: err.message,
+                transient: err.retryable,
+                not_dispatched: err.request_not_dispatched,
+            })
     }
 }
 

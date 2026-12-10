@@ -1311,6 +1311,9 @@ impl TaskExecutionPort for NativeExecution {
         };
         let (storage, config_dir) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
         let transport = self.compaction_transport().ok_or_else(unavailable)?;
+        if request.billing.wallet.is_empty() {
+            return check_unbilled_personal_timer(storage, config_dir, request, transport);
+        }
         crate::timer_model_check::check(storage, config_dir, request, transport)
     }
 
@@ -2320,8 +2323,110 @@ impl TaskExecutionPort for NativeExecution {
         let Ok(owner_user_id) = u64::try_from(owner_user_id) else {
             return 0;
         };
-        self.host
-            .abort_conversation_before(owner_user_id, conversation_id, stop_at)
+        if owner_user_id == 0 {
+            return 0;
+        }
+        let mut aborted =
+            self.host
+                .abort_conversation_before(owner_user_id, conversation_id, stop_at);
+        let mut resident_task_ids: HashSet<String> = HashSet::new();
+        let now_ms = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if let Some((storage, _)) = &self.compaction_storage {
+            if let Ok(Value::Array(rows)) = storage.query(
+                "worker_job.active.list",
+                json!({
+                    "user_id": owner_user_id,
+                    "task_kinds": ["conversation-attempt", "conversation-plan"],
+                })
+                .as_object(),
+                None,
+                None,
+            ) {
+                for row in rows {
+                    let matches = row
+                        .get("conversationId")
+                        .or_else(|| row.get("convId"))
+                        .or_else(|| row.pointer("/payload/conversationId"))
+                        .and_then(Value::as_str)
+                        == Some(conversation_id);
+                    if !matches {
+                        continue;
+                    }
+                    let Some(task_id) = row
+                        .get("taskId")
+                        .or_else(|| row.get("task_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    resident_task_ids.insert(task_id.to_owned());
+                    let cid = format!("abort-conv:{owner_user_id}:{task_id}:{now_ms}");
+                    if let Ok(res) = storage.command(
+                        "worker_job.request_cancel",
+                        json!({
+                            "task_id": task_id,
+                            "user_id": owner_user_id,
+                            "now_ms": now_ms,
+                            "reason": "conversation_aborted_by_user",
+                        })
+                        .as_object(),
+                        Some(&cid),
+                        None,
+                    ) {
+                        if res["accepted"] == true {
+                            aborted += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(path) = &self.resident_control {
+            if let Ok(Some(endpoint)) = ControlEndpoint::probe_current_service_state(path) {
+                if let Ok(resp) = CommandControlClient::call(
+                    &endpoint,
+                    "active_turns",
+                    "",
+                    owner_user_id,
+                    json!({}),
+                    None,
+                ) {
+                    if let Some(turns) = resp["turns"].as_array() {
+                        for turn in turns {
+                            if turn["conversationId"].as_str() == Some(conversation_id) {
+                                if let Some(tid) = turn
+                                    .get("id")
+                                    .or_else(|| turn.get("taskId"))
+                                    .and_then(Value::as_str)
+                                {
+                                    resident_task_ids.insert(tid.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                for task_id in resident_task_ids {
+                    if CommandControlClient::call(
+                        &endpoint,
+                        "abort",
+                        &task_id,
+                        owner_user_id,
+                        json!({"reason": "conversation_aborted_by_user"}),
+                        None,
+                    )
+                    .is_ok_and(|res| {
+                        res["aborting"] == true || res["accepted"] == true || res["aborted"] == true
+                    }) && aborted == 0
+                    {
+                        aborted += 1;
+                    }
+                }
+            }
+        }
+        aborted
     }
 
     fn abort_task(&self, owner_user_id: i64, task_id: &str) -> Result<Value, TaskExecutionFailure> {
@@ -2336,22 +2441,127 @@ impl TaskExecutionPort for NativeExecution {
                     "resident execution requires an authenticated positive owner",
                 )
             })?;
-        let receipt = self
-            .host
-            .abort(AbortRequest {
-                owner_user_id,
-                task_id: task_id.to_owned(),
-                reason: "user_abort".to_owned(),
-            })
-            .map_err(|error| match error {
-                HostError::TaskNotFound { .. } => TaskExecutionFailure::not_found(task_id),
-                other => Self::failure(other),
-            })?;
-        Ok(json!({
-            "aborted": receipt.accepted,
-            "taskId": receipt.task_id,
-            "alreadyCancelled": receipt.already_cancelled,
-        }))
+        let local = self.host.abort(AbortRequest {
+            owner_user_id,
+            task_id: task_id.to_owned(),
+            reason: "user_abort".to_owned(),
+        });
+        let local_receipt = match local {
+            Ok(receipt) => Some(receipt),
+            Err(HostError::TaskNotFound { .. }) => None,
+            Err(other) => return Err(Self::failure(other)),
+        };
+
+        // Also cancel any matching durable worker job (`conversation-attempt`,
+        // `conversation-plan`) in storage so split-process workers observe it.
+        let mut durable_cancelled = false;
+        let mut durable_already_terminal = false;
+        let now_ms = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if let Some((storage, _)) = &self.compaction_storage {
+            let mut cancel_ids: Vec<String> = Vec::new();
+            if task_id.starts_with("conversation-attempt:")
+                || task_id.starts_with("conversation-plan:")
+            {
+                cancel_ids.push(task_id.to_owned());
+            } else if let Ok(Value::Array(rows)) = storage.query(
+                "worker_job.active.list",
+                json!({
+                    "user_id": owner_user_id,
+                    "task_kinds": ["conversation-attempt", "conversation-plan"],
+                })
+                .as_object(),
+                None,
+                None,
+            ) {
+                for row in rows {
+                    let row_tid = row
+                        .get("taskId")
+                        .or_else(|| row.get("task_id"))
+                        .and_then(Value::as_str);
+                    let row_attempt = row
+                        .get("attemptId")
+                        .or_else(|| row.pointer("/payload/attemptId"))
+                        .and_then(Value::as_str);
+                    if row_tid == Some(task_id) || row_attempt == Some(task_id) {
+                        if let Some(tid) = row_tid {
+                            cancel_ids.push(tid.to_owned());
+                        }
+                    }
+                }
+            }
+            for tid in &cancel_ids {
+                let cid = format!("abort-task:{owner_user_id}:{tid}:{now_ms}");
+                if let Ok(res) = storage.command(
+                    "worker_job.request_cancel",
+                    json!({
+                        "task_id": tid,
+                        "user_id": owner_user_id,
+                        "now_ms": now_ms,
+                        "reason": "user_abort",
+                    })
+                    .as_object(),
+                    Some(&cid),
+                    None,
+                ) {
+                    if res["accepted"] == true {
+                        durable_cancelled = true;
+                    } else if res["alreadyTerminal"] == true {
+                        durable_already_terminal = true;
+                    }
+                }
+            }
+        }
+
+        // Forward `"abort"` RPC to live `tofu-engine serve` so active turns
+        // cancel immediately without waiting for heartbeat expiry.
+        let mut resident_aborted = false;
+        let mut resident_already_cancelled = false;
+        if let Some(path) = &self.resident_control {
+            if let Ok(Some(endpoint)) = ControlEndpoint::probe_current_service_state(path) {
+                if let Ok(res) = CommandControlClient::call(
+                    &endpoint,
+                    "abort",
+                    task_id,
+                    owner_user_id,
+                    json!({"reason": "user_abort"}),
+                    None,
+                ) {
+                    if res["aborting"] == true || res["accepted"] == true || res["aborted"] == true
+                    {
+                        resident_aborted = true;
+                    }
+                    if res["alreadyCancelled"] == true {
+                        resident_already_cancelled = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(receipt) = local_receipt {
+            return Ok(json!({
+                "aborted": receipt.accepted || durable_cancelled || resident_aborted,
+                "taskId": receipt.task_id,
+                "alreadyCancelled": receipt.already_cancelled || resident_already_cancelled,
+            }));
+        }
+        if durable_cancelled || resident_aborted || resident_already_cancelled {
+            return Ok(json!({
+                "aborted": durable_cancelled || resident_aborted,
+                "taskId": task_id,
+                "alreadyCancelled": resident_already_cancelled,
+            }));
+        }
+        if durable_already_terminal {
+            return Ok(json!({
+                "aborted": false,
+                "taskId": task_id,
+                "alreadyCancelled": true,
+            }));
+        }
+        Err(TaskExecutionFailure::not_found(task_id))
     }
 
     fn snapshot_tasks(&self, owner_user_id: i64) -> Value {
@@ -2659,6 +2869,224 @@ fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
         messages.push(message);
     }
     Ok(messages)
+}
+
+fn utc_iso_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
+}
+
+fn parse_personal_timer_verdict(raw: &str) -> (bool, String) {
+    let trimmed = raw.trim();
+    let candidate = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.trim().strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let parsed = serde_json::from_str::<Value>(candidate).ok().or_else(|| {
+        let start = candidate.find('{')?;
+        let end = candidate.rfind('}')?;
+        (end > start)
+            .then(|| serde_json::from_str::<Value>(&candidate[start..=end]).ok())
+            .flatten()
+    });
+    if let Some(obj) = parsed.as_ref().and_then(Value::as_object) {
+        let ready = obj.get("ready").and_then(Value::as_bool).unwrap_or(false);
+        let reason = obj
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if ready {
+                "Condition met"
+            } else {
+                "Condition not yet met"
+            })
+            .chars()
+            .take(500)
+            .collect();
+        return (ready, reason);
+    }
+    (false, "Model returned an unparseable timer verdict".into())
+}
+
+fn check_unbilled_personal_timer(
+    storage: &Arc<tofu_storage_client::StorageV2Client>,
+    config_dir: &std::path::Path,
+    request: tofu_front_host::routes::execution::PaidTimerCheckRequest,
+    transport: Arc<dyn StreamingTransportPort>,
+) -> Result<Value, TaskExecutionFailure> {
+    use tofu_core_rs::engine::{
+        cancel::CancelToken,
+        provider_routing::{RouteLookup, StorageProviderResolver},
+        types::{Message as CoreMessage, ProviderOutcome, Role as CoreRole},
+    };
+    use tofu_front_host::routes::execution::timer_contract::EVALUATION_WORKER_LEASE_MS;
+
+    let unavailable = || {
+        TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "timer_readiness_unavailable",
+            "Timer readiness unavailable",
+            "The configured model cannot complete a readiness check.",
+        )
+    };
+    if request.owner != storage.owner_id() {
+        return Err(unavailable());
+    }
+    let current = storage
+        .query(
+            "timer.get",
+            json!({"timer_id": request.timer, "user_id": request.owner}).as_object(),
+            None,
+            None,
+        )
+        .map_err(|_| unavailable())?;
+    if current.is_null() {
+        return Ok(json!({"outcome": "missing"}));
+    }
+    if current["status"] != "active" {
+        return Ok(json!({
+            "outcome": "inactive",
+            "status": current["status"],
+        }));
+    }
+    if current["poll_count"].as_i64() != Some(request.poll_count) {
+        return Ok(json!({
+            "outcome": "stale_poll",
+            "poll_count": current["poll_count"],
+        }));
+    }
+
+    let mut lookup = RouteLookup::for_model(request.owner, &request.model);
+    lookup.tenant_id = request.tenant;
+    lookup.preferred_provider_id = request.preferred_provider;
+    lookup.offering_id = request.offering;
+    let route =
+        StorageProviderResolver::for_storage_client(Arc::clone(storage), config_dir.to_path_buf())
+            .resolve(&lookup)
+            .map_err(|_| unavailable())?;
+    let route_model = route.logical_model_id.clone();
+    let redactor = route.credential_redactor();
+    let output = route.max_output_tokens.unwrap_or(1024).clamp(64, 1024);
+    let messages = vec![
+        CoreMessage::text(
+            CoreRole::System,
+            "Evaluate the readiness check and reply only with JSON containing a boolean ready and a short string reason. Use only the supplied check instruction. A missing or uncertain condition is not ready.",
+        ),
+        CoreMessage::text(CoreRole::User, request.instruction.as_str()),
+    ];
+    let cancel = CancelToken::new();
+    let timeout = tokio::runtime::Handle::try_current().ok().map(|handle| {
+        let cancel = cancel.clone();
+        handle.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(EVALUATION_WORKER_LEASE_MS)).await;
+            cancel.cancel("timer evaluation lease elapsed");
+        })
+    });
+    let request_id = format!(
+        "timer-personal-check:{}:{}:{}",
+        request.owner, request.poll_count, request.timer
+    );
+    let (outcome, entered) = crate::metered_text::invoke(
+        route,
+        output,
+        transport,
+        "timer_check",
+        request_id,
+        messages,
+        &cancel,
+    );
+    if let Some(handle) = timeout {
+        handle.abort();
+    }
+    let (true, ProviderOutcome::Completed { text, usage, .. }) = (entered, outcome) else {
+        return Err(unavailable());
+    };
+    let redacted_text = redactor.redact(&text);
+    let (ready, reason) = parse_personal_timer_verdict(&redacted_text);
+    let next_poll = request.poll_count.saturating_add(1);
+    let decision = if ready { "ready" } else { "wait" };
+    let poll_time = utc_iso_now();
+    let poll_id = format!("personal.{}.p{next_poll}", request.timer);
+    let input_tokens = usage
+        .get("input_tokens")
+        .or_else(|| usage.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .get("output_tokens")
+        .or_else(|| usage.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tokens_used = input_tokens
+        .saturating_add(output_tokens)
+        .min(i64::MAX as u64) as i64;
+    storage
+        .command(
+            "timer.poll.commit",
+            json!({
+                "timer_id": request.timer,
+                "user_id": request.owner,
+                "poll_id": poll_id,
+                "poll_time": poll_time,
+                "decision": decision,
+                "reason": reason,
+                "check_output": decision,
+                "tokens_used": tokens_used,
+                "model": route_model,
+                "raw_output": redacted_text,
+                "tier": "llm",
+            })
+            .as_object(),
+            Some(&format!("timer-personal-poll:{poll_id}")),
+            None,
+        )
+        .map_err(|_| unavailable())?;
+    let updated = storage
+        .query(
+            "timer.get",
+            json!({"timer_id": request.timer, "user_id": request.owner}).as_object(),
+            None,
+            None,
+        )
+        .ok();
+    let outcome = if updated
+        .as_ref()
+        .is_some_and(|row| row["status"].as_str() == Some("exhausted"))
+    {
+        "exhausted"
+    } else {
+        decision
+    };
+    let final_poll_count = updated
+        .as_ref()
+        .and_then(|row| row["poll_count"].as_i64())
+        .unwrap_or(next_poll);
+    Ok(json!({
+        "outcome": outcome,
+        "poll_count": final_poll_count,
+        "reason": reason,
+    }))
 }
 
 fn invalid(field: &str, detail: &str) -> TaskExecutionFailure {
@@ -3887,6 +4315,193 @@ done
             .unwrap();
         assert_eq!(document["receipt"]["status"], "success");
         assert_eq!(document["receipt"]["target"], "host");
+
+        drop(client);
+        drop(lease);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn abort_task_and_abort_conversation_forward_to_live_resident_control() {
+        use tofu_core_rs::engine::resident::{
+            ActiveTurnRegistration, ActiveTurnRegistry, CommandControlServer,
+            ResidentControlHandler,
+        };
+
+        let registry = ActiveTurnRegistry::new();
+        let cancel_one = CancelToken::new();
+        let _guard_one = registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "conversation-attempt:att-remote-1".into(),
+                conversation_id: "conv-remote".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "att-remote-1".into(),
+                status: "running".into(),
+                cancel: cancel_one.clone(),
+                pid: None,
+            })
+            .unwrap();
+        let cancel_two = CancelToken::new();
+        let _guard_two = registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "conversation-attempt:att-remote-2".into(),
+                conversation_id: "conv-stop-all".into(),
+                turn_id: "turn-2".into(),
+                attempt_id: "att-remote-2".into(),
+                status: "running".into(),
+                cancel: cancel_two.clone(),
+                pid: None,
+            })
+            .unwrap();
+
+        let handler = ResidentControlHandler::new(Arc::clone(&registry));
+        let server = CommandControlServer::start_with_token(
+            "svc-abort-test",
+            "tok-abort-test",
+            handler.clone(),
+            Some(Arc::clone(&registry)),
+        )
+        .unwrap();
+        let ep = server.endpoint().clone();
+        handler.bind_endpoint(ep.clone());
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("execution-service.json");
+        let mut state = json!({
+            "format": "tofu.execution-service/v1",
+            "serviceId": ep.service_id,
+            "state": "ready",
+            "commandControl": ep.to_json(),
+            "pid": std::process::id(),
+        });
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(started) =
+                tofu_core_rs::engine::serve::read_proc_start_ticks(std::process::id())
+            {
+                state["processStartTime"] = json!(started);
+            }
+        }
+        std::fs::write(&state_path, state.to_string()).unwrap();
+
+        let host = Arc::new(NativeExecutionHost::new(Arc::new(RejectingLauncher)));
+        let execution = NativeExecution::new(host).with_resident_control(state_path);
+
+        // 1. abort_task forwards to resident_control even when task is absent from local host.
+        let receipt = execution
+            .abort_task(7, "conversation-attempt:att-remote-1")
+            .expect("resident abort_task must succeed");
+        assert_eq!(receipt["aborted"], true);
+        assert!(cancel_one.is_cancelled());
+
+        // 2. abort_conversation_before queries active_turns and aborts remote turn too.
+        let count = execution.abort_conversation_before(7, "conv-stop-all", SystemTime::now());
+        assert!(count >= 1);
+        assert!(cancel_two.is_cancelled());
+
+        server.close();
+    }
+
+    #[test]
+    fn parse_personal_timer_verdict_handles_json_fenced_and_invalid_outputs() {
+        assert_eq!(
+            parse_personal_timer_verdict(r#"{"ready": true, "reason": "Build green"}"#),
+            (true, "Build green".into())
+        );
+        assert_eq!(
+            parse_personal_timer_verdict(
+                "```json\n{\"ready\": false, \"reason\": \"Still pending\"}\n```"
+            ),
+            (false, "Still pending".into())
+        );
+        let (ready, reason) = parse_personal_timer_verdict("not json at all");
+        assert!(!ready);
+        assert!(reason.contains("unparseable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn storage_queue_steer_requeue_persists_undelivered_steer_into_tofudb_queue() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        use tofu_core_rs::engine::serve::StorageQueueSteerRequeue;
+        use tofu_core_rs::engine::storage_v2::{SteerRequeue, StorageIdentity};
+        use tofu_db::daemon::{serve_supervised, DaemonConfig};
+        use tofu_db::engine::Engine;
+        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let root = tempfile::tempdir().unwrap();
+        let db_dir = root.path().join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, 7, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, 7, Some(1))).unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": "conv-requeue-1",
+                    "user_id": 7,
+                    "settings": {"model": "m"},
+                })
+                .as_object(),
+                Some("seed-requeue-conv"),
+                None,
+            )
+            .unwrap();
+
+        let requeue = StorageQueueSteerRequeue::new(Arc::clone(&client), json!({"model": "m"}));
+        let identity = StorageIdentity {
+            owner_user_id: 7,
+            conversation_id: "conv-requeue-1".into(),
+            task_id: "conversation-attempt:att-1".into(),
+            turn_id: "turn-1".into(),
+            attempt_id: "att-1".into(),
+        };
+        let steer_record = json!({
+            "text": "Don't forget edge case B",
+            "images": [],
+            "author": {
+                "actor": "human",
+                "origin": {
+                    "initiator": "human",
+                    "channel": {"channel": "wechat", "thread": "wx-requeue"}
+                }
+            }
+        });
+        requeue
+            .requeue(&identity, &steer_record, "steer-cmd-99")
+            .expect("requeue must enqueue into queue.enqueue");
+
+        let queued = client
+            .query(
+                "queue.list",
+                json!({"user_id": 7, "conv_id": "conv-requeue-1"}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let rows = queued.as_array().expect("queue.list array");
+        assert_eq!(rows.len(), 1, "{queued}");
+        assert_eq!(rows[0]["kind"], "real");
+        assert_eq!(rows[0]["payload"]["content"], "Don't forget edge case B");
+        assert_eq!(
+            rows[0]["payload"]["origin"]["channel"]["thread"],
+            "wx-requeue"
+        );
 
         drop(client);
         drop(lease);

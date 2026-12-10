@@ -307,6 +307,56 @@ fn antigravity_sign_in_state(runtime: &AcpRuntime) -> Value {
     status
 }
 
+/// Single-flight cache for the settings-status CLI probes.
+///
+/// A probe spawns a real ACP session and waits on the vendor CLI's own
+/// connect/setup work, so an uncached status read costs seconds and a
+/// stalled CLI costs the full connect deadline — per caller. The toolbar
+/// warm-up and every settings surface used to pay that independently.
+/// The lock is held across the probe, so concurrent readers share one
+/// session; later readers reuse the settled status. Mutations that can
+/// change the answer (login, logout, verify, install) store their fresh
+/// result or invalidate the entry in `oauth_ext`.
+#[derive(Default)]
+pub(super) struct ExtCliProbeCache {
+    antigravity: tokio::sync::Mutex<Option<Value>>,
+    opencode: tokio::sync::Mutex<Option<Value>>,
+}
+
+impl ExtCliProbeCache {
+    pub(super) async fn antigravity_status(&self, routes: &NativeRoutes) -> Value {
+        let mut cached = self.antigravity.lock().await;
+        if let Some(status) = cached.as_ref() {
+            return status.clone();
+        }
+        let status = run_antigravity_cli(routes, AntigravityCliOperation::Probe).await;
+        *cached = Some(status.clone());
+        status
+    }
+
+    pub(super) async fn opencode_status(&self, routes: &NativeRoutes) -> Value {
+        let mut cached = self.opencode.lock().await;
+        if let Some(status) = cached.as_ref() {
+            return status.clone();
+        }
+        let status = run_opencode_cli(routes).await;
+        *cached = Some(status.clone());
+        status
+    }
+
+    pub(super) async fn store_antigravity(&self, status: Value) {
+        *self.antigravity.lock().await = Some(status);
+    }
+
+    pub(super) async fn invalidate_antigravity(&self) {
+        *self.antigravity.lock().await = None;
+    }
+
+    pub(super) async fn invalidate_opencode(&self) {
+        *self.opencode.lock().await = None;
+    }
+}
+
 pub(super) async fn run_antigravity_cli(
     routes: &NativeRoutes,
     operation: AntigravityCliOperation,
@@ -489,7 +539,7 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let status = run_antigravity_cli(routes, AntigravityCliOperation::Probe).await;
+        let status = routes.ext_cli_probes.antigravity_status(routes).await;
         return Some(v4_conditional_read_response(
             method, headers, &status, request_id,
         ));
@@ -515,7 +565,7 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let status = run_opencode_cli(routes).await;
+        let status = routes.ext_cli_probes.opencode_status(routes).await;
         return Some(v4_conditional_read_response(
             method, headers, &status, request_id,
         ));

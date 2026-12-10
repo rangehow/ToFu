@@ -143,7 +143,12 @@ impl SessionRole {
 
 /// Tools that block on a human answer. They are physically absent from an L2
 /// worker's schema set and refused before entry even if a caller names them.
-pub const HUMAN_GATE_TOOLS: [&str; 3] = ["ask_human", "ask_user_question", "request_approval"];
+pub const HUMAN_GATE_TOOLS: [&str; 4] = [
+    "ask_human",
+    "ask_user_question",
+    "request_approval",
+    "request_user_decision",
+];
 
 pub const L2_HUMAN_GATE_REFUSAL: &str =
     "TaskWorkerL2 is forbidden from asking a human. Resolve engineering details yourself and, \
@@ -273,7 +278,11 @@ mod tests {
                 .map(|name| ((*name).to_owned(), json!({"name": name})))
                 .chain([("read_file".to_owned(), json!({"name": "read_file"}))])
                 .collect();
-            assert_eq!(prune_human_gate_schemas(role, &mut schemas), 3, "{role:?}");
+            assert_eq!(
+                prune_human_gate_schemas(role, &mut schemas),
+                HUMAN_GATE_TOOLS.len(),
+                "{role:?}"
+            );
             assert_eq!(schemas.len(), 1);
             assert!(schemas.contains_key("read_file"));
         }
@@ -286,7 +295,7 @@ mod tests {
             prune_human_gate_schemas(SessionRole::GlobalRouterL0, &mut l0),
             0
         );
-        assert_eq!(l0.len(), 3);
+        assert_eq!(l0.len(), HUMAN_GATE_TOOLS.len());
     }
 
     #[test]

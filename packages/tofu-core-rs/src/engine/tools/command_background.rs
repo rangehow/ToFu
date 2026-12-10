@@ -59,7 +59,7 @@ pub(in crate::engine) const BACKGROUND_POLL_WAIT_CAP_S: u64 = 1500;
 pub(in crate::engine) fn poll_specification() -> Value {
     json!({"type":"function","function":{
         "name":"poll",
-        "description":"Read local background commands and current Swarm members in this conversation. Omit handles to list active work. wait_s can wait for local commands and Swarm members owned by this resident until they settle, new input arrives, or this turn is stopped.",
+        "description":"Read delegated Workers, project DAG nodes, local background commands, and current Swarm members in this conversation. Omit handles to list active work. wait_s waits until delegated Workers, local commands, or Swarm members settle, new input arrives, or this turn is stopped.",
         "parameters":{"type":"object","properties":{
             "id":{"type":"string"},
             "ids":{"type":"array","items":{"type":"string"}},
@@ -136,16 +136,31 @@ pub(super) fn poll(
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let done = if workers.is_empty() {
+                let dag_nodes = snapshot["dag_nodes"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let dag_node_active = |entry: &Value| {
+                    matches!(
+                        entry
+                            .pointer("/node/state/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        "pending" | "admitting" | "running" | "verifying" | "parked_redline"
+                    )
+                };
+                let done = if workers.is_empty() && dag_nodes.is_empty() {
                     true
                 } else if mode == "all" {
                     workers
                         .iter()
                         .all(|w| !matches!(w["status"].as_str(), Some("running" | "pending")))
+                        && dag_nodes.iter().all(|n| !dag_node_active(n))
                 } else {
                     workers
                         .iter()
                         .any(|w| !matches!(w["status"].as_str(), Some("running" | "pending")))
+                        || dag_nodes.iter().any(|n| !dag_node_active(n))
                 };
                 if done || Instant::now() >= deadline || cancel.is_cancelled() {
                     return ToolRun::Finished {

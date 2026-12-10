@@ -39,7 +39,7 @@ pub const MEMORY_NAMESPACE: &str = "owner_memory_v1";
 /// Owner-scoped `record.*` namespace for shared subagent artifacts.
 pub const ARTIFACT_NAMESPACE: &str = "subagent_artifact_v1";
 
-const ALLOWED_TASK_TYPES: [&str; 4] = ["command", "python", "prompt", "agent"];
+const ALLOWED_TASK_TYPES: [&str; 3] = ["command", "prompt", "agent"];
 const TOOL_UPDATABLE_SCHEDULE_FIELDS: [&str; 6] = [
     "name",
     "schedule",

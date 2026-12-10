@@ -87,8 +87,6 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "git_diff"
         | "git_log"
         | "project_info"
-        | "project_list"
-        | "worktree_list"
         // Web read-only
         | "web_search"
         | "web_fetch"
@@ -255,55 +253,33 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         "mcp_call" => Some(ToolRoute::Mcp),
         n if n.starts_with("mcp__") => Some(ToolRoute::Mcp),
 
-        // ── Project & worktree domain (`tofu-project-cli`) ────────────────────
+        // ── Project info (`tofu-project`) ─────────────────────────────────────
         "project_info" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Project,
             op: "project_info",
         }),
-        "project_list" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "project_list",
-        }),
-        "worktree_list" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "worktree_list",
-        }),
-        "worktree_create" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "worktree_create",
-        }),
-        "worktree_remove" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "worktree_remove",
-        }),
-        "admit_dag" | "pd_dag_compile_and_pump" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "pd_dag_compile_and_pump",
-        }),
-        "verify_dag_node" | "pd_dag_on_verified" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "pd_dag_on_verified",
-        }),
-        "topology_board" | "pd_dag_board_snapshot" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "pd_dag_board_snapshot",
-        }),
-        "pd_dag_park_redline" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "pd_dag_park_redline",
-        }),
-        "pd_dag_resolve_redline" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "pd_dag_resolve_redline",
-        }),
-        "pd_dag_cancel_directive" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "pd_dag_cancel_directive",
-        }),
-        "pd_dag_watchdog_sweep" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Project,
-            op: "pd_dag_watchdog_sweep",
-        }),
+
+        // ── Storage-backed DAG & Three-Tier Autonomy tools ───────────────────
+        "admit_dag"
+        | "pd_dag_compile_and_pump"
+        | "verify_dag_node"
+        | "pd_dag_on_verified"
+        | "topology_board"
+        | "pd_dag_board_snapshot"
+        | "pd_dag_park_redline"
+        | "pd_dag_resolve_redline"
+        | "pd_dag_cancel_directive"
+        | "pd_dag_watchdog_sweep"
+        | "evaluate_decision_proposal"
+        | "router_decision_evaluate"
+        | "resolve_decision_proposal"
+        | "router_decision_resolve"
+        | "emit_scoped_directive"
+        | "router_directive_emit"
+        | "revoke_scoped_directive"
+        | "router_directive_revoke"
+        | "rework_decision_memo"
+        | "router_memo_rework" => Some(ToolRoute::Storage),
 
         // Browser automation requires the live extension owner in this process.
         "browser_navigate" | "browser_open" | "browser_click" | "browser_type"
@@ -313,31 +289,9 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "browser_tabs" | "browser_list_tabs" | "browser_eval" | "browser_execute_js"
         | "browser_close" => Some(ToolRoute::Browser),
 
-        // ── Channels & router autonomy (`tofu-channels-router`) ──────────────
-        "evaluate_decision_proposal" | "router_decision_evaluate" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::ChannelsRouter,
-            op: "router.decision.evaluate",
-        }),
-        "resolve_decision_proposal" | "router_decision_resolve" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::ChannelsRouter,
-            op: "router.decision.resolve",
-        }),
-        "emit_scoped_directive" | "router_directive_emit" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::ChannelsRouter,
-            op: "router.directive.emit",
-        }),
-        "revoke_scoped_directive" | "router_directive_revoke" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::ChannelsRouter,
-            op: "router.directive.revoke",
-        }),
-        "rework_decision_memo" | "router_memo_rework" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::ChannelsRouter,
-            op: "router.memo.rework",
-        }),
-
         // ── Knowledge, translate, skills ─────────────────────────────────────
         "knowledge_search" | "search_knowledge" | "knowledge_get" | "knowledge_list" => {
-            Some(ToolRoute::Native)
+            Some(ToolRoute::Storage)
         }
         "knowledge_upsert" | "knowledge_write" => Some(ToolRoute::DomainCli {
             domain: DomainKind::KnowledgeStudio,
@@ -826,16 +780,25 @@ mod tests {
                 op: "paper_search"
             })
         );
-        assert_eq!(route_for_tool("knowledge_search"), Some(ToolRoute::Native));
-        assert_eq!(route_for_tool("search_knowledge"), Some(ToolRoute::Native));
-        assert_eq!(route_for_tool("knowledge_get"), Some(ToolRoute::Native));
+        assert_eq!(route_for_tool("knowledge_search"), Some(ToolRoute::Storage));
+        assert_eq!(route_for_tool("search_knowledge"), Some(ToolRoute::Storage));
+        assert_eq!(route_for_tool("knowledge_get"), Some(ToolRoute::Storage));
+        assert_eq!(route_for_tool("knowledge_list"), Some(ToolRoute::Storage));
+        assert_eq!(route_for_tool("admit_dag"), Some(ToolRoute::Storage));
+        assert_eq!(route_for_tool("verify_dag_node"), Some(ToolRoute::Storage));
+        assert_eq!(route_for_tool("topology_board"), Some(ToolRoute::Storage));
         assert_eq!(
-            route_for_tool("admit_dag"),
-            Some(ToolRoute::DomainCli {
-                domain: DomainKind::Project,
-                op: "pd_dag_compile_and_pump"
-            })
+            route_for_tool("emit_scoped_directive"),
+            Some(ToolRoute::Storage)
         );
+        assert_eq!(
+            route_for_tool("evaluate_decision_proposal"),
+            Some(ToolRoute::Storage)
+        );
+        assert_eq!(route_for_tool("project_list"), None);
+        assert_eq!(route_for_tool("worktree_list"), None);
+        assert_eq!(route_for_tool("worktree_create"), None);
+        assert_eq!(route_for_tool("worktree_remove"), None);
         assert_eq!(route_for_tool("desktop_action"), None);
         assert_eq!(route_for_tool("swarm_dispatch"), None);
     }

@@ -12,16 +12,16 @@
 //! - `GET` / `HEAD` `/api/v4/update/lifecycle-approvals` (`data/lifecycle_approvals.json`, admin)
 //! - `GET` / `HEAD` `/api/v4/update/lifecycle-approvals/{approval_id}` (admin)
 //! - `POST` `/api/v4/update/lifecycle-approvals/{approval_id}/decide` (admin + human-UI provenance)
-//! - `GET` / `HEAD` `/api/v4/audio/capabilities` (`model_routing.get` empty/no-offering fast-path;
-//!   populated model-routing offerings fall through cleanly to Python's `RouteCandidateCompiler`)
+//! - `GET` / `HEAD` `/api/v4/audio/capabilities` (resolves the owner's
+//!   transcription-capable provider target, mirroring the transcribe POST)
 
 use crate::auth::AuthContext;
 use crate::routes::capabilities::read_features_flags;
 use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
-    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_conflict,
-    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
-    v4_unauthorized, JsonFileError, NativeRoutes,
+    tenant_id_str, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
+    v4_conflict, v4_forbidden, v4_internal_error, v4_json_response, v4_not_found,
+    v4_problem_with_code, v4_unauthorized, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -1512,15 +1512,39 @@ pub(crate) async fn handle(
             ))
         }
         ConfigSurfaceRoute::AudioCapabilities => {
-            // The STT path needs an audio-input endpoint; the stored catalog
-            // advertises only generation capabilities, so the native answer is
-            // "no endpoint" rather than a 404 from the retired Python compiler.
+            // Mirror the transcribe POST's own resolution: voice input is
+            // available exactly when the owner's routing document offers a
+            // transcription-capable target. The old hard-coded "no endpoint"
+            // stub left the composer voice button permanently hidden even
+            // with a transcription offering configured.
+            let (available, models) = match require_owner_id(principal) {
+                Some(owner_id) => {
+                    let tenant = tenant_id_str(principal);
+                    match crate::routes::http_client::resolve_owner_provider_target(
+                        routes,
+                        owner_id,
+                        &tenant,
+                        None,
+                        None,
+                        "transcription",
+                    )
+                    .await
+                    {
+                        Ok(target) => (
+                            true,
+                            vec![json!({"model": target.model_id, "mode": "endpoint"})],
+                        ),
+                        Err(_) => (false, Vec::new()),
+                    }
+                }
+                None => (false, Vec::new()),
+            };
             Some(v4_conditional_read_response(
                 method,
                 headers,
                 &json!({
-                    "available": false,
-                    "models": [],
+                    "available": available,
+                    "models": models,
                     "maxBytes": audio_byte_cap(),
                     "maxDurationS": max_audio_duration_s(),
                 }),

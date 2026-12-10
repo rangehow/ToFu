@@ -203,6 +203,7 @@ export function createErrorEnvelopePresentation(
     const kind = typeof kindValue === 'string' ? kindValue : '';
     if (!kind) return '';
     return resolveI18n(`err.k.${kind}.chip`)
+      || resolveI18n('err.k.generic.chip')
       || ERROR_KIND_LABELS[kind]
       || kind;
   };

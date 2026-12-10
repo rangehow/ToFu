@@ -270,6 +270,13 @@ fn execute(
             ));
         }
         workspace.to_owned()
+    } else if let Some(project) = config["projectPath"]
+        .as_str()
+        .filter(|path| !path.trim().is_empty() && Path::new(path).is_dir())
+    {
+        // Ordinary project chats run the runtime in the selected project
+        // instead of an anonymous scratch directory.
+        project.to_owned()
     } else {
         let Some(ScratchBinding::Ready(scratch)) = ctx.scratch.as_ref() else {
             return Err(failure(

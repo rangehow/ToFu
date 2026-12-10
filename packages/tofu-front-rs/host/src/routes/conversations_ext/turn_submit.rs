@@ -761,7 +761,12 @@ pub(super) async fn submit(
         .get("externalRuntime")
         .or_else(|| stored_settings.and_then(|settings| settings.get("externalRuntime")))
         .filter(|value| !value.is_null());
-    if plan_mode && (coordinator_required || external.is_some() || text.trim().is_empty()) {
+    if plan_mode && external.is_some() {
+        return unsupported(
+            "External CLI runtimes are not available in Plan Mode yet; switch to standard chat or a native model",
+        );
+    }
+    if plan_mode && (coordinator_required || text.trim().is_empty()) {
         return unsupported("Plan Mode requires a managed text Turn");
     }
     let external_selection: Option<ExternalTurnSelection> = if let Some(selection) = external {
@@ -794,27 +799,45 @@ pub(super) async fn submit(
             );
         }
         use tofu_tasks::external_runtime::check_external_runtime_interactive_only;
-        if protected_selection
-            || parsed.get("laneId").is_some_and(|lane| lane != "main")
-            || text.trim().is_empty()
-            || quotes.is_some_and(meaningful)
-            || references.is_some_and(meaningful)
-            || !attachment_ids.is_empty()
-            || !image_ids.is_empty()
-            || !video_ids.is_empty()
-            || [Some(config), raw_settings, stored_settings, metadata]
-                .into_iter()
-                .flatten()
-                .any(|settings| {
-                    check_external_runtime_interactive_only(settings, false, false)
-                        || settings
-                            .get("chatMode")
-                            .is_some_and(|mode| meaningful(mode) && mode != "chat")
-                })
-        {
-            return unsupported(&format!(
-                "{vendor} requires an interactive standard text Turn"
-            ));
+        // Name the exact blocker instead of one opaque refusal. Ordinary
+        // project chats (project roots only) are admitted — their workspace
+        // becomes the runtime cwd; true coordinator/worker roles are not
+        // project_ordinary and stay refused until lead-purpose admission.
+        let sources: Vec<&Map<String, Value>> = [Some(config), raw_settings, stored_settings, metadata]
+            .into_iter()
+            .flatten()
+            .collect();
+        let blocker: Option<String> = if coordinator_required {
+            Some(format!(
+                "{vendor} cannot run as a project coordinator yet; use a standard chat for {vendor} models, or a native model for this lead conversation"
+            ))
+        } else if parsed.get("laneId").is_some_and(|lane| lane != "main") {
+            Some(format!("{vendor} requires the main lane"))
+        } else if text.trim().is_empty() {
+            Some(format!("{vendor} requires a text message"))
+        } else if !attachment_ids.is_empty() || !image_ids.is_empty() || !video_ids.is_empty() {
+            Some(format!(
+                "{vendor} turns do not support attachments yet; resend as plain text or switch to a native model"
+            ))
+        } else if sources.iter().any(|settings| {
+            settings
+                .get("chatMode")
+                .is_some_and(|mode| meaningful(mode) && mode != "chat")
+        }) {
+            Some(format!(
+                "{vendor} requires chat mode; switch this conversation's mode to chat first"
+            ))
+        } else if sources.iter().any(|settings| {
+            check_external_runtime_interactive_only(settings, false, false)
+        }) {
+            Some(format!(
+                "{vendor} does not run inside flows, autopilot or scheduled work yet; use a standard chat turn"
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = blocker {
+            return unsupported(&reason);
         }
         if is_opencode {
             // The CLI owns its credential (or anonymous free tier); Tofu only

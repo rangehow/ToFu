@@ -984,6 +984,28 @@ impl NativeExecution {
 }
 
 impl NativeExecution {
+    /// Startup handshake: this server build can execute Antigravity and
+    /// OpenCode CLI turns, but only a resident engine advertising the
+    /// matching capabilities can run them. Warn once at boot (instead of
+    /// failing silently per feature later) when the paired engine predates
+    /// this build; native turns are unaffected, so startup still proceeds.
+    pub(crate) fn log_capability_handshake(&self) {
+        if self.resident_control.is_none() || self.compaction_storage.is_none() {
+            return;
+        }
+        for capability in [
+            tofu_oauth::antigravity::RESIDENT_CAPABILITY,
+            tofu_oauth::opencode::RESIDENT_CAPABILITY,
+        ] {
+            if !self.resident_turn_ready(capability) {
+                eprintln!(
+                    "tofu-server: runtime handshake: resident engine does not advertise {capability}; \
+                     CLI turns are unavailable until the runtime generation is updated"
+                );
+            }
+        }
+    }
+
     fn resident_turn_ready(&self, capability: &str) -> bool {
         let (Some(path), Some((storage, _))) = (&self.resident_control, &self.compaction_storage)
         else {

@@ -500,9 +500,8 @@ generation builds, which materialize the committed revision), a server-only
 restart that kept the old engine, and live-checkout frontend assets served
 beside older binaries. Fixes landed: ordinary project chats are admitted
 for ACP turns with named blockers instead of one opaque refusal; the
-manager serves the generation snapshot's own `static/` + `index.html`
-(`TOFU_FRONT_STATIC`/`TOFU_FRONT_INDEX` pinned by `PreparedRuntime::apply`
-unless the operator set them); `server-config` carries a `runtime` block
+server logs a startup capability handshake against the resident engine,
+and `server-config` carries a `runtime` block
 (`generation`, `sourceRevision`, `antigravityReady`, `opencodeReady`) so
 surfaces can distinguish a missing CLI from an outdated engine; picker and
 settings-card stale-engine states render an explicit "runtime outdated"

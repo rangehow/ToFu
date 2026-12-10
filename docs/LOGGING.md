@@ -1221,7 +1221,15 @@ cross at matching severity, the `integrity_fence` target crosses at any level
 warnings stay at DEBUG. The mirror logs in the process that owns the child. Both
 owners, the API host and, in a manager deployment, the native storage host ("The
 native storage host's logs"), send it to `app.log`, and from WARNING to
-`error.log` and the incident index.
+`error.log` and the incident index. Every refused storage request also leaves
+one `request_error` ERROR record in the engine log (`operation=… code=…
+retryable=… correlation_id=… message=…`, the message carrying the validation
+fence literal when one fired), so a client-side bare-code refusal such as
+`database_protocol_error` can be matched to the exact request and fence
+server-side; client tool results carry the same fields via
+`StorageError::diagnostic()`. Payload refusals are wrapped at the execution
+boundary with their operation name (field-level validation fences keep their
+detail), so no `database_protocol_error` reaches a client as a bare code.
 `timestamp` is the engine's wall-clock emit instant in RFC 3339 UTC with
 milliseconds and a `+00:00` offset, the incident index form (for example
 `2026-11-01T09:27:30.172+00:00`). A duration record (`authority_hold`, a

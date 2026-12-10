@@ -348,6 +348,32 @@ impl StoreFormatTracker {
         })
     }
 
+    /// Persists the initial watermark when the file is absent. Open paths
+    /// call this after a legacy store's header scans proved every loose
+    /// block and segment is at a supported version, so the next open takes
+    /// the O(1) watermark path instead of rescanning every header forever.
+    /// Best-effort: a failed write leaves the store unmarked and the next
+    /// open simply scans again.
+    pub(crate) fn persist_initial_if_absent(&self) {
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        if guard.file_exists {
+            return;
+        }
+        let manifest = guard.manifest.clone();
+        match write_initial_manifest(&self.data_dir, self.vfs.as_ref(), &manifest) {
+            Ok(()) => {
+                guard.file_exists = true;
+            }
+            Err(error) => crate::engine_log::warn(
+                "store_format",
+                &format!("step=initial_manifest_unpersisted error={error}"),
+            ),
+        }
+    }
+
     /// Ensures `store-format.v1` durably records at least `version` for loose
     /// blocks before a block of that version is renamed into place.
     pub(crate) fn record_loose_block_version(
@@ -516,6 +542,33 @@ fn persist_update(
     sync_all_barrier(file.as_mut())?;
     guard.manifest = updated;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::RealVfs;
+
+    #[test]
+    fn scanned_legacy_store_persists_its_watermark_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let vfs: Arc<dyn Vfs> = Arc::new(RealVfs);
+        assert!(StoreFormatManifest::load(directory.path(), vfs.as_ref())
+            .unwrap()
+            .is_none());
+        let tracker = StoreFormatTracker::from_loaded(directory.path(), Arc::clone(&vfs), None);
+        tracker.persist_initial_if_absent();
+        let loaded = StoreFormatManifest::load(directory.path(), vfs.as_ref())
+            .unwrap()
+            .expect("watermark persisted after the scan");
+        assert_eq!(loaded, StoreFormatManifest::initial());
+        // A second call is a no-op: the loaded manifest is unchanged.
+        tracker.persist_initial_if_absent();
+        let reloaded = StoreFormatManifest::load(directory.path(), vfs.as_ref())
+            .unwrap()
+            .expect("watermark still present");
+        assert_eq!(reloaded, loaded);
+    }
 }
 
 #[cfg(test)]

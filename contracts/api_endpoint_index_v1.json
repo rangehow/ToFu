@@ -13822,26 +13822,6 @@
     },
     {
       "method": "POST",
-      "path": "/api/v4/project/undo-all",
-      "transport": "http",
-      "responseContract": "tofu.api/v4",
-      "summary": "Undo every pending file modification in ONE project",
-      "tags": [
-        "project"
-      ],
-      "scope": "",
-      "public": false,
-      "requiredScopes": null,
-      "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/projects.rs",
-      "handler": "project_undo_all",
-      "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/projects.rs"
-      ],
-      "legacyOwner": "routes/api_v1/project.py"
-    },
-    {
-      "method": "POST",
       "path": "/api/v4/project/upload",
       "transport": "http",
       "responseContract": "tofu.api/v4",

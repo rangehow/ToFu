@@ -3187,11 +3187,12 @@
             .iter()
             .filter(|operation| matches!(operation, Operation::Read))
             .count();
-        // Carried-first replay touches only LOCK/CONTROL/store-format.v1/active.wal:
-        // the file operation count of a reopen must never scale with the number
-        // of WAL-carried block references (one open+read each on the old path).
+        // Carried-first replay touches only LOCK/CONTROL/store-format.v1/
+        // recovery-witness.cache/active.wal: the file operation count of a
+        // reopen must never scale with the number of WAL-carried block
+        // references (one open+read each on the old path).
         assert!(
-            opens <= 5 && reads <= 4,
+            opens <= 6 && reads <= 4,
             "reopen probed loose files: opens={opens} reads={reads}"
         );
         for (payload, block_id) in payloads.iter().zip(block_ids.iter()) {

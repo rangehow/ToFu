@@ -10,8 +10,6 @@ use crate::authority_gc::AuthorityGarbageCollectionBudget;
 use crate::entity::EntityKey;
 #[cfg(test)]
 use crate::generated_storage_operations::STORAGE_SCHEMA_VERSION;
-#[cfg(test)]
-use crate::generated_tofudb_ir::EVENT_FORMAT_VERSION;
 use crate::generated_tofudb_ir::EXECUTABLE_STORAGE_OPERATIONS;
 #[cfg(test)]
 #[cfg(test)]
@@ -130,15 +128,26 @@ fn execute_system_reclaim(
     if let Some(handle) = &handle {
         handle.request_expedited_epoch();
     }
-    let metrics = handle.map(|handle| handle.metrics()).unwrap_or_default();
+    let metrics = handle.as_ref().map(|handle| handle.metrics());
+    // Report why no epoch will run instead of success-shaped zeros: a
+    // collector held by the owner's storage-reclaim task refuses
+    // doorbells, and without a running collector only the offline CLI
+    // reclaims. Cumulative totals stay process-lifetime either way.
+    let (offline_required, reason_code, more_candidates, held) = match &metrics {
+        None => (true, json!("collector_not_running"), false, false),
+        Some(metrics) if metrics.held => (false, json!("held_by_scheduler_task"), true, true),
+        Some(metrics) => (false, Value::Null, metrics.epoch_in_progress, false),
+    };
+    let metrics = metrics.unwrap_or_default();
     canonical_json(&json!({
         "reclaimed": metrics.total_reclaimed_blocks,
         "reclaimed_bytes": metrics.total_reclaimed_bytes,
         "backend": "tofu-db",
-        "more_candidates": metrics.epoch_in_progress,
+        "more_candidates": more_candidates,
         "budget_ms": budget_ms,
-        "offline_required": false,
-        "reason_code": null,
+        "offline_required": offline_required,
+        "reason_code": reason_code,
+        "held": held,
         "statistics_complete": metrics.epochs_completed > 0,
         "epochs_completed": metrics.epochs_completed,
         "epoch_in_progress": metrics.epoch_in_progress,
@@ -179,8 +188,10 @@ pub(crate) fn execute_admitted_request_with_notices(
         return Err(SemanticExecutionError::UnsupportedOperation);
     }
     if admitted.operation.name == "system.reclaim" {
+        let operation = admitted.operation.name;
         return execute_system_reclaim(database, admitted, authority_gc_budget)
-            .map(crate::transaction_ir::IrResponse::unverified);
+            .map(crate::transaction_ir::IrResponse::unverified)
+            .map_err(|error| error.with_operation_context(operation));
     }
     execute_admitted_request_inner(database, admitted, now_unix_ms, notices)
 }
@@ -229,7 +240,9 @@ fn execute_admitted_request_inner(
             .saturating_sub(now_unix_ms),
     );
     if admitted.operation.name == "conversation.diagnostic" {
-        let ir = crate::turn::diagnostic::compile(admitted)?;
+        let operation = admitted.operation.name;
+        let ir = crate::turn::diagnostic::compile(admitted)
+            .map_err(|error| error.with_operation_context(operation))?;
         return crate::transaction_ir::execute_transaction_ir_with_deadline(
             database,
             &ir,
@@ -237,18 +250,23 @@ fn execute_admitted_request_inner(
             deadline_budget,
         )
         .map_err(crate::turn::diagnostic::map_error)
+        .map_err(|error| error.with_operation_context(operation))
         .map(crate::transaction_ir::IrResponse::unverified);
     }
-    let ir = compile_admitted_transaction(admitted, now_unix_ms)?;
+    let operation = admitted.operation.name;
+    let ir = compile_admitted_transaction(admitted, now_unix_ms)
+        .map_err(|error| error.with_operation_context(operation))?;
     let mut response = crate::transaction_ir::execute_transaction_ir_with_json_proof(
         database,
         &ir,
         notices,
         deadline_budget,
     )
-    .map_err(map_storage_error)?;
+    .map_err(map_storage_error)
+    .map_err(|error| error.with_operation_context(operation))?;
     if admitted.operation.name.starts_with("desktop.egress_agent.") {
-        validate_desktop_response(&response)?;
+        validate_desktop_response(&response)
+            .map_err(|error| error.with_operation_context(operation))?;
     } else if response.json_proven() {
         crate::request_profile::work(crate::request_profile::Work::JsonResponseProofReuse, 1);
         crate::request_profile::work(

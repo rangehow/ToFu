@@ -17,6 +17,9 @@ crate-type = ["rlib"]
 # directly).
 default = []
 
+[dev-dependencies]
+serde_json = { workspace = true, features = ["preserve_order"] }
+
 [dependencies]
 serde_json = { workspace = true, features = ["preserve_order"] }
 regex.workspace = true

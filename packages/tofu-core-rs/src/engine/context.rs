@@ -3,8 +3,9 @@
 //! `tofu-engine serve`.
 //!
 //! Composes the pure policy in [`super::compaction`] with:
-//! - Deterministic CJK/ASCII calibrated token estimation matching
-//!   `packages/tofu-compaction/src/tokens.rs`,
+//! - Deterministic calibrated token estimation (ASCII chars/4, CJK
+//!   1.5/char, dense base64-like runs at full length; see
+//!   [`estimate_text_tokens`]),
 //! - L1 large tool-result offloading to owner-scoped durable artifacts
 //!   (`subagent_artifact_v1` in `tofu-db`), keeping a bounded head+tail preview
 //!   with exact `artifact_id` pointer and emitting contracted `tool_compacted`
@@ -118,23 +119,60 @@ pub trait ScheduledSummarySource: Send + Sync {
     fn end_reply_retry(&self) {}
 }
 
-/// Calibrated fast token estimator (CJK ~1.5 tokens/char, ASCII ~0.25 tokens/char).
+/// Calibrated fast token estimator for engine admission: ASCII prose at
+/// roughly chars/4, non-ASCII (CJK) at 1.5 tokens/char, and dense
+/// base64-like runs (long high-entropy alphanumeric runs) at full length
+/// — a plain chars/4 estimator undercounts those several-fold for
+/// serving tokenizers, which caused the historical fatal-loop overflow.
+/// This intentionally differs from `tofu_compaction`'s
+/// `cheap_estimate_text` (chars/3): admission ceilings, tool-schema
+/// floors, and preserve budgets in this module are calibrated in these
+/// units, and delegating to the /3 heuristic inflated tool schemas past
+/// small windows (`ToolSchemaFloor` refusals on otherwise valid routes).
+/// Message framing overhead is added by [`estimate_message_tokens`].
 pub fn estimate_text_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
     }
     let mut ascii_chars: u64 = 0;
     let mut non_ascii_chars: u64 = 0;
+    let mut dense_chars: u64 = 0;
+    let mut run_len: u64 = 0;
+    let mut seen = [false; 128];
+    let mut touched: Vec<u8> = Vec::new();
+    let mut flush_run = |run_len: u64, touched: &mut Vec<u8>, seen: &mut [bool; 128]| {
+        if run_len >= 40 && touched.len() >= 16 {
+            dense_chars += run_len;
+        }
+        for byte in touched.drain(..) {
+            seen[byte as usize] = false;
+        }
+    };
     for ch in text.chars() {
         if ch.is_ascii() {
             ascii_chars += 1;
         } else {
             non_ascii_chars += 1;
         }
+        if ch.is_ascii_alphanumeric() || ch == '+' || ch == '/' || ch == '=' {
+            let byte = ch as u8;
+            if !seen[byte as usize] {
+                seen[byte as usize] = true;
+                touched.push(byte);
+            }
+            run_len += 1;
+        } else if run_len > 0 {
+            flush_run(run_len, &mut touched, &mut seen);
+            run_len = 0;
+        }
     }
-    let ascii_tok = ascii_chars.div_ceil(4);
+    if run_len > 0 {
+        flush_run(run_len, &mut touched, &mut seen);
+    }
+    let plain_ascii = ascii_chars.saturating_sub(dense_chars);
+    let ascii_tok = plain_ascii.div_ceil(4);
     let non_ascii_tok = (non_ascii_chars * 3).div_ceil(2);
-    (ascii_tok + non_ascii_tok).max(1)
+    (ascii_tok + non_ascii_tok + dense_chars).max(1)
 }
 
 /// Estimate tokens of one engine [`Message`] including role & tool-call framing overhead.
@@ -333,29 +371,41 @@ fn retain_folded_human_history(
 }
 
 /// Build the summarization prompt reading original source evidence (never L1 previews).
-pub fn build_summary_prompt(source_units: &[Message]) -> Vec<Message> {
-    let mut transcript = String::new();
-    for msg in source_units {
-        transcript.push_str(&format!("[{}]: {}\n", msg.role.as_str(), msg.content));
-        for call in &msg.tool_calls {
-            transcript.push_str(&format!(
-                "  -> tool_call {}({})\n",
-                call.name, call.arguments
-            ));
+pub fn build_summary_prompt(source_units: &[Message], input_token_budget: u64) -> Vec<Message> {
+    // Bounded by construction: the shared compaction prompt formatter
+    // (`tofu_compaction::prompt`) renders the segment with elision —
+    // user requests verbatim, tool results as bounded evidence receipts,
+    // middle assistant turns dropped first. The previous implementation
+    // concatenated the whole segment unbounded, so an over-window summary
+    // input could only fail at the provider. The estimator itself is the
+    // post-check: while the rendered prompt still exceeds the input
+    // window, halve the character budget and re-render. User content is
+    // never elided, so the loop terminates at the user-only rendering;
+    // callers refuse typed when even that exceeds the window.
+    let serialized = serialize_messages(source_units);
+    let serialized = serialized.as_array().cloned().unwrap_or_default();
+    let system = Message::text(
+        Role::System,
+        "You are a precise conversation context compactor. Summarize the prior conversation \
+         history concisely while preserving every concrete decision, file path, symbol name, \
+         error message, tool outcome, and pending goal. Do not call tools.",
+    );
+    let mut char_budget = (input_token_budget as usize).saturating_mul(3);
+    loop {
+        let (formatted, _, _) =
+            tofu_compaction::prompt::format_messages_for_summary(&serialized, Some(char_budget));
+        let prompt = vec![
+            system.clone(),
+            Message::text(
+                Role::User,
+                format!("Summarize the following conversation segment:\n\n{formatted}"),
+            ),
+        ];
+        if estimate_messages_tokens(&prompt) <= input_token_budget || char_budget == 0 {
+            return prompt;
         }
+        char_budget /= 2;
     }
-    vec![
-        Message::text(
-            Role::System,
-            "You are a precise conversation context compactor. Summarize the prior conversation \
-             history concisely while preserving every concrete decision, file path, symbol name, \
-             error message, tool outcome, and pending goal. Do not call tools.",
-        ),
-        Message::text(
-            Role::User,
-            format!("Summarize the following conversation segment:\n\n{transcript}"),
-        ),
-    ]
 }
 
 /// A scheduled text view folds whole request/reply pairs. The latest
@@ -424,7 +474,13 @@ pub enum ContextEnforcement {
         compacted: bool,
         events: Vec<(&'static str, Value)>,
     },
-    Refused(Refusal),
+    /// Refusals carry their events too, so a failed compaction settles
+    /// its opening event with an honest failed receipt instead of the
+    /// event vanishing with the refusal.
+    Refused {
+        refusal: Refusal,
+        events: Vec<(&'static str, Value)>,
+    },
     Cancelled,
 }
 
@@ -461,7 +517,10 @@ pub fn enforce_context_before_round(
         return if scheduled.is_some() {
             original_view()
         } else {
-            ContextEnforcement::Refused(refusal)
+            ContextEnforcement::Refused {
+                refusal,
+                events: Vec::new(),
+            }
         };
     }
     if cancel.is_cancelled()
@@ -478,7 +537,8 @@ pub fn enforce_context_before_round(
     {
         let preserve = preserve_budget_tokens.min(budget.hard_ceiling / 2).max(64);
         plan_compaction_candidate(messages, preserve, preserve).map(|candidate| {
-            let prompt = build_summary_prompt(candidate.summary_input());
+            let input_window = budget.context_window.saturating_sub(budget.output_tokens);
+            let prompt = build_summary_prompt(candidate.summary_input(), input_window);
             (candidate, prompt)
         })
     } else {
@@ -488,12 +548,32 @@ pub fn enforce_context_before_round(
         return if scheduled.is_some() || matches!(admission, Admission::Admit) {
             original_view()
         } else {
-            ContextEnforcement::Refused(Refusal::StillOverCeiling {
-                total_tokens: tokens_before,
-                hard_ceiling: budget.hard_ceiling,
-            })
+            ContextEnforcement::Refused {
+                refusal: Refusal::StillOverCeiling {
+                    total_tokens: tokens_before,
+                    hard_ceiling: budget.hard_ceiling,
+                },
+                events: Vec::new(),
+            }
         };
     };
+    // The bounded prompt builder already elides to the input window when
+    // it can; if verbatim user content alone still does not fit, refuse
+    // typed here instead of sending an over-window summary request to
+    // the provider (scheduled summaries already fit-checked upstream).
+    if scheduled.is_none() {
+        let input_window = budget.context_window.saturating_sub(budget.output_tokens);
+        let prompt_tokens = estimate_messages_tokens(&prompt);
+        if prompt_tokens > input_window {
+            return ContextEnforcement::Refused {
+                refusal: Refusal::StillOverCeiling {
+                    total_tokens: prompt_tokens,
+                    hard_ceiling: input_window,
+                },
+                events: Vec::new(),
+            };
+        }
+    }
     let trigger = if scheduled.is_some() {
         "manual"
     } else {
@@ -559,15 +639,20 @@ pub fn enforce_context_before_round(
             Ok(text) => text.clone(),
             Err(_) => String::new(),
         };
+        // The receipt is built from the verdict that actually happened:
+        // "completed" only on the adoption path. A failed summary settles
+        // with an honest failed receipt (below) instead of claiming
+        // completion before the outcome is known.
         let mut receipt_obj = serde_json::Map::new();
-        receipt_obj.insert("format".into(), json!("tofu.compaction-receipt/v1"));
-        receipt_obj.insert("status".into(), json!("completed"));
-        receipt_obj.insert("trigger".into(), json!(trigger));
-        receipt_obj.insert("model".into(), json!(model));
-        receipt_obj.insert("tokensBefore".into(), json!(tokens_before as i64));
+        let mut failure_code: Option<String> = None;
 
         let adoption_res = match candidate.adoption(verdict, cfg.checklist.as_ref()) {
             Ok(pending) => {
+                receipt_obj.insert("format".into(), json!("tofu.compaction-receipt/v1"));
+                receipt_obj.insert("status".into(), json!("completed"));
+                receipt_obj.insert("trigger".into(), json!(trigger));
+                receipt_obj.insert("model".into(), json!(model));
+                receipt_obj.insert("tokensBefore".into(), json!(tokens_before as i64));
                 let candidate_tokens =
                     estimate_messages_tokens(&pending.view) + cfg.tool_schema_tokens;
                 // A candidate still above the physical ceiling cannot be
@@ -596,9 +681,27 @@ pub fn enforce_context_before_round(
                 let archived = store.save_compaction_archive(&archive_doc);
                 pending.commit(archived, fits, messages)
             }
-            Err(failure) => CompactionResult::Kept {
-                failure: Some(failure.code().to_owned()),
-            },
+            Err(failure) => {
+                failure_code = Some(failure.code().to_owned());
+                let mut failed = super::compaction::failed_attempt_receipt(trigger, failure)
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                failed.insert(
+                    "schemaVersion".into(),
+                    json!(tofu_compaction::receipt::COMPACTION_RECEIPT_SCHEMA_VERSION),
+                );
+                failed.insert("format".into(), json!("tofu.compaction-receipt/v1"));
+                failed.insert("model".into(), json!(model));
+                failed.insert("tokensBefore".into(), json!(tokens_before as i64));
+                failed.insert("tokensAfter".into(), json!(tokens_before as i64));
+                failed.insert("msgsBefore".into(), json!(msgs_before));
+                failed.insert("msgsAfter".into(), json!(msgs_before));
+                receipt_obj = failed;
+                CompactionResult::Kept {
+                    failure: Some(failure.code().to_owned()),
+                }
+            }
         };
 
         restore_checklist(messages, cfg.checklist.as_ref());
@@ -607,6 +710,31 @@ pub fn enforce_context_before_round(
             total_tokens: tokens_after,
             tool_schema_tokens: cfg.tool_schema_tokens,
         };
+
+        // Settle the initial compaction event honestly on failure too:
+        // the done event carries the failed receipt (never a completion
+        // claim) on every return path below, scheduled or refused.
+        if failure_code.is_some() {
+            events.push((
+                "compaction_done",
+                json!({
+                    "archiveId": archive_id,
+                    "convId": cfg.conversation_id,
+                    "trigger": trigger,
+                    "tokensBefore": tokens_before as i64,
+                    "tokensAfter": tokens_after as i64,
+                    "tokenCountKind": "estimated",
+                    "msgsBefore": msgs_before,
+                    "msgsAfter": messages.len() as i64,
+                    "reductionPct": tofu_compaction::common::reduction_pct(
+                        tokens_before as i64,
+                        tokens_after as i64,
+                    ),
+                    "roundNum": i64::from(round_num.saturating_sub(1)),
+                    "receipt": Value::Object(receipt_obj.clone()),
+                }),
+            ));
+        }
 
         // A scheduled summary is optional. Its quote does not change
         // ordinary reply admission if no working view was adopted.
@@ -648,13 +776,14 @@ pub fn enforce_context_before_round(
                     events,
                 }
             }
-            Admission::Refuse(refusal) => ContextEnforcement::Refused(refusal),
-            Admission::CompactionRequired { .. } => {
-                ContextEnforcement::Refused(Refusal::CompactionFailed {
+            Admission::Refuse(refusal) => ContextEnforcement::Refused { refusal, events },
+            Admission::CompactionRequired { .. } => ContextEnforcement::Refused {
+                refusal: Refusal::CompactionFailed {
                     reason: SummaryFailure::Incomplete.code().to_owned(),
                     total_tokens: tokens_after,
-                })
-            }
+                },
+                events,
+            },
         }
     }
 }
@@ -664,8 +793,8 @@ fn scheduled_summary_prompt<M: std::borrow::Borrow<Message>>(
     budget: &AdmissionBudget,
 ) -> Option<(CompactionCandidate, Vec<Message>)> {
     let candidate = scheduled_text_candidate(messages, budget)?;
-    let prompt = build_summary_prompt(candidate.summary_input());
     let input_window = budget.context_window.saturating_sub(budget.output_tokens);
+    let prompt = build_summary_prompt(candidate.summary_input(), input_window);
     (estimate_messages_tokens(&prompt) <= input_window).then_some((candidate, prompt))
 }
 
@@ -762,6 +891,99 @@ mod tests {
     }
 
     #[test]
+    fn text_estimator_is_calibrated_and_dense_aware() {
+        // Admission-calibrated contract: ASCII prose at chars/4 and CJK
+        // at 1.5/char (the units admission ceilings and tool-schema
+        // floors are calibrated in), while dense/high-entropy runs are
+        // counted at full length — a plain chars/4 estimator undercounts
+        // base64 several-fold for serving tokenizers (the historical
+        // fatal-loop failure mode), so this pins the property.
+        let dense = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".repeat(4);
+        assert_eq!(estimate_text_tokens(""), 0);
+        assert_eq!(estimate_text_tokens("abcd"), 1);
+        assert_eq!(estimate_text_tokens("abcdefgh"), 2);
+        // 16 CJK chars at 1.5 tokens/char.
+        assert_eq!(
+            estimate_text_tokens(&"你好世界这是一段中文文本用于估算"),
+            24
+        );
+        let dense_cost = estimate_text_tokens(&dense);
+        assert!(
+            dense_cost >= dense.len() as u64 / 2,
+            "dense run undercounted: {dense_cost} for {} chars",
+            dense.len()
+        );
+        // Message framing is additive on top of the calibrated text estimate.
+        let bare = Message::text(Role::User, "hello");
+        let with_call = Message {
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "run_command".into(),
+                arguments: "{}".into(),
+            }],
+            ..bare.clone()
+        };
+        assert!(estimate_message_tokens(&with_call) > estimate_message_tokens(&bare));
+        assert_eq!(estimate_text_tokens(""), 0);
+    }
+
+    #[test]
+    fn summary_prompt_is_bounded_preserves_users_and_bounds_tool_evidence() {
+        // The summary dispatch must never receive an over-window prompt:
+        // middle assistant/tool bulk elides, user requests survive
+        // verbatim, and tool results arrive as bounded evidence previews.
+        let tool_bulk = format!("HEAD-MARKER {} TAIL-MARKER", "t".repeat(60_000));
+        let source = vec![
+            Message::text(Role::System, "internal policy"),
+            Message::text(Role::User, "OPENING-REQUEST verbatim"),
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "run_command".into(),
+                    arguments: "{\"command\":\"tests\"}".into(),
+                }],
+                ..Message::default()
+            },
+            Message::tool_result("c1", &tool_bulk),
+            Message::text(
+                Role::Assistant,
+                format!("middle bulk {}", "a".repeat(60_000)),
+            ),
+            Message::text(Role::User, "LATEST-REQUEST verbatim"),
+        ];
+        for budget in [8_000u64, 2_000, 500] {
+            let prompt = build_summary_prompt(&source, budget);
+            let rendered: String = prompt.iter().map(|m| m.content.as_str()).collect();
+            assert!(
+                rendered.contains("OPENING-REQUEST verbatim"),
+                "budget {budget}"
+            );
+            assert!(
+                rendered.contains("LATEST-REQUEST verbatim"),
+                "budget {budget}"
+            );
+            assert!(
+                estimate_messages_tokens(&prompt) <= budget,
+                "prompt over budget {budget}: {} tokens",
+                estimate_messages_tokens(&prompt)
+            );
+            // Tool evidence is present but bounded: its head survives
+            // while the 60k bulk does not.
+            assert!(rendered.contains("HEAD-MARKER"), "budget {budget}");
+            assert!(
+                !rendered.contains(&"t".repeat(10_000)),
+                "tool bulk must be elided/bounded at budget {budget}"
+            );
+            assert!(
+                rendered.len() < tool_bulk.len(),
+                "rendered prompt must shrink the evidence at budget {budget}"
+            );
+        }
+    }
+
+    #[test]
     fn large_tool_result_offloads_to_artifact_and_preserves_head_and_tail() {
         struct MockOffload;
         impl ArtifactOffloadPort for MockOffload {
@@ -783,5 +1005,133 @@ mod tests {
         assert!(notice.preview.ends_with("END"));
         assert!(notice.preview.contains("read_artifact"));
         assert!(notice.compacted_chars < notice.original_chars);
+    }
+
+    #[test]
+    fn failed_summary_settles_with_typed_failed_receipt_not_completed() {
+        use crate::engine::cancel::CancelToken;
+        use crate::engine::ports::ProviderPort;
+        use crate::engine::ports::StreamItem;
+        use crate::engine::types::ProviderOutcome;
+        use std::sync::Arc;
+
+        struct FixedOutcome(ProviderOutcome);
+        impl ProviderPort for FixedOutcome {
+            fn stream(
+                &self,
+                _request: &ProviderRequest,
+                _on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                self.0.clone()
+            }
+        }
+
+        fn over_window_view() -> Vec<Arc<Message>> {
+            vec![
+                Arc::new(Message::text(Role::System, "system policy")),
+                Arc::new(Message::text(Role::User, "opening request")),
+                Arc::new(Message::text(
+                    Role::Assistant,
+                    format!("settled evidence {}", "detail ".repeat(6_000)),
+                )),
+                Arc::new(Message::text(Role::User, "latest request")),
+            ]
+        }
+
+        let cfg = ContextBudgetConfig::new("conv-1", 16_000, 2_000);
+        let store = crate::engine::memory_store::MemoryStore::new();
+
+        // Auth refusal: typed permission cause, refusal carries it, and the
+        // compaction_done event settles with a FAILED receipt (the initial
+        // compaction event must never be left claiming completion).
+        let auth_provider = FixedOutcome(ProviderOutcome::HttpError {
+            status: 401,
+            detail: "unauthorized".into(),
+            partial_text: String::new(),
+        });
+        let mut messages = over_window_view();
+        let original_len = messages.len();
+        let mut usage = None;
+        let result = enforce_context_before_round(
+            &cfg,
+            "model",
+            1,
+            &mut messages,
+            &auth_provider,
+            &store,
+            &CancelToken::new(),
+            &mut usage,
+            None,
+        );
+        match &result {
+            ContextEnforcement::Refused { refusal, events } => {
+                match refusal {
+                    Refusal::CompactionFailed { reason, .. } => {
+                        assert_eq!(reason, "summary_permission_denied");
+                    }
+                    other => panic!("expected CompactionFailed, got {other:?}"),
+                }
+                // The opening compaction event settles with a FAILED
+                // receipt carried on the refusal — never a completion claim.
+                let done = events
+                    .iter()
+                    .find(|(name, _)| *name == "compaction_done")
+                    .expect("failed done event");
+                assert_eq!(done.1["receipt"]["status"], "failed");
+                assert_eq!(
+                    done.1["receipt"]["outcomeReason"],
+                    "summary_permission_denied"
+                );
+                assert_eq!(done.1["receipt"]["summary"]["accepted"], json!(false));
+                assert_eq!(
+                    done.1["receipt"]["summary"]["failure"]["code"],
+                    "summary_permission_denied"
+                );
+            }
+            other => panic!("expected typed refusal, got {other:?}"),
+        }
+        assert_eq!(
+            messages.len(),
+            original_len,
+            "failed compaction adopts nothing"
+        );
+
+        // Success path still completes with the completed receipt shape.
+        let ok_provider = FixedOutcome(ProviderOutcome::Completed {
+            text: "## Objective\nDone".into(),
+            tool_calls: Vec::new(),
+            finish_reason: "stop".into(),
+            usage: json!({}),
+            reasoning_blocks: Vec::new(),
+        });
+        let mut messages = over_window_view();
+        let mut usage = None;
+        let result = enforce_context_before_round(
+            &cfg,
+            "model",
+            1,
+            &mut messages,
+            &ok_provider,
+            &store,
+            &CancelToken::new(),
+            &mut usage,
+            None,
+        );
+        match result {
+            ContextEnforcement::Admitted { compacted, events } => {
+                assert!(compacted, "verified summary adopted");
+                let done = events
+                    .iter()
+                    .find(|(name, _)| *name == "compaction_done")
+                    .expect("done event");
+                assert_eq!(done.1["receipt"]["status"], "completed");
+                assert!(
+                    done.1["tokensAfter"].as_u64().unwrap()
+                        < done.1["tokensBefore"].as_u64().unwrap()
+                );
+            }
+            other => panic!("expected admitted compaction, got {other:?}"),
+        }
     }
 }

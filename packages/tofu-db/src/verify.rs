@@ -380,9 +380,8 @@ fn verify_authority_timed(
         if let Some(index_id) = reference.payload_index_block_id {
             let checked = (|| -> io::Result<()> {
                 let source = blocks.get(reference.block_id)?;
-                let expected =
-                    crate::history_payload::SegmentIndex::build(&source, reference)?.encode()?;
-                if blocks.get(index_id)? != expected {
+                let rebuilt = crate::history_payload::SegmentIndex::build(&source, reference)?;
+                if !rebuilt.matches_stored(&blocks.get(index_id)?) {
                     return Err(invalid_data(
                         "history payload offset index disagrees with authenticated source",
                     ));

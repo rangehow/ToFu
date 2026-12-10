@@ -65,16 +65,6 @@ pub trait StorageProjection: Send + Sync {
     ) -> Result<PreparedTurnEvent, StoreError>;
 }
 
-/// Field-level `set` operations covering every key of a full projection.
-/// Unlike a root replacement, field patches preserve stored keys the
-/// producer does not carry (notably the authority-synthesized segments).
-pub(crate) fn field_patch_operations(projection: &Map<String, Value>) -> Vec<Value> {
-    projection
-        .iter()
-        .map(|(key, value)| json!({"op": "set", "path": [key], "value": value}))
-        .collect()
-}
-
 pub trait SteerRequeue: Send + Sync {
     /// Commit delivered records through the existing projection owner before
     /// the session forgets its pending carriers.

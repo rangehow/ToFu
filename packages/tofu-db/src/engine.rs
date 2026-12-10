@@ -790,6 +790,14 @@ impl Engine {
             // Inline-only WAL deltas need the same verified root point reads
             // as an empty window. Unrelated packed history must not tax open.
             Default::default()
+        } else if state.payload_manifest_block_id.is_some_and(|manifest_id| {
+            blocks.recovery_witness_matches(manifest_id, state.durable_sequence)
+        }) {
+            // The last catalog publication witnessed exactly the catalog
+            // CONTROL still names: presence was proven at commit time, so
+            // reopen skips the catalog-wide index pass entirely and
+            // restages carried payloads from the WAL (lever 2).
+            blocks.prepare_witnessed_carried_recovery(recovery_ids)
         } else {
             blocks.prepare_carried_recovery_until(recovery_ids, should_stop)?
         };
@@ -851,6 +859,13 @@ impl Engine {
                                 "carried payload does not match its block reference",
                             ));
                         }
+                    }
+                    None if carried_recovery.witnessed_present(*block_id) => {
+                        // The recovery witness matched CONTROL's manifest:
+                        // this reference's presence was proven when its
+                        // transaction committed against that catalog, and
+                        // later byte reads still verify through the
+                        // ordinary paths (recovery_witness.rs).
                     }
                     None => match blocks.get_for_recovery(*block_id, &carried_recovery) {
                         Ok(_) => {}
@@ -1590,11 +1605,17 @@ impl Engine {
         self.prepare_append_maintenance(needs_rotation, must_rotate, upcoming_wal_bytes)?;
 
         for transaction in transactions {
-            for payload in &transaction.block_payloads {
+            // Preparation already hashed each payload into `block_ids`;
+            // staging reuses those identities instead of re-hashing.
+            for (id, payload) in transaction
+                .block_ids
+                .iter()
+                .zip(&transaction.block_payloads)
+            {
                 if transaction.deferred {
-                    self.blocks.put_deferred(payload)?;
+                    self.blocks.put_deferred_with_id(*id, payload)?;
                 } else {
-                    self.blocks.put(payload)?;
+                    self.blocks.put_with_id(*id, payload)?;
                 }
             }
         }
@@ -1602,14 +1623,19 @@ impl Engine {
         let first_sequence = self.state.durable_sequence.checked_add(1).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "transaction sequence overflow")
         })?;
-        let authority_state_root = transactions.iter().try_fold(
-            self.state.authority_state_root,
-            |current, transaction| {
-                let envelope =
-                    TransactionEnvelope::decode_skipping_carried(&transaction.encoded_envelope)?;
-                Ok::<_, io::Error>(envelope.authority_state_update.map(Some).unwrap_or(current))
-            },
-        )?;
+        // Decode each envelope once: the same pass folds the authority
+        // state root now and feeds `record_committed` after the append.
+        let mut authority_state_root = self.state.authority_state_root;
+        let mut envelopes = Vec::with_capacity(transactions.len());
+        for transaction in transactions.iter() {
+            let envelope =
+                TransactionEnvelope::decode_skipping_carried(&transaction.encoded_envelope)?;
+            authority_state_root = envelope
+                .authority_state_update
+                .map(Some)
+                .unwrap_or(authority_state_root);
+            envelopes.push(envelope);
+        }
         let hashes =
             match self
                 .wal
@@ -1642,10 +1668,10 @@ impl Engine {
             sealed_log: self.state.sealed_log.clone(),
         };
         let mut results = Vec::with_capacity(transactions.len());
-        for (index, (transaction, record_hash)) in transactions.iter().zip(hashes).enumerate() {
+        for (index, ((transaction, record_hash), envelope)) in
+            transactions.iter().zip(hashes).zip(envelopes).enumerate()
+        {
             let sequence = first_sequence + index as u64;
-            let envelope =
-                TransactionEnvelope::decode_skipping_carried(&transaction.encoded_envelope)?;
             self.record_committed(CommittedTransaction {
                 sequence,
                 record_hash,
@@ -2435,6 +2461,24 @@ impl Engine {
     /// The checkpointed history CONTROL names.
     pub(crate) fn history_manifest(&self) -> Option<&crate::history::HistoryManifest> {
         self.history_manifest.as_ref()
+    }
+
+    /// Page IDs the current history manifest durably published (its
+    /// descendants plus its root): the skip set for the next manifest
+    /// publication, whose unchanged leaves keep their content addresses
+    /// under sequence-aligned grouping (DB-4).
+    fn present_history_pages(&self) -> std::collections::BTreeSet<crate::block::BlockId> {
+        self.history_manifest
+            .as_ref()
+            .map(|manifest| {
+                manifest
+                    .manifest_page_ids
+                    .iter()
+                    .copied()
+                    .chain(self.state.history_manifest_block_id)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn retained_history_first_sequence(&self) -> Option<u64> {
@@ -3293,6 +3337,22 @@ impl Engine {
         self.payload_manifest = Some(manifest);
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CATALOG_CONTROL);
         self.stabilize_control_slots()?;
+        // The manifest is durable in both CONTROL slots; witness it so a
+        // later payload-referencing reopen can skip the catalog-wide
+        // index pass (recovery_witness.rs). Best-effort: a failed save
+        // only costs the next open its full scan.
+        if let Err(error) = self
+            .blocks
+            .record_recovery_witness(manifest_block_id, self.state.durable_sequence)
+        {
+            crate::engine_log::warn(
+                "recovery",
+                &format!(
+                    "step=witness_unrecorded manifest={} error={error}",
+                    manifest_block_id.to_hex()
+                ),
+            );
+        }
         // Best-effort deferred-retirement sweep: the publication is already
         // durable, so a failed unlink retries on a later round (or as an
         // orphan after a restart) instead of latching restart-required.
@@ -3340,12 +3400,11 @@ impl Engine {
             }
             for reference in &manifest.segments {
                 visitor(reference.block_id)?;
-                for transaction in decode_segment(&self.blocks.get(reference.block_id)?, reference)?
-                {
-                    for block_id in transaction.envelope.block_ids {
-                        visitor(block_id)?;
-                    }
-                }
+                crate::history_payload::visit_segment_referenced_block_ids(
+                    &mut |id| self.blocks.get(id),
+                    reference,
+                    &mut |block_id| visitor(block_id),
+                )?;
             }
         }
         for reference in &self.staged_history {
@@ -3643,7 +3702,7 @@ impl Engine {
         };
         let manifest_block_id = {
             let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_MANIFEST);
-            manifest.store(&self.blocks)?
+            manifest.store_skipping_present(&self.blocks, &self.present_history_pages())?
         };
         let next_active_generation = self
             .state
@@ -4059,7 +4118,7 @@ impl Engine {
                 crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
             );
             let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_MANIFEST);
-            manifest.store(&self.blocks)?
+            manifest.store_skipping_present(&self.blocks, &self.present_history_pages())?
         };
         let next_active_generation = self
             .state
@@ -4210,7 +4269,7 @@ impl Engine {
             let _timer = crate::fsync_stats::StageTimer::diagnostic(
                 crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
             );
-            manifest.store(&self.blocks)?
+            manifest.store_skipping_present(&self.blocks, &self.present_history_pages())?
         };
         let next =
             ControlState {
@@ -5388,6 +5447,20 @@ pub(crate) fn publish_prepared_pack_adoption(
     prepared
         .blocks
         .install_payload_manifest(prepared.manifest.clone())?;
+    // Both CONTROL slots now name this catalog; witness it for bounded
+    // reopens exactly like the synchronous publication funnel.
+    if let Err(error) = prepared.blocks.record_recovery_witness(
+        prepared.manifest_block_id,
+        prepared.manifest_next.durable_sequence,
+    ) {
+        crate::engine_log::warn(
+            "recovery",
+            &format!(
+                "step=witness_unrecorded manifest={} error={error}",
+                prepared.manifest_block_id.to_hex()
+            ),
+        );
+    }
     prepared.blocks.retire_staged_payloads(&prepared.packed)?;
     prepared.blocks.flush_pending_subset(&BTreeSet::new())?;
     // Retired sources are parked, not unlinked: a reader holding the

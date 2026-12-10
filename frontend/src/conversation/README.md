@@ -440,7 +440,11 @@ historical artifact summaries containing MCP-prefixed serialized errors. Object
 `toolContent` and results-only evidence follow the existing result-source owner.
 Private artifact references, digests and cursors, malformed/oversized JSON and
 unknown wrappers never become header or tooltip copy; raw evidence stays folded.
-Missing evidence still shows an honest failed verdict, without reexecution.
+Missing evidence still shows an honest failed verdict, without reexecution —
+except on a `returned` effect round, where the handler ran and captured its
+result: an error status then reports the operation's own outcome (a command's
+`exit 1` badge, the program's folded stderr), so the header never invents a
+tool-execution failure for a completed call whose code was wrong.
 
 The generic diagnostic marks its disclosure with `data-tool-failure-evidence="collapsed"`;
 `ui/round-outline.ts` keeps raw envelopes folded while the failure reason and
@@ -451,8 +455,10 @@ interactive/error evidence retains its existing first-paint behavior.
 Known executor wrappers and their duplicated `Arguments received` payload are
 removed before the prose safety check, so a confirmed non-start shows its refusal
 reason instead of a generic instruction or truncated command JSON. Other unsafe
-or unparseable evidence retains the generic fallback. Unknown effects never infer
-a safe retry or execution outcome from that prose. **Alternative rejected:**
+or unparseable evidence retains the generic fallback, except on `returned`
+rounds (`tool-effect-presentation.ts::toolEffectReturned`), which never fall
+back to a tool-failure verdict: the captured result is the evidence. Unknown
+effects never infer a safe retry or execution outcome from that prose. **Alternative rejected:**
 clipping raw JSON still leaks storage metadata and hides useful nested failure
 messages; promoting every diagnostic string would bypass the evidence safety check.
 Specs: `tool-failure-presentation.test.ts`,

@@ -277,7 +277,7 @@ pub(crate) fn encode_history_compaction(
         if let Some(index_id) = reference.payload_index_block_id {
             let source = blocks.get_materialized_uncached(reference.block_id)?;
             let index = crate::history_payload::SegmentIndex::build(&source, reference)?;
-            if index.encode()? != *blocks.get_materialized_shared(index_id)? {
+            if !index.matches_stored(&blocks.get_materialized_shared(index_id)?) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "history promotion offset witness mismatch",
@@ -339,7 +339,17 @@ pub(crate) fn encode_history_compaction(
         payload_index_root_id: routing_id,
         segments,
     };
-    let history_id = history.store(blocks)?;
+    // Pages the previous manifest durably published are not rewritten:
+    // a front-trim slice writes only the changed leaf and its ancestor
+    // path, however large the retained history is (DB-4).
+    let present_pages: std::collections::BTreeSet<_> = prepared
+        .current
+        .manifest_page_ids
+        .iter()
+        .copied()
+        .chain(std::iter::once(prepared.history_id))
+        .collect();
+    let history_id = history.store_skipping_present(blocks, &present_pages)?;
     let payload = changed
         .then(|| PayloadManifest::new(references))
         .transpose()?;
@@ -395,6 +405,21 @@ pub(crate) fn encode_history_compaction(
     // install it outside authority after CONTROL owns the complete catalog.
     if let Some(payload) = &payload {
         blocks.install_payload_manifest(payload.clone())?;
+        // Both CONTROL slots now name this catalog; witness it for bounded
+        // reopens exactly like the synchronous publication funnel.
+        if let Some(manifest_id) = payload_id {
+            if let Err(error) =
+                blocks.record_recovery_witness(manifest_id, published_state.durable_sequence)
+            {
+                crate::engine_log::warn(
+                    "recovery",
+                    &format!(
+                        "step=witness_unrecorded manifest={} error={error}",
+                        manifest_id.to_hex()
+                    ),
+                );
+            }
+        }
         // Replaced sources (including promotions superseded within this
         // slice) take the same parked retirement as checkpoint merges and
         // pack adoption. A failed park leaves an unreferenced file that the

@@ -182,6 +182,9 @@ pub(crate) fn projection_inputs(routes: &NativeRoutes) -> ProjectionInputs {
                 continue;
             };
             let mut facts = Map::new();
+            if let Some(kind) = row.get("kind") {
+                facts.insert("kind".to_owned(), kind.clone());
+            }
             if let Some(pricing) = row.get("media_pricing") {
                 facts.insert("media_pricing".to_owned(), pricing.clone());
             }

@@ -500,7 +500,16 @@ pub fn registration_missing_fields(
         }
         Some("unsupported") => {}
         _ => {
-            missing.push("inference_profile.reasoning.support".to_owned());
+            // Reasoning dialects only exist for text-inference models.
+            // A media-only model (no text/thinking capability) legitimately
+            // carries no inference profile — template-seeded and listed
+            // media models never stamp one. An absent profile on those is
+            // not missing metadata; an explicitly invalid support still is.
+            let media_only =
+                !caps.is_empty() && !caps.contains("text") && !caps.contains("thinking");
+            if support.is_some() || !media_only {
+                missing.push("inference_profile.reasoning.support".to_owned());
+            }
         }
     }
     if support == Some("unsupported") && caps.contains("thinking") {
@@ -810,6 +819,66 @@ mod tests {
         assert_eq!(
             media_pricing_unit_issues(Some(&pricing), &img_caps),
             vec!["per_minute"]
+        );
+    }
+
+    #[test]
+    fn seeded_media_model_is_ready_from_maintained_facts() {
+        // Template-seeded MiniMax H3 shape: no token pricing and no
+        // registration_metadata; the maintained media fact plus the stamped
+        // official media pricing carry readiness (as for the Veo models).
+        let defaults = ModelDefaultsTable::default();
+        let pricing_ids = BTreeSet::new();
+        let dialects = BTreeSet::new();
+        let media_pricing = json!({
+            "currency": "USD",
+            "rates": [
+                {"unit": "per_second", "price": 0.13, "tier": "2K"},
+                {"unit": "per_second", "price": 0.08, "tier": "768P"}
+            ]
+        });
+        let mut media = BTreeMap::new();
+        media.insert(
+            ("minimax".to_owned(), "MiniMax-H3".to_owned()),
+            json!({"media_pricing": media_pricing.clone()}),
+        );
+        // Real seeder output: no inference_profile is ever stamped on a
+        // media model. Media-only models must not require reasoning
+        // support; text models still must.
+        let seeded = json!({
+            "creator_id": "minimax",
+            "model_id": "MiniMax-H3",
+            "display_name": "MiniMax H3",
+            "release_date": "2026-07-31",
+            "official_media_pricing": media_pricing.clone(),
+            "capabilities": ["video_gen"],
+            "context_window": 128000
+        });
+        assert!(
+            registration_missing_fields(&seeded, &defaults, &pricing_ids, &media, &dialects)
+                .is_empty()
+        );
+        // Without the maintained fact the same row stays an incomplete draft.
+        let bare = BTreeMap::new();
+        let mut draft = seeded.clone();
+        draft
+            .as_object_mut()
+            .unwrap()
+            .remove("official_media_pricing");
+        assert!(
+            !registration_missing_fields(&draft, &defaults, &pricing_ids, &bare, &dialects)
+                .is_empty()
+        );
+        // The same shape as a text model still requires reasoning support.
+        let mut text_shaped = seeded.clone();
+        text_shaped["capabilities"] = json!(["text"]);
+        let text_issues =
+            registration_missing_fields(&text_shaped, &defaults, &pricing_ids, &media, &dialects);
+        assert!(
+            text_issues
+                .iter()
+                .any(|s| s.contains("inference_profile.reasoning.support")),
+            "{text_issues:?}"
         );
     }
 

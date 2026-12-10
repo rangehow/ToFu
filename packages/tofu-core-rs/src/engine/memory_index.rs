@@ -452,7 +452,7 @@ pub fn load_and_sync_owner_memories(
     });
     let listed = client
         .query("record.list", list_payload.as_object(), None, None)
-        .map_err(|err| format!("[{}] {}", err.code, err.message))?;
+        .map_err(|err| err.diagnostic())?;
     let rows = listed
         .as_array()
         .or_else(|| listed.get("items").and_then(Value::as_array))

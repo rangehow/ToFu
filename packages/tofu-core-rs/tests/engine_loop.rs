@@ -867,7 +867,7 @@ fn execute_batch_children_reach_the_live_projection_as_real_rounds() {
         .expect("read_files child row");
     assert_eq!(child["parentToolCallId"], "call-exec");
     assert_eq!(child["status"], "done");
-    assert_eq!(child["query"], "hello.txt");
+    assert_eq!(child["query"], "Read 1 file: hello.txt");
     assert!(
         child["toolContent"]
             .as_str()

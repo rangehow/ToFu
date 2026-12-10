@@ -422,7 +422,7 @@ impl Loop<'_> {
                         ContextEnforcement::Cancelled => {
                             return self.settle_stopped("");
                         }
-                        ContextEnforcement::Refused(refusal) => {
+                        ContextEnforcement::Refused { refusal, .. } => {
                             return self.settle_failed(
                                 round,
                                 "context_limit",
@@ -969,8 +969,13 @@ impl Loop<'_> {
                 self.emit("round_usage", fields);
             }
         }
-        if let ContextEnforcement::Admitted { events, .. } = &mut outcome {
-            for (event, fields) in std::mem::take(events) {
+        let drained_events = match &mut outcome {
+            ContextEnforcement::Admitted { events, .. }
+            | ContextEnforcement::Refused { events, .. } => std::mem::take(events),
+            ContextEnforcement::Cancelled => Vec::new(),
+        };
+        if !drained_events.is_empty() {
+            for (event, fields) in drained_events {
                 self.emit(event, fields);
             }
             self.flush_events();
@@ -1332,7 +1337,7 @@ impl Loop<'_> {
                                 ContextEnforcement::Cancelled => {
                                     return RoundEnd::Stopped { partial: streamed }
                                 }
-                                ContextEnforcement::Refused(refusal) => {
+                                ContextEnforcement::Refused { refusal, .. } => {
                                     return RoundEnd::Failed {
                                         finish_reason: "context_limit".to_owned(),
                                         kind: "context_limit".to_owned(),

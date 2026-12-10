@@ -509,6 +509,7 @@
     "docs/DOCUMENT_PIPELINE.md",
     "docs/PAPER_STYLE_EVIDENCE.md",
     "docs/STORAGE_PERFORMANCE_CHARTER.md",
+    "docs/TOFUDB_SCALE_PROGRAM.md",
     "docs/TOFUDB_PIPELINE_CRITICAL_PATH.md",
     "docs/TOFUDB_PUBLICATION_LATENCY.md",
     "docs/SITE_PACKS.md",

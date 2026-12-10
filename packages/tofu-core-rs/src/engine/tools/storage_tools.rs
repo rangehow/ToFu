@@ -145,7 +145,7 @@ fn slugify(input: &str) -> String {
 
 pub(super) fn storage_err_run(action: &str, err: StorageError) -> ToolRun {
     ToolRun::Finished {
-        output: format!("Error ({action}): [{}] {}", err.code, err.message),
+        output: format!("Error ({action}): {}", err.diagnostic()),
         is_error: true,
     }
 }

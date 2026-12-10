@@ -10,9 +10,10 @@ execution ports. Entry points: `compose` (`src/composition.rs`),
 `run_serve`/`run_check` (`src/server.rs`). The binary is
 `src/bin/tofu_server.rs`.
 
-`docs/ARCHITECTURE.md`, "Rust-only server composition (`tofu-server`)", owns the
-decision and the gap list. Do not duplicate route tables here; routes remain
-owned by `packages/tofu-front-rs/host/src/routes/`.
+`docs/ARCHITECTURE.md`, "Process boundaries & server composition
+(`tofu-server`)", owns the composition decision. Do not duplicate route
+tables here; routes remain owned by
+`packages/tofu-front-rs/host/src/routes/`.
 
 ## Boundaries
 

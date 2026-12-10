@@ -101,7 +101,7 @@ pub(super) fn record_get(
     });
     client
         .query("record.get", payload.as_object(), None, None)
-        .map_err(|e| format!("[{}] {}", e.code, e.message))
+        .map_err(|e| e.diagnostic())
 }
 
 pub(super) fn record_list(
@@ -121,7 +121,7 @@ pub(super) fn record_list(
     }
     let raw = client
         .query("record.list", payload.as_object(), None, None)
-        .map_err(|e| format!("[{}] {}", e.code, e.message))?;
+        .map_err(|e| e.diagnostic())?;
     Ok(match raw {
         Value::Array(items) => items,
         Value::Object(obj) => obj
@@ -154,7 +154,7 @@ pub(super) fn record_put(
     }
     client
         .command("record.put", payload.as_object(), Some(cmd_id), None)
-        .map_err(|e| format!("[{}] {}", e.code, e.message))
+        .map_err(|e| e.diagnostic())
 }
 
 pub(super) fn read_conversation_doc(
@@ -170,7 +170,7 @@ pub(super) fn read_conversation_doc(
     });
     client
         .query("conversation.get", payload.as_object(), None, None)
-        .map_err(|e| format!("[{}] {}", e.code, e.message))
+        .map_err(|e| e.diagnostic())
 }
 
 pub(super) fn resolve_conversation_model(
@@ -274,7 +274,7 @@ pub(super) fn enqueue_live_turn(
     payload.insert("config".into(), Value::Object(config));
     client
         .command("turn.create_pair", Some(&payload), Some(cmd_id), None)
-        .map_err(|e| format!("[{}] {}", e.code, e.message))
+        .map_err(|e| e.diagnostic())
 }
 
 fn git_output(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -668,7 +668,12 @@ pub(super) fn tool_delegate_project_work(
         Ok(res) => res,
         Err(err) => {
             return ToolRun::Finished {
-                output: format!("Error dispatching delegated worker: {err}"),
+                output: format!(
+                    "Error dispatching delegated worker (op=turn.create_pair \
+                     assignment={assignment_id} worker={worker_conv_id} \
+                     parent={parent}): {err}",
+                    parent = cc.storage.conversation_id,
+                ),
                 is_error: true,
             };
         }
@@ -725,7 +730,9 @@ pub(super) fn tool_delegate_project_work(
     ) {
         return ToolRun::Finished {
             output: format!(
-                "Worker enqueued ({worker_conv_id}) but assignment record failed: {err}"
+                "Worker enqueued (op=record.put assignment={assignment_id} \
+                 worker={worker_conv_id} parent={parent}) but assignment record failed: {err}",
+                parent = cc.storage.conversation_id,
             ),
             is_error: true,
         };
@@ -1776,6 +1783,56 @@ pub(super) fn tool_restart_server(cc: &CoordinationContext<'_>, args: &Value) ->
 
 // ── Conversation inspection & control ────────────────────────────────────────
 
+/// One conversation catalog row as this tool reports it. Storage wraps each
+/// header in `metadata`, so identity, title and timestamps live there rather
+/// than at the row's top level; a row without an id cannot be named by the
+/// caller and is dropped.
+fn conversation_catalog_row(
+    row: &Value,
+    project_filter: Option<&str>,
+    prefix: Option<&str>,
+) -> Option<Value> {
+    let meta = row.get("metadata").unwrap_or(row);
+    let id = meta
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    if prefix.is_some_and(|prefix| !id.starts_with(prefix)) {
+        return None;
+    }
+    let settings = meta.get("settings").or_else(|| row.get("settings"));
+    let proj = settings
+        .and_then(|settings| settings.get("projectPath"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if project_filter.is_some_and(|filter| normalize_project_path(proj) != filter) {
+        return None;
+    }
+    Some(json!({
+        "id": id,
+        "title": meta.get("title").and_then(Value::as_str).unwrap_or(""),
+        "project_path": proj,
+        "updated_at": meta
+            .get("updated_at")
+            .and_then(Value::as_u64)
+            .or_else(|| meta.get("updatedAt").and_then(Value::as_u64)),
+        "rev": meta.get("rev").and_then(Value::as_u64),
+    }))
+}
+
+/// The exclusive cursor after a catalog page's last row, or `None` when the
+/// row cannot position the next page.
+fn catalog_page_cursor(items: &[Value]) -> Option<(u64, String)> {
+    let last = items.last()?;
+    let meta = last.get("metadata").unwrap_or(last);
+    let updated_at_ms = meta.get("updated_at").and_then(Value::as_u64)?;
+    let id = meta
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    Some((updated_at_ms, id.to_owned()))
+}
+
 pub(super) fn tool_list_conversations(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
@@ -1790,66 +1847,72 @@ pub(super) fn tool_list_conversations(cc: &CoordinationContext<'_>, args: &Value
         .and_then(Value::as_str)
         .map(normalize_project_path)
         .filter(|s| !s.is_empty());
-    let prefix = args
-        .get("prefix")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+    let prefix = args.get("prefix").and_then(Value::as_str);
 
-    let payload = json!({
-        "user_id": cc.storage.owner_user_id,
-        "limit": limit * 3,
-    });
-    let raw = match cc
-        .storage
-        .client
-        .query("conversation.list", payload.as_object(), None, None)
-    {
-        Ok(v) => v,
-        Err(err) => return storage_err_run("list_conversations", err),
-    };
-    let rows = match raw {
-        Value::Array(arr) => arr,
-        Value::Object(obj) => obj
-            .get("conversations")
-            .or_else(|| obj.get("items"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    // Page through the byte-bounded catalog instead of one unbounded list:
+    // each request carries at most `limit` rows projected to the one settings
+    // key this tool reads, and the cursor advances over scanned rows (matched
+    // or not) until enough matches are found or the catalog is exhausted.
+    // The previous single `limit * 3` full-settings list failed outright once
+    // the owner's history outgrew the response byte budget.
     let mut items = Vec::new();
-    for row in rows {
-        let id = row["id"]
-            .as_str()
-            .or_else(|| row["conv_id"].as_str())
-            .unwrap_or("");
-        if let Some(p) = prefix {
-            if !id.starts_with(p) {
-                continue;
-            }
+    let mut cursor: Option<(u64, String)> = None;
+    loop {
+        let mut payload = json!({
+            "user_id": cc.storage.owner_user_id,
+            "catalog_page": true,
+            "include_messages": false,
+            "order_by": "updated_at_desc",
+            "limit": limit,
+            "settings_keys": ["projectPath"],
+        });
+        if let Some((before_updated_at, before_id)) = &cursor {
+            payload["before_updated_at"] = json!(before_updated_at);
+            payload["before_id"] = json!(before_id);
         }
-        let settings = row
-            .get("settings")
-            .or_else(|| row.get("metadata").and_then(|m| m.get("settings")));
-        let proj = settings
-            .and_then(|s| s.get("projectPath"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if let Some(ref pf) = project_filter {
-            if normalize_project_path(proj) != *pf {
-                continue;
-            }
-        }
-        items.push(json!({
-            "id": id,
-            "title": row["title"].as_str().unwrap_or(""),
-            "project_path": proj,
-            "updated_at": row["updatedAt"].as_u64().or_else(|| row["updated_at"].as_u64()),
-            "rev": row["rev"].as_u64().or_else(|| row["metadata"]["rev"].as_u64()),
-        }));
-        if items.len() >= limit {
+        let raw =
+            match cc
+                .storage
+                .client
+                .query("conversation.list", payload.as_object(), None, None)
+            {
+                Ok(v) => v,
+                Err(err) => return storage_err_run("list_conversations", err),
+            };
+        let (rows, has_more) = match &raw {
+            Value::Object(page) => (
+                page.get("items")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                page.get("has_more")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            Value::Array(rows) => (rows.clone(), false),
+            _ => (Vec::new(), false),
+        };
+        if rows.is_empty() {
             break;
         }
+        for row in &rows {
+            if let Some(item) = conversation_catalog_row(row, project_filter.as_deref(), prefix) {
+                items.push(item);
+                if items.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if items.len() >= limit || !has_more {
+            break;
+        }
+        let Some(next_cursor) = catalog_page_cursor(&rows) else {
+            break;
+        };
+        if cursor.as_ref() == Some(&next_cursor) {
+            break;
+        }
+        cursor = Some(next_cursor);
     }
     ToolRun::Finished {
         output: json!({"count": items.len(), "conversations": items}).to_string(),
@@ -2430,4 +2493,59 @@ pub(super) fn poll_delegated_workers(
         }
     }
     json!({"count": items.len(), "workers": items})
+}
+
+#[cfg(test)]
+mod list_conversations_tests {
+    use super::*;
+
+    fn catalog_row(id: &str, updated_at: u64, project: &str) -> Value {
+        json!({
+            "metadata": {
+                "id": id,
+                "title": format!("Title {id}"),
+                "updated_at": updated_at,
+                "rev": 7,
+                "settings": {"projectPath": project},
+            },
+            "messages": [],
+            "source": "sidecar",
+        })
+    }
+
+    #[test]
+    fn catalog_row_reads_identity_from_metadata() {
+        let row = catalog_row("conv-1", 1234, "/tmp/project-a");
+        let item = conversation_catalog_row(&row, None, None).unwrap();
+        assert_eq!(item["id"], "conv-1");
+        assert_eq!(item["title"], "Title conv-1");
+        assert_eq!(item["project_path"], "/tmp/project-a");
+        assert_eq!(item["updated_at"], 1234);
+        assert_eq!(item["rev"], 7);
+    }
+
+    #[test]
+    fn catalog_row_drops_unusable_or_filtered_rows() {
+        let row = catalog_row("conv-1", 1234, "/tmp/project-a");
+        assert!(conversation_catalog_row(&row, Some("/tmp/other"), None).is_none());
+        assert!(conversation_catalog_row(&row, None, Some("worker-")).is_none());
+        let anonymous = json!({"metadata": {"title": "no id"}});
+        assert!(conversation_catalog_row(&anonymous, None, None).is_none());
+        assert!(conversation_catalog_row(&Value::Null, None, None).is_none());
+    }
+
+    #[test]
+    fn page_cursor_uses_the_last_scanned_row() {
+        let rows = vec![
+            catalog_row("conv-2", 2000, "/tmp/project-a"),
+            catalog_row("conv-1", 1000, "/tmp/project-b"),
+        ];
+        assert_eq!(
+            catalog_page_cursor(&rows),
+            Some((1000, "conv-1".to_owned()))
+        );
+        assert_eq!(catalog_page_cursor(&[]), None);
+        let unpositioned = vec![json!({"metadata": {"id": "conv-9"}})];
+        assert_eq!(catalog_page_cursor(&unpositioned), None);
+    }
 }

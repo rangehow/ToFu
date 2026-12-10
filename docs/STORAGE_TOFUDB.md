@@ -364,6 +364,42 @@ its page-0 head ([Paged Turns in context reads](TOFUDB_CONTEXT_READ.md#paged-tur
 
 Physical reclamation runs online: the daemon's `tofu-db-online-gc` thread collects dead blocks/segments, orphan files and temporaries in two-mark epochs, without operator action and without holding the foreground authority mutex across any long operation (`docs/TOFUDB_ONLINE_GC.md`). Each epoch captures its mark inputs under an O(in-memory) hold, builds marks and scans off-mutex, and deletes only what two consecutive marks prove dead, the in-memory relink fence shows unreferenced, and the catalog still confirms. Epoch cadence has a doorbell-proof floor (2026-09-21): no trigger (reclaim doorbell, volume pressure, idle timer) may start epochs faster than the 120 s minimum interval by start time, and the collector never exceeds a 50% duty cycle — without it, backlog-driven doorbells plus multi-minute epochs on a slow mount ran the collector continuously, a self-inflicted denial of service against the foreground. `system.reclaim` is an observation plus doorbell boundary: it requests an expedited epoch and reports cumulative collector progress (`offline_required: false`, exact reclaimed bytes/blocks, per-epoch state, `statistics_complete` once the first epoch finished); it performs no physical I/O itself. The exclusive offline `collect-garbage` CLI remains the certified heavy hammer. Manifest-retired payload segments are parked, never unlinked, in the publication path: a superseded segment joins the in-memory deferred retirement set only after the CONTROL generation that drops it is durable in both alternating slots, and the physical unlink happens in a later sweep (`TOFU_DB_SEGMENT_RETIREMENT_DELAY_MS` floor) or — after a restart drops the set — through ordinary orphan reclamation, which re-derives the referenced set from the installed manifest on every epoch. Every catalog publisher parks what it replaces, including full-catalog history promotion, which republishes its catalog into the fallback slot before parking. Superseded-segment reclamation never waits for a block mark: each epoch first sweeps expired parks, observes every orphan file, and removes each file seen unchanged by the previous observation under its own short hold that re-checks the installed catalog, unpublished packs, parked set, physical lane and both CONTROL slots (republishing the slots when the fallback still names an older catalog); there is no per-epoch file cap (`docs/TOFUDB_ONLINE_GC.md`, "Superseded payload-segment reclamation independent of block marks"). A lane failure other than a stop or deferral is counted in `segment_lane_failures`, kept in `segment_lane_error` (`system.metrics`) until a pass completes, and never stops that epoch's block marks. A contended or refused removal or publish hold is retried with the collector's shared backoff instead of ending the pass or failing the epoch; an epoch that fails for any reason other than a stop is counted in `failed_epochs`, with its error kept in `epoch_error` until an epoch completes. Loose-block deletion first republishes the current state into the older CONTROL slot whenever that slot names another WAL chain, checkpoint, history manifest or payload catalog, so losing the newest slot never selects roots whose blocks are gone; every capture also marks the loose blocks that open rotation, history-compaction and pack-adoption windows have written but not yet installed (rules S8 and S9 there). No crash point of the build/publish/park sequence can therefore produce a durable CONTROL manifest that references an absent segment file. A manifest-referenced segment that disappears out of band fails closed: the affected read returns the integrity-fence diagnostic `CONTROL payload manifest references a missing segment`, mutates nothing, and stays fenced across restarts until an operator restores or salvages; the engine never silently drops the reference. Offline integrity operators have two bounded commands: `tofu-db verify` walks every durable structure read-only (CONTROL slots, selected WAL chains through the shared never-truncating scan, history manifest and segments, the payload catalog and segment indexes, the full entity graph and every loose block with content-hash verification) and reports an exact machine-readable `tofu-db.verify.v1` verdict (ok/degraded/fatal with named corrupt blocks, failed segments and torn tail bytes); `tofu-db salvage` extracts everything verifiably reachable from the newest valid CONTROL anchor into backup layout, merging the overlay first exactly like the backup CLI, skipping unreadable blocks into an explicit loss list and publishing the checksummed salvage manifest last, so the target is always restorable to a complete prefix — an unusable CONTROL pair fails closed instead of guessing. Never interpret the RPC response as a complete volume inventory.
 
+## Runtime self-management and bounded reopen
+
+The daemon senses pressure and budgets at runtime instead of only at
+launch: the online GC driver re-reads the authority volume's free bytes
+each poll (same writable-minimum bound as launch; transitions logged and
+reported as `onlineGarbageCollector.volume_pressure`), and at each epoch
+end re-derives the launch budget from a fresh probe, re-applying cache and
+write-path sizes only when a derived value changed. A GC mark answers
+retained-history references from each segment's version-2 index instead
+of decoding every segment body (R5, [online GC](TOFUDB_ONLINE_GC.md)).
+Group commits queue their WAL frames to the barrier writer exactly like
+single appends (no physical write under the authority mutex), and spill
+flushes no longer fsync every already-present loose file (synced before
+its rename; legacy unsynced copies still arrive via sync-only recovery
+marks, and the shard directory barrier still covers interrupted-batch
+renames). Legacy unmarked stores persist their `store-format.v1`
+watermark after the open-time header scan proves supported versions, so
+the scan runs once instead of on every reopen. Reopen cost is bounded by
+the last catalog publication through the recovery witness: when CONTROL
+names the witnessed manifest, recovery skips the catalog-wide index pass
+([recovery attribution](TOFUDB_RECOVERY_ATTRIBUTION.md#recovery-witness-reopen-bounded-by-the-last-catalog-publication)).
+
+Health now covers the search collector as a component, exposes the
+storage-reclaim hold (`onlineGarbageCollector.held`) instead of hiding
+it behind cumulative counters, and reads `searchProjectionAvailable`
+live from the deferred projection. `system.reclaim` reports
+`collector_not_running` (with `offline_required`) when no collector is
+installed and `held_by_scheduler_task` while the owner's task holds the
+collector, instead of success-shaped zeros. Driver threads that panic
+mark their observers stopped (GC driver guard; maintenance workers record
+a terminal error), so a dead lane flips `ready` for the supervisor to
+recycle rather than staying green. A search-index repair interrupted
+mid-rebuild is reclaimed on the next attempt when — and only when — the
+sibling holds nothing but the repair's own layout and the interior lease
+proves no live repairer; foreign content keeps the original error.
+
 ## Snapshot read lane
 
 Problem. Executing queries outside the authority mutex still serialized every

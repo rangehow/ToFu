@@ -19,6 +19,24 @@ describe('tool effect outcome badges', () => {
     expect(value).not.toContain('tool.failed');
   });
 
+  it('keeps the producer outcome badge for a returned command instead of claiming tool failure', () => {
+    const value = header.renderBadgeHtml({ toolName: 'run_command', status: 'error', executionEffect: {
+      operationId: 'a'.repeat(32), state: 'returned', recovery: 'reconcile', scope: 'attempt',
+    } }, { badge: 'exit 1', exitCode: 1 });
+    expect(value).toContain('>exit 1<');
+    expect(value).toContain('ptool-badge-info');
+    expect(value).not.toContain('tool.failed');
+    expect(value).not.toContain('ptool-badge-err');
+  });
+
+  it('retains the generic failure badge for a returned error without an outcome badge', () => {
+    const value = header.renderBadgeHtml({ toolName: 'run_command', status: 'error', executionEffect: {
+      operationId: 'a'.repeat(32), state: 'returned', recovery: 'reconcile', scope: 'attempt',
+    } }, {});
+    expect(value).toContain('tool.failed');
+    expect(value).toContain('ptool-badge-err');
+  });
+
   it('does not claim a definite failure when the effect outcome is unknown', () => {
     const value = header.renderBadgeHtml({ toolName: 'run_command', status: 'error', executionEffect: {
       operationId: 'a'.repeat(32), state: 'unknown', recovery: 'reconcile', scope: 'process',

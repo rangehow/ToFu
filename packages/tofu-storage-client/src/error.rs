@@ -79,7 +79,33 @@ impl StorageError {
         if self.request_not_dispatched {
             payload["request_not_dispatched"] = serde_json::Value::Bool(true);
         }
+        if !self.wire_code.is_empty() {
+            payload["wire_code"] = serde_json::Value::String(self.wire_code.clone());
+        }
         payload
+    }
+
+    /// One-line rendering carrying every diagnostic field for logs and tool
+    /// results forwarded upstream: the folded stable `code`, the authority's
+    /// original `wire_code` when the taxonomy folded it, the operation that
+    /// was refused, and the retry/dispatch facts a debugger needs to tell a
+    /// deterministic refusal from a transient one. The message is collapsed
+    /// to one line; it is data, never parsed back.
+    pub fn diagnostic(&self) -> String {
+        let message: Vec<&str> = self.message.split_whitespace().collect();
+        format!(
+            "code={} wire_code={} operation_id={} retryable={} \
+             request_not_dispatched={} retry_after_ms={} message={}",
+            self.code,
+            self.wire_code,
+            self.operation_id,
+            self.retryable,
+            self.request_not_dispatched,
+            self.retry_after_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_default(),
+            message.join(" "),
+        )
     }
 }
 
@@ -172,6 +198,42 @@ mod tests {
             (scope.code.as_str(), scope.retry_after_ms),
             ("database_forbidden", Some(50))
         );
+    }
+
+    #[test]
+    fn diagnostic_and_payload_keep_the_folded_wire_code() {
+        let error = from_wire(
+            Some("database_protocol_error"),
+            Some("turn.create_pair conversation_id is required"),
+            false,
+            "turn.create_pair",
+        );
+        let diagnostic = error.diagnostic();
+        assert!(
+            diagnostic.contains("code=database_protocol_error")
+                && diagnostic.contains("wire_code=")
+                && diagnostic.contains("operation_id=turn.create_pair")
+                && diagnostic.contains("retryable=false")
+                && diagnostic.contains("message=turn.create_pair conversation_id is required"),
+            "{diagnostic}"
+        );
+        let payload = error.to_payload();
+        assert_eq!(payload["code"], "database_protocol_error");
+        assert_eq!(payload["operation_id"], "turn.create_pair");
+        assert!(payload.get("wire_code").is_none());
+
+        let folded = StorageError::new("invalid_request", "bad\npayload");
+        let diagnostic = folded.diagnostic();
+        assert!(
+            diagnostic.contains("code=database_internal"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("wire_code=invalid_request"),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("message=bad payload"), "{diagnostic}");
+        assert_eq!(folded.to_payload()["wire_code"], "invalid_request");
     }
 
     #[test]

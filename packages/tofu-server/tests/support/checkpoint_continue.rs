@@ -263,6 +263,16 @@ fn verify_attended_resume(operation: &str, sqlite: bool) {
                 events.emit("round_usage", paid).unwrap(),
             ])
             .unwrap();
+        // Mirror the live session: announce_tools emits a routine
+        // presentation reset after the paid receipt of a tool round.
+        durable
+            .record_events(&[events
+                .emit(
+                    "delta_reset",
+                    json!({"roundNum":1,"discard":false,"contentEpoch":1}),
+                )
+                .unwrap()])
+            .unwrap();
         let mut effect = json!({"type":"tool_effect","roundNum":1,"toolCallId":"retained","toolName":"read_file",
             "executionEffect":{"operationId":"fixture-read","state":"entered",
                 "recovery":"reconcile","scope":"attempt"}});

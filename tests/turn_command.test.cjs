@@ -87,6 +87,74 @@ test('checkpoint resume forwards the exact server-offered anchor', () => {
   assert.equal(request.commandId, 'recovery-command');
 });
 
+test('continue derives the advertised anchor from the turn settlement', () => {
+  const request = buildTurnOperationRequest(
+    {
+      conversationId: 'conv-a', projectionRevision: 4,
+      settlement: { resumeOptions: [
+        { operation: 'checkpoint_resume', anchor: { type: 'tool_checkpoint', keptToolRounds: 1 } },
+        { operation: 'continue', anchor: { type: 'replay_only', contentChars: 0 } },
+      ] },
+    },
+    'continue',
+    { model: 'kimi-k3' },
+    { commandId: 'continue:turn-a:4' },
+  );
+  assert.deepEqual(request.resumeAnchor, { type: 'replay_only', contentChars: 0 });
+});
+
+test('checkpoint resume derives the matching advertised anchor, not the first offer', () => {
+  const request = buildTurnOperationRequest(
+    {
+      conversationId: 'conv-a', projectionRevision: 8,
+      settlement: { resumeOptions: [
+        { operation: 'continue', anchor: { type: 'replay_only', contentChars: 0 } },
+        { operation: 'checkpoint_resume', anchor: { type: 'tool_checkpoint', keptToolRounds: 2 } },
+      ] },
+    },
+    'checkpoint_resume',
+    { model: 'fallback' },
+    { commandId: 'ckpt:turn-a:8' },
+  );
+  assert.deepEqual(request.resumeAnchor, { type: 'tool_checkpoint', keptToolRounds: 2 });
+});
+
+test('an explicit resume anchor wins over the advertised settlement anchor', () => {
+  const explicit = { type: 'tool_checkpoint', keptToolRounds: 1 };
+  const request = buildTurnOperationRequest(
+    {
+      conversationId: 'conv-a', projectionRevision: 8,
+      settlement: { resumeOptions: [
+        { operation: 'checkpoint_resume', anchor: { type: 'tool_checkpoint', keptToolRounds: 9 } },
+      ] },
+    },
+    'checkpoint_resume',
+    { model: 'fallback' },
+    { commandId: 'recovery-command', resumeAnchor: explicit },
+  );
+  assert.equal(request.resumeAnchor, explicit);
+});
+
+test('regenerate never derives a resume anchor, and a missing offer invents none', () => {
+  const regenerated = buildTurnOperationRequest(
+    {
+      conversationId: 'conv-a', projectionRevision: 4,
+      settlement: { resumeOptions: [{ operation: 'regenerate', anchor: { type: 'turn_start' } }] },
+    },
+    'regenerate',
+    { model: 'kimi-k3' },
+    { commandId: 'regen:turn-a:4' },
+  );
+  assert.ok(!('resumeAnchor' in regenerated));
+  const unoffered = buildTurnOperationRequest(
+    { conversationId: 'conv-a', projectionRevision: 4, settlement: { resumeOptions: [] } },
+    'continue',
+    { model: 'kimi-k3' },
+    { commandId: 'continue:turn-a:4' },
+  );
+  assert.ok(!('resumeAnchor' in unoffered));
+});
+
 test('resume inputUpdate without a fence still serializes as integer 0', () => {
   const request = buildTurnOperationRequest(
     { conversationId: 'conv-a', projectionRevision: 2 },

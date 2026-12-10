@@ -137,11 +137,14 @@ pub fn find_turn_boundary(
         let start = user_idx[k];
         let end = user_idx[k + 1];
         let tt: usize = messages[start..end].iter().map(estimate_msg_tokens).sum();
-        if (preserved_tokens + tt) as f64 > budget {
+        let Some(total) = preserved_tokens.checked_add(tt) else {
+            break;
+        };
+        if total as f64 > budget {
             break;
         }
         boundary = start;
-        preserved_tokens += tt;
+        preserved_tokens = total;
     }
     boundary
 }
@@ -515,7 +518,7 @@ pub fn result_indicates_success(name: &str, result_text: &str) -> bool {
         return false;
     }
     let s = result_text.trim_start();
-    if name == "read_files" {
+    if name == "read_files" || name == "read_file" {
         if read_files_err_re().is_match(s) {
             return false;
         }

@@ -17,7 +17,7 @@ use super::py::{
     attr_get, eq_str, get, int, int_or_zero, map_get, require_hashable, str_or_empty, strict_int, truncate,
 };
 use crate::codec::{dump, dump_param, load, py_eq};
-use crate::error::{fail, internal, Failure, OpResult};
+use crate::error::{fail, internal, Failure, OpResult, StorageError};
 use crate::json::{self, truthy};
 use crate::params;
 use crate::payload::{expected_version, integer, required_text, required_text_512, Payload};
@@ -280,6 +280,112 @@ pub fn record_get_value(session: &Session<'_>, namespace: &str, key: &str) -> Op
     record_get(session, &payload)
 }
 
+/// Rebuild the growing arrays of a segmented in-progress task record from
+/// its append-only segment records (mirror of TofuDB
+/// `task_result::assemble_segments`): versions at or below the head's
+/// `_segmented.upto`, payloads placed at absolute `from` indices, a
+/// `from == [0, 0, 0]` segment restarting the arrays. Incomplete coverage
+/// is corruption, never a partial record.
+fn assemble_task_segments(session: &Session<'_>, task_id: &str, value: &mut Map<String, Value>) -> OpResult<()> {
+    let integrity = |message: &str| Failure::Storage(StorageError::new("database_integrity", message));
+    let Some(marker) = value.get("_segmented").cloned() else {
+        return Ok(());
+    };
+    let upto = marker
+        .get("upto")
+        .and_then(Value::as_i64)
+        .filter(|n| *n >= 0)
+        .ok_or_else(|| integrity("Task result segment marker is malformed"))?;
+    let declared: Vec<usize> = marker
+        .get("lens")
+        .and_then(Value::as_array)
+        .filter(|lens| lens.len() == 3)
+        .ok_or_else(|| integrity("Task result segment marker is malformed"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| integrity("Task result segment marker is malformed"))
+        })
+        .collect::<Result<Vec<usize>, Failure>>()?;
+    let prefix = format!("{task_id}:");
+    let rows = session.fetch_all(
+        "SELECT record_key, value_json FROM storage_records \
+         WHERE namespace = 'task_results_segments' AND substr(record_key, 1, ?) = ? \
+         ORDER BY record_key",
+        &params![prefix.len() as i64, &prefix],
+    )?;
+    let mut segments: Vec<(i64, Value)> = Vec::new();
+    for row in rows {
+        let key = row.text("record_key");
+        let version: i64 =
+            key[prefix.len()..].parse().map_err(|_| integrity("Task result segment key is malformed"))?;
+        if version > upto {
+            continue;
+        }
+        let payload = match load_or_decode_error(row.get("value_json")) {
+            Ok(value) => value,
+            Err(Some(failure)) => return Err(failure),
+            Err(None) => return Err(integrity("Stored task result segment is invalid")),
+        };
+        segments.push((version, payload));
+    }
+    fn place(target: &mut Vec<Value>, from: usize, items: &[Value]) {
+        if target.len() < from + items.len() {
+            target.resize(from + items.len(), Value::Null);
+        }
+        target[from..from + items.len()].clone_from_slice(items);
+    }
+    let mut rounds: Vec<Value> = Vec::new();
+    let mut segs: Vec<Value> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    for (_, payload) in &segments {
+        let from = payload
+            .get("from")
+            .and_then(Value::as_array)
+            .ok_or_else(|| integrity("Task result segment origin is malformed"))?;
+        let mut from3 = [0usize; 3];
+        if from.len() != 3 {
+            return Err(integrity("Task result segment origin is malformed"));
+        }
+        for (slot, value) in from3.iter_mut().zip(from) {
+            *slot = value
+                .as_i64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| integrity("Task result segment origin is malformed"))?;
+        }
+        if from3 == [0, 0, 0] {
+            rounds.clear();
+            segs.clear();
+            msgs.clear();
+        }
+        let items = |field: &str| -> Result<Vec<Value>, Failure> {
+            match payload.get(field) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Array(items)) => Ok(items.clone()),
+                Some(_) => Err(integrity("Task result segment payload is malformed")),
+            }
+        };
+        place(&mut rounds, from3[0], &items("rounds")?);
+        place(&mut segs, from3[1], &items("segments")?);
+        place(&mut msgs, from3[2], &items("messages")?);
+    }
+    for assembled in [&rounds, &segs, &msgs] {
+        if assembled.iter().any(Value::is_null) {
+            return Err(integrity("Task result segments are incomplete"));
+        }
+    }
+    if [rounds.len(), segs.len(), msgs.len()] != declared[..] {
+        return Err(integrity("Task result segments are incomplete"));
+    }
+    value.insert("toolRounds".into(), Value::Array(rounds));
+    value.insert("segments".into(), Value::Array(segs));
+    value.insert("messages_snapshot".into(), Value::Array(msgs));
+    value.remove("_segmented");
+    Ok(())
+}
+
 pub(crate) fn record_get_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let namespace = required_text(payload, "namespace", 128)?;
     if reserved_namespace(&namespace) {
@@ -291,8 +397,14 @@ pub(crate) fn record_get_owned(session: &Session<'_>, payload: &Payload) -> OpRe
         &params![&namespace, &key],
     )?;
     let Some(row) = row else { return Ok(Value::Null) };
+    let mut value = load_record_value(&namespace, row.get("value_json"))?;
+    if namespace == "task_results" {
+        if let Some(object) = value.as_object_mut() {
+            assemble_task_segments(session, &key, object)?;
+        }
+    }
     Ok(json!({
-        "value": load_record_value(&namespace, row.get("value_json"))?,
+        "value": value,
         "version": row.int("version")?,
         "updated_at_ms": row.int("updated_at_ms")?,
     }))

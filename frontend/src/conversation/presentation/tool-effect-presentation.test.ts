@@ -1,8 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { toolEffectNotice } from './tool-effect-presentation';
+import { toolEffectNotice, toolEffectOutcome, toolEffectReturned } from './tool-effect-presentation';
 import type { ToolExecutionEffect, TurnStatus } from '../../api/conversation-sync.generated';
 
 const effect: ToolExecutionEffect = { operationId: 'a'.repeat(32), state: 'entered', recovery: 'reconcile', scope: 'attempt' };
+describe('returned tool effects', () => {
+  it('recognizes only a captured handler response as returned', () => {
+    expect(toolEffectReturned({ ...effect, state: 'returned' })).toBe(true);
+    for (const value of [
+      { ...effect, state: 'entered' }, { ...effect, state: 'unknown' },
+      { ...effect, state: 'not_started' }, undefined, null, 'returned', [],
+    ]) {
+      expect(toolEffectReturned(value)).toBe(false);
+    }
+    // The returned predicate is separate: outcome classification is unchanged.
+    expect(toolEffectOutcome({ ...effect, state: 'returned' }, 'error')).toBeNull();
+  });
+});
+
 describe('tool effect uncertainty', () => {
   it.each<TurnStatus>(['completed', 'failed', 'interrupted', 'truncated'])('retains uncertainty after %s', status => {
     expect(toolEffectNotice(effect, status)).toBe('reconcile');

@@ -1092,7 +1092,7 @@
                 6_000,
             )
             .unwrap_err(),
-            SemanticExecutionError::InvalidPayload,
+            SemanticExecutionError::InvalidPayloadFence("turn.cleanup: invalid payload".to_owned()),
         );
         let foreign = execute(
             &mut database,
@@ -1366,7 +1366,7 @@
                     ),
                     1_000,
                 ),
-                Err(SemanticExecutionError::InvalidPayload),
+                Err(SemanticExecutionError::InvalidPayloadFence("turn.search.backfill: invalid payload".to_owned())),
             );
         }
         assert!(
@@ -1473,7 +1473,7 @@
                 ),
                 1_003,
             ),
-            Err(SemanticExecutionError::InvalidPayload),
+            Err(SemanticExecutionError::InvalidPayloadFence("turn.search.backfill: invalid payload".to_owned())),
         );
     }
 
@@ -1999,7 +1999,9 @@
                 1_001,
             )
             .unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence(
+                "turn.create_pair: input_presentation_id must be a short string".to_owned()
+            )
         );
     }
 
@@ -2081,7 +2083,7 @@
                 1_015,
             )
             .unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("turn.steer.commit: invalid payload".to_owned())
         );
         let steer_request = request(
             "turn.steer.commit",
@@ -2845,7 +2847,7 @@
                 ),
                 1_080,
             ),
-            Err(SemanticExecutionError::InvalidPayload)
+            Err(SemanticExecutionError::InvalidPayloadFence("turn.visible.sync: invalid payload".to_owned()))
         );
         assert_eq!(
             execute(
@@ -2863,7 +2865,7 @@
                 ),
                 1_090,
             ),
-            Err(SemanticExecutionError::InvalidPayload)
+            Err(SemanticExecutionError::InvalidPayloadFence("turn.visible.sync: invalid payload".to_owned()))
         );
         // A settled root attempt owns no further visible phases.
         let settled_root = execute(
@@ -4049,7 +4051,7 @@
         );
         assert_eq!(
             execute(&mut database, &missing_kinds, 61_507).unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("worker_job.claim_next: invalid payload".to_owned())
         );
         let future_clock = request(
             "worker_job.enqueue",
@@ -4066,7 +4068,7 @@
         );
         assert_eq!(
             execute(&mut database, &future_clock, 61_507).unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("worker_job.enqueue: invalid payload".to_owned())
         );
         let oversized_payload = request(
             "worker_job.enqueue",
@@ -4174,7 +4176,7 @@
         for invalid in [json!([]), json!([""]), json!("horizon-kind"), json!(too_many)] {
             assert_eq!(
                 execute(&mut database, &horizon(invalid), 1_000).unwrap_err(),
-                SemanticExecutionError::InvalidPayload
+                SemanticExecutionError::InvalidPayloadFence("worker_job.claim_horizon: invalid payload".to_owned())
             );
         }
         database.set_worker_queue_test_time(4_000);
@@ -4313,7 +4315,7 @@
                     1_000,
                 )
                 .unwrap_err(),
-                SemanticExecutionError::InvalidPayload
+                SemanticExecutionError::InvalidPayloadFence("browser.site_observation.record: invalid payload".to_owned())
             );
         }
     }
@@ -5162,7 +5164,7 @@
                     7_200,
                 )
                 .unwrap_err(),
-                SemanticExecutionError::InvalidPayload
+                SemanticExecutionError::InvalidPayloadFence("plugin.manifest.get: invalid payload".to_owned())
             );
         }
         // Only two distinct mutating commands committed: pg-reg-1 and pg-reg-5;
@@ -6388,7 +6390,7 @@
             json!({"message_window": 2, "anchor_turn_id": 7}),
             json!({"message_window": 2, "derive_messages": false, "anchor_turn_id": "anchor-turn-1"}),
         ] {
-            assert_eq!(read(invalid.clone()), Err(SemanticExecutionError::InvalidPayload), "{invalid}");
+            assert_eq!(read(invalid.clone()), Err(SemanticExecutionError::InvalidPayloadFence("conversation.get: invalid payload".to_owned())), "{invalid}");
         }
     }
 
@@ -6459,7 +6461,7 @@
                 ),
                 1_500,
             ),
-            Err(SemanticExecutionError::InvalidPayload)
+            Err(SemanticExecutionError::InvalidPayloadFence("compaction_archive.create: invalid payload".to_owned()))
         );
         let large_content = "payload".repeat(20_000);
         let create = request(
@@ -8695,7 +8697,7 @@
                 3_000,
             )
             .unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("turn.resume.plan.read: invalid payload".to_owned())
         );
         assert_eq!(execute(&mut database, &snapshot, 3_000).unwrap(), before);
     }
@@ -8924,7 +8926,7 @@
         ] {
             assert_eq!(
                 execute(&mut database, &regenerate("malformed", Some(malformed)), 3_000).unwrap_err(),
-                SemanticExecutionError::InvalidPayload
+                SemanticExecutionError::InvalidPayloadFence("turn.attempt.create: invalid payload".to_owned())
             );
         }
         assert_eq!(turn_count(&mut database, "later-turns"), 4);
@@ -9110,7 +9112,7 @@
         );
         assert_eq!(
             execute(&mut database, &edit, 3_000).unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("turn.attempt.create: invalid payload".to_owned())
         );
 
         // An oversized snapshot is refused outright.
@@ -9133,7 +9135,7 @@
         );
         assert_eq!(
             execute(&mut database, &oversized, 3_000).unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("turn.attempt.create: invalid payload".to_owned())
         );
 
         // The rail rebind merges into the CURRENT parent projection; a stale
@@ -10632,6 +10634,90 @@
         assert_eq!(execute(&mut reopened, &query(11, 11), 3100).unwrap(), recovered);
     }
 
+    #[test]
+    fn segmented_task_record_assembles_rounds_segments_and_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let segment = |version: u64, value: Value| {
+            request(
+                "record.put",
+                11,
+                json!({
+                    "namespace": "task_results_segments",
+                    "key": format!("seg-task:{version:06}"),
+                    "value": value,
+                    "user_id": 11,
+                }),
+                Some(&format!("segment-{version}")),
+            )
+        };
+        execute(&mut database, &segment(0, json!({
+            "from": [0, 0, 0],
+            "rounds": [{"toolCallId": "c1", "toolContent": "one"}],
+            "segments": [{"type": "tool_use", "id": "c1"}],
+            "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "tool_calls": []}],
+        })), 1000).unwrap();
+        execute(&mut database, &segment(1, json!({
+            "from": [1, 1, 2],
+            "rounds": [{"toolCallId": "c2", "toolContent": "two"}],
+            "segments": [{"type": "tool_use", "id": "c2"}],
+            "messages": [{"role": "tool", "content": "one"}],
+        })), 1001).unwrap();
+        // Orphaned segment from a crashed checkpoint write: beyond the
+        // head's upto fence, never assembled.
+        execute(&mut database, &segment(2, json!({
+            "from": [2, 2, 3],
+            "rounds": [{"toolCallId": "c3", "toolContent": "three"}],
+            "segments": [{"type": "tool_use", "id": "c3"}],
+            "messages": [],
+        })), 1002).unwrap();
+        execute(&mut database, &request("task_results.checkpoint", 11, json!({
+            "key": "seg-task",
+            "value": {"user_id": 11, "task_id": "seg-task", "status": "running",
+                      "content": "working", "_segmented": {"upto": 1, "lens": [2, 2, 3]}},
+            "expected_version": 0,
+        }), Some("seg-checkpoint")), 1003).unwrap();
+        let got = execute(&mut database, &request("record.get", 11, json!({
+            "namespace": "task_results", "key": "seg-task", "user_id": 11,
+        }), None), 1004).unwrap();
+        assert_eq!(got["value"]["toolRounds"], json!([
+            {"toolCallId": "c1", "toolContent": "one"},
+            {"toolCallId": "c2", "toolContent": "two"},
+        ]));
+        assert_eq!(got["value"]["segments"].as_array().unwrap().len(), 2);
+        assert_eq!(got["value"]["messages_snapshot"].as_array().unwrap().len(), 3);
+        assert!(got["value"].get("_segmented").is_none());
+        assert_eq!(got["value"]["status"], "running");
+    }
+
+    #[test]
+    fn segmented_task_record_rejects_missing_tail_segment() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        execute(&mut database, &request("record.put", 11, json!({
+            "namespace": "task_results_segments",
+            "key": "seg-tail-task:000000",
+            "value": {"from": [0, 0, 0],
+                      "rounds": [{"toolCallId": "c1"}],
+                      "segments": [{"type": "tool_use", "id": "c1"}],
+                      "messages": [{"role": "user", "content": "q"}]},
+            "user_id": 11,
+        }), Some("segment-tail-0")), 2000).unwrap();
+        // The head declares two rounds but only the first round's segment
+        // exists: assembly has no holes, yet the tail is missing. That is
+        // corruption, never a partial record.
+        execute(&mut database, &request("task_results.checkpoint", 11, json!({
+            "key": "seg-tail-task",
+            "value": {"user_id": 11, "task_id": "seg-tail-task", "status": "running",
+                      "content": "working", "_segmented": {"upto": 0, "lens": [2, 1, 1]}},
+            "expected_version": 0,
+        }), Some("seg-tail-checkpoint")), 2001).unwrap();
+        let got = execute(&mut database, &request("record.get", 11, json!({
+            "namespace": "task_results", "key": "seg-tail-task", "user_id": 11,
+        }), None), 2002);
+        assert!(got.is_err(), "missing tail segment must fail closed: {got:?}");
+    }
+
     /// A resumed Worker keeps its workspace task id. Only its Turn's current
     /// Attempt bound to that id takes over the record recovery interrupted;
     /// the interrupted predecessor stays fenced before and after.
@@ -11119,13 +11205,13 @@
             let req = request("event.list", 11,
                 json!({"task_id": "time-spine", "payload_types": selection}), None);
             assert_eq!(execute(&mut database, &req, 1000).unwrap_err(),
-                SemanticExecutionError::InvalidPayload);
+                SemanticExecutionError::InvalidPayloadFence("event.list: invalid payload".to_owned()));
         }
         for selection in [Value::Null, json!("true"), json!(1)] {
             let req = request("event.latest", 11,
                 json!({"task_id": "time-spine", "metadata_only": selection}), None);
             assert_eq!(execute(&mut database, &req, 1000).unwrap_err(),
-                SemanticExecutionError::InvalidPayload);
+                SemanticExecutionError::InvalidPayloadFence("event.latest: invalid payload".to_owned()));
         }
     }
 
@@ -11242,7 +11328,7 @@
         );
         assert_eq!(
             execute(&mut database, &invalid_prefix, 2_130).unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("event.list: invalid payload".to_owned())
         );
 
         let maximum_events = (0..500)
@@ -11669,7 +11755,7 @@
             let invalid = request("event.prune", 11, payload, Some("invalid-retention"));
             assert_eq!(
                 execute(&mut database, &invalid, 1_040).unwrap_err(),
-                SemanticExecutionError::InvalidPayload
+                SemanticExecutionError::InvalidPayloadFence("event.prune: invalid payload".to_owned())
             );
         }
     }
@@ -11817,7 +11903,7 @@
         );
         assert_eq!(
             execute(&mut database, &oversized, 1_000).unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("desktop.egress_agent.set: agent_id is malformed".to_owned())
         );
         let unicode_boundary = request(
             "desktop.egress_agent.set",
@@ -11837,7 +11923,7 @@
         );
         assert_eq!(
             execute(&mut database, &unicode_oversized, 1_600).unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("desktop.egress_agent.set: agent_id is malformed".to_owned())
         );
         let first = request(
             "desktop.egress_agent.set",
@@ -11986,15 +12072,16 @@
             (json!({"now_ms":0}), "prune-zero-time"),
             (json!({"now_ms":300,"limit":5_001}), "prune-over-limit"),
         ] {
-            assert_eq!(
+            assert!(matches!(
                 execute(
                     &mut database,
                     &request("tool_result_artifact.prune", 11, payload, Some(command_id),),
                     1_009,
                 )
                 .unwrap_err(),
-                SemanticExecutionError::InvalidPayload
-            );
+                SemanticExecutionError::InvalidPayloadFence(ref message)
+                    if message.starts_with("tool_result_artifact.prune:")
+            ));
         }
     }
 
@@ -12561,7 +12648,7 @@
                 1_001,
             )
             .unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("system.schema_version: invalid payload".to_owned())
         );
     }
 
@@ -12576,8 +12663,9 @@
             .write_orphan_block_for_test(b"reclaim-dead")
             .unwrap();
         // Without a daemon-installed collector the RPC still answers with
-        // bounded latency and performs no physical I/O (the offline CLI
-        // remains the exclusive lane there).
+        // bounded latency and performs no physical I/O, but says so: only
+        // the offline CLI reclaims in that configuration (matching the
+        // SQL authority's answer), instead of success-shaped zeros.
         for payload in [
             json!({}),
             json!({"min_free_pages": 0}),
@@ -12590,8 +12678,9 @@
                 1_000,
             )
             .unwrap();
-            assert_eq!(result["offline_required"], false);
-            assert_eq!(result["reason_code"], serde_json::Value::Null);
+            assert_eq!(result["offline_required"], true);
+            assert_eq!(result["reason_code"], "collector_not_running");
+            assert_eq!(result["held"], false);
             assert_eq!(result["statistics_complete"], false);
             assert_eq!(result["reclaimed"], 0);
             assert_eq!(result["more_candidates"], false);
@@ -12639,7 +12728,7 @@
         );
         assert_eq!(
             execute(&mut database, &invalid, 1_000).unwrap_err(),
-            SemanticExecutionError::InvalidPayload
+            SemanticExecutionError::InvalidPayloadFence("system.reclaim: invalid payload".to_owned())
         );
         assert!(vfs.trace().unwrap().is_empty());
     }
@@ -17544,7 +17633,7 @@
         let bad_create = credential_create_command("cred-bad", json!("abc"));
         assert!(matches!(
             execute(&mut database, &bad_create, 1_002),
-            Err(SemanticExecutionError::InvalidPayload)
+            Err(SemanticExecutionError::InvalidPayloadFence(_))
         ));
     }
     fn credential_fault_command() -> Request {
@@ -18965,7 +19054,7 @@
         payload["condition_command"] = json!("");
         create.command_id = Some("timer-invalid-create".to_owned());
         create.payload = serde_json::to_vec(&payload).unwrap();
-        assert!(matches!(execute(&mut database, &create, 1_000), Err(SemanticExecutionError::InvalidPayload)));
+        assert!(matches!(execute(&mut database, &create, 1_000), Err(SemanticExecutionError::InvalidPayloadFence(_))));
     }
 
     #[test]
@@ -22319,7 +22408,7 @@
                     &request("queue.injection.ack", 11, payload, Some("ack-invalid")),
                     1_008,
                 ),
-                Err(SemanticExecutionError::InvalidPayload),
+                Err(SemanticExecutionError::InvalidPayloadFence("queue.injection.ack: invalid payload".to_owned())),
             );
         }
         let ack = execute(
@@ -26009,7 +26098,7 @@ fn record_list_headers_skip_blob_values_and_keep_scope_versions_and_cursors() {
     for invalid in [Value::Null,json!(0),json!(1),json!("false"),json!([]),json!({})] {
         assert_eq!(execute(&mut database,&request("record.list",11,
             json!({"namespace":"header-contract","include_value":invalid}),None),2003).unwrap_err(),
-            SemanticExecutionError::InvalidPayload);
+            SemanticExecutionError::InvalidPayloadFence("record.list: invalid payload".to_owned()));
     }
     let ordinary = execute(&mut database,&request("record.list",11,
         json!({"namespace":"header-contract","prefix":"owned:","limit":1}),None),2004).unwrap();
@@ -26071,7 +26160,7 @@ fn record_list_headers_skip_blob_values_and_keep_scope_versions_and_cursors() {
             json!("65536"), json!(65_536.5), json!(-1), Value::Null,
         ] {
             assert!(matches!(execute(&mut database, &read(Some(invalid.clone())), 2_000),
-                Err(SemanticExecutionError::InvalidPayload)), "admitted max_bytes {invalid}");
+                Err(SemanticExecutionError::InvalidPayloadFence(_))), "admitted max_bytes {invalid}");
         }
         for valid in [CHANGE_PAGE_MIN_BYTES, CHANGE_PAGE_MAX_BYTES] {
             execute(&mut database, &read(Some(json!(valid))), 2_000).unwrap();
@@ -26503,4 +26592,56 @@ fn verify_research_action_settlement(analysis: bool) {
             }
         }
     }
+
+
 }
+
+    #[test]
+    fn turn_create_pair_refusals_name_the_fence() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let base = json!({
+            "conversation_id": "fence-conversation",
+            "user_id": 11,
+            "command_id": "fence-command",
+            "input_projection": {"content": "hello"},
+            "config": {"model": "test"},
+            "conversation_defaults": {"allowCreate": true, "title": "Fence"},
+            "now": 1_000
+        });
+        let mut missing = base.clone();
+        missing.as_object_mut().unwrap().remove("command_id");
+        let error = execute(
+            &mut database,
+            &request("turn.create_pair", 11, missing, Some("fence-missing")),
+            1_000,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            SemanticExecutionError::InvalidPayloadFence(
+                "turn.create_pair: command_id is required".to_owned()
+            )
+        );
+        assert_eq!(error.code(), "database_protocol_error");
+
+        let mut bad_dispatch = base;
+        bad_dispatch["dispatch_worker"] = json!("yes");
+        let error = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                bad_dispatch,
+                Some("fence-bad-dispatch"),
+            ),
+            1_001,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            SemanticExecutionError::InvalidPayloadFence(
+                "turn.create_pair: dispatch_worker must be a boolean".to_owned()
+            )
+        );
+    }

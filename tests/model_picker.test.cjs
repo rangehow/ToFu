@@ -111,6 +111,26 @@ test('provider reopening reads the latest preference; keyboard dismissal returns
   picker.destroy(); f.dom.window.close();
 });
 
+test('every route kind names its one source in the chip label; only a multi-provider model gets a choice chip', () => {
+  const f = fixture(), picker = createModelPicker(f.ports);
+  const single = { ...v2('c1'), provider_options: [{ provider_id: 'p1', provider_name: 'Provider One', offering_id: 'o1' }] };
+  const pending = { model_id: 'draft', routing_v2: true, pending_identity: true, provider_id: 'p2', provider_name: 'Provider Two', offering_id: 'o2' };
+  const external = { model_id: 'ext', provider_name: 'Antigravity (CLI)', external_runtime: { runtime: 'acp', subscription: 'antigravity' } };
+  picker.populate([single, pending, external]);
+  const rows = [...f.d.querySelectorAll('.preset-dropdown-item')];
+  assert.equal(rows.length, 3);
+  for (const row of rows) assert.equal(row.querySelectorAll('.ps-dd-provider-chip-label').length, 1);
+  const byValue = value => rows.find(row => row.dataset.value === value);
+  assert.equal(byValue('a').querySelector('.ps-dd-provider-chip-label').textContent, 'Provider One');
+  assert.equal(byValue('a').querySelector('button.ps-dd-provider-chip'), null);
+  assert.equal(byValue('draft').querySelector('.ps-dd-provider-chip-label').textContent, 'Provider Two');
+  assert.equal(byValue('draft').querySelector('.ps-dd-provider-tag'), null);
+  assert.equal(byValue('ext').querySelector('.ps-dd-provider-chip-label').textContent, 'Antigravity (CLI)');
+  byValue('a').querySelector('.ps-dd-model-choice').click();
+  assert.equal(f.picks[0].model_id, 'a');
+  picker.destroy(); f.dom.window.close();
+});
+
 test('search remains linear with arbitrary section IDs; repeated queries visit no nodes and never interpolate selectors', () => {
   const f = fixture(), index = createModelPickerFilter(); const size = 1000, elements = [];
   for (let i = 0; i < size; i++) {

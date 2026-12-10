@@ -109,15 +109,27 @@ pub fn normalize_exact_project_path(raw: &str) -> Result<String, String> {
             "Invalid wildcard characters in target_project_path: '{raw}'"
         ));
     }
-    let trimmed = if replaced.len() > 1 {
-        replaced.trim_end_matches('/').to_owned()
-    } else {
-        replaced
-    };
-    if trimmed.split('/').any(|seg| seg == "..") {
+    if replaced.split('/').any(|seg| seg == "..") {
         return Err(format!("Path traversal '..' is forbidden in '{raw}'"));
     }
-    Ok(trimmed)
+    // Canonicalize duplicate slashes and `.` segments so every spelling of
+    // one project (`/a//b`, `/a/./b`, `/a/b/`) maps to a single identity —
+    // otherwise the same project mints distinct decision/directive ids
+    // and the single-card dedup can be bypassed by respelling the path.
+    let leading_slash = replaced.starts_with('/');
+    let segments: Vec<&str> = replaced
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if segments.is_empty() {
+        return Ok("/".to_owned());
+    }
+    let joined = segments.join("/");
+    if leading_slash {
+        Ok(format!("/{joined}"))
+    } else {
+        Ok(joined)
+    }
 }
 
 pub fn compute_directive_id(

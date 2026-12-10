@@ -6,6 +6,16 @@ import type { ToolExecutionEffect, TurnStatus } from '../../api/conversation-syn
 
 export type ToolEffectNotice = 'reconcile' | 'idempotent' | null;
 
+/** A `returned` effect: the handler ran and its response was captured. An
+ * error status on such a round reports the operation's own outcome (a
+ * command's nonzero exit, a refused write), never a tool that failed to
+ * execute. Distinct from `toolEffectOutcome`, whose callers treat only
+ * `not_started`/`unknown` specially. */
+export function toolEffectReturned(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return (value as ToolExecutionEffect).state === 'returned';
+}
+
 /** Summary chrome follows host evidence, never diagnostic text or tool names. */
 export function toolEffectOutcome(value: unknown, roundStatus?: string): 'not_started' | 'unknown' | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;

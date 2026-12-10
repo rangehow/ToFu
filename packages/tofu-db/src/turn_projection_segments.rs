@@ -959,10 +959,20 @@ fn stable_fields_inner(
                     // and their pre-tool narration precede terminal
                     // thinking/content, while an un-narrated trailing live
                     // tool batch keeps its live narration prefix before the
-                    // tool block.
-                    let mut assembled = assemble_segments(&content, &thinking, rounds);
-                    merge_preserved_notes(&mut assembled, notes);
-                    segments = assembled;
+                    // tool block. Exception: a patch base's stored segment
+                    // list is the exact base a stable-attested producer patch
+                    // was indexed against, so assembling an empty list here
+                    // would renumber its paths (a `segments[0]` text set would
+                    // land on the synthesized tool block instead of the
+                    // producer's new text segment). Keep an empty stored list
+                    // verbatim for patch bases; seal/read synthesis still
+                    // materializes the missing tool blocks at settlement, and
+                    // unattested whole-document replacements still assemble.
+                    if allow_full_assembly || !segments.is_empty() {
+                        let mut assembled = assemble_segments(&content, &thinking, rounds);
+                        merge_preserved_notes(&mut assembled, notes);
+                        segments = assembled;
+                    }
                 } else {
                     // Incremental repair (running or terminal): preserve
                     // existing segments in order, materialize the live prose
@@ -1164,7 +1174,12 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        let stabilized = stabilize_for_patch(&projection, "assistant", "completed").unwrap();
+        // Full assembly is the unattested-replacement path; a patch base
+        // must never renumber the producer's stored segments (see
+        // stable_fields_inner).
+        let mut stabilized = projection.clone();
+        normalize_unattested_projection_fields(&projection, "assistant", "completed")
+            .apply_to(&mut stabilized);
         let segments = stabilized["segments"].as_array().unwrap();
         assert_eq!(segments.len(), 2);
         assert_eq!(segments[0]["type"], "tool_use");
@@ -1277,7 +1292,9 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
-        let fields = stable_fields(&projection, "assistant", "completed").unwrap();
+        // Same boundary as above: terminal synthesis from rounds is the
+        // unattested/seal assembly path, not the stable patch base.
+        let fields = normalize_unattested_projection_fields(&projection, "assistant", "completed");
         let Value::Array(segments) = &fields.segments else {
             panic!("segments must be an array: {:?}", fields.segments);
         };

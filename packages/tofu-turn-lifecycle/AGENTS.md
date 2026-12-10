@@ -3,22 +3,21 @@
 ## Scope
 
 `packages/tofu-turn-lifecycle/` is the pure domain engine for Turn lifecycle,
-projections and conversation-level project coordination. It is embedded by the
-front host/server and exposed through a JSON-lines RPC CLI.
+projections and conversation-level project coordination, embedded as a
+library by the front host/server/engine (no binary or RPC surface).
 
-Modules:
+Modules (exactly the `pub mod` list in `src/lib.rs`):
 
-- `batch`, `turn_ops`, `projection` — Turn batch state, operations and
-  projection.
-- `continuation`, `restart_session` — resume/continuation identity.
-- `commitments`, `progress`, `deliverables` — project board obligations and
-  lead deliverables.
+- `projection`, `continuation`, `restart_session` — Turn projection and
+  resume/continuation identity (including the restart-storm guard).
+- `commitments`, `progress`, `deliverables`, `domain_batch2_ops` —
+  project board obligations, progress and lead deliverables.
 - `project_domain`, `review_loops`, `task_history` — Coordinator/project
-  domains.
-- `project_mailbox_write`, `mailbox_progress_ops`, `conversations_ext` —
-  project messages and conversation extensions.
-- `folders`, `search_title`, `secrets`, `text`, `diagnostic` — supporting
-  conversation domains.
+  domains (checkers, mailbox binding, history transitions).
+- `project_mailbox_write`, `mailbox_progress_ops` — CAS project-message
+  appends and mailbox progress operations.
+- `search_title`, `text`, `diagnostic`, `error` — supporting text,
+  title, scheduled-compaction diagnostics and the typed error envelope.
 
 ## Boundaries
 

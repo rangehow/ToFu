@@ -84,7 +84,7 @@ const miscEntries = new Set([
   'resolveWriteApproval', 'rejectAndDisableTool', 'submitStdinInput', 'submitStdinEof',
   'submitHumanGuidanceChoice',
   'submitHumanGuidanceFreeText', 'selectBatchChoice', 'submitBatchAnswers',
-  'undoConvModifications', 'undoAllModifications',
+  'undoConvModifications',
   'redoConvModifications', 'openApplyModal', 'closeApplyModal', 'confirmApplyCode',
 ]);
 

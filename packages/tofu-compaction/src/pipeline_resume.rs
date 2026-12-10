@@ -6,7 +6,9 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::common::{estimate_total_tokens, format_commas, py_is_truthy, strict_int};
+use crate::common::{
+    estimate_total_tokens, format_commas, py_is_truthy, reduction_pct, strict_int,
+};
 use crate::handoff::{apiform_tool_rounds, has_open_tool_batch};
 
 fn artifact_ref_re() -> &'static Regex {
@@ -177,7 +179,10 @@ pub fn admission_decompose_measurement(
         };
         pt.min(ceil_div)
     } else {
-        schema_local
+        // No local denominator to scale by: the local schema count is the
+        // estimate, but components must still sum to the total and stay
+        // non-negative, so clamp into [0, pt] like the scaled branch.
+        schema_local.clamp(0, pt)
     };
     let message_tokens = (pt - schema_tokens).max(0);
     json!({
@@ -613,9 +618,7 @@ pub fn pipeline_analytics_info(
     msgs_after: usize,
     trigger: &str,
 ) -> Value {
-    let red = ((1.0 - (tokens_after as f64) / (tokens_before.max(1) as f64)) * 100.0 * 10.0)
-        .round()
-        / 10.0;
+    let red = crate::common::reduction_pct(tokens_before, tokens_after);
     json!({
         "conv_id": conv_id,
         "round": current_round,
@@ -638,9 +641,7 @@ pub fn manual_stamp_summary_stats(
     msgs_after: usize,
     folded_rounds: usize,
 ) -> Value {
-    let reduction_pct =
-        ((1.0 - (tokens_after as f64) / (tokens_before.max(1) as f64)) * 100.0 * 10.0).round()
-            / 10.0;
+    let reduction_pct = reduction_pct(tokens_before, tokens_after);
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         if let Some(mobj) = m.as_object() {

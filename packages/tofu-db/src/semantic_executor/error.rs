@@ -7,11 +7,12 @@ use std::io;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SemanticExecutionError {
     InvalidPayload,
-    /// Deterministic validation fence raised through [`validation_fence`].
-    /// The literal travels as the response `error_message` (same wire code as
-    /// `InvalidPayload`) so client logs name the fence; being a compile-time
-    /// literal, it can never echo request bytes.
-    InvalidPayloadFence(&'static str),
+    /// Deterministic validation fence. The message travels as the response
+    /// `error_message` (same wire code as `InvalidPayload`) so client logs
+    /// name the fence. Messages are built only from compile-time literals,
+    /// the operation name, and payload field names — never request values —
+    /// so they can never echo request bytes.
+    InvalidPayloadFence(String),
     ToolResultQuery(&'static str, bool),
     DiagnosticInvalidPayload,
     SearchCursorInvalidPayload,
@@ -66,6 +67,30 @@ pub enum SemanticExecutionError {
 }
 
 impl SemanticExecutionError {
+    /// Name the operation on a payload refusal at the execution boundary:
+    /// a bare `InvalidPayload` becomes a fence carrying the operation, and
+    /// an existing fence without the operation prefix gains it. Field-level
+    /// fences from the compile lap keep their detail. Other variants (and
+    /// their wire codes) pass through untouched. This is what makes every
+    /// `database_protocol_error` refusal self-describing on the wire and in
+    /// the server log, whichever compile lap rejected the payload.
+    pub(crate) fn with_operation_context(self, operation: &str) -> Self {
+        match self {
+            SemanticExecutionError::InvalidPayload => {
+                SemanticExecutionError::InvalidPayloadFence(format!("{operation}: invalid payload"))
+            }
+            SemanticExecutionError::InvalidPayloadFence(message) => {
+                let prefix = format!("{operation}:");
+                if message.starts_with(&prefix) {
+                    SemanticExecutionError::InvalidPayloadFence(message)
+                } else {
+                    SemanticExecutionError::InvalidPayloadFence(format!("{operation}: {message}"))
+                }
+            }
+            other => other,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidPayload | Self::InvalidPayloadFence(_) => "database_protocol_error",
@@ -264,7 +289,7 @@ pub(crate) fn map_storage_error(error: io::Error) -> SemanticExecutionError {
             Some(fence) if fence.0 == "invalid conversation search cursor" => {
                 SemanticExecutionError::SearchCursorInvalidPayload
             }
-            Some(fence) => SemanticExecutionError::InvalidPayloadFence(fence.0),
+            Some(fence) => SemanticExecutionError::InvalidPayloadFence(fence.0.to_owned()),
             None => SemanticExecutionError::InvalidPayload,
         },
         io::ErrorKind::NotFound => SemanticExecutionError::NotFound,

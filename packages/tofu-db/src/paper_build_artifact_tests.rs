@@ -160,7 +160,7 @@ fn retained_upload_retries_integrity_and_owner_fences() {
     vfs.arm_fault(None).unwrap();
     assert_eq!(
         retained_call(&mut db, "paper.artifact.append", invalid, 1005).unwrap_err(),
-        SemanticExecutionError::InvalidPayload
+        SemanticExecutionError::InvalidPayloadFence("paper.artifact.append: invalid payload".to_owned())
     );
     assert!(vfs.trace().unwrap().is_empty());
     // record.put reaches the same document codec, retaining corruption injection.
@@ -227,7 +227,7 @@ fn retained_publication_cas_lost_ack_discard_and_reader_lifecycle() {
     forged.as_object_mut().unwrap().remove("artifact_proof");
     assert_eq!(
         retained_call(&mut db, "research.workspace.put", forged, 2003).unwrap_err(),
-        SemanticExecutionError::InvalidPayload
+        SemanticExecutionError::InvalidPayloadFence("research.workspace.put: invalid payload".to_owned())
     );
     assert_eq!(retained_read(&mut db, &first, 2004), json!({"data":"b2xk"}));
     retained_call(

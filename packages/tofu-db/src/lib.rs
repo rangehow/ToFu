@@ -45,6 +45,8 @@ mod blob_codec;
 pub mod block;
 mod browser_site_observation;
 mod canonical_json_bytes;
+#[cfg(test)]
+mod capacity_replay_tests;
 pub mod certification;
 pub mod certification_matrix;
 #[cfg(test)]
@@ -150,6 +152,7 @@ mod plugin_rows;
 mod portable_import;
 pub mod prefetch;
 mod project_brain;
+mod recovery_witness;
 pub use tofu_contracts::storage_protocol as protocol;
 pub use tofu_contracts::swarm_result_watch;
 mod project_dispatch_cutover;

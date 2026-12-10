@@ -210,6 +210,35 @@ pub fn is_json_number(v: &Value) -> bool {
     matches!(v, Value::Number(_))
 }
 
+fn number_as_i128(n: &serde_json::Number) -> Option<i128> {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+}
+
+/// Exact numeric equality for schema semantics (`1 == 1.0`, bool distinct).
+/// Integers compare as integers and floats only convert to an integer when
+/// they are exactly integral and in range — a blanket `as_f64` fallback
+/// would equate distinct large integers (9007199254740993 vs
+/// 9007199254740992.0) that Python compares exactly.
+fn json_numbers_equal(x: &serde_json::Number, y: &serde_json::Number) -> bool {
+    match (number_as_i128(x), number_as_i128(y)) {
+        (Some(xi), Some(yi)) => xi == yi,
+        (Some(xi), None) => float_equals_int(y.as_f64(), xi),
+        (None, Some(yi)) => float_equals_int(x.as_f64(), yi),
+        (None, None) => x.as_f64() == y.as_f64(),
+    }
+}
+
+fn float_equals_int(f: Option<f64>, i: i128) -> bool {
+    let Some(f) = f else { return false };
+    f.is_finite()
+        && f.fract() == 0.0
+        && f >= i128::MIN as f64
+        && f < -(i128::MIN as f64)
+        && f as i128 == i
+}
+
 /// Strict JSON equality (unlike Python `True == 1` or `1 == 1.0`, JSON schema treats
 /// `bool` as distinct from numbers, and compares numbers numerically: `1 == 1.0` in JSON Schema!).
 pub fn json_schema_equal(a: &Value, b: &Value) -> bool {
@@ -217,17 +246,7 @@ pub fn json_schema_equal(a: &Value, b: &Value) -> bool {
         (Value::Null, Value::Null) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::String(x), Value::String(y)) => x == y,
-        (Value::Number(x), Value::Number(y)) => {
-            if let (Some(xi), Some(yi)) = (x.as_i64(), y.as_i64()) {
-                xi == yi
-            } else if let (Some(xu), Some(yu)) = (x.as_u64(), y.as_u64()) {
-                xu == yu
-            } else if let (Some(xf), Some(yf)) = (x.as_f64(), y.as_f64()) {
-                xf == yf
-            } else {
-                x == y
-            }
-        }
+        (Value::Number(x), Value::Number(y)) => json_numbers_equal(x, y),
         (Value::Array(xs), Value::Array(ys)) => {
             xs.len() == ys.len()
                 && xs
@@ -246,8 +265,33 @@ pub fn json_schema_equal(a: &Value, b: &Value) -> bool {
 }
 
 /// Strict Python-like JSON value equality where `bool != number` and `int == int`, `float == float`.
+/// Integers never equal floats here, even integral ones (`1 != 1.0`), and
+/// integer comparison stays exact at any magnitude.
 pub fn strict_json_equal(a: &Value, b: &Value) -> bool {
-    json_schema_equal(a, b)
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => match (number_as_i128(x), number_as_i128(y)) {
+            (Some(xi), Some(yi)) => xi == yi,
+            (None, None) => x.as_f64() == y.as_f64(),
+            _ => false,
+        },
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| strict_json_equal(x, y))
+        }
+        (Value::Object(xm), Value::Object(ym)) => {
+            xm.len() == ym.len()
+                && xm
+                    .iter()
+                    .all(|(k, xv)| ym.get(k).is_some_and(|yv| strict_json_equal(xv, yv)))
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]

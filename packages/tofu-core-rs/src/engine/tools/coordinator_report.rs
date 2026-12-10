@@ -155,8 +155,8 @@ pub(super) fn execute(
         Err(error) if error.is_transient() && !error.request_not_dispatched => {
             return ToolRun::LostAfterEntry {
                 detail: format!(
-                    "Coordinator report receipt unavailable: [{}] {}",
-                    error.code, error.message
+                    "Coordinator report receipt unavailable: {}",
+                    error.diagnostic()
                 ),
             };
         }

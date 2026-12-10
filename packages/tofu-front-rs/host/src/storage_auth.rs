@@ -1521,11 +1521,7 @@ mod credential_store_tests {
         }
 
         impl CredentialStore for CountingStore {
-            fn validate(
-                &self,
-                _secret_hash: &str,
-                _now: f64,
-            ) -> Result<Option<Value>, AuthError> {
+            fn validate(&self, _secret_hash: &str, _now: f64) -> Result<Option<Value>, AuthError> {
                 self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(Some(self.row.clone()))
             }

@@ -41,13 +41,22 @@ fn parse_search_admitted_params(
         .tenant_id
         .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
     if payload.get("query").and_then(Value::as_str).is_none() {
-        return Err(SemanticExecutionError::InvalidPayload);
+        return Err(SemanticExecutionError::InvalidPayloadFence(
+            "conversation.search query is required".to_owned(),
+        ));
     }
     let limit = optional_nonnegative_integer(&payload, "limit", 50)?;
     let snippet_radius = optional_nonnegative_integer(&payload, "snippet_radius", 40)?;
-    let limit = usize::try_from(limit).map_err(|_| SemanticExecutionError::InvalidPayload)?;
-    let snippet_radius =
-        usize::try_from(snippet_radius).map_err(|_| SemanticExecutionError::InvalidPayload)?;
+    let limit = usize::try_from(limit).map_err(|_| {
+        SemanticExecutionError::InvalidPayloadFence(
+            "conversation.search limit is too large".to_owned(),
+        )
+    })?;
+    let snippet_radius = usize::try_from(snippet_radius).map_err(|_| {
+        SemanticExecutionError::InvalidPayloadFence(
+            "conversation.search snippet_radius is too large".to_owned(),
+        )
+    })?;
     let deadline_budget = Duration::from_millis(
         admitted
             .request
@@ -57,11 +66,17 @@ fn parse_search_admitted_params(
     let page_mode = match payload.get("page") {
         None => false,
         Some(Value::Bool(value)) => *value,
-        _ => return Err(SemanticExecutionError::InvalidPayload),
+        _ => {
+            return Err(SemanticExecutionError::InvalidPayloadFence(
+                "conversation.search page must be a boolean".to_owned(),
+            ))
+        }
     };
     if let Some(cursor_val) = payload.get("cursor") {
         if !cursor_val.is_null() && !cursor_val.is_string() {
-            return Err(SemanticExecutionError::InvalidPayload);
+            return Err(SemanticExecutionError::InvalidPayloadFence(
+                "conversation.search cursor must be a string".to_owned(),
+            ));
         }
     }
     Ok((
@@ -84,8 +99,11 @@ fn encode_search_page_result(
 ) -> Result<Vec<u8>, SemanticExecutionError> {
     let encoded = if page_mode {
         let incomplete = result.page.incomplete;
-        let mut value = serde_json::to_value(result.page)
-            .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+        let mut value = serde_json::to_value(result.page).map_err(|_| {
+            SemanticExecutionError::InvalidPayloadFence(
+                "conversation.search result cannot be encoded".to_owned(),
+            )
+        })?;
         let mut reasons = Vec::new();
         if result.source_incomplete {
             reasons.push("oversize_source");
@@ -105,11 +123,15 @@ fn encode_search_page_result(
     } else {
         serde_json::to_value(result.page.items)
     }
-    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+    .map_err(|_| {
+        SemanticExecutionError::InvalidPayloadFence(
+            "conversation.search result cannot be encoded".to_owned(),
+        )
+    })?;
     canonical_json(&encoded)
 }
 
-pub(crate) fn execute_search_admitted_on_database(
+fn execute_search_admitted_on_database_inner(
     database: &AuthorityDatabase,
     owner_admitted: bool,
     pending_invalidations: bool,
@@ -117,14 +139,19 @@ pub(crate) fn execute_search_admitted_on_database(
     now_unix_ms: u64,
 ) -> Result<Vec<u8>, SemanticExecutionError> {
     let (params, payload) = parse_search_admitted_params(&admitted, now_unix_ms)?;
-    let query = payload
-        .get("query")
-        .and_then(Value::as_str)
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let query = payload.get("query").and_then(Value::as_str).ok_or(
+        SemanticExecutionError::InvalidPayloadFence(
+            "conversation.search query is required".to_owned(),
+        ),
+    )?;
     let cursor = match payload.get("cursor") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) => Some(value.as_str()),
-        _ => return Err(SemanticExecutionError::InvalidPayload),
+        _ => {
+            return Err(SemanticExecutionError::InvalidPayloadFence(
+                "conversation.search cursor must be a string".to_owned(),
+            ))
+        }
     };
     let started_at = Instant::now();
     let result = crate::turn_search_projection::search_page_with_coverage_in_database(
@@ -145,20 +172,25 @@ pub(crate) fn execute_search_admitted_on_database(
     encode_search_page_result(result, pending_invalidations, params.page_mode)
 }
 
-pub fn execute_search_admitted_request(
+fn execute_search_admitted_request_inner(
     projection: &TurnSearchProjection,
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
 ) -> Result<Vec<u8>, SemanticExecutionError> {
     let (params, payload) = parse_search_admitted_params(&admitted, now_unix_ms)?;
-    let query = payload
-        .get("query")
-        .and_then(Value::as_str)
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let query = payload.get("query").and_then(Value::as_str).ok_or(
+        SemanticExecutionError::InvalidPayloadFence(
+            "conversation.search query is required".to_owned(),
+        ),
+    )?;
     let cursor = match payload.get("cursor") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) => Some(value.as_str()),
-        _ => return Err(SemanticExecutionError::InvalidPayload),
+        _ => {
+            return Err(SemanticExecutionError::InvalidPayloadFence(
+                "conversation.search cursor must be a string".to_owned(),
+            ))
+        }
     };
     let started_at = Instant::now();
     let (result, pending_invalidations) = projection
@@ -176,4 +208,32 @@ pub fn execute_search_admitted_request(
         )
         .map_err(map_storage_error)?;
     encode_search_page_result(result, pending_invalidations, params.page_mode)
+}
+
+pub(crate) fn execute_search_admitted_on_database(
+    database: &AuthorityDatabase,
+    owner_admitted: bool,
+    pending_invalidations: bool,
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<Vec<u8>, SemanticExecutionError> {
+    let operation = admitted.operation.name;
+    execute_search_admitted_on_database_inner(
+        database,
+        owner_admitted,
+        pending_invalidations,
+        admitted,
+        now_unix_ms,
+    )
+    .map_err(|error| error.with_operation_context(operation))
+}
+
+pub fn execute_search_admitted_request(
+    projection: &TurnSearchProjection,
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<Vec<u8>, SemanticExecutionError> {
+    let operation = admitted.operation.name;
+    execute_search_admitted_request_inner(projection, admitted, now_unix_ms)
+        .map_err(|error| error.with_operation_context(operation))
 }

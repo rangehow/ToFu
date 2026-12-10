@@ -803,10 +803,11 @@ pub(super) async fn submit(
         // project chats (project roots only) are admitted — their workspace
         // becomes the runtime cwd; true coordinator/worker roles are not
         // project_ordinary and stay refused until lead-purpose admission.
-        let sources: Vec<&Map<String, Value>> = [Some(config), raw_settings, stored_settings, metadata]
-            .into_iter()
-            .flatten()
-            .collect();
+        let sources: Vec<&Map<String, Value>> =
+            [Some(config), raw_settings, stored_settings, metadata]
+                .into_iter()
+                .flatten()
+                .collect();
         let blocker: Option<String> = if coordinator_required {
             Some(format!(
                 "{vendor} cannot run as a project coordinator yet; use a standard chat for {vendor} models, or a native model for this lead conversation"
@@ -827,9 +828,10 @@ pub(super) async fn submit(
             Some(format!(
                 "{vendor} requires chat mode; switch this conversation's mode to chat first"
             ))
-        } else if sources.iter().any(|settings| {
-            check_external_runtime_interactive_only(settings, false, false)
-        }) {
+        } else if sources
+            .iter()
+            .any(|settings| check_external_runtime_interactive_only(settings, false, false))
+        {
             Some(format!(
                 "{vendor} does not run inside flows, autopilot or scheduled work yet; use a standard chat turn"
             ))

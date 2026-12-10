@@ -413,6 +413,12 @@ fn crashed_store_with_a_damaged_index(
     std::mem::forget(engine);
     vfs.crash().unwrap();
     damage_last_index_entry(&vfs, &damaged);
+    // These fixtures exercise the lever-1 catalog pass; removing the
+    // recovery witness cache restores the unwitnessed store shape. The
+    // witnessed variant of this reopen is covered by
+    // `engine::recovery_witness_tests`.
+    vfs.remove_file(Path::new("/data/recovery-witness.cache"))
+        .unwrap();
     (vfs, durable, control_durable)
 }
 
@@ -514,6 +520,10 @@ fn crashed_store_with_catalogued_history() -> (Arc<DeterministicVfs>, u64, Vec<V
     let durable = engine.state.durable_sequence;
     std::mem::forget(engine);
     vfs.crash().unwrap();
+    // Lever-1 fixtures: exercise the catalog pass, not the witnessed
+    // reopen (see `crashed_store_with_a_damaged_index`).
+    vfs.remove_file(Path::new("/data/recovery-witness.cache"))
+        .unwrap();
     (vfs, durable, history)
 }
 

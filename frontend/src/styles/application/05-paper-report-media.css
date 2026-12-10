@@ -169,6 +169,8 @@
 .ps-dd-provider-chip{display:inline-flex;align-items:center;gap:5px;max-width:138px;min-width:0;padding:var(--space-1) 7px;border:1px solid var(--border);border-radius:6px;background:var(--bg-primary);color:var(--text-secondary);font:600 10px/1.2 inherit;cursor:pointer;transition:border-color .15s,color .15s}
 .ps-dd-provider-chip:hover,.ps-dd-provider-chip[aria-expanded="true"]{border-color:var(--border-light);color:var(--text-primary)}
 .ps-dd-provider-chip:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.ps-dd-provider-chip--static{cursor:default}
+.ps-dd-provider-chip--static:hover{border-color:var(--border);color:var(--text-secondary)}
 .ps-dd-provider-chip-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ps-dd-provider-chip-arrow{display:flex;flex-shrink:0;opacity:0.55;transition:transform .15s}
 .ps-dd-provider-chip[aria-expanded="true"] .ps-dd-provider-chip-arrow{transform:rotate(180deg)}

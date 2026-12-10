@@ -4919,13 +4919,20 @@ fn staged_reference_flush_directory_and_sync_failures_keep_all_payloads() {
         FaultAction::ErrorBefore(io::ErrorKind::Other),
     )
     .unwrap();
+    // The existing loose copy was synced before its rename at
+    // publication, so the flush issues no per-file SyncAll for it: the
+    // armed fault never fires, the flush succeeds, and the staged
+    // duplicate retires against the verified durable copy.
     assert!(store
         .flush_pending_references(&BTreeSet::from([id]))
-        .is_err());
-    assert!(vfs.operation_fault_fired().unwrap());
+        .is_ok());
+    assert!(!vfs.operation_fault_fired().unwrap());
+    assert!(store.pending_payload(id).unwrap().is_none());
+    assert_eq!(store.get(id).unwrap(), payload);
     assert_eq!(
-        store.pending_payload(id).unwrap().unwrap().as_slice(),
-        payload
+        store.put_deferred_blob(payload).unwrap(),
+        (id, true),
+        "restage the duplicate for the directory-collision batch below"
     );
     vfs.arm_fault(None).unwrap();
     let directory_id = BlockId::for_payload(directory_payload);

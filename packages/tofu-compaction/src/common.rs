@@ -250,6 +250,18 @@ pub fn py_round(val: f64, ndigits: i32) -> f64 {
     }
 }
 
+/// Percentage reduction from `before` to `after`, rounded to one decimal
+/// (ties-to-even). Undefined without a positive baseline — reported as
+/// 0.0 rather than amplifying growth against a clamped denominator of 1.
+/// Growth stays visible as a negative reduction; saving caps at 100%.
+pub fn reduction_pct(before: i64, after: i64) -> f64 {
+    if before <= 0 {
+        return 0.0;
+    }
+    let pct = (1.0 - (after.max(0) as f64) / (before as f64)) * 100.0;
+    py_round(pct.min(100.0), 1)
+}
+
 /// SHA-256 hex digest (lowercase; shared implementation).
 pub use tofu_bytes_util::sha256_hex;
 
@@ -570,10 +582,13 @@ pub fn cheap_estimate_text(text: &str) -> usize {
     let mut total_chars: usize = 0;
     let mut cjk: usize = 0;
     // Current dense-run state. `seen` is reset by clearing only the bytes
-    // the run actually touched.
+    // the run actually touched. The touched set is a fixed stack buffer
+    // (the class has at most 65 distinct bytes), so estimating a message
+    // allocates nothing — this runs per message on hot admission paths.
     let mut run_len: usize = 0;
     let mut seen = [false; 128];
-    let mut touched: Vec<u8> = Vec::new();
+    let mut touched = [0u8; 128];
+    let mut touched_len: usize = 0;
     for ch in text.chars() {
         total_chars += 1;
         if ('\u{3000}'..='\u{ffef}').contains(&ch) {
@@ -583,20 +598,22 @@ pub fn cheap_estimate_text(text: &str) -> usize {
             let byte = ch as u8;
             if !seen[byte as usize] {
                 seen[byte as usize] = true;
-                touched.push(byte);
+                touched[touched_len] = byte;
+                touched_len += 1;
             }
             run_len += 1;
         } else if run_len > 0 {
-            if run_len >= 40 && touched.len() >= 16 {
+            if run_len >= 40 && touched_len >= 16 {
                 dense_chars += run_len;
             }
-            for byte in touched.drain(..) {
+            for &byte in &touched[..touched_len] {
                 seen[byte as usize] = false;
             }
+            touched_len = 0;
             run_len = 0;
         }
     }
-    if run_len >= 40 && touched.len() >= 16 {
+    if run_len >= 40 && touched_len >= 16 {
         dense_chars += run_len;
     }
     let other = total_chars.saturating_sub(cjk + dense_chars);
@@ -967,47 +984,53 @@ pub fn estimate_audio_tokens(block: &Value) -> usize {
     (char_len(payload) / 4).max(1)
 }
 
+/// Token estimate of one content field value (string, or block array with
+/// text/image/audio blocks). Shared by [`estimate_msg_tokens`] and by
+/// callers that price a bare content value without synthesizing a message.
+pub(crate) fn estimate_field_tokens(val: &Value) -> usize {
+    if !py_is_truthy(val) {
+        return 0;
+    }
+    match val {
+        Value::String(s) => cheap_estimate_text(s),
+        Value::Array(blocks) => {
+            let mut tokens = 0usize;
+            for block in blocks {
+                let Some(bobj) = block.as_object() else {
+                    continue;
+                };
+                match bobj.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = bobj.get("text").and_then(Value::as_str) {
+                            tokens += cheap_estimate_text(t);
+                        }
+                    }
+                    Some("image_url") => {
+                        tokens += image_block_tokens(block);
+                    }
+                    Some("input_audio") => {
+                        tokens += estimate_audio_tokens(block);
+                    }
+                    _ => {}
+                }
+            }
+            tokens
+        }
+        _ => 0,
+    }
+}
+
 /// Exact port of `_tokens._estimate_message_tokens(msg)`.
 pub fn estimate_msg_tokens(msg: &Value) -> usize {
     let Some(obj) = msg.as_object() else {
         return 0;
     };
     let mut text_tokens = 0usize;
-    let mut media_tokens = 0usize;
     for field in ["content", "reasoning_content"] {
         let Some(val) = obj.get(field) else {
             continue;
         };
-        if !py_is_truthy(val) {
-            continue;
-        }
-        match val {
-            Value::String(s) => {
-                text_tokens += cheap_estimate_text(s);
-            }
-            Value::Array(blocks) => {
-                for block in blocks {
-                    let Some(bobj) = block.as_object() else {
-                        continue;
-                    };
-                    match bobj.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(t) = bobj.get("text").and_then(Value::as_str) {
-                                text_tokens += cheap_estimate_text(t);
-                            }
-                        }
-                        Some("image_url") => {
-                            media_tokens += image_block_tokens(block);
-                        }
-                        Some("input_audio") => {
-                            media_tokens += estimate_audio_tokens(block);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
+        text_tokens += estimate_field_tokens(val);
     }
     if let Some(tcs) = obj.get("tool_calls").and_then(Value::as_array) {
         for tc in tcs {
@@ -1022,7 +1045,7 @@ pub fn estimate_msg_tokens(msg: &Value) -> usize {
             }
         }
     }
-    text_tokens + media_tokens
+    text_tokens
 }
 
 /// Exact port of `_tokens._estimate_total_tokens(messages)`.
@@ -1290,6 +1313,63 @@ mod tests {
                 _ => {}
             }
             assert_matches_reference(&payload);
+        }
+    }
+
+    /// Straightforward reference for `cheap_estimate_text`: regex dense
+    /// runs + explicit CJK count, written independently of the scanner.
+    fn cheap_reference(text: &str) -> usize {
+        use std::collections::HashSet;
+        if text.is_empty() {
+            return 0;
+        }
+        let dense_re = regex::Regex::new(r"[A-Za-z0-9+/=]{40,}").unwrap();
+        let mut dense_chars = 0usize;
+        for m in dense_re.find_iter(text) {
+            let distinct: HashSet<char> = m.as_str().chars().collect();
+            if distinct.len() >= 16 {
+                dense_chars += m.as_str().chars().count();
+            }
+        }
+        let cjk = text.chars().filter(|&c| ('\u{3000}'..='\u{ffef}').contains(&c)).count();
+        let total = text.chars().count();
+        let other = total.saturating_sub(cjk + dense_chars);
+        cjk + dense_chars + if other > 0 { other / 3 + 1 } else { 0 }
+    }
+
+    #[test]
+    fn cheap_estimate_matches_reference_on_deterministic_fuzz() {
+        // LCG-driven alphabets mixing dense runs, CJK, separators, symbols.
+        let alphabets: Vec<Vec<char>> = vec![
+            vec!['a', 'B', '1', '+', '/', '=', ' ', '\n', '界', '。', '!', 'z'],
+            vec!['x'],
+            "abcdefghijklmnopＡ ".chars().collect(),
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for trial in 0..600 {
+            let alphabet = &alphabets[trial % alphabets.len()];
+            let len = next() % 400;
+            let mut text = String::new();
+            for _ in 0..len {
+                text.push(alphabet[next() % alphabet.len()]);
+            }
+            assert_eq!(
+                super::cheap_estimate_text(&text),
+                cheap_reference(&text),
+                "trial {trial} text={text:?}"
+            );
+        }
+        // Boundary lengths around the dense-run threshold.
+        for distinct in [15usize, 16, 17] {
+            for run in [38usize, 39, 40, 41, 80] {
+                let seed: String = (0..distinct).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+                let text = seed.repeat(run / distinct.max(1) + 1)[..run].to_string();
+                assert_eq!(super::cheap_estimate_text(&text), cheap_reference(&text), "distinct={distinct} run={run}");
+            }
         }
     }
 }

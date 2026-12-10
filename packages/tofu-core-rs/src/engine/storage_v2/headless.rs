@@ -40,6 +40,14 @@ struct HeadlessState {
     version: u64,
     next_sequence: u64,
     terminal_at: Option<u64>,
+    /// `[rounds, segments, messages]` already persisted as append-only
+    /// segment records. Zero after (re)binding: the first checkpoint of a
+    /// binding writes the full arrays as its segment, later ones deltas.
+    written: [usize; 3],
+    /// Checkpoint versions whose segment this binding actually wrote.
+    /// Terminal checkpoints delete exactly these rows so segment records
+    /// do not accumulate unboundedly behind the inline terminal record.
+    segment_versions: Vec<u64>,
 }
 
 impl HeadlessTaskStore {
@@ -72,6 +80,8 @@ impl HeadlessTaskStore {
                 version,
                 next_sequence: 2,
                 terminal_at: None,
+                written: [0; 3],
+                segment_versions: Vec::new(),
             }),
         })
     }
@@ -120,15 +130,100 @@ impl HeadlessTaskStore {
         event
     }
 
+    /// Persist the not-yet-written tail of the record arrays as one
+    /// append-only segment record and return the thin head to checkpoint:
+    /// sampled checkpoints then carry only the head plus the new round's
+    /// payload instead of rewriting every prior round and message on each
+    /// round end (quadratic in task length). Segment keys are the
+    /// checkpoint version they belong to; the head's `_segmented.upto`
+    /// fences orphaned segments from a crashed checkpoint write. Readers
+    /// on both authorities assemble by absolute `from` indices. Terminal
+    /// records keep the legacy single-row publication.
+    fn segmented_head(
+        &self,
+        state: &mut HeadlessState,
+        record: &Value,
+    ) -> Result<Value, StoreError> {
+        let array_len = |key: &str| record[key].as_array().map_or(0, Vec::len);
+        let lens = [
+            array_len("toolRounds"),
+            array_len("segments"),
+            array_len("messages_snapshot"),
+        ];
+        let mut from = state.written;
+        if lens.iter().zip(&from).any(|(len, written)| len < written) {
+            // History shrank (compaction adopted a shorter view): rewrite
+            // from zero; assembly clears arrays at `from == 0`.
+            from = [0; 3];
+        }
+        let version = state.version;
+        let delta = json!({
+            "from": from,
+            "rounds": record["toolRounds"].as_array().map_or_else(Vec::new, |rows| rows[from[0]..].to_vec()),
+            "segments": record["segments"].as_array().map_or_else(Vec::new, |rows| rows[from[1]..].to_vec()),
+            "messages": record["messages_snapshot"].as_array().map_or_else(Vec::new, |rows| rows[from[2]..].to_vec()),
+        });
+        let has_delta = delta["rounds"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+            || delta["segments"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+            || delta["messages"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+            || from == [0; 3];
+        if has_delta {
+            // The command ID must name the delta digest, not only the
+            // version: a crash between this put and the checkpoint leaves
+            // the segment landed under this version, and the retry after
+            // rebind writes the full arrays (`written=[0;3]`) under the
+            // same version — a version-only ID would be a permanent
+            // receipt conflict. The segment key stays version-only so
+            // retries blindly overwrite.
+            let digest = Sha256::digest(serde_json::to_vec(&delta).unwrap_or_default());
+            self.command(
+                "record.put",
+                &json!({
+                    "namespace": "task_results_segments",
+                    "key": format!("{}:{version:06}", self.task_id),
+                    "value": delta,
+                }),
+                Some(&format!(
+                    "headless-task:{}:segment:{version}:{digest:x}",
+                    self.task_id
+                )),
+            )?;
+            state.segment_versions.push(version);
+        }
+        let mut head = record.clone();
+        if let Some(object) = head.as_object_mut() {
+            for key in ["toolRounds", "segments", "messages_snapshot"] {
+                object.remove(key);
+            }
+            object.insert("_segmented".into(), json!({"upto": version, "lens": lens}));
+        }
+        Ok(head)
+    }
+
     fn checkpoint(
         &self,
         state: &mut HeadlessState,
         record: Value,
         event: Option<Value>,
     ) -> Result<(), StoreError> {
+        let terminal = matches!(
+            record["status"].as_str(),
+            Some("done" | "error" | "aborted")
+        );
+        let wire_record = if terminal {
+            record.clone()
+        } else {
+            self.segmented_head(state, &record)?
+        };
         let mut payload = json!({
             "key": self.task_id, "user_id": self.client.owner_id(), "expected_version": state.version,
-            "guard_contract": "tofu.task-results.checkpoint.guard/v1", "value": record,
+            "guard_contract": "tofu.task-results.checkpoint.guard/v1", "value": wire_record,
         });
         if record[client_tools::RECORD_SCOPE] == true {
             payload[client_tools::CHECKPOINT_SCOPE] = json!(true);
@@ -152,6 +247,33 @@ impl HeadlessTaskStore {
         else {
             return Err(protocol("Storage did not confirm the headless checkpoint."));
         };
+        if terminal {
+            // The terminal record is published inline above, so this
+            // binding's segment rows are orphaned. Delete them now;
+            // deterministic delete command ids make a settle retry after
+            // a mid-cleanup failure converge instead of conflicting.
+            for version in std::mem::take(&mut state.segment_versions) {
+                self.command(
+                    "record.delete",
+                    &json!({
+                        "namespace": "task_results_segments",
+                        "key": format!("{}:{version:06}", self.task_id),
+                    }),
+                    Some(&format!(
+                        "headless-task:{}:segment-delete:{version}",
+                        self.task_id
+                    )),
+                )?;
+            }
+        }
+        if !terminal {
+            let array_len = |key: &str| record[key].as_array().map_or(0, Vec::len);
+            state.written = [
+                array_len("toolRounds"),
+                array_len("segments"),
+                array_len("messages_snapshot"),
+            ];
+        }
         state.record = record;
         state.version = next;
         Ok(())

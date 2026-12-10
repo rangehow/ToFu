@@ -12,7 +12,6 @@
 //! - `POST` `/api/v4/project/write`
 //! - `POST` `/api/v4/project/write-approval`
 //! - `POST` `/api/v4/project/undo`
-//! - `POST` `/api/v4/project/undo-all`
 //! - `POST` `/api/v4/project/redo`
 //! - `GET` / `HEAD` `/api/v4/project/gitignore/suggestions`
 //! - `POST` `/api/v4/project/gitignore/accept`
@@ -335,7 +334,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                     | "/api/v4/project/write"
                     | "/api/v4/project/write-approval"
                     | "/api/v4/project/undo"
-                    | "/api/v4/project/undo-all"
                     | "/api/v4/project/redo"
                     | "/api/v4/project/gitignore/accept"
                     | "/api/v4/project/gitignore/dismiss"
@@ -428,9 +426,6 @@ pub(crate) async fn handle(
             );
             #[cfg(not(unix))]
             return Some(file_history_mutation_unsupported(method, path, request_id));
-        }
-        (&Method::POST, "/api/v4/project/undo-all") => {
-            handle_project_undo_all(method, path, headers, body, principal, request_id)
         }
         (&Method::GET | &Method::HEAD, "/api/v4/project/gitignore/suggestions") => {
             handle_gitignore_suggestions(method, path, query, headers, principal, request_id)
@@ -1098,37 +1093,6 @@ pub(super) fn file_history_mutation_unsupported(
         path,
         request_id,
     )
-}
-
-fn handle_project_undo_all(
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
-        return Some(v4_unauthorized(method, path, request_id));
-    }
-    let parsed = match parse_json_body(body, headers, false, false, Some(&["projectPath"])) {
-        Ok(m) => m,
-        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
-    };
-    let explicit = parsed
-        .get("projectPath")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if active_project_path_opt(explicit).is_none() {
-        return Some(v4_bad_request(
-            method,
-            "No active project",
-            path,
-            request_id,
-        ));
-    }
-    Some(file_history_mutation_unsupported(method, path, request_id))
 }
 
 fn handle_gitignore_suggestions(

@@ -63,9 +63,6 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     undo:          (body: JsonObject)     =>
       request<Response | null>('/api/v4/project/undo',
               { method: 'POST', json: body, parse: 'response' }),
-    undoAll:       (body: JsonObject)     =>
-      request<Response | null>('/api/v4/project/undo-all',
-              { method: 'POST', json: body || {}, parse: 'response' }),
     // Re-apply a previously-undone round. Backend requires taskId; the caller
     // MUST also pin the conversation's own projectPath (undo deleted the
     // round's record, so redo resolves the project from the pin, never the

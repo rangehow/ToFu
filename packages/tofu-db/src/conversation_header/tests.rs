@@ -963,3 +963,50 @@ fn every_activity_backfill_commit_fault_recovers_one_complete_prefix() {
         assert_activity_backfill_recovery_converges(vfs, acknowledged);
     }
 }
+
+#[test]
+fn catalog_page_shrinks_to_the_byte_budget_and_reports_more() {
+    let maximum = crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES;
+    // Each row encodes to just over a third of the budget: two fit, three do
+    // not, so a limit-only page would previously fail the whole request.
+    let filler = "x".repeat(maximum / 3 + 1024);
+    let items = (0..5)
+        .map(|index| json!({"metadata": {"id": format!("conv-{index}"), "blob": filler}}))
+        .collect::<Vec<_>>();
+    let response = encode_catalog_page(items, 12_345, false).unwrap();
+    assert!(response.len() <= maximum, "page exceeds its byte budget");
+    let page: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(page["total_count"], 12_345);
+    assert_eq!(page["has_more"], true);
+    let ids: Vec<&str> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["metadata"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["conv-0", "conv-1"]);
+}
+
+#[test]
+fn catalog_page_keeps_small_pages_unchanged() {
+    let items = vec![
+        json!({"metadata": {"id": "conv-a"}}),
+        json!({"metadata": {"id": "conv-b"}}),
+    ];
+    let response = encode_catalog_page(items, 2, false).unwrap();
+    let page: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["has_more"], false);
+    assert_eq!(page["total_count"], 2);
+}
+
+#[test]
+fn catalog_page_refuses_only_a_single_oversized_row() {
+    let maximum = crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES;
+    let items = vec![json!({"metadata": {"blob": "x".repeat(maximum)}})];
+    let error = encode_catalog_page(items, 1, false).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "conversation catalog response exceeds 8 MiB"
+    );
+}

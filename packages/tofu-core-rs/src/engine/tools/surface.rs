@@ -1558,7 +1558,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "generate_video",
-        "Budget-gated video generation (I2V with locked first_frame_path or T2V via Volcengine Ark Seedance, Google Veo/Omni, OpenAI). Requires quote_hash from cinema_cost_quote approved via UI button (or inline approval_token).",
+        "Budget-gated video generation (I2V with locked first_frame_path or T2V via Volcengine Ark Seedance, Google Veo/Omni, MiniMax, xAI, Kling, Runway, PixVerse, DashScope/Wan, OpenRouter, or OpenAI-compatible providers). Requires quote_hash from cinema_cost_quote approved via UI button (or inline approval_token).",
         json!({
             "type": "object",
             "required": ["prompt", "output_path", "quote_hash", "estimated_cost_usd"],
@@ -2607,8 +2607,11 @@ mod tests {
             assert!(!desc.trim().is_empty(), "tool {name} missing description");
         }
         let tokens = estimate_tool_schemas_tokens(Some(&specs));
+        // Cap is in shared cheap-estimator units (chars/3): 6_700 here is
+        // the same ~20k-char schema budget the former 5_000 cap expressed
+        // in ceil(chars/4) units, before the estimator was unified.
         assert!(
-            tokens < 5_000,
+            tokens < 6_700,
             "GlobalRouterL0 tool schemas should stay token-lean, got {tokens}"
         );
     }

@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use super::{register as add, OperationSpec, Registry};
 use crate::codec::{self, py_eq};
-use crate::error::{fail, internal, OpResult};
+use crate::error::{fail, internal, Failure, OpResult};
 use crate::json::{self, python_str, truthy};
 use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
@@ -491,6 +491,49 @@ fn settings_keys(payload: &Payload) -> OpResult<Option<Vec<String>>> {
     }
 }
 
+/// Byte budget of one catalog page response: parity with TofuDB's
+/// `MAX_LEGACY_DOCUMENT_BYTES` (contracts/tofudb_ir_v1.json) so both
+/// authorities page identically instead of failing whole lists as an
+/// owner's history grows.
+const CATALOG_PAGE_MAX_BYTES: usize = 8_388_608;
+
+/// Bound one catalog page by bytes: keep the newest whole rows that fit and
+/// report `has_more` when bytes truncated the page (callers continue from
+/// the last returned row's cursor). A single row that cannot fit an
+/// otherwise empty page is refused as `database_resource_exhausted`.
+fn bound_catalog_page(items: Vec<Value>, total_count: i64, has_more: bool) -> OpResult<Value> {
+    let cannot_encode = || Failure::Internal("conversation catalog cannot be encoded".to_owned());
+    let mut encoded_items = Vec::with_capacity(items.len());
+    for item in &items {
+        encoded_items.push(serde_json::to_vec(item).map_err(|_| cannot_encode())?);
+    }
+    let envelope_len = serde_json::to_vec(&json!({
+        "items": Vec::<Value>::new(), "total_count": total_count, "has_more": true,
+    }))
+    .map_err(|_| cannot_encode())?
+    .len();
+    let mut used_bytes = envelope_len;
+    let mut kept = 0_usize;
+    for encoded in &encoded_items {
+        let extra = encoded.len() + usize::from(kept > 0);
+        if used_bytes + extra > CATALOG_PAGE_MAX_BYTES {
+            break;
+        }
+        used_bytes += extra;
+        kept += 1;
+    }
+    if kept == 0 && !items.is_empty() {
+        return fail("database_resource_exhausted", "conversation catalog response exceeds 8 MiB");
+    }
+    let offered = items.len();
+    let page_items: Vec<Value> = items.into_iter().take(kept).collect();
+    Ok(json!({
+        "items": page_items,
+        "total_count": total_count,
+        "has_more": has_more || kept < offered,
+    }))
+}
+
 /// `_conversation_catalog_page`.
 fn conversation_catalog_page(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
@@ -556,7 +599,7 @@ fn conversation_catalog_page(session: &Session<'_>, payload: &Payload) -> OpResu
         .iter()
         .map(|row| row_document(row, false, Vec::new(), settings_keys.as_deref()).map(Value::Object))
         .collect::<OpResult<Vec<_>>>()?;
-    Ok(json!({"items": items, "total_count": total_count, "has_more": has_more}))
+    bound_catalog_page(items, total_count, has_more)
 }
 
 /// `_conversation_title_match_ids`.
@@ -1552,5 +1595,32 @@ mod tests {
         assert_eq!(python_int_text("-7"), Some(-7));
         assert_eq!(activity_interval(5, &[1, 5, 9]), Some(1));
         assert_eq!(activity_interval(9, &[1, 5, 9]), None);
+    }
+
+    #[test]
+    fn catalog_page_is_byte_bounded_and_pages_forward() {
+        let filler = "x".repeat(CATALOG_PAGE_MAX_BYTES / 3 + 1024);
+        let items = (0..5)
+            .map(|index| json!({"metadata": {"id": format!("conv-{index}"), "blob": filler}}))
+            .collect::<Vec<_>>();
+        let page = bound_catalog_page(items, 12_345, false).unwrap();
+        assert!(serde_json::to_vec(&page).unwrap().len() <= CATALOG_PAGE_MAX_BYTES, "page exceeds its byte budget");
+        assert_eq!(page["total_count"], 12_345);
+        assert_eq!(page["has_more"], true);
+        let ids: Vec<&str> =
+            page["items"].as_array().unwrap().iter().map(|item| item["metadata"]["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["conv-0", "conv-1"]);
+    }
+
+    #[test]
+    fn catalog_page_refuses_only_a_single_oversized_row() {
+        let items = vec![json!({"metadata": {"blob": "x".repeat(CATALOG_PAGE_MAX_BYTES)}})];
+        match bound_catalog_page(items, 1, false).unwrap_err() {
+            crate::error::Failure::Storage(error) => {
+                assert_eq!(error.code, "database_resource_exhausted");
+                assert_eq!(error.message, "conversation catalog response exceeds 8 MiB");
+            }
+            _ => panic!("expected a classified storage failure"),
+        }
     }
 }

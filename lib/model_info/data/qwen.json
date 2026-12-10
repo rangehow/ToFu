@@ -16,6 +16,13 @@
     {"model_id": "qwen3.8-flash", "capabilities": ["text", "vision", "thinking", "cheap"]},
     {"model_id": "qwen3.8-27b", "display_name": "Qwen 3.8 27B", "capabilities": ["text", "vision", "video", "thinking", "cheap"], "context_window": 1000000},
     {"model_id": "qwen3.7-flash", "capabilities": ["text", "thinking"], "context_window": 1000000},
-    {"model_id": "qwen-long", "capabilities": ["text", "cheap"], "context_window": 10000000}
+    {"model_id": "qwen-long", "capabilities": ["text", "cheap"], "context_window": 10000000},
+    {"model_id": "wan3.0-video", "capabilities": ["video_gen"], "context_window": 128000, "display_name": "Wan 3.0 Video"},
+    {"model_id": "wan3.0-video-prime", "capabilities": ["video_gen"], "context_window": 128000, "display_name": "Wan 3.0 Video Prime"},
+    {"model_id": "wan2.7-t2v", "capabilities": ["video_gen"], "context_window": 128000, "display_name": "Wan 2.7 T2V"},
+    {"model_id": "wan2.7-i2v", "capabilities": ["video_gen"], "context_window": 128000, "display_name": "Wan 2.7 I2V"},
+    {"model_id": "wan2.6-t2v", "capabilities": ["video_gen"], "context_window": 128000, "display_name": "Wan 2.6 T2V"},
+    {"model_id": "wan2.6-i2v", "capabilities": ["video_gen"], "context_window": 128000, "display_name": "Wan 2.6 I2V"},
+    {"model_id": "wan2.6-i2v-flash", "capabilities": ["video_gen"], "context_window": 128000, "display_name": "Wan 2.6 I2V Flash"}
   ]
 }

@@ -1092,6 +1092,15 @@ impl AuthorityDatabase {
 
     /// The daemon's online collector doorbell, when it runs. `system.reclaim`
     /// rings it; control operations read its metrics.
+    /// The writer engine's directory, for runtime volume sensing by the
+    /// online GC driver. `None` on read replicas, which run no driver.
+    pub(crate) fn writer_data_dir(&self) -> Option<std::path::PathBuf> {
+        self.entities
+            .writer_engine()
+            .ok()
+            .map(|engine| engine.data_dir().to_path_buf())
+    }
+
     pub fn online_garbage_collection(
         &self,
     ) -> Option<crate::authority_gc_online::OnlineGarbageCollectionHandle> {

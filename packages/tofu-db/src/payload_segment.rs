@@ -975,6 +975,9 @@ impl PayloadSegmentStore {
             }
             None => {
                 scan_segment_headers(data_dir, vfs.as_ref(), supported_segment_version())?;
+                // The scan proved every segment supported; persist the
+                // watermark so the next open is O(1) again.
+                store_format.persist_initial_if_absent();
             }
         }
         Ok(Self {

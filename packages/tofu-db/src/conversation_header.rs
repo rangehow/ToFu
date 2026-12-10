@@ -3393,16 +3393,54 @@ fn document_catalog_page(
     encode_catalog_page(items, total_count, has_more)
 }
 
+/// Encode one catalog page inside the legacy document byte budget.
+///
+/// A page is bounded by bytes, not only by its requested row limit: when the
+/// requested rows would exceed the budget the page returns the newest whole
+/// rows that fit and reports `has_more` (the same page contract as
+/// `queueBackgroundPages` in `contracts/tofudb_ir_v1.json`), so callers page
+/// forward with the last returned row's cursor instead of failing outright
+/// as the owner's history grows. Only a single row that cannot fit in an
+/// otherwise empty page is refused, with no cursor advancement.
 fn encode_catalog_page(items: Vec<Value>, total_count: u64, has_more: bool) -> io::Result<Vec<u8>> {
-    let response = serde_json::to_vec(&json!({
-        "items": items, "total_count": total_count, "has_more": has_more,
+    let maximum_bytes = crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES;
+    let cannot_encode = || invalid_data("conversation catalog cannot be encoded");
+    // Encode each row once and admit a prefix of whole rows against the
+    // budget; the empty-page envelope (widest `has_more` spelling) keeps the
+    // accounting conservative by a few bytes.
+    let mut encoded_items = Vec::with_capacity(items.len());
+    for item in &items {
+        encoded_items.push(serde_json::to_vec(item).map_err(|_| cannot_encode())?);
+    }
+    let envelope_len = serde_json::to_vec(&json!({
+        "items": Vec::<Value>::new(), "total_count": total_count, "has_more": true,
     }))
-    .map_err(|_| invalid_data("conversation catalog cannot be encoded"))?;
-    if response.len() > crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES {
+    .map_err(|_| cannot_encode())?
+    .len();
+    let mut used_bytes = envelope_len;
+    let mut kept = 0_usize;
+    for encoded in &encoded_items {
+        let extra = encoded.len() + usize::from(kept > 0);
+        if used_bytes + extra > maximum_bytes {
+            break;
+        }
+        used_bytes += extra;
+        kept += 1;
+    }
+    if kept == 0 && !items.is_empty() {
         return Err(crate::resource_exhaustion::domain_bound(
             "conversation catalog response exceeds 8 MiB",
         ));
     }
+    let offered = items.len();
+    let page_items: Vec<Value> = items.into_iter().take(kept).collect();
+    let response = serde_json::to_vec(&json!({
+        "items": page_items,
+        "total_count": total_count,
+        "has_more": has_more || kept < offered,
+    }))
+    .map_err(|_| cannot_encode())?;
+    debug_assert!(response.len() <= maximum_bytes);
     Ok(response)
 }
 

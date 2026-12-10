@@ -226,7 +226,7 @@ fn plan(messages: &[Value], context: u64, output: u64) -> Result<TextPlan, TaskE
     if source.is_empty() {
         return Err(nothing_to_compact());
     }
-    let prompt = build_summary_prompt(&source);
+    let prompt = build_summary_prompt(&source, input_window);
     if estimate_messages_tokens(&prompt) > input_window {
         return Err(refused(
             StatusCode::UNPROCESSABLE_ENTITY,

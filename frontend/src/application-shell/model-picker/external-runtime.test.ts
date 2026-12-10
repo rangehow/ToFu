@@ -107,7 +107,7 @@ describe('external runtime model picker projection', () => {
       shortName: (id: string) => id,
       brand: (model: PickerModel) => model.brand || 'antigravity',
       icon: () => '<svg></svg>',
-      text: (key: string) => key === 'settings.subscriptionAccountMethodCli' ? '本机 CLI' : key,
+      text: (key: string) => key,
       select: (model: PickerModel) => { selected.push(model); },
       openSettings: () => {},
     };
@@ -123,7 +123,9 @@ describe('external runtime model picker projection', () => {
 
     const items = list.querySelectorAll<HTMLElement>('.preset-dropdown-item');
     expect(items).toHaveLength(2);
-    expect(items[0].querySelector('.ps-dd-provider-tag')?.textContent).toBe('本机 CLI');
+    expect(items[0].querySelector('.ps-dd-provider-chip-label')?.textContent).toBe('Antigravity (CLI)');
+    expect(items[0].querySelector('.ps-dd-provider-chip--static')).not.toBeNull();
+    expect(items[0].querySelector('button.ps-dd-provider-chip')).toBeNull();
     const visibleItems = () => Array.from(items).filter(el => el.style.display !== 'none');
     picker.filter('antigravity');
     expect(visibleItems()).toHaveLength(2);

@@ -2774,11 +2774,25 @@ async fn wave5_provider_template_compile_returns_a_creatable_bundle() {
     assert!(bundle["offerings"]
         .as_array()
         .is_some_and(|rows| !rows.is_empty()));
+    // Chat recipes only reach offerings via the owner's known catalog
+    // (here the single seeded gpt-6.2-astra row); media-kind recipes
+    // additionally seed their Creator Model into the bundle.
     assert!(bundle["offerings"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|row| row["model"]["model_id"] == "gpt-6.2-astra"));
+        .any(|row| row["model"]["model_id"] == "gpt-6.2-astra"));
+    assert!(bundle["offerings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["model"]["model_id"] == "gpt-6.2-astra"
+            || row["capabilities"].as_array().is_some_and(|caps| {
+                caps.iter().any(|c| {
+                    ["image_gen", "video_gen", "audio_gen", "tts", "transcription"]
+                        .contains(&c.as_str().unwrap_or_default())
+                })
+            })));
 
     let mut create = bundle;
     create["expected_revision"] = json!(1);

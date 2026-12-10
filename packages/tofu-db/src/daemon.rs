@@ -1026,6 +1026,7 @@ pub fn serve_supervised<R: Read + Send + 'static, W: Write>(
             crate::wal::WalDurability::Normal => "normal",
         }),
         wal_flush_interval_milliseconds: Some(config.wal_flush_interval.as_millis() as u64),
+        search_projection: search_projection.clone(),
         resource_budget: Some(resource_budget_json(
             &config,
             search_projection

@@ -613,6 +613,46 @@ describe('command admission and uncertain result summaries', () => {
     }
   });
 
+  it('does not call a completed command a failed tool when its program exits nonzero', () => {
+    const output = '$ sqlite3 app.db "select queue_id, kind, conv_id from jobs"\n'
+      + 'Error: in prepare, no such column: queue_id\n'
+      + '  select queue_id, kind, conv_id from jobs\n'
+      + '[exit code: 1]\n'
+      + '[outcome: {"timed_out":false,"cancelled":false,"exit_code":1,"signal":null,"error_kind":"nonzero_exit"}]';
+    const value = { toolName: 'run_command', status: 'error', roundNum: 12,
+      executionEffect: { operationId: 'a'.repeat(32), state: 'returned', recovery: 'reconcile', scope: 'attempt' },
+      toolContent: output };
+    const before = JSON.stringify(value);
+    inspect(presentation.renderGenericResultHtml(value, {}, header), document => {
+      const summary = document.querySelector('summary')!;
+      expect(summary.textContent).not.toContain(messages['tool.failedTip']);
+      expect(summary.querySelector('.ptool-error-reason')).toBeNull();
+      // The program's own error stays as folded evidence, verbatim.
+      expect(document.querySelector('.ptool-result-body')?.textContent).toContain('no such column: queue_id');
+      expect(document.querySelector('.ptool-result-body')?.textContent).toContain('[exit code: 1]');
+    });
+    expect(JSON.stringify(value)).toBe(before);
+  });
+
+  it('shows the operation reason a returned tool reported, without the generic tool-failure tip', () => {
+    const value = { toolName: 'run_command', status: 'error', roundNum: 13,
+      executionEffect: { operationId: 'a'.repeat(32), state: 'returned', recovery: 'reconcile', scope: 'attempt' },
+      toolContent: 'Error: referenced file does not exist: missing.py' };
+    inspect(presentation.renderGenericResultHtml(value, {}, header), document => {
+      const summary = document.querySelector('summary')!;
+      expect(summary.textContent).toContain('referenced file does not exist: missing.py');
+      expect(summary.textContent).not.toContain(messages['tool.failedTip']);
+    });
+  });
+
+  it('keeps the generic tool-failure tip for legacy error rounds without effect evidence', () => {
+    const value = { toolName: 'run_command', status: 'error', roundNum: 14,
+      toolContent: '$ false\n[exit code: 1]\n[outcome: {"timed_out":false,"exit_code":1}]' };
+    inspect(presentation.renderGenericResultHtml(value, {}, header), document => {
+      expect(document.querySelector('summary')!.textContent).toContain(messages['tool.failedTip']);
+    });
+  });
+
   it("puts a registered presenter's plain reason in the header and keeps the raw error in the body", () => {
     const raw = JSON.stringify({ error: 'result_revision 2814 is stale, the current result_revision is 2815',
       code: 'result_revision_changed', execution_started: false });

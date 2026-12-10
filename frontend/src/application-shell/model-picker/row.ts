@@ -55,7 +55,13 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
       view.chipLabel.textContent = name; view.chipLabel.title = name;
     }
   } };
-  if (model.routing_v2 && !model.pending_identity && Array.isArray(model.provider_options)) {
+  /* One source surface for every route kind. A registered Model with several
+   * Provider choices keeps the clickable preference chip; every other row —
+   * single-Provider Model, pending Offering, external subscription — shows
+   * its one actual source in the same chip label instead of a second tag
+   * dialect or a content-free 自动服务商. */
+  const distinctProviders = [...new Map((model.provider_options || []).map(option => [option.provider_id, option])).values()];
+  if (model.routing_v2 && !model.pending_identity && distinctProviders.length > 1) {
     const chip = createButton({ label: '', variant: 'ghost', size: 'sm' }, document);
     chip.classList.add('ps-dd-provider-chip'); chip.setAttribute('aria-haspopup', 'listbox'); chip.setAttribute('aria-expanded', 'false');
     chip.setAttribute('aria-label', label + ' 服务商偏好'); chip.title = '服务商偏好；自动模式会在同一模型的可用服务商间轮转';
@@ -64,13 +70,20 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
     chip.append(chipLabel, arrow); chip.onclick = event => { event.stopPropagation(); provider(chip, model); };
     chip.onkeydown = event => { if (event.key !== 'Escape') event.stopPropagation(); };
     view.chipLabel = chipLabel; row.append(chip);
-  } else if (model.external_runtime || model.pending_identity) {
-    const tag = document.createElement('span'); tag.className = 'ps-dd-provider-tag';
-    const cli = model.external_runtime ? ports.text('settings.subscriptionAccountMethodCli') : '';
-    tag.textContent = model.external_runtime
-      ? (cli && cli !== 'settings.subscriptionAccountMethodCli' ? cli : 'CLI')
-      : (model.provider_name || model.provider_id || '');
-    row.append(tag);
+  } else {
+    const source = model.external_runtime
+      ? (model.provider_name || model.external_runtime.subscription)
+      : model.pending_identity
+        ? (model.provider_name || model.provider_id || '')
+        : distinctProviders.length === 1
+          ? distinctProviders[0].provider_name
+          : (model.provider_name && model.provider_name !== '自动服务商' ? model.provider_name : '');
+    if (source) {
+      const chip = document.createElement('span');
+      chip.className = 'ps-dd-provider-chip ps-dd-provider-chip--static'; chip.title = source;
+      const chipLabel = document.createElement('span'); chipLabel.className = 'ps-dd-provider-chip-label'; chipLabel.textContent = source;
+      chip.append(chipLabel); row.append(chip);
+    }
   }
   view.refresh(); views.push(view);
   const searchRow = { element: row, haystack, section, disabled }; filter.addRow(searchRow); return searchRow;

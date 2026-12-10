@@ -412,31 +412,29 @@ pub fn build_compaction_receipt(payload: &Value) -> Value {
                 summary.insert("failure".into(), f);
             }
         }
-        if let Some(route_val) = su.get("_summaryRoute") {
-            let route_obj = if route_val.is_null() {
-                Some(Map::new())
-            } else {
-                route_val.as_object().cloned()
-            };
-            if let Some(route) = route_obj {
-                let mut r_out = Map::new();
-                for k in ["modelId", "providerId", "policy", "reason", "costBasis"] {
-                    if let Some(v) = route.get(k) {
-                        if !v.is_null() {
-                            r_out.insert(k.into(), Value::String(short_text(Some(v), 200)));
-                        }
-                    }
+        // Python: `route = summary_usage.get('_summaryRoute') or {}` -> always
+        // a dict, so the receipt always carries a `route` object (possibly
+        // empty) whenever summary usage was reported. A present-but-invalid
+        // route value degrades to the same empty object instead of dropping
+        // the key, so consumers never branch on key presence.
+        let route = su
+            .get("_summaryRoute")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut r_out = Map::new();
+        for k in ["modelId", "providerId", "policy", "reason", "costBasis"] {
+            if let Some(v) = route.get(k) {
+                if !v.is_null() {
+                    r_out.insert(k.into(), Value::String(short_text(Some(v), 200)));
                 }
-                let sel = summary_selection_details(route.get("selectionBasis"));
-                if sel.as_object().is_some_and(|m| !m.is_empty()) {
-                    r_out.insert("selectionBasis".into(), sel);
-                }
-                summary.insert("route".into(), Value::Object(r_out));
             }
-        } else {
-            // Python: `route = summary_usage.get('_summaryRoute') or {}` -> always dict -> sets route={}
-            summary.insert("route".into(), json!({}));
         }
+        let sel = summary_selection_details(route.get("selectionBasis"));
+        if sel.as_object().is_some_and(|m| !m.is_empty()) {
+            r_out.insert("selectionBasis".into(), sel);
+        }
+        summary.insert("route".into(), Value::Object(r_out));
     }
     receipt.insert("summary".into(), Value::Object(summary));
 

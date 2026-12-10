@@ -7,7 +7,11 @@ use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, Storage
 
 const OWNER_KEY: &str = "tofu_live_compaction_working_view";
 const CONVERSATION: &str = "owned-compaction-working-view";
-const AUTOMATIC_FIXTURE_CONTEXT_WINDOW: u64 = 16_000;
+// Sized so the full production tool catalog fits under the admission
+// ceiling in the shared estimator's units (tool schemas alone measure
+// ~12.5k tokens there); history pressure is sized relative to this
+// window, so automatic compaction still triggers.
+const AUTOMATIC_FIXTURE_CONTEXT_WINDOW: u64 = 32_000;
 // These cases exercise explicit compaction or stream retries with room for the
 // evolving production tool catalog. The window-pressure cases set their own limit.
 const ORDINARY_FIXTURE_CONTEXT_WINDOW: u64 = 128_000;
@@ -329,10 +333,18 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let assistant_history = if marker_requested && !ordinary_automatic && !tool_schema_floor {
         // Give the scheduled request a real oldest Turn to fold under the
         // same retention budget as the resident, while the reply still fits.
+        // Size by the MEASURED cost of the joined history (the estimator's
+        // per-message accounting is not additive across fragments), growing
+        // until the history alone exceeds the preserve budget — that excess
+        // is what forces the oldest turn out of the preserved tail.
         let preserve = tofu_compaction::manual::manual_preserve_budget(registered_capacity) as u64;
         let fragment = "settled evidence    ";
-        let fragment_tokens = tofu_core_rs::engine::context::estimate_text_tokens(fragment);
-        fragment.repeat(usize::try_from(preserve / fragment_tokens + 1).unwrap())
+        let fragment_tokens = tofu_core_rs::engine::context::estimate_text_tokens(fragment).max(1);
+        let mut history = fragment.repeat(usize::try_from(preserve / fragment_tokens + 1).unwrap());
+        while tofu_core_rs::engine::context::estimate_text_tokens(&history) <= preserve {
+            history.push_str(fragment);
+        }
+        history
     } else {
         "settled evidence ".repeat(1800)
     };

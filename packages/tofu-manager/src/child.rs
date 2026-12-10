@@ -195,9 +195,14 @@ pub fn run(spec: Spec) -> Result<Output, String> {
     }
     let started = now();
     let deadline = Deadline::after(spec.timeout);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("{} could not start: {error}", spec.failure_subject))?;
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "{} could not start {} in {}: {error}",
+            spec.failure_subject,
+            spec.argv[0],
+            spec.cwd.display()
+        )
+    })?;
     if let Some(input) = spec.stdin {
         if let Some(mut pipe) = child.stdin.take() {
             let _ = pipe.write_all(&input);

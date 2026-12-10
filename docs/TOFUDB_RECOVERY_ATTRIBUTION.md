@@ -361,6 +361,36 @@ metadata and the published first table. Also
 `engine::recovery_witness_tests::a_dirty_reopen_reads_each_catalogued_index_at_most_once_and_builds_no_packed_filter`
 and `block::tests::carried_recovery_lookup_repairs_invalid_files_but_propagates_io_errors`.
 
+## Recovery witness: reopen bounded by the last catalog publication
+
+**Problem:** lever 1 still reads every catalogued index once at open when
+any WAL record references a payload — at production shape that pass is
+seconds-to-tens-of-seconds of the reopen, paid even when the referencing
+tail is tiny.
+
+**Decision:** every payload-catalog publication (the synchronous funnel,
+pack adoption, and history-promotion compaction — the three paths that
+install a manifest in both CONTROL slots) durably records a reconstructible
+witness beside the authority: `{manifest_block_id, covered_sequence}` in
+`recovery-witness.cache`, overwritten and synced in place
+(`recovery_witness.rs`). At open, when CONTROL's payload manifest equals
+the witnessed manifest, recovery skips the catalog pass entirely:
+carried payloads restage from their WAL copies, identifier-only
+references trust the witness for existence (presence was proven when the
+transaction committed against a catalog no newer than the witnessed one,
+segments are immutable, and every later catalog change rewrites the
+witness), and every actual byte read keeps its ordinary verified path.
+A missing, stale, torn or mismatching witness leaves lever 1 in charge,
+so the witness can only ever cost the full scan it replaces.
+
+**Verification:** `engine::recovery_witness_tests` — a crash after a
+witnessed adoption reopens within 32 file opens against a 64-segment cold
+catalog and reads back byte-exact; a crash at *every* operation of a
+witnessed reopen reaches the same durable sequence within the same bound;
+a clean close restages carried payloads from WAL copies with no catalog
+reads. Production-shape timing (the 19–29 s catalog pass) is not re-claimed
+here; the bound is structural (open count independent of catalog size).
+
 ## Fixed-image comparison boundary
 
 A recovery fixture is copied only after SIGKILL has been joined. Its exact file

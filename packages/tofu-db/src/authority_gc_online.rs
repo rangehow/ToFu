@@ -31,7 +31,6 @@ use crate::block::{
 };
 use crate::engine::OnlineGcMarkSnapshot;
 use crate::entity::{visit_entity_page_graphs_once_batched, LeafBatching};
-use crate::history::decode_segment;
 use crate::payload_manifest::{PayloadSegmentReference, MAX_PAYLOAD_SEGMENTS};
 use crate::payload_segment::{
     PayloadSegment, PayloadSegmentOrphanCandidate, MAX_SEGMENT_BLOCKS, MAX_SEGMENT_PAYLOAD_BYTES,
@@ -201,6 +200,11 @@ pub struct OnlineGarbageCollectionMetrics {
     /// disabled stopped (docs/STORAGE_OPERATIONS.md, "Pausing backups and
     /// reclamation").
     pub held: bool,
+    /// The driver's latest runtime volume observation: free space on the
+    /// authority volume fell below the writable minimum after launch.
+    /// Pressure only expedites epoch starts; it never changes what an
+    /// epoch may reclaim.
+    pub volume_pressure: bool,
     pub last_epoch_duration_ms: u64,
     pub last_epoch_reclaimed_bytes: u64,
     pub total_reclaimed_bytes: u64,
@@ -521,6 +525,14 @@ pub const ONLINE_GC_BOOT_GRACE: Duration = Duration::from_secs(30);
 pub trait OnlineGcDatabase: Send + 'static {
     fn gc_database(&self) -> io::Result<&AuthorityDatabase>;
     fn gc_database_mut(&mut self) -> io::Result<&mut AuthorityDatabase>;
+    /// The path whose free space the driver re-observes at runtime.
+    /// Defaults to the wrapped authority's directory; `None` keeps the
+    /// launch-time pressure verdict for the driver's whole life.
+    fn gc_volume_probe_path(&self) -> Option<std::path::PathBuf> {
+        self.gc_database()
+            .ok()
+            .and_then(|database| database.gc_volume_probe_path())
+    }
     fn gc_budget(
         &self,
         budget: AuthorityGarbageCollectionBudget,
@@ -532,6 +544,9 @@ pub trait OnlineGcDatabase: Send + 'static {
 impl OnlineGcDatabase for AuthorityDatabase {
     fn gc_database(&self) -> io::Result<&AuthorityDatabase> {
         Ok(self)
+    }
+    fn gc_volume_probe_path(&self) -> Option<std::path::PathBuf> {
+        self.writer_data_dir()
     }
     fn gc_database_mut(&mut self) -> io::Result<&mut AuthorityDatabase> {
         Ok(self)
@@ -778,7 +793,20 @@ impl OnlineGarbageCollector {
 
     /// Records whether the owner's disabled storage-reclaim task holds the
     /// collector; the driver calls it on each change.
-    fn note_held(&self, held: bool) {
+    fn note_volume_pressure(&self, pressure: bool) {
+        if let Ok(mut metrics) = self.metrics.write() {
+            metrics.volume_pressure = pressure;
+        }
+        crate::engine_log::info(
+            "online_gc",
+            &format!(
+                "step=volume_pressure pressure={}",
+                if pressure { "on" } else { "off" }
+            ),
+        );
+    }
+
+    pub(crate) fn note_held(&self, held: bool) {
         if let Ok(mut metrics) = self.metrics.write() {
             metrics.held = held;
         }
@@ -1214,12 +1242,14 @@ impl OnlineGarbageCollector {
             for reference in &snapshot.history_segments {
                 stopped()?;
                 live_cell.borrow_mut().insert(reference.block_id)?;
-                let segment_bytes = reader.get(reference.block_id)?;
-                for transaction in decode_segment(&segment_bytes, reference)? {
-                    for block_id in transaction.envelope.block_ids {
-                        live_cell.borrow_mut().insert(block_id)?;
-                    }
-                }
+                // A complete segment index answers the segment's references
+                // from one small verified block; the segment-body decode is
+                // the fallback for unindexed and version-1 segments.
+                crate::history_payload::visit_segment_referenced_block_ids(
+                    &mut |id| reader.get(id),
+                    reference,
+                    &mut |block_id| live_cell.borrow_mut().insert(block_id),
+                )?;
             }
             for id in &snapshot.history_payload_metadata_ids {
                 live_cell.borrow_mut().insert(*id)?;
@@ -2181,6 +2211,14 @@ impl OnlineGarbageCollectionObserver {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        handle: OnlineGarbageCollectionHandle,
+        stopped: Arc<AtomicBool>,
+    ) -> Self {
+        Self { handle, stopped }
+    }
 }
 
 /// Dedicated `tofu-db-online-gc` thread. The epoch's capture and every later
@@ -2196,6 +2234,71 @@ pub struct OnlineGarbageCollectionDriver<D: OnlineGcDatabase = AuthorityDatabase
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     observer: OnlineGarbageCollectionObserver,
     database: Arc<Mutex<D>>,
+}
+
+/// The cache/write-path budget fields a refresh may re-apply, in
+/// `DaemonResourceBudget` order.
+type ResourceBudgetKey = (usize, usize, usize, u64, u64, usize);
+
+/// Epoch-end budget refresh: cache sizes derive from the launch probe,
+/// but host headroom at 03:00 need not match launch. Re-observe and
+/// re-derive on the epoch cadence (never a timer of its own) and apply
+/// only when a derived value actually changed — equality-triggered, so
+/// no new threshold exists. Failures keep the last applied budget; the
+/// next epoch retries.
+fn refresh_resource_budgets<D: OnlineGcDatabase>(
+    database: &Arc<Mutex<D>>,
+    probe_path: &Option<std::path::PathBuf>,
+    applied: &mut Option<ResourceBudgetKey>,
+) {
+    let Some(path) = probe_path else { return };
+    let snapshot = crate::resource_probe::probe_launch_resources(path);
+    let budget = crate::resource_probe::DaemonResourceBudget::from_snapshot_with_volume_class(
+        snapshot,
+        Some(crate::resource_probe::volume_class(path)),
+    );
+    let key: ResourceBudgetKey = (
+        budget.block_cache_bytes,
+        budget.entity_page_cache_bytes,
+        budget.overlay_budget_bytes,
+        budget.overlay_wal_watermark_bytes,
+        budget.checkpoint_materialize_batch_bytes,
+        budget.payload_segment_cache_bytes,
+    );
+    if *applied == Some(key) {
+        return;
+    }
+    let Ok(mut guard) = database.lock() else {
+        return;
+    };
+    let Ok(authority) = guard.gc_database_mut() else {
+        return;
+    };
+    if authority
+        .configure_hot_data_caches(budget.block_cache_bytes, budget.entity_page_cache_bytes)
+        .is_ok()
+        && authority
+            .configure_write_path_budgets(
+                budget.overlay_budget_bytes,
+                budget.overlay_wal_watermark_bytes,
+                budget.checkpoint_materialize_batch_bytes,
+                budget.payload_segment_cache_bytes,
+            )
+            .is_ok()
+    {
+        *applied = Some(key);
+    }
+}
+
+/// Marks the observer stopped on every thread exit, panic included: a
+/// panicked driver must read as unhealthy, not idle, until the supervisor
+/// recycles the process (the loop's own store covers the graceful path).
+struct DriverStoppedSignal(Arc<AtomicBool>);
+
+impl Drop for DriverStoppedSignal {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 struct DriverExitSignal(Arc<(Mutex<bool>, Condvar)>);
@@ -2306,6 +2409,13 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                 .ok()
                 .map(|database| Arc::downgrade(&database.block_store_shared()))
         };
+        let probe_path = {
+            let guard = database
+                .lock()
+                .map_err(|_| io::Error::other("authority mutex poisoned"))?;
+            guard.gc_volume_probe_path()
+        };
+        collector.note_volume_pressure(volume_pressure);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
         let done = Arc::new((Mutex::new(false), Condvar::new()));
@@ -2318,13 +2428,17 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                 let done = Arc::clone(&done);
                 let database = Arc::clone(database);
                 let watch = watch.clone();
+                let probe_path = probe_path.clone();
                 move || {
+                    let _stopped_signal = DriverStoppedSignal(stopped);
                     let _exit_signal = DriverExitSignal(done);
                     crate::fsync_stats::set_current_component(
                         crate::fsync_stats::COMPONENT_ONLINE_GC,
                     );
                     let pause_packed_filter_build = crate::block::packed_filter_build_pause_armed();
                     let mut reported_held = false;
+                    let mut reported_pressure = volume_pressure;
+                    let mut applied_resource_budget: Option<ResourceBudgetKey> = None;
                     // While epochs are held, the read-path builds keep the
                     // epoch timer's floors on a clock of their own: a held
                     // driver neither consumes a doorbell nor moves the
@@ -2358,8 +2472,26 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                                 held_builds_due = (started + collector.min_epoch_interval)
                                     .max(ended + ended.saturating_duration_since(started));
                             }
-                        } else if collector.should_run_now(volume_pressure)
-                            && !watch.as_ref().is_some_and(|watch| watch.begin_epoch(&stop))
+                        } else if collector.should_run_now({
+                            // Runtime sensing replaces the launch snapshot:
+                            // a volume filling on day three expedites
+                            // epochs exactly like launch pressure did,
+                            // judged by the same writable-minimum bound.
+                            // A failed observation keeps the last verdict.
+                            if let Some(path) = &probe_path {
+                                if let Ok(free) = fs2::available_space(path) {
+                                    let pressure = free
+                                        < crate::resource_probe::MIN_WRITABLE_VOLUME_FREE_BYTES;
+                                    if pressure != reported_pressure {
+                                        collector.note_volume_pressure(pressure);
+                                        reported_pressure = pressure;
+                                    }
+                                }
+                            }
+                            reported_pressure
+                        }) && !watch
+                            .as_ref()
+                            .is_some_and(|watch| watch.begin_epoch(&stop))
                         {
                             // A disable published once the epoch has begun
                             // stops it at its next stop check, like the
@@ -2379,6 +2511,11 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                             // Epoch errors are already accounted as deferred;
                             // the driver stays alive and retries on cadence.
                             let outcome = collector.run_epoch(&database, epoch_stop);
+                            refresh_resource_budgets(
+                                &database,
+                                &probe_path,
+                                &mut applied_resource_budget,
+                            );
                             if !stop.load(Ordering::Acquire)
                                 && epoch_stop.load(Ordering::Acquire)
                                 && !matches!(
@@ -2400,7 +2537,7 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                         }
                         std::thread::park_timeout(DRIVER_POLL_INTERVAL);
                     }
-                    stopped.store(true, Ordering::Release);
+                    // `_stopped_signal` marks the observer stopped on drop.
                 }
             })?;
         if let Some(watch) = &watch {

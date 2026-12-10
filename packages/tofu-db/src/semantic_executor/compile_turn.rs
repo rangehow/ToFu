@@ -113,7 +113,7 @@ fn compile_turn_event_record_request(
         payload.get("steer_delivery"),
         provider_event.unwrap_or(&Value::Null),
     )
-    .map_err(SemanticExecutionError::InvalidPayloadFence)?;
+    .map_err(|reason| SemanticExecutionError::InvalidPayloadFence(reason.to_owned()))?;
     let preceding_task_events = match payload
         .get("task_event")
         .and_then(Value::as_object)
@@ -191,16 +191,18 @@ fn compile_turn_event_record_batch(
         .get("entries")
         .and_then(Value::as_array)
         .filter(|entries| !entries.is_empty())
-        .ok_or(Fence("turn event batch needs entries"))?;
+        .ok_or(Fence("turn event batch needs entries".to_owned()))?;
     let mut requests: Vec<crate::turn::EventRecordRequest> = Vec::with_capacity(entries.len());
     let mut previous_sequence = None;
     let (mut rows, mut wire_bytes) = (0_usize, 0_usize);
     for entry in entries {
         let entry = entry
             .as_object()
-            .ok_or(Fence("turn event batch entries must be objects"))?;
+            .ok_or(Fence("turn event batch entries must be objects".to_owned()))?;
         if positive_identity(entry, "user_id")? != user_id {
-            return Err(Fence("turn event batch entries must name the batch owner"));
+            return Err(Fence(
+                "turn event batch entries must name the batch owner".to_owned(),
+            ));
         }
         let request = compile_turn_event_record_request(entry, now_unix_ms)?;
         let carried_structural = request
@@ -220,7 +222,7 @@ fn compile_turn_event_record_batch(
                 != Some("tool_effect");
         if !carried_structural {
             return Err(Fence(
-                "turn event batch entries must be carried structural events",
+                "turn event batch entries must be carried structural events".to_owned(),
             ));
         }
         if requests.first().is_some_and(|first| {
@@ -234,7 +236,7 @@ fn compile_turn_event_record_batch(
                 &request.flow_root_attempt_id,
             )
         }) {
-            return Err(Fence("turn event batch spans tasks or attempts"));
+            return Err(Fence("turn event batch spans tasks or attempts".to_owned()));
         }
         for item in request
             .preceding_task_events
@@ -245,7 +247,7 @@ fn compile_turn_event_record_batch(
                 || previous_sequence.is_some_and(|previous| item.application_sequence <= previous)
             {
                 return Err(Fence(
-                    "turn event batch rows must form one ascending task stream",
+                    "turn event batch rows must form one ascending task stream".to_owned(),
                 ));
             }
             previous_sequence = Some(item.application_sequence);
@@ -256,7 +258,7 @@ fn compile_turn_event_record_batch(
     }
     if rows > STRUCTURAL_BATCH_MAX_EVENTS || wire_bytes > STRUCTURAL_BATCH_MAX_WIRE_BYTES {
         return Err(Fence(
-            "turn event batch exceeds the storage event RPC bound",
+            "turn event batch exceeds the storage event RPC bound".to_owned(),
         ));
     }
     Ok(requests)
@@ -271,23 +273,31 @@ fn validate_conversation_dispatch_principal(
             .into_iter()
             .all(|field| principal.contains_key(field))
     {
-        return Err(SemanticExecutionError::InvalidPayload);
+        return Err(SemanticExecutionError::InvalidPayloadFence(
+            "dispatch_principal needs exactly kind, subject_id, owner_user_id, tenant_id and scopes".to_owned(),
+        ));
     }
     let kind = principal
         .get("kind")
         .and_then(Value::as_str)
         .filter(|value| matches!(*value, "user" | "system"))
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+        .ok_or(SemanticExecutionError::InvalidPayloadFence(
+            "dispatch_principal kind must be user or system".to_owned(),
+        ))?;
     let subject_id = principal
         .get("subject_id")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty() && value.trim() == *value && value.chars().count() <= 256)
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+        .ok_or(SemanticExecutionError::InvalidPayloadFence(
+            "dispatch_principal subject_id is malformed".to_owned(),
+        ))?;
     let principal_owner = principal
         .get("owner_user_id")
         .and_then(Value::as_u64)
         .filter(|value| *value > 0)
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+        .ok_or(SemanticExecutionError::InvalidPayloadFence(
+            "dispatch_principal owner_user_id must be positive".to_owned(),
+        ))?;
     let tenant_label = match principal.get("tenant_id") {
         Some(Value::Null) => String::new(),
         Some(Value::String(value))
@@ -295,12 +305,17 @@ fn validate_conversation_dispatch_principal(
         {
             value.clone()
         }
-        _ => return Err(SemanticExecutionError::InvalidPayload),
+        _ => {
+            return Err(SemanticExecutionError::InvalidPayloadFence(
+                "dispatch_principal tenant_id is malformed".to_owned(),
+            ))
+        }
     };
-    let scopes = principal
-        .get("scopes")
-        .and_then(Value::as_array)
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let scopes = principal.get("scopes").and_then(Value::as_array).ok_or(
+        SemanticExecutionError::InvalidPayloadFence(
+            "dispatch_principal scopes must be an array".to_owned(),
+        ),
+    )?;
     let mut previous_scope: Option<&str> = None;
     for scope in scopes {
         let scope = scope
@@ -308,9 +323,13 @@ fn validate_conversation_dispatch_principal(
             .filter(|value| {
                 !value.is_empty() && value.trim() == *value && value.chars().count() <= 128
             })
-            .ok_or(SemanticExecutionError::InvalidPayload)?;
+            .ok_or(SemanticExecutionError::InvalidPayloadFence(
+                "dispatch_principal scope is malformed".to_owned(),
+            ))?;
         if previous_scope.is_some_and(|previous| previous >= scope) {
-            return Err(SemanticExecutionError::InvalidPayload);
+            return Err(SemanticExecutionError::InvalidPayloadFence(
+                "dispatch_principal scopes must be strictly ascending".to_owned(),
+            ));
         }
         previous_scope = Some(scope);
     }
@@ -329,7 +348,9 @@ fn validate_attended_dispatch(
 ) -> Result<String, SemanticExecutionError> {
     let principal = raw
         .as_object()
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+        .ok_or(SemanticExecutionError::InvalidPayloadFence(
+            "attended dispatch principal must be an object".to_owned(),
+        ))?;
     let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
     if principal.get("kind").and_then(Value::as_str) != Some("user")
         || identity["version"] != 1
@@ -337,7 +358,9 @@ fn validate_attended_dispatch(
         || identity["principal"] != *raw
         || tenant_label != tenant_id.to_string()
     {
-        return Err(SemanticExecutionError::InvalidPayload);
+        return Err(SemanticExecutionError::InvalidPayloadFence(
+            "attended dispatch identity does not match the principal".to_owned(),
+        ));
     }
     Ok(tenant_label)
 }
@@ -1410,17 +1433,49 @@ pub(super) fn compile_turn(
             command_effects: None,
         });
     }
-    let conversation_id = required_text(&payload, "conversation_id", 256)?.to_owned();
+    let conversation_id = required_text(&payload, "conversation_id", 256)
+        .map_err(|_| {
+            SemanticExecutionError::InvalidPayloadFence(
+                "turn payload needs conversation_id".to_owned(),
+            )
+        })?
+        .to_owned();
     let (steps, result, effects) = match admitted.operation.name {
         "turn.create_pair" => {
-            let command_id = required_text(&payload, "command_id", 256)?.to_owned();
-            let defaulted_text = |field: &str, fallback: &str, maximum: usize| match payload
+            use SemanticExecutionError::InvalidPayloadFence as Fence;
+            let command_id = required_text(&payload, "command_id", 256)
+                .map_err(|_| Fence("turn.create_pair: command_id is required".to_owned()))?
+                .to_owned();
+            let defaulted_text = |field: &'static str, fallback: &str, maximum: usize| match payload
                 .get(field)
             {
                 None | Some(Value::Null) => Ok(fallback.to_owned()),
                 Some(Value::String(value)) if value.is_empty() => Ok(fallback.to_owned()),
                 Some(Value::String(value)) if value.chars().count() <= maximum => Ok(value.clone()),
-                _ => Err(SemanticExecutionError::InvalidPayload),
+                _ => Err(Fence(match field {
+                    "dispatch_mode" => {
+                        "turn.create_pair: dispatch_mode must be a short string".to_owned()
+                    }
+                    "lane_id" => "turn.create_pair: lane_id must be a short string".to_owned(),
+                    "input_actor" => {
+                        "turn.create_pair: input_actor must be a short string".to_owned()
+                    }
+                    "output_actor" => {
+                        "turn.create_pair: output_actor must be a short string".to_owned()
+                    }
+                    "input_presentation_id" => {
+                        "turn.create_pair: input_presentation_id must be a short string".to_owned()
+                    }
+                    "output_presentation_id" => {
+                        "turn.create_pair: output_presentation_id must be a short string".to_owned()
+                    }
+                    "kind" => "turn.create_pair: kind must be a short string".to_owned(),
+                    "input_kind" => {
+                        "turn.create_pair: input_kind must be a short string".to_owned()
+                    }
+                    "run_id" => "turn.create_pair: run_id must be a short string".to_owned(),
+                    _ => "turn.create_pair: text field must be a short string".to_owned(),
+                })),
             };
             let mut dispatch_mode = defaulted_text("dispatch_mode", "", 64)?;
             let planner_dispatch =
@@ -1429,15 +1484,18 @@ pub(super) fn compile_turn(
                 dispatch_mode = "conversation_executor".to_owned();
             }
             let project_birth = if dispatch_mode == crate::turn::project_birth::MODE {
-                let birth = crate::turn::project_birth::Request::parse(&payload)
-                    .ok_or(SemanticExecutionError::InvalidPayload)?;
+                let birth = crate::turn::project_birth::Request::parse(&payload).ok_or(Fence(
+                    "turn.create_pair: project birth request is malformed".to_owned(),
+                ))?;
                 dispatch_mode.clear();
                 Some(birth)
             } else {
                 None
             };
             if !matches!(dispatch_mode.as_str(), "" | "conversation_executor") {
-                return Err(SemanticExecutionError::InvalidPayload);
+                return Err(Fence(
+                    "turn.create_pair: unsupported dispatch_mode".to_owned(),
+                ));
             }
             let lane_id = defaulted_text("lane_id", "main", 256)?;
             let input_actor = defaulted_text("input_actor", "human", 32)?;
@@ -1448,7 +1506,9 @@ pub(super) fn compile_turn(
                     "assistant" | "planner" | "critic" | "virtual_user"
                 )
             {
-                return Err(SemanticExecutionError::InvalidPayload);
+                return Err(Fence(
+                    "turn.create_pair: input_actor/output_actor is not supported".to_owned(),
+                ));
             }
             let input_projection = match payload.get("input_projection") {
                 Some(Value::String(content)) => {
@@ -1462,14 +1522,17 @@ pub(super) fn compile_turn(
                 None | Some(Value::Null) => Map::new(),
                 Some(Value::Object(value)) => value.clone(),
                 Some(value) if is_python_falsy_json(value) => Map::new(),
-                _ => return Err(SemanticExecutionError::InvalidPayload),
+                _ => {
+                    return Err(Fence(
+                        "turn.create_pair: config must be an object".to_owned(),
+                    ))
+                }
             };
             let logical_now = match payload.get("now") {
                 None | Some(Value::Null) => now_unix_ms,
-                Some(value) => value
-                    .as_u64()
-                    .filter(|value| *value > 0)
-                    .ok_or(SemanticExecutionError::InvalidPayload)?,
+                Some(value) => value.as_u64().filter(|value| *value > 0).ok_or(Fence(
+                    "turn.create_pair: now must be a positive timestamp".to_owned(),
+                ))?,
             };
             let defaults = payload
                 .get("conversation_defaults")
@@ -1505,13 +1568,21 @@ pub(super) fn compile_turn(
                 None | Some(Value::Null) => None,
                 Some(Value::String(value)) if value.is_empty() => None,
                 Some(Value::String(value)) if value.chars().count() <= 128 => Some(value.clone()),
-                _ => return Err(SemanticExecutionError::InvalidPayload),
+                _ => {
+                    return Err(Fence(
+                        "turn.create_pair: parent_turn_id must be a short string".to_owned(),
+                    ))
+                }
             };
             let raw_binding = match payload.get("queue_binding") {
                 None | Some(Value::Null) => Map::new(),
                 Some(Value::Object(value)) => value.clone(),
                 Some(value) if is_python_falsy_json(value) => Map::new(),
-                _ => return Err(SemanticExecutionError::InvalidPayload),
+                _ => {
+                    return Err(Fence(
+                        "turn.create_pair: queue_binding must be an object".to_owned(),
+                    ))
+                }
             };
             let queue_id = raw_binding
                 .get("queueId")
@@ -1520,7 +1591,10 @@ pub(super) fn compile_turn(
                 .trim()
                 .to_owned();
             if queue_id.chars().count() > 256 || (!queue_id.is_empty() && input_actor != "human") {
-                return Err(SemanticExecutionError::InvalidPayload);
+                return Err(Fence(
+                    "turn.create_pair: queue binding needs a human input actor and a short queueId"
+                        .to_owned(),
+                ));
             }
             let queue_binding = if queue_id.is_empty() {
                 None
@@ -1554,11 +1628,21 @@ pub(super) fn compile_turn(
                     .unwrap_or("real")
                     .to_owned();
                 if !matches!(kind.as_str(), "real" | "goal_continuation") {
-                    return Err(SemanticExecutionError::InvalidPayload);
+                    return Err(Fence(
+                        "turn.create_pair: queue_binding kind is not supported".to_owned(),
+                    ));
                 }
-                let priority = optional_nonnegative_integer(&raw_binding, "priority", 100)?;
+                let priority = optional_nonnegative_integer(&raw_binding, "priority", 100)
+                    .map_err(|_| {
+                        Fence(
+                            "turn.create_pair: queue_binding priority must be an unsigned integer"
+                                .to_owned(),
+                        )
+                    })?;
                 if priority > 1000 {
-                    return Err(SemanticExecutionError::InvalidPayload);
+                    return Err(Fence(
+                        "turn.create_pair: queue_binding priority exceeds 1000".to_owned(),
+                    ));
                 }
                 Some(crate::turn::CreatePairQueueBinding {
                     queue_id,
@@ -1569,7 +1653,13 @@ pub(super) fn compile_turn(
                         &raw_binding,
                         "createdAt",
                         logical_now,
-                    )?,
+                    )
+                    .map_err(|_| {
+                        Fence(
+                            "turn.create_pair: queue_binding createdAt must be an unsigned integer"
+                                .to_owned(),
+                        )
+                    })?,
                 })
             };
             let input_presentation_id = defaulted_text(
@@ -1585,12 +1675,18 @@ pub(super) fn compile_turn(
             let dispatch_worker = match payload.get("dispatch_worker") {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(value)) => *value,
-                _ => return Err(SemanticExecutionError::InvalidPayload),
+                _ => {
+                    return Err(Fence(
+                        "turn.create_pair: dispatch_worker must be a boolean".to_owned(),
+                    ))
+                }
             };
             if dispatch_worker
                 && (dispatch_mode != "conversation_executor" || queue_binding.is_some())
             {
-                return Err(SemanticExecutionError::InvalidPayload);
+                return Err(Fence(
+                    "turn.create_pair: dispatch_worker requires conversation_executor dispatch without a queue binding".to_owned(),
+                ));
             }
             let output_kind = defaulted_text("kind", "reply", 128)?;
             if planner_dispatch
@@ -1603,7 +1699,9 @@ pub(super) fn compile_turn(
                         &output_kind,
                     ))
             {
-                return Err(SemanticExecutionError::InvalidPayload);
+                return Err(Fence(
+                    "turn.create_pair: planner dispatch requires dispatch_worker, a human input actor, dispatch_principal and a managed planner config".to_owned(),
+                ));
             }
             use tofu_contracts::automation_agent::{
                 AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD,
@@ -1611,15 +1709,19 @@ pub(super) fn compile_turn(
             let automation_agent: Option<QueueClaim> = payload
                 .get(QUEUE_FIELD)
                 .map(|value| {
-                    serde_json::from_value(value.clone())
-                        .map_err(|_| SemanticExecutionError::InvalidPayload)
+                    serde_json::from_value(value.clone()).map_err(|_| {
+                        Fence("turn.create_pair: automation queue claim is malformed".to_owned())
+                    })
                 })
                 .transpose()?;
             let binding: Option<AttemptBinding> = config
                 .get(ATTEMPT_FIELD)
                 .map(|value| {
-                    serde_json::from_value(value.clone())
-                        .map_err(|_| SemanticExecutionError::InvalidPayload)
+                    serde_json::from_value(value.clone()).map_err(|_| {
+                        Fence(
+                            "turn.create_pair: automation attempt binding is malformed".to_owned(),
+                        )
+                    })
                 })
                 .transpose()?;
             if automation_agent.is_some() != binding.is_some()
@@ -1635,7 +1737,9 @@ pub(super) fn compile_turn(
                         || input_actor != "virtual_user"
                         || !payload.contains_key("dispatch_principal")))
             {
-                return Err(SemanticExecutionError::InvalidPayload);
+                return Err(Fence(
+                    "turn.create_pair: automation agent claim/binding mismatch".to_owned(),
+                ));
             }
             let ids = binding
                 .map(|binding| binding.attempt_ids(|bytes| format!("{:x}", Sha256::digest(bytes))));
@@ -1643,15 +1747,17 @@ pub(super) fn compile_turn(
                 .get("dispatch_principal")
                 .map(|raw| {
                     if automation_agent.is_some() {
-                        let principal = raw
-                            .as_object()
-                            .ok_or(SemanticExecutionError::InvalidPayload)?;
+                        let principal = raw.as_object().ok_or(Fence(
+                            "turn.create_pair: dispatch_principal must be an object".to_owned(),
+                        ))?;
                         let tenant_label =
                             validate_conversation_dispatch_principal(principal, user_id)?;
                         return Ok((raw.clone(), tenant_label));
                     }
                     if !dispatch_worker || project_birth.is_some() || input_actor != "human" {
-                        return Err(SemanticExecutionError::InvalidPayload);
+                        return Err(Fence(
+                            "turn.create_pair: attended dispatch requires dispatch_worker, a human input actor and no project birth".to_owned(),
+                        ));
                     }
                     let identity = config
                         .get("_conversationExecutionIdentity")
@@ -1669,7 +1775,9 @@ pub(super) fn compile_turn(
                         require_new_conversation: match payload.get("require_new_conversation") {
                             None | Some(Value::Null) => false,
                             Some(Value::Bool(value)) => *value,
-                            _ => return Err(SemanticExecutionError::InvalidPayload),
+                            _ => return Err(Fence(
+                                "turn.create_pair: require_new_conversation must be a boolean".to_owned(),
+                            )),
                         },
                         dispatch_worker,
                         dispatch_principal,
@@ -1698,14 +1806,18 @@ pub(super) fn compile_turn(
                             .get("expected_conversation_revision")
                             .filter(|value| !value.is_null())
                             .map(|value| {
-                                value.as_u64().ok_or(SemanticExecutionError::InvalidPayload)
+                                value.as_u64().ok_or(Fence(
+                                    "turn.create_pair: expected_conversation_revision must be an unsigned integer".to_owned(),
+                                ))
                             })
                             .transpose()?,
                         expected_parent_projection_revision: payload
                             .get("expected_parent_projection_revision")
                             .filter(|value| !value.is_null())
                             .map(|value| {
-                                value.as_u64().ok_or(SemanticExecutionError::InvalidPayload)
+                                value.as_u64().ok_or(Fence(
+                                    "turn.create_pair: expected_parent_projection_revision must be an unsigned integer".to_owned(),
+                                ))
                             })
                             .transpose()?,
                         require_parent_not_stopped: payload

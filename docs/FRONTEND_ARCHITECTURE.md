@@ -1491,6 +1491,15 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   only through the private runtime scope. Toolbar and Settings consumers use
   it directly: wire protocols and OAuth/adapter credential kinds never become
   alternate grouping policies or browser globals.
+- The composer picker merges three route kinds — registered Creator Models,
+  pending Offerings, and external-runtime subscription models — but each row
+  has one source surface: the model name owns the left side and
+  `.ps-dd-provider-chip-label` always names the serving source. Only a
+  registered Model supplied by several Providers gets a clickable preference
+  chip; a single-Provider Model, a pending Offering, and a subscription model
+  render that one source statically (provider/access identity label, or the
+  subscription label such as `Antigravity (CLI)`) instead of an
+  `自动服务商` placeholder or a separate tag dialect.
 - Brand detection and brand badge rendering live separately in
   `frontend/src/core/model-brand-detection.ts` and
   `frontend/src/core/model-brand-icons.ts`; model/provider text and natural,

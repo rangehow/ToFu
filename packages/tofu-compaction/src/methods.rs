@@ -38,10 +38,19 @@ pub fn content_str(msg: &Value) -> Option<String> {
 }
 
 pub fn already_compacted(text: &str) -> bool {
+    // Every placeholder this crate's own plans emit must be recognized
+    // here, or a second planning pass re-prunes/re-folds a placeholder:
+    // "compacted" (adaptive hot tail), "superseded" (latest-state dedup),
+    // "pruned" (hysteresis prune, OpenCode prune), "folded" (observation
+    // fold), "cleared" (Hermes stub). Skipping a look-alike tool result is
+    // the safe direction (conservative: never destroys evidence twice).
     let head = char_prefix(text, 80);
     text.starts_with('[')
         && (head.contains("compacted")
             || head.contains("superseded")
+            || head.contains("pruned")
+            || head.contains("folded")
+            || head.contains("cleared")
             || text.starts_with("[Persisted to:"))
 }
 

@@ -38,6 +38,8 @@ export interface TurnSubmissionExtra {
 export interface TurnOperationInput {
   conversationId?: unknown;
   projectionRevision?: unknown;
+  /** Turn settlement carrying the server-advertised resume options. */
+  settlement?: unknown;
 }
 
 export interface TurnOperationOptions {
@@ -162,6 +164,35 @@ export function buildTurnSubmitRequest(
   return request;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * The exact anchor the settlement advertised for this resume operation.
+ * Continue/checkpoint_resume are fenced on echoing it (the front host
+ * refuses a resume without the advertised anchor, and storage conflicts on
+ * a stale one), so an ordinary click that carries no explicit anchor —
+ * the manual Continue button, boot-time pending resume — resolves it here,
+ * at the one builder every attempt operation passes through. Regenerate
+ * starts over and answer_guidance names its question separately, so
+ * neither derives one; a resume with no matching offer invents none and
+ * lets the server fence it.
+ */
+function advertisedResumeAnchor(
+  turn: TurnOperationInput,
+  operation: string,
+): Record<string, unknown> | undefined {
+  if (operation !== 'continue' && operation !== 'checkpoint_resume') return undefined;
+  const options = turnProjectionRecord(turn.settlement).resumeOptions;
+  if (!Array.isArray(options)) return undefined;
+  for (const item of options) {
+    if (!isRecord(item) || item.operation !== operation) continue;
+    return isRecord(item.anchor) ? { ...item.anchor } : undefined;
+  }
+  return undefined;
+}
+
 function nonNegativeInteger(value: unknown): number {
   const parsed = Number(value);
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
@@ -189,9 +220,11 @@ export function buildTurnOperationRequest(
       options.expectedInputProjectionRevision,
     );
   }
-  if (options?.resumeAnchor && typeof options.resumeAnchor === 'object'
-      && !Array.isArray(options.resumeAnchor)) {
-    request.resumeAnchor = options.resumeAnchor;
+  const resumeAnchor = isRecord(options?.resumeAnchor)
+    ? options.resumeAnchor
+    : advertisedResumeAnchor(turn, operation);
+  if (resumeAnchor) {
+    request.resumeAnchor = resumeAnchor;
   }
   if (options?.humanResponse != null) {
     request.humanResponse = String(options.humanResponse);

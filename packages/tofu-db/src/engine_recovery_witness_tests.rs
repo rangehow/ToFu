@@ -123,7 +123,6 @@ fn crash_after_witnessed_adoption() -> (Arc<DeterministicVfs>, u64) {
 }
 
 #[test]
-#[ignore = "TOFUDB-REOPEN-1 lever 2 (a reopen bounded by the recovery witness) is not implemented; R3 and lever 1 both read the catalog on this reopen"]
 fn a_crash_after_a_witnessed_adoption_reopens_without_reading_the_catalog() {
     let (vfs, durable) = crash_after_witnessed_adoption();
     let (reopened, opens) = open_counting(&vfs);
@@ -134,7 +133,6 @@ fn a_crash_after_a_witnessed_adoption_reopens_without_reading_the_catalog() {
 }
 
 #[test]
-#[ignore = "TOFUDB-REOPEN-1 lever 2 (a reopen bounded by the recovery witness) is not implemented; R3 and lever 1 both read the catalog on this reopen"]
 fn a_crash_at_every_operation_of_a_witnessed_reopen_reaches_the_same_durable_sequence() {
     let (seed, durable) = crash_after_witnessed_adoption();
     let baseline = Arc::new(seed.fork_durable().unwrap());
@@ -222,7 +220,6 @@ fn a_dirty_reopen_reads_each_catalogued_index_at_most_once_and_builds_no_packed_
 }
 
 #[test]
-#[ignore = "TOFUDB-REOPEN-1 lever 2 (a reopen bounded by the recovery witness) is not implemented; R3 and lever 1 both read the catalog on this reopen"]
 fn a_clean_close_reopens_without_reading_the_catalog_and_restages_the_staged_payloads() {
     let (vfs, mut engine) = simulated_engine();
     publish_cold_catalog(&mut engine);

@@ -1,6 +1,6 @@
 //! Native Rust handlers for remaining provider & model-routing endpoints
 //! (mirrors `routes/api_v1/providers.py`):
-//! - `GET` / `HEAD` `/api/v4/providers/templates` (53 static onboarding templates)
+//! - `GET` / `HEAD` `/api/v4/providers/templates` (56 static onboarding templates)
 //! - `POST` `/api/v4/providers/templates/compile`
 //! - `PUT` `/api/v4/model-routing`
 //! - `POST` `/api/v4/model-routing/migration/plan`
@@ -1113,6 +1113,31 @@ async fn handle_listed_models_import(
         }
     }
 
+    // A listed wire id that matches a maintained media fact registers with
+    // that fact's kind and canonical Creator/Model identity instead of the
+    // chat-shaped custom/text fallback below.
+    let media_facts = crate::routes::model_routing::projection_inputs(routes).media_facts;
+    // Index facts once by canonical model key; the per-wire lookup below then
+    // only filters the few creator-compatible rows instead of re-running the
+    // canonicalization (regexes) for every fact on every listed model.
+    let mut media_facts_by_key: HashMap<String, Vec<(String, String, Vec<String>)>> =
+        HashMap::new();
+    for ((creator, model), facts) in &media_facts {
+        let caps: Vec<String> = match facts.get("kind").and_then(Value::as_str) {
+            Some("video_generation") => vec!["video_gen".to_owned()],
+            Some("image_generation") => vec!["image_gen".to_owned()],
+            Some("audio_generation") => vec!["audio_gen".to_owned()],
+            Some("speech_synthesis") => vec!["tts".to_owned()],
+            Some("speech_recognition") => vec!["transcription".to_owned()],
+            Some("embedding") => vec!["embedding".to_owned()],
+            Some("reranking") => vec!["reranking".to_owned()],
+            _ => continue,
+        };
+        media_facts_by_key
+            .entry(tofu_model_routing::creator_identity::canonical_key(model))
+            .or_default()
+            .push((creator.clone(), model.clone(), caps));
+    }
     let mut incoming_creators: Vec<Value> = Vec::new();
     let mut incoming_models: Vec<Value> = Vec::new();
     let mut new_offerings: Vec<Value> = Vec::new();
@@ -1158,19 +1183,34 @@ async fn handle_listed_models_import(
                 (cid, mid, caps, ctx)
             }
             None => {
+                let (creator_id, model_id, caps) = match media_fact_for(
+                    &media_facts_by_key,
+                    raw_model_id,
+                    &inferred_creator,
+                    &inferred_model,
+                ) {
+                    Some((creator, model, caps)) => (creator, model, caps),
+                    None => (
+                        inferred_creator.clone(),
+                        inferred_model.clone(),
+                        vec!["text".to_owned()],
+                    ),
+                };
+                let caps_value =
+                    Value::Array(caps.iter().map(|cap| Value::String(cap.clone())).collect());
                 incoming_creators.push(json!({
-                    "creator_id": inferred_creator,
-                    "name": inferred_creator,
+                    "creator_id": creator_id,
+                    "name": creator_id,
                 }));
                 incoming_models.push(json!({
-                    "creator_id": inferred_creator,
-                    "model_id": inferred_model,
-                    "display_name": inferred_model,
-                    "capabilities": ["text"],
+                    "creator_id": creator_id,
+                    "model_id": model_id,
+                    "display_name": model_id,
+                    "capabilities": caps_value.clone(),
                     "context_window": 128_000,
                     "quality_rank": 0.5,
                 }));
-                (inferred_creator, inferred_model, json!(["text"]), 128_000)
+                (creator_id, model_id, caps_value, 128_000)
             }
         };
 
@@ -2533,8 +2573,10 @@ pub(crate) async fn commit_candidate_document(
 }
 
 /// Compile one packaged onboarding recipe into a secret-free provider bundle.
-/// Recipes whose model is not in the owner's current catalog are skipped; the
-/// provider card can import listed models once it has a credential.
+/// Recipes whose model is not in the owner's current catalog are skipped,
+/// except media-kind recipes, which seed their Creator Model into the bundle
+/// so maintained media facts can admit it; the provider card can import
+/// listed models once it has a credential.
 fn compile_template_bundle(
     template: &Map<String, Value>,
     current_document: &Value,
@@ -2568,13 +2610,27 @@ fn compile_template_bundle(
         .to_owned();
     let mut known: std::collections::HashMap<&str, &Map<String, Value>> =
         std::collections::HashMap::new();
+    let mut known_by_canonical: std::collections::HashMap<String, &Map<String, Value>> =
+        std::collections::HashMap::new();
     if let Some(models) = current_document.get("models").and_then(Value::as_array) {
         for model in models.iter().filter_map(Value::as_object) {
             if let Some(model_id) = model.get("model_id").and_then(Value::as_str) {
                 known.insert(model_id, model);
+                known_by_canonical
+                    .entry(tofu_model_routing::creator_identity::canonical_key(
+                        model_id,
+                    ))
+                    .or_insert(model);
             }
         }
     }
+    // Media-kind recipes seed their Creator Model into the bundle when the
+    // owner's catalog does not carry it yet; admission then decides readiness
+    // from the maintained media facts. Chat recipes keep the skip behavior
+    // and register through listed-model import instead.
+    let mut seeded_models: Vec<Value> = Vec::new();
+    let mut seeded_creators: Vec<Value> = Vec::new();
+    let mut seeded_keys: HashSet<(String, String)> = HashSet::new();
     let selected: Option<std::collections::HashSet<&str>> = selected_model_ids.map(|rows| {
         rows.iter()
             .filter_map(Value::as_str)
@@ -2610,44 +2666,137 @@ fn compile_template_bundle(
                 .split_once('/')
                 .map(|(_, model)| model)
                 .unwrap_or(raw_model_id);
-            let Some(model_row) = known
+            let model_row = known
                 .get(raw_model_id)
                 .copied()
                 .or_else(|| known.get(bare_model_id).copied())
-            else {
-                continue;
-            };
-            let creator_id = model_row
-                .get("creator_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            let model_id = model_row
-                .get("model_id")
-                .and_then(Value::as_str)
-                .unwrap_or(bare_model_id)
-                .trim()
-                .to_owned();
-            if creator_id.is_empty() || model_id.is_empty() {
-                continue;
-            }
-            let capabilities = recipe
+                .or_else(|| {
+                    known_by_canonical
+                        .get(&tofu_model_routing::creator_identity::canonical_key(
+                            raw_model_id,
+                        ))
+                        .copied()
+                })
+                .or_else(|| {
+                    known_by_canonical
+                        .get(&tofu_model_routing::creator_identity::canonical_key(
+                            bare_model_id,
+                        ))
+                        .copied()
+                });
+            let recipe_caps: Vec<String> = recipe
                 .get("capabilities")
-                .cloned()
-                .or_else(|| model_row.get("capabilities").cloned())
-                .unwrap_or_else(|| json!([]));
-            let context_window = recipe
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|cap| !cap.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let recipe_context = recipe
                 .get("context_window")
                 .and_then(Value::as_i64)
                 .filter(|value| *value > 0)
-                .or_else(|| {
-                    model_row
-                        .get("context_window")
-                        .and_then(Value::as_i64)
-                        .filter(|value| *value > 0)
-                })
                 .unwrap_or(128_000);
+            let (creator_id, model_id, capabilities, context_window) = if let Some(model_row) =
+                model_row
+            {
+                let creator_id = model_row
+                    .get("creator_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let model_id = model_row
+                    .get("model_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(bare_model_id)
+                    .trim()
+                    .to_owned();
+                if creator_id.is_empty() || model_id.is_empty() {
+                    continue;
+                }
+                let capabilities = recipe
+                    .get("capabilities")
+                    .cloned()
+                    .or_else(|| model_row.get("capabilities").cloned())
+                    .unwrap_or_else(|| json!([]));
+                let context_window = recipe
+                    .get("context_window")
+                    .and_then(Value::as_i64)
+                    .filter(|value| *value > 0)
+                    .or_else(|| {
+                        model_row
+                            .get("context_window")
+                            .and_then(Value::as_i64)
+                            .filter(|value| *value > 0)
+                    })
+                    .unwrap_or(128_000);
+                (creator_id, model_id, capabilities, context_window)
+            } else if recipe_caps.iter().any(|cap| {
+                matches!(
+                    cap.as_str(),
+                    "image_gen" | "video_gen" | "audio_gen" | "tts" | "transcription"
+                )
+            }) {
+                let brand = template
+                    .get("brand")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let creator_id = tofu_model_routing::creator_identity::creator_family(raw_model_id)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        tofu_model_routing::creator_identity::brand_family(brand).map(str::to_owned)
+                    })
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| {
+                        if brand.is_empty() {
+                            "custom".to_owned()
+                        } else {
+                            brand.to_owned()
+                        }
+                    });
+                let model_id = bare_model_id.to_owned();
+                if seeded_keys.insert((creator_id.clone(), model_id.clone())) {
+                    let display_name = recipe
+                        .get("display_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            recipe
+                                .get("pricing")
+                                .and_then(Value::as_object)
+                                .and_then(|pricing| pricing.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or(&model_id)
+                        .trim()
+                        .to_owned();
+                    seeded_creators.push(json!({
+                        "creator_id": creator_id,
+                        "name": creator_id,
+                    }));
+                    seeded_models.push(json!({
+                        "creator_id": creator_id,
+                        "model_id": model_id,
+                        "display_name": display_name,
+                        "capabilities": recipe_caps,
+                        "context_window": recipe_context,
+                        "quality_rank": 0.5,
+                    }));
+                }
+                let capabilities = recipe
+                    .get("capabilities")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                (creator_id, model_id, capabilities, recipe_context)
+            } else {
+                continue;
+            };
             let offering_id = format!(
                 "off_{}",
                 random_hex(8).unwrap_or_else(|_| "template".to_owned())
@@ -2717,9 +2866,44 @@ fn compile_template_bundle(
         "credentials": [],
         "offerings": offerings,
         "deployments": deployments,
-        "creators": [],
-        "models": [],
+        "creators": seeded_creators,
+        "models": seeded_models,
     }))
+}
+
+/// Match a listed wire id against maintained media facts by canonical
+/// model key. Creator-compatible rows win; a single fact row for the key
+/// also wins regardless of creator inference (bare relay wires such as
+/// "wan2.7-videoedit" or "v6" yield no creator family at all), while
+/// ambiguous keys fall through to the caller's text fallback.
+fn media_fact_for(
+    index: &HashMap<String, Vec<(String, String, Vec<String>)>>,
+    raw: &str,
+    inferred_creator: &str,
+    inferred_model: &str,
+) -> Option<(String, String, Vec<String>)> {
+    let candidates = [inferred_model, raw.rsplit('/').next().unwrap_or(raw), raw];
+    for candidate in candidates {
+        let key = tofu_model_routing::creator_identity::canonical_key(candidate);
+        let Some(rows) = index.get(&key) else {
+            continue;
+        };
+        for (creator, model, caps) in rows {
+            if creator == inferred_creator
+                || tofu_model_routing::creator_identity::creator_family(raw)
+                    == Some(creator.as_str())
+                || tofu_model_routing::creator_identity::creator_family(model)
+                    == Some(creator.as_str())
+            {
+                return Some((creator.clone(), model.clone(), caps.clone()));
+            }
+        }
+        if rows.len() == 1 {
+            let (creator, model, caps) = &rows[0];
+            return Some((creator.clone(), model.clone(), caps.clone()));
+        }
+    }
+    None
 }
 
 fn probe_creator_and_model(raw: &str) -> (String, String) {
@@ -3819,6 +4003,115 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn media_fact_for_accepts_unique_bare_wire_and_rejects_ambiguous() {
+        let key_of = tofu_model_routing::creator_identity::canonical_key;
+        let mut index: HashMap<String, Vec<(String, String, Vec<String>)>> = HashMap::new();
+        index.insert(
+            key_of("wan2.7-videoedit"),
+            vec![(
+                "alibaba".to_owned(),
+                "wan2.7-videoedit".to_owned(),
+                vec!["video_gen".to_owned()],
+            )],
+        );
+        // A bare Wan wire infers creator "custom" and no creator family;
+        // the single fact row for the key still registers as video_gen.
+        let got = media_fact_for(&index, "wan2.7-videoedit", "custom", "wan2.7-videoedit")
+            .expect("unique fact row matches bare wire");
+        assert_eq!(got.0, "alibaba");
+        assert_eq!(got.2, vec!["video_gen".to_owned()]);
+
+        // Ambiguous canonical key: no creator-compatible row, no fallback.
+        let mut ambiguous: HashMap<String, Vec<(String, String, Vec<String>)>> = HashMap::new();
+        ambiguous.insert(
+            "sharedkey".to_owned(),
+            vec![
+                (
+                    "creator-a".to_owned(),
+                    "sharedkey".to_owned(),
+                    vec!["video_gen".to_owned()],
+                ),
+                (
+                    "creator-b".to_owned(),
+                    "sharedkey".to_owned(),
+                    vec!["video_gen".to_owned()],
+                ),
+            ],
+        );
+        assert_eq!(
+            media_fact_for(&ambiguous, "sharedkey", "custom", "sharedkey"),
+            None
+        );
+        // Creator-compatible rows still win among ambiguous rows.
+        let got = media_fact_for(&ambiguous, "sharedkey", "creator-b", "sharedkey")
+            .expect("creator-compatible row matches");
+        assert_eq!(got.0, "creator-b");
+    }
+
+    #[test]
+    fn bundled_templates_cover_every_lib_template_and_recipe() {
+        // The embedded bundle (`provider_templates_static.json`) has no
+        // generator in-repo; lib/model_info/data is the source layer it
+        // is maintained from. Every lib template key and recipe must be
+        // present in the bundle or the front host silently loses that
+        // provider/model (the bundle may carry extra fields such as
+        // `rpm`, so this checks coverage, not equality).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let lib_dir = root.join("lib/model_info/data");
+        let bundle: Value = serde_json::from_str(PROVIDER_TEMPLATES_JSON).unwrap();
+        let mut by_key: HashMap<&str, &Value> = HashMap::new();
+        for item in bundle["items"].as_array().expect("bundle items") {
+            if let Some(key) = item["key"].as_str() {
+                by_key.insert(key, item);
+            }
+        }
+        let mut checked_files = 0usize;
+        let mut checked_recipes = 0usize;
+        for entry in std::fs::read_dir(&lib_dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", lib_dir.display()))
+        {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let doc: Value = serde_json::from_str(
+                &std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", path.display())),
+            )
+            .unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+            let key = doc["key"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} has no template key", path.display()));
+            let item = by_key.get(key).unwrap_or_else(|| {
+                panic!("bundle is missing lib template {key} ({})", path.display())
+            });
+            let bundle_ids: std::collections::HashSet<&str> = item["offering_recipes"]
+                .as_array()
+                .map(|rows| rows.iter().filter_map(|r| r["model_id"].as_str()).collect())
+                .unwrap_or_default();
+            for recipe in doc["offering_recipes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+            {
+                checked_recipes += 1;
+                let model_id = recipe["model_id"].as_str().unwrap_or_default();
+                assert!(
+                    bundle_ids.contains(model_id),
+                    "bundle template {key} is missing lib recipe {model_id} ({})",
+                    path.display()
+                );
+            }
+            checked_files += 1;
+        }
+        assert!(
+            checked_files >= 40,
+            "expected lib templates, read {checked_files}"
+        );
+        assert!(checked_recipes > 0);
+    }
+
     #[tokio::test]
     async fn probe_compiles_listed_models_and_a_credential_placeholder() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3856,6 +4149,42 @@ mod tests {
         assert_eq!(bundle["offerings"][0]["model"]["creator_id"], "acme");
         assert_eq!(bundle["offerings"][0]["model"]["model_id"], "foo");
         assert_eq!(bundle["credentials"][0]["kind"], "api_key");
+    }
+
+    #[test]
+    fn template_compile_seeds_missing_media_models_but_skips_unknown_chat_models() {
+        let template = json!({
+            "key": "minimax",
+            "name": "MiniMax",
+            "brand": "minimax",
+            "base_url": "https://api.minimax.io/v1",
+            "offering_recipes": [
+                {"model_id": "MiniMax-H3", "capabilities": ["video_gen"], "context_window": 128000, "pricing": {"name": "MiniMax H3"}},
+                {"model_id": "MiniMax-M4", "capabilities": ["text"], "context_window": 1000000},
+                {"model_id": "MiniMax-M3", "capabilities": ["text", "video"], "context_window": 1000000}
+            ]
+        });
+        let current = json!({"models": [{
+            "creator_id": "minimax",
+            "model_id": "MiniMax-M3",
+            "capabilities": ["text", "video"],
+            "context_window": 1000000
+        }]});
+        let bundle =
+            compile_template_bundle(template.as_object().unwrap(), &current, None).unwrap();
+        let offerings = bundle["offerings"].as_array().unwrap();
+        assert_eq!(offerings.len(), 2);
+        assert!(offerings
+            .iter()
+            .any(|offering| offering["model"]["model_id"] == "MiniMax-H3"));
+        let models = bundle["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["creator_id"], "minimax");
+        assert_eq!(models[0]["model_id"], "MiniMax-H3");
+        assert_eq!(models[0]["capabilities"], json!(["video_gen"]));
+        assert_eq!(models[0]["display_name"], "MiniMax H3");
+        assert_eq!(bundle["creators"][0]["creator_id"], "minimax");
+        assert_eq!(bundle["creators"][0]["name"], "minimax");
     }
 
     struct StubRoutingStore {

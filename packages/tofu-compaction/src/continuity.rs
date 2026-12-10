@@ -384,7 +384,10 @@ pub fn observations_to_fold_by_tokens(state: &Value, allowance: usize) -> Vec<St
             .collect()
     };
     let mut low = 0usize;
-    let mut high = rows.len() - 1;
+    // Folding every row is a legitimate outcome: when even the newest
+    // observation does not fit, the empty-observation rendering is the
+    // smallest continuity state (the binary search must be able to reach it).
+    let mut high = rows.len();
     while low < high {
         let mid = (low + high).div_ceil(2);
         let cand = fold_continuity(state, &folded_keeping(mid));

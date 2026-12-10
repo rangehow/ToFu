@@ -983,6 +983,10 @@ fn event_record_with_projection(
     }
     if request.terminal {
         merge_terminal_client_trace(&mut next_projection, &attempt, stored_task_id)?;
+        // Seal repair: materialize settled tool blocks the segment list does
+        // not cover yet, appended after the producer's segments so a
+        // stable-attested patch keeps its numbering.
+        super::projection::append_missing_tool_segments(&mut next_projection);
         // Resumable terminal states (`failed`, `interrupted`, `truncated`) keep
         // their full provider replay items and segment payloads intact so a
         // follow-up Continue/Resume attempt can replay losslessly; finalized

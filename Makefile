@@ -153,6 +153,13 @@ test-engine-recovery: ## Exercise the resident engine and its recovery contracts
 test-storage-recovery: ## Verify that an acknowledged write survives abrupt storage exit
 	$(RUST_TEST) -p tofu-db --test online_backup_process restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up
 
+robustness-check: ## Run the deterministic hardening suites: byte-bounded catalog paging, refusal diagnostics, atomic JSON persistence
+	$(RUST_TEST) -p tofu-db --lib -- catalog_page recency turn_create_pair_refusals_name_the_fence
+	$(RUST_TEST) -p tofu-storage-client --lib
+	$(RUST_TEST) -p tofu-sql-authority --lib -- catalog_page
+	$(RUST_TEST) -p tofu-core-rs --lib -- list_conversations_tests
+	$(RUST_TEST) -p tofu-core-utils --lib -- json_store
+
 test-slow: test-native ## Run composed runtime suites, including process tests
 
 test-visual: build-frontend-tools ## Verify production bundle startup in Chromium
@@ -174,7 +181,21 @@ test-coverage: ## Run the recorded line/function coverage floors for contract an
 	$(CARGO) llvm-cov --locked --offline -p tofu-front-host --tests --summary-only \
 		--fail-under-lines 54 --fail-under-functions 55
 	$(CARGO) llvm-cov --locked --offline -p tofu-contracts --tests --summary-only \
-		--fail-under-lines 30 --fail-under-functions 26
+		--fail-under-lines 31 --fail-under-functions 26
+	$(CARGO) llvm-cov --locked --offline -p tofu-compaction --tests --summary-only \
+		--fail-under-lines 80 --fail-under-functions 79
+	$(CARGO) llvm-cov --locked --offline -p tofu-business-domains --tests --summary-only \
+		--fail-under-lines 25 --fail-under-functions 26
+	$(CARGO) llvm-cov --locked --offline -p tofu-turn-lifecycle --tests --summary-only \
+		--fail-under-lines 20 --fail-under-functions 18
+	$(CARGO) llvm-cov --locked --offline -p tofu-channels-router --tests --summary-only \
+		--fail-under-lines 21 --fail-under-functions 17
+	$(CARGO) llvm-cov --locked --offline -p tofu-runtime-ops --tests --summary-only \
+		--fail-under-lines 21 --fail-under-functions 21
+	$(CARGO) llvm-cov --locked --offline -p tofu-core-utils --tests --summary-only \
+		--fail-under-lines 28 --fail-under-functions 23
+	$(CARGO) llvm-cov --locked --offline -p tofu-orchestration --tests --summary-only \
+		--fail-under-lines 45 --fail-under-functions 45
 	$(CARGO) llvm-cov --locked --offline -p tofu-xtask --tests --summary-only \
 		--fail-under-lines 78 --fail-under-functions 62
 	$(CARGO) llvm-cov --locked --offline -p tofu-runtime --tests --summary-only \

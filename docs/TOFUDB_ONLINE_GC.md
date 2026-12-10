@@ -133,13 +133,22 @@ The daemon schedules an epoch when the maintenance lane reports idle, with
 exponential backoff when no garbage is found (never while the payload catalog
 ends an epoch at 90% of its ceiling or more, see "Catalog pressure keeps the
 minimum interval"), and expedites an epoch when
-the launch probe reports volume pressure (`has_volume_pressure`). Every
+the driver observes volume pressure: the launch probe seeds the verdict
+(`has_volume_pressure`), then each poll re-reads the authority volume's free
+bytes against the same writable minimum, so a volume filling days after
+launch expedites epochs exactly like launch pressure did. Transitions are
+logged (`step=volume_pressure`) and mirrored in
+`system.metrics.onlineGarbageCollector.volume_pressure`; a failed
+observation keeps the last verdict. Every
 trigger — doorbell, pressure, idle timer — respects one pacing floor: epoch
 starts are at least `ONLINE_GC_MIN_EPOCH_INTERVAL` apart and the collector
 never exceeds a 50% duty cycle, so multi-minute epochs on slow mounts can
 never run the collector continuously (2026-09-21 wedge class). There is no
 user-facing knob; budgets derive from the launch resource probe via the
-existing `AuthorityGarbageCollectionBudget::from_resource_budget`.
+existing `AuthorityGarbageCollectionBudget::from_resource_budget`, and at
+each epoch end the driver re-derives that budget from a fresh probe and
+re-applies it only when a derived cache/write-path value changed
+(equality-triggered; failures keep the last applied budget).
 
 At ≥75% of the 4,096-entry payload catalog ceiling the collector enters
 consolidation mode: each pressured epoch merges up to 8 small or
@@ -2324,11 +2333,24 @@ Alternatives rejected.
 
 Not fixed here:
 
-- The history backlog itself (DB-4's lane). Its per-lookup cost of ~21 MB of
+- The history backlog itself (DB-4's lane, [scale program](TOFUDB_SCALE_PROGRAM.md)).
+  Its per-lookup cost of ~21 MB of
   routing pages is gone with history routing slices.
 - Internal pages, still read one lookup each.
-- The decode of every retained history segment on each mark (R5, the carried
-  mark).
+
+Resolved since the section above: the carried mark no longer decodes
+retained history segments. Segment indexes persist a version-2 referenced
+section — the sorted union of every block ID the segment's envelopes
+reference — so `history_payload::visit_segment_referenced_block_ids`
+answers a segment's mark references from one small verified block.
+Version-1 indexes, missing indexes and unreadable index blocks fall back
+to the exact segment decode, so the mark set never narrows; verify and
+history promotion accept either encoding (`SegmentIndex::matches_stored`).
+Counters surface as `historyRouting.segmentReferenceIndexHits/Fallbacks`
+in `system.metrics`. Specifications:
+`history_payload::tests::referenced_index_v2_round_trips_and_v1_stays_compatible`,
+`visit_segment_references_skips_the_segment_body_only_for_a_complete_index`
+(asserts the segment block is never requested on a complete index).
 
 Verification:
 

@@ -2274,8 +2274,10 @@ impl ProductionToolPort {
         for (k, v) in start_disp.extra_fields {
             start_obj.entry(k).or_insert(v);
         }
+        // Every gateway child names its outer gateway call as parent; only
+        // program-mode children additionally carry the program identity.
+        start_obj.insert("parentToolCallId".into(), json!(outer_call_id));
         if let Some(pid) = parent_program_call_id {
-            start_obj.insert("parentToolCallId".into(), json!(pid));
             start_obj.insert("programCallId".into(), json!(pid));
         }
         let _ = Self::emit_live(publish, "tool_start", Value::Object(start_obj));
@@ -2414,6 +2416,7 @@ impl ProductionToolPort {
                 Value::Array(res_disp.results.unwrap_or_default()),
             );
             res_obj.insert("status".into(), json!(status));
+            res_obj.insert("parentToolCallId".into(), json!(outer_call_id));
             res_obj.insert("tStart".into(), json!(t_start));
             res_obj.insert("tEnd".into(), json!(t_end));
             for (k, v) in res_disp.extra_fields {
@@ -2434,6 +2437,10 @@ impl ProductionToolPort {
         comp_obj.insert("toolContent".into(), json!(output));
         comp_obj.insert("isError".into(), json!(is_error));
         comp_obj.insert("status".into(), json!(status));
+        comp_obj.insert("parentToolCallId".into(), json!(outer_call_id));
+        if let Some(pid) = parent_program_call_id {
+            comp_obj.insert("programCallId".into(), json!(pid));
+        }
         comp_obj.insert("tStart".into(), json!(t_start));
         comp_obj.insert("tEnd".into(), json!(t_end));
         if let Some(ref rej) = rejection_val {

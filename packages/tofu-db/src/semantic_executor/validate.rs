@@ -16,7 +16,9 @@ use uuid::Uuid;
 const DESKTOP_PREFERENCE_KEY: &[u8] = b"preference";
 
 pub(super) fn canonical_json(value: &Value) -> Result<Vec<u8>, SemanticExecutionError> {
-    serde_json::to_vec(value).map_err(|_| SemanticExecutionError::InvalidPayload)
+    serde_json::to_vec(value).map_err(|_| {
+        SemanticExecutionError::InvalidPayloadFence("value cannot be encoded as JSON".to_owned())
+    })
 }
 
 /// Consume the parsed root for every generic compiler. The same Value parser
@@ -26,15 +28,18 @@ pub(super) fn payload_object(payload: &[u8]) -> Result<Map<String, Value>, Seman
     let _decode = crate::fsync_stats::StageTimer::diagnostic(
         crate::fsync_stats::STAGE_SEMANTIC_PAYLOAD_DECODE,
     );
-    let value: Value =
-        serde_json::from_slice(payload).map_err(|_| SemanticExecutionError::InvalidPayload)?;
+    let value: Value = serde_json::from_slice(payload).map_err(|_| {
+        SemanticExecutionError::InvalidPayloadFence("payload is not valid JSON".to_owned())
+    })?;
     crate::request_profile::work(
         crate::request_profile::Work::SemanticPayloadDecodedBytes,
         payload.len() as u64,
     );
     match value {
         Value::Object(payload) => Ok(payload),
-        _ => Err(SemanticExecutionError::InvalidPayload),
+        _ => Err(SemanticExecutionError::InvalidPayloadFence(
+            "payload must be a JSON object".to_owned(),
+        )),
     }
 }
 
@@ -54,7 +59,9 @@ pub(super) fn owner_user_id(payload: &Map<String, Value>) -> Result<u64, Semanti
         .get("owner_user_id")
         .and_then(Value::as_u64)
         .filter(|owner| *owner > 0)
-        .ok_or(SemanticExecutionError::InvalidPayload)
+        .ok_or(SemanticExecutionError::InvalidPayloadFence(
+            "owner_user_id must be positive".to_owned(),
+        ))
 }
 
 pub(super) fn positive_identity(
@@ -65,7 +72,9 @@ pub(super) fn positive_identity(
         .get(field)
         .and_then(Value::as_u64)
         .filter(|identity| *identity > 0)
-        .ok_or(SemanticExecutionError::InvalidPayload)
+        .ok_or(SemanticExecutionError::InvalidPayloadFence(format!(
+            "{field} must be positive"
+        )))
 }
 
 pub(super) fn optional_nonnegative_integer(
@@ -75,7 +84,11 @@ pub(super) fn optional_nonnegative_integer(
 ) -> Result<u64, SemanticExecutionError> {
     match payload.get(field) {
         None => Ok(default),
-        Some(value) => value.as_u64().ok_or(SemanticExecutionError::InvalidPayload),
+        Some(value) => value
+            .as_u64()
+            .ok_or(SemanticExecutionError::InvalidPayloadFence(format!(
+                "{field} must be a nonnegative integer"
+            ))),
     }
 }
 
@@ -125,7 +138,9 @@ pub(super) fn agent_id(payload: &Map<String, Value>) -> Result<&str, SemanticExe
         .get("agent_id")
         .and_then(Value::as_str)
         .filter(|agent| agent.chars().count() <= MAX_DESKTOP_AGENT_ID_CHARACTERS)
-        .ok_or(SemanticExecutionError::InvalidPayload)
+        .ok_or(SemanticExecutionError::InvalidPayloadFence(
+            "agent_id is malformed".to_owned(),
+        ))
 }
 
 pub(super) struct CanonicalRequest {
@@ -238,11 +253,14 @@ pub(super) fn command_effects_from_canonical(
     canonical: CanonicalRequest,
     outbox_override: Option<Vec<u8>>,
 ) -> Result<TransactionIrCommandEffects, SemanticExecutionError> {
-    let command_id = admitted
-        .request
-        .command_id
-        .clone()
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let command_id =
+        admitted
+            .request
+            .command_id
+            .clone()
+            .ok_or(SemanticExecutionError::InvalidPayloadFence(
+                "command_id is required".to_owned(),
+            ))?;
     // Historical v1 receipts may omit the session-injected owner. Accept
     // their alternate digest only for the authenticated owner, never on store.
     let owner_bound =
@@ -299,7 +317,9 @@ pub(super) fn required_text<'a>(
         .get(field)
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty() && value.chars().count() <= maximum_characters)
-        .ok_or(SemanticExecutionError::InvalidPayload)
+        .ok_or(SemanticExecutionError::InvalidPayloadFence(format!(
+            "{field} is required"
+        )))
 }
 
 pub(super) fn legacy_text_field(
@@ -316,9 +336,9 @@ pub(super) fn legacy_text_field(
         Some(Value::Number(value)) if value.as_f64() == Some(0.0) => fallback.to_owned(),
         Some(Value::String(value)) => value.clone(),
         Some(Value::Bool(true)) => "True".to_owned(),
-        Some(value) => {
-            serde_json::to_string(value).map_err(|_| SemanticExecutionError::InvalidPayload)?
-        }
+        Some(value) => serde_json::to_string(value).map_err(|_| {
+            SemanticExecutionError::InvalidPayloadFence(format!("{field} cannot be encoded"))
+        })?,
     };
     Ok(value.chars().take(maximum_characters).collect())
 }
@@ -328,18 +348,18 @@ pub(super) fn deterministic_branch_lane_id(
     conversation_id: &str,
     parent_turn_id: &str,
 ) -> Result<String, SemanticExecutionError> {
-    let command_id = admitted
-        .request
-        .command_id
-        .as_deref()
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let command_id = admitted.request.command_id.as_deref().ok_or(
+        SemanticExecutionError::InvalidPayloadFence("command_id is required".to_owned()),
+    )?;
     let mut hasher = Sha256::new();
     hasher.update(b"tofu-db.branch-lane.v1\0");
     hasher.update(
         admitted
             .request
             .tenant_id
-            .ok_or(SemanticExecutionError::InvalidPayload)?
+            .ok_or(SemanticExecutionError::InvalidPayloadFence(
+                "tenant_id is required".to_owned(),
+            ))?
             .to_le_bytes(),
     );
     hasher.update(admitted.request.owner_id.to_le_bytes());
@@ -391,11 +411,9 @@ pub(super) fn conversation_clone_identity_seed(
     source_conversation_id: &str,
     destination_conversation_id: &str,
 ) -> Result<[u8; 32], SemanticExecutionError> {
-    let command_id = admitted
-        .request
-        .command_id
-        .as_deref()
-        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let command_id = admitted.request.command_id.as_deref().ok_or(
+        SemanticExecutionError::InvalidPayloadFence("command_id is required".to_owned()),
+    )?;
     let mut hasher = Sha256::new();
     hasher.update(b"tofu-db.conversation-clone-seed.v1\0");
     hasher.update(
@@ -569,7 +587,11 @@ pub(super) fn split_append_settled_payload(
     payload: &[u8],
 ) -> Result<AppendSettledRawFields, SemanticExecutionError> {
     let raw: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
-        serde_json::from_slice(payload).map_err(|_| SemanticExecutionError::InvalidPayload)?;
+        serde_json::from_slice(payload).map_err(|_| {
+            SemanticExecutionError::InvalidPayloadFence(
+                "turn.append_settled payload is not valid JSON".to_owned(),
+            )
+        })?;
     let mut fields = Map::with_capacity(raw.len());
     for (key, value) in &raw {
         if key == "projection" || key == "settlement" {
@@ -577,8 +599,11 @@ pub(super) fn split_append_settled_payload(
         }
         fields.insert(
             key.clone(),
-            serde_json::from_str(value.get())
-                .map_err(|_| SemanticExecutionError::InvalidPayload)?,
+            serde_json::from_str(value.get()).map_err(|_| {
+                SemanticExecutionError::InvalidPayloadFence(
+                    "turn.append_settled payload field is malformed".to_owned(),
+                )
+            })?,
         );
     }
     Ok(AppendSettledRawFields { fields, raw })

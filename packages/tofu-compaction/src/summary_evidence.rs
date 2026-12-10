@@ -89,6 +89,12 @@ pub fn evidence_head_tail(text: &str, limit: usize) -> String {
     if raw.len() <= limit {
         return working.to_owned();
     }
+    // The byte limit is a hard bound: a limit smaller than the marker itself
+    // cannot carry head/tail evidence, so emit only a marker prefix that
+    // fits instead of the full marker exceeding the caller's budget.
+    if limit < MARKER.len() {
+        return MARKER[..limit].to_owned();
+    }
     let marker_len = MARKER.len();
     let remaining = limit.saturating_sub(marker_len);
     let head = remaining / 2;

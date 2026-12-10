@@ -676,24 +676,6 @@ impl LifecycleManager {
             );
         }
         let engine_prepared = Instant::now();
-        let frontend = preparation::run_frontend_preflight(
-            &self.project,
-            &self.source_root,
-            &mut preparation_environment,
-            &operation,
-            Parts::Frontend,
-            None,
-        );
-        let frontend_prepared = Instant::now();
-        if !frontend.ready {
-            let mut s = self.lock();
-            return self.refuse_restart(
-                &mut s,
-                "frontend preparation",
-                &frontend.error,
-                Object::new(),
-            );
-        }
         let mut prepared = match self.prepare_resident_services(
             &preparation_environment,
             composition.execution_enabled,
@@ -748,6 +730,29 @@ impl LifecycleManager {
             }
         }
         let probe_prepared = Instant::now();
+        // Frontend publication goes last, after every other preparation
+        // that can refuse the restart: publishing earlier would serve
+        // the new bundle against the still-serving old worker for the
+        // whole preparation window (and indefinitely if a later stage
+        // refused). Here the skew window is only verify/persist/stop.
+        let frontend = preparation::run_frontend_preflight(
+            &self.project,
+            &self.source_root,
+            &mut preparation_environment,
+            &operation,
+            Parts::Frontend,
+            None,
+        );
+        let frontend_prepared = Instant::now();
+        if !frontend.ready {
+            let mut s = self.lock();
+            return self.refuse_restart(
+                &mut s,
+                "frontend preparation",
+                &frontend.error,
+                Object::new(),
+            );
+        }
         let mut s = self.lock();
         if configuration != self.restart_configuration(&s) {
             return self.refuse_restart(
@@ -788,13 +793,13 @@ impl LifecycleManager {
         let persisted = Instant::now();
         mlog!(
             Info,
-            "restart preparation: server {:.1}s, storage-engine {:.1}s, frontend {:.1}s, resident {:.1}s, storage-probe {:.1}s, verify {:.1}s, persist {:.1}s",
+            "restart preparation: server {:.1}s, storage-engine {:.1}s, resident {:.1}s, storage-probe {:.1}s, frontend {:.1}s, verify {:.1}s, persist {:.1}s",
             server_prepared.duration_since(preparation_started).as_secs_f64(),
             engine_prepared.duration_since(server_prepared).as_secs_f64(),
-            frontend_prepared.duration_since(engine_prepared).as_secs_f64(),
-            resident_prepared.duration_since(frontend_prepared).as_secs_f64(),
+            resident_prepared.duration_since(engine_prepared).as_secs_f64(),
             probe_prepared.duration_since(resident_prepared).as_secs_f64(),
-            verified.duration_since(probe_prepared).as_secs_f64(),
+            frontend_prepared.duration_since(probe_prepared).as_secs_f64(),
+            verified.duration_since(frontend_prepared).as_secs_f64(),
             persisted.duration_since(verified).as_secs_f64(),
         );
         if server_args.is_some() {

@@ -32,6 +32,11 @@ fn fixed_notation(digits: &str, exponent: i32) -> String {
 
 /// orjson's float text.
 pub fn orjson_float(value: f64) -> String {
+    // orjson serializes non-finite floats as `null` (JSON has no NaN/Inf
+    // literal); never panic on values a JSON Number cannot even hold.
+    if !value.is_finite() {
+        return "null".into();
+    }
     if value == 0.0 {
         return if value.is_sign_negative() {
             "-0.0".into()
@@ -111,5 +116,45 @@ pub fn canonical_json_str(v: &serde_json::Value) -> String {
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orjson_float_never_panics_on_non_finite_values() {
+        // orjson serializes non-finite floats as `null`; the Python-repr
+        // spelling is a different encoding used for Python-side digests.
+        assert_eq!(orjson_float(f64::NAN), "null");
+        assert_eq!(orjson_float(f64::INFINITY), "null");
+        assert_eq!(orjson_float(f64::NEG_INFINITY), "null");
+        assert_eq!(python_float_repr(f64::NAN), "nan");
+        assert_eq!(python_float_repr(f64::INFINITY), "inf");
+        assert_eq!(python_float_repr(f64::NEG_INFINITY), "-inf");
+    }
+
+    #[test]
+    fn float_encodings_round_trip_to_the_same_value() {
+        for value in [
+            0.0,
+            -0.0,
+            1.0,
+            -1.5,
+            1e-9,
+            1e20,
+            123456789.25,
+            5e-324,
+            1.7976931348623157e308,
+        ] {
+            for encoded in [orjson_float(value), python_float_repr(value)] {
+                let parsed: f64 = encoded.parse().expect("encoded float parses");
+                assert_eq!(parsed.to_bits(), value.to_bits(), "{value} via {encoded}");
+            }
+        }
+        // Negative zero keeps its sign in both encodings.
+        assert_eq!(orjson_float(-0.0), "-0.0");
+        assert_eq!(python_float_repr(-0.0), "-0.0");
     }
 }

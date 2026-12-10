@@ -1128,6 +1128,7 @@ fn calculate_frame_checksums(header: &[u8; HASH_HEADER_BYTES], payload: &[u8]) -
     (crc, hash)
 }
 
+#[cfg(test)]
 fn encode(sequence: u64, parent_hash: [u8; 32], payload: &[u8]) -> io::Result<(Vec<u8>, [u8; 32])> {
     let header = record_hash_header(sequence, parent_hash, payload.len())?;
     let body_len = FIXED_BODY_BYTES.checked_add(payload.len()).ok_or_else(|| {
@@ -1436,9 +1437,13 @@ impl ActiveLog {
         }
     }
 
-    /// Appends one durability group with a single write and durability barrier.
-    /// Every record remains independently framed and hash chained so recovery
-    /// can retain only a complete prefix when the write is torn.
+    /// Appends one durability group under one durability barrier. Every
+    /// record remains independently framed and hash chained so recovery can
+    /// retain only a complete prefix when the write is torn. With a barrier
+    /// worker attached each frame queues to it exactly like `append` — no
+    /// authority holder performs the physical write inline — and the group
+    /// still posts a single frontier witness. Without one, the whole group
+    /// stays one inline vectored write.
     pub fn append_batch(
         &mut self,
         first_sequence: u64,
@@ -1451,32 +1456,62 @@ impl ActiveLog {
                 "WAL group must contain between 1 and 64 transactions",
             ));
         }
-        let mut bytes = Vec::new();
+        let mut frames: Vec<([u8; FRAME_PREFIX_BYTES], [u8; FRAME_TRAILER_BYTES])> =
+            Vec::with_capacity(payloads.len());
         let mut hashes = Vec::with_capacity(payloads.len());
+        let mut group_bytes = 0_usize;
         let mut parent = parent_hash;
         for (index, payload) in payloads.iter().enumerate() {
             let sequence = first_sequence
                 .checked_add(index as u64)
                 .ok_or_else(|| invalid_data("WAL group sequence overflow"))?;
-            let (record, hash) = encode(sequence, parent, payload)?;
-            let next_group_bytes = bytes
-                .len()
-                .checked_add(record.len())
+            let (leading, trailing, hash) = encode_frame_parts(sequence, parent, payload)?;
+            group_bytes = group_bytes
+                .checked_add(leading.len() + payload.len() + trailing.len())
                 .ok_or_else(|| invalid_data("WAL group length overflow"))?;
-            if next_group_bytes > MAX_GROUP_ENCODED_BYTES {
+            if group_bytes > MAX_GROUP_ENCODED_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "WAL group exceeds 8 MiB encoded bound",
                 ));
             }
-            bytes.extend_from_slice(&record);
+            frames.push((leading, trailing));
             hashes.push(hash);
             parent = hash;
         }
         let current_len = self.len;
         let next_len = current_len
-            .checked_add(bytes.len() as u64)
+            .checked_add(group_bytes as u64)
             .ok_or_else(|| invalid_data("active WAL length overflow"))?;
+        if let Some(barrier) = self.barrier.clone() {
+            let mut offset = current_len;
+            for (payload, (leading, trailing)) in payloads.iter().zip(&frames) {
+                let next = offset + (leading.len() + payload.len() + trailing.len()) as u64;
+                if !barrier.queue_write(&self.path, offset, next, &[leading, payload, trailing])? {
+                    let _inline = crate::fsync_stats::StageTimer::new(
+                        crate::fsync_stats::STAGE_WAL_INLINE_WRITE,
+                    );
+                    self.file.write_all_vectored_at_proving_nothing_written(
+                        offset,
+                        &mut [
+                            io::IoSlice::new(leading.as_slice()),
+                            io::IoSlice::new(payload),
+                            io::IoSlice::new(trailing.as_slice()),
+                        ],
+                    )?;
+                }
+                offset = next;
+            }
+            self.note_appended(next_len - current_len, next_len)?;
+            self.len = next_len;
+            return Ok(hashes);
+        }
+        let mut bytes = Vec::with_capacity(group_bytes);
+        for (payload, (leading, trailing)) in payloads.iter().zip(&frames) {
+            bytes.extend_from_slice(leading);
+            bytes.extend_from_slice(payload);
+            bytes.extend_from_slice(trailing);
+        }
         let _inline =
             crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_WAL_INLINE_WRITE);
         self.file.write_all_vectored_at_proving_nothing_written(

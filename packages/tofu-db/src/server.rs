@@ -1601,9 +1601,7 @@ pub(crate) fn dispatch_one_request_inner_mode(
 #[path = "server_command_continuation.rs"]
 mod command_continuation;
 #[cfg(test)]
-pub(crate) use command_continuation::{
-    CompiledOwnedCommand, OwnedCommandOutcome, PreparedOwnedCommand,
-};
+pub(crate) use command_continuation::{CompiledOwnedCommand, OwnedCommandOutcome};
 
 #[allow(clippy::large_enum_variant)]
 enum ParallelPreparationOutcome {
@@ -2069,15 +2067,6 @@ fn error_response(
     response_schema_id: u32,
     error: SessionDispatchError,
 ) -> Response {
-    // A corruption fence must leave a server-side trace: client logs only
-    // carry what the wire sends, and pre-diagnostic builds echoed the bare
-    // code, so this line is the durable record of WHICH fence fired.
-    if let SessionDispatchError::Execution(SemanticExecutionError::Integrity(diagnostic)) = &error {
-        crate::engine_log::error(
-            "integrity_fence",
-            &format!("operation={} diagnostic={}", request.operation, diagnostic),
-        );
-    }
     let (status, code, retryable, error_message) = match &error {
         SessionDispatchError::Admission(admission) => {
             let status = match admission {
@@ -2130,10 +2119,20 @@ fn error_response(
             let error_message = match &execution {
                 SemanticExecutionError::Integrity(message)
                 | SemanticExecutionError::Internal(message) => message.clone(),
-                SemanticExecutionError::InvalidPayloadFence(reason)
-                | SemanticExecutionError::ConflictFence(reason) => (*reason).to_owned(),
+                SemanticExecutionError::InvalidPayloadFence(reason) => reason.clone(),
+                SemanticExecutionError::ConflictFence(reason) => (*reason).to_owned(),
                 SemanticExecutionError::SearchCursorInvalidPayload => {
                     "invalid conversation search cursor".to_owned()
+                }
+                // Defense in depth: execution boundaries wrap payload
+                // refusals with their operation context, but a refusal
+                // reaching this layer unwrapped still names its operation
+                // here instead of echoing the bare code as the message.
+                SemanticExecutionError::InvalidPayload => {
+                    format!("{}: invalid payload", request.operation)
+                }
+                SemanticExecutionError::DiagnosticInvalidPayload => {
+                    format!("{}: invalid diagnostic payload", request.operation)
                 }
                 SemanticExecutionError::StorageFull => "storage_full".to_owned(),
                 SemanticExecutionError::ResourceBound(bound) => bound.message().to_owned(),
@@ -2142,6 +2141,23 @@ fn error_response(
             (status, code, execution.retryable(), error_message)
         }
     };
+    // Every refused request leaves a server-side trace naming the operation,
+    // the wire code, the fence/diagnostic message and the correlation id, so
+    // a client-side `database_protocol_error` can be matched to the exact
+    // request and validation fence in the daemon log. Client logs only carry
+    // what the wire sends; bare-code refusals would otherwise be anonymous.
+    let correlation_id: String = request
+        .correlation_id
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    crate::engine_log::error(
+        "request_error",
+        &format!(
+            "operation={} code={} retryable={} correlation_id={} message={}",
+            request.operation, code, retryable, correlation_id, error_message
+        ),
+    );
     Response {
         correlation_id: request.correlation_id,
         schema_id: response_schema_id,

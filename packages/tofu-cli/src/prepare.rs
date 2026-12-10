@@ -599,7 +599,7 @@ fn build_native_engine_candidate(
             build_environment.insert(key.into(), value.clone());
         }
     }
-    let cargo = tofu_manager::runtime_binaries::resolve_cargo_for_build(&mut build_environment);
+    let cargo = tofu_manager::runtime_binaries::resolve_cargo_for_build(&mut build_environment)?;
     let argv: Vec<String> = vec![
         cargo,
         "build".into(),

@@ -12,6 +12,10 @@ name = "tofu_compaction"
 crate-type = ["rlib"]
 
 
+[dev-dependencies]
+base64.workspace = true
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }
 base64.workspace = true

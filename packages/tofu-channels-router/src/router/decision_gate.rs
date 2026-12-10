@@ -258,6 +258,13 @@ pub fn evaluate_decision_proposal(
             rework_objective_template,
         } => {
             let norm_path = normalize_exact_project_path(&project_path)?;
+            if title.trim().is_empty() || task_node_id.trim().is_empty() {
+                return Err(
+                    "Tier2OptimisticDefault requires non-empty title and task_node_id; \
+                     they are part of the memo identity"
+                        .into(),
+                );
+            }
             if applied_default_option.trim().is_empty()
                 || rework_objective_template.trim().is_empty()
                 || alternative_options.is_empty()
@@ -275,7 +282,7 @@ pub fn evaluate_decision_proposal(
                     title.trim()
                 ))[..24]
             );
-            memos
+            let memo = memos
                 .entry(memo_id.clone())
                 .or_insert(OptimisticDecisionMemo {
                     memo_id: memo_id.clone(),
@@ -290,9 +297,12 @@ pub fn evaluate_decision_proposal(
                     created_at_ms: now_ms,
                     status: MemoStatus::ActiveDefaultApplied,
                 });
+            // Report the STORED memo's applied default: on a deduplicated
+            // re-proposal the stored memo wins, and the outcome must not
+            // claim a different default was applied than the one recorded.
             Ok(GateEvaluationOutcome::OptimisticProceedWithMemo {
                 memo_id,
-                applied_option: applied_default_option.trim().to_owned(),
+                applied_option: memo.applied_default_option.clone(),
             })
         }
         DecisionProposal::Tier3Redline {
@@ -309,6 +319,18 @@ pub fn evaluate_decision_proposal(
             context_sha256,
         } => {
             let norm_path = normalize_exact_project_path(&project_path)?;
+            if task_node_id.trim().is_empty()
+                || coordinator_conv_id.trim().is_empty()
+                || question_title.trim().is_empty()
+                || context_sha256.trim().is_empty()
+            {
+                return Err(
+                    "Tier3Redline requires non-empty task_node_id, coordinator_conv_id, \
+                     question_title and context_sha256; they are part of the card identity and \
+                     staleness witness"
+                        .into(),
+                );
+            }
             if redline_evidence.trim().chars().count() < MIN_EVIDENCE_CHARS {
                 return Err(format!(
                     "Tier3Redline requires concrete redline_evidence (>={MIN_EVIDENCE_CHARS} chars)"
@@ -336,13 +358,22 @@ pub fn evaluate_decision_proposal(
             );
 
             // 全局唯一发言人幂等锁：同一议题若已挂起，绝不生成第二张确认卡！
-            if let Some(existing) = decisions.get(&decision_id) {
+            // An existing pending card that has already expired is first
+            // settled by its timeout fallback (never a zombie card with a
+            // past expiry), then the fresh proposal suspends anew.
+            if let Some(existing) = decisions.get_mut(&decision_id) {
                 if let DecisionLifecycleState::PendingOwner { expires_at_ms, .. } = existing.state {
-                    return Ok(GateEvaluationOutcome::SuspendNodeForRedline {
-                        decision_id,
-                        deduplicated_existing: true,
-                        expires_at_ms,
-                    });
+                    if now_ms < expires_at_ms {
+                        return Ok(GateEvaluationOutcome::SuspendNodeForRedline {
+                            decision_id,
+                            deduplicated_existing: true,
+                            expires_at_ms,
+                        });
+                    }
+                    existing.state = DecisionLifecycleState::AutoResolvedOnTimeout {
+                        applied_fallback: existing.timeout_fallback.clone(),
+                        expired_at_ms: now_ms,
+                    };
                 }
             }
 
@@ -866,5 +897,507 @@ mod tests {
 
         resolve_redline_by_owner(&mut decisions, &decision_id, "keep", 11_000).unwrap();
         assert_eq!(pending_owner_decisions(&decisions, 11_001).len(), 0);
+    }
+
+    fn tier3(ttl_ms: i64, evidence: &str) -> DecisionProposal {
+        DecisionProposal::Tier3Redline {
+            project_path: "/workspace/p1".into(),
+            coordinator_conv_id: "conv-c1".into(),
+            task_node_id: "drop-col".into(),
+            category: RedlineCategory::DestructiveDataDelete,
+            redline_evidence: evidence.into(),
+            question_title: "Drop legacy_blob column?".into(),
+            options: vec![
+                DecisionOption {
+                    option_id: "keep".into(),
+                    label: "Keep".into(),
+                    impact_summary: "Safe".into(),
+                },
+                DecisionOption {
+                    option_id: "drop".into(),
+                    label: "Drop".into(),
+                    impact_summary: "Frees 8GB".into(),
+                },
+            ],
+            ttl_ms,
+            timeout_fallback: TimeoutFallbackAction::SkipAsSafeNoop {
+                fallback_note: "kept intact".into(),
+            },
+            expected_dag_revision: 2,
+            context_sha256: "ctx-v2".into(),
+        }
+    }
+
+    #[test]
+    fn path_spellings_collapse_to_one_identity_and_traversal_is_rejected() {
+        for spelling in [
+            "/workspace/p1",
+            "/workspace/p1/",
+            "/workspace//p1",
+            "/workspace/./p1",
+        ] {
+            assert_eq!(
+                normalize_exact_project_path(spelling).unwrap(),
+                "/workspace/p1",
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            normalize_exact_project_path("proj\\sub").unwrap(),
+            "proj/sub"
+        );
+        assert_eq!(normalize_exact_project_path("//").unwrap(), "/");
+        for bad in [
+            "",
+            "  ",
+            "*",
+            "all",
+            "ALL",
+            ".",
+            "..",
+            "/a/../b",
+            "a/../b",
+            "a\\..\\b",
+            "wild*card",
+            "what?",
+        ] {
+            assert!(
+                normalize_exact_project_path(bad).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+        // The same redline proposed under two spellings dedupes to one card.
+        let mut decisions = BTreeMap::new();
+        let mut memos = BTreeMap::new();
+        let GateEvaluationOutcome::SuspendNodeForRedline { decision_id, .. } =
+            evaluate_decision_proposal(
+                1,
+                CallerRole::ProjectCoordinatorL1,
+                tier3(600_000, "DROP COLUMN legacy_blob"),
+                &mut decisions,
+                &mut memos,
+                10_000,
+            )
+            .unwrap()
+        else {
+            panic!("redline")
+        };
+        let mut respelled = tier3(600_000, "DROP COLUMN legacy_blob");
+        if let DecisionProposal::Tier3Redline { project_path, .. } = &mut respelled {
+            *project_path = "/workspace//./p1/".into();
+        }
+        let second = evaluate_decision_proposal(
+            1,
+            CallerRole::GlobalRouterL0,
+            respelled,
+            &mut decisions,
+            &mut memos,
+            10_100,
+        )
+        .unwrap();
+        assert_eq!(decisions.len(), 1, "respelling must not mint a second card");
+        assert!(
+            matches!(second, GateEvaluationOutcome::SuspendNodeForRedline { deduplicated_existing: true, decision_id: ref id, .. } if id == &decision_id)
+        );
+    }
+
+    #[test]
+    fn tier_validations_and_worker_rejection_cover_every_tier() {
+        let mut decisions = BTreeMap::new();
+        let mut memos = BTreeMap::new();
+        let mut eval = |p: DecisionProposal, role: CallerRole| {
+            evaluate_decision_proposal(1, role, p, &mut decisions, &mut memos, 5_000)
+        };
+        // Worker is rejected for every tier, before any field validation.
+        assert!(eval(
+            tier3(600_000, "DROP COLUMN legacy_blob"),
+            CallerRole::TaskWorkerL2
+        )
+        .is_err());
+        // Tier1 blanks.
+        for (solution, rationale) in [("", "r"), ("s", "  "), (" ", " ")] {
+            assert!(eval(
+                DecisionProposal::Tier1Engineering {
+                    project_path: "/workspace/p1".into(),
+                    task_node_id: None,
+                    chosen_solution: solution.into(),
+                    rationale: rationale.into(),
+                },
+                CallerRole::ProjectCoordinatorL1
+            )
+            .is_err());
+        }
+        assert!(eval(
+            DecisionProposal::Tier1Engineering {
+                project_path: "*".into(),
+                task_node_id: None,
+                chosen_solution: "s".into(),
+                rationale: "r".into(),
+            },
+            CallerRole::ProjectCoordinatorL1
+        )
+        .is_err());
+        // Tier2 blanks: identity fields, default, template, alternatives.
+        let tier2 = |title: &str, task: &str, default: &str, alts: Vec<DecisionOption>| {
+            DecisionProposal::Tier2OptimisticDefault {
+                project_path: "/workspace/p1".into(),
+                dag_revision: 1,
+                task_node_id: task.into(),
+                title: title.into(),
+                applied_default_option: default.into(),
+                alternative_options: alts,
+                rework_objective_template: "Now {option_label}".into(),
+            }
+        };
+        let one_alt = vec![DecisionOption {
+            option_id: "a".into(),
+            label: "A".into(),
+            impact_summary: "i".into(),
+        }];
+        assert!(eval(
+            tier2("", "n", "d", one_alt.clone()),
+            CallerRole::ProjectCoordinatorL1
+        )
+        .is_err());
+        assert!(eval(
+            tier2("t", " ", "d", one_alt.clone()),
+            CallerRole::ProjectCoordinatorL1
+        )
+        .is_err());
+        assert!(eval(
+            tier2("t", "n", " ", one_alt.clone()),
+            CallerRole::ProjectCoordinatorL1
+        )
+        .is_err());
+        assert!(eval(
+            tier2("t", "n", "d", vec![]),
+            CallerRole::ProjectCoordinatorL1
+        )
+        .is_err());
+        // Tier3: short evidence, identity blanks, dangling fallback option.
+        assert!(eval(tier3(600_000, "short"), CallerRole::ProjectCoordinatorL1).is_err());
+        let mut dangling = tier3(600_000, "DROP COLUMN legacy_blob");
+        if let DecisionProposal::Tier3Redline {
+            timeout_fallback, ..
+        } = &mut dangling
+        {
+            *timeout_fallback = TimeoutFallbackAction::ApplyConservativeOption {
+                option_id: "ghost".into(),
+            };
+        }
+        assert!(eval(dangling, CallerRole::ProjectCoordinatorL1).is_err());
+        assert!(
+            decisions.is_empty() && memos.is_empty(),
+            "rejected proposals store nothing"
+        );
+    }
+
+    #[test]
+    fn tier2_dedup_reports_the_stored_default_not_the_reproposal() {
+        let mut decisions = BTreeMap::new();
+        let mut memos = BTreeMap::new();
+        let proposal = |default: &str| DecisionProposal::Tier2OptimisticDefault {
+            project_path: "/workspace/p1".into(),
+            dag_revision: 2,
+            task_node_id: "ui".into(),
+            title: "Density".into(),
+            applied_default_option: default.into(),
+            alternative_options: vec![DecisionOption {
+                option_id: "roomy".into(),
+                label: "Roomy".into(),
+                impact_summary: "i".into(),
+            }],
+            rework_objective_template: "Use {option_label} ({option_id})".into(),
+        };
+        let first = evaluate_decision_proposal(
+            1,
+            CallerRole::ProjectCoordinatorL1,
+            proposal("Compact"),
+            &mut decisions,
+            &mut memos,
+            5_000,
+        )
+        .unwrap();
+        let second = evaluate_decision_proposal(
+            1,
+            CallerRole::GlobalRouterL0,
+            proposal("Roomy"),
+            &mut decisions,
+            &mut memos,
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(memos.len(), 1);
+        let GateEvaluationOutcome::OptimisticProceedWithMemo {
+            memo_id,
+            applied_option,
+        } = &second
+        else {
+            panic!("memo")
+        };
+        assert_eq!(
+            applied_option, "Compact",
+            "outcome must report the stored memo default"
+        );
+        assert_eq!(memos[memo_id].applied_default_option, "Compact");
+        assert!(
+            matches!(first, GateEvaluationOutcome::OptimisticProceedWithMemo { memo_id: ref a, .. } if a == memo_id)
+        );
+        // Rework is one-shot: a second rework of a superseded memo fails.
+        let dir =
+            trigger_optimistic_memo_rework(&mut memos, memo_id, "roomy", "conv-r".into(), 7_000)
+                .unwrap();
+        assert_eq!(dir.clean_objective, "Use Roomy (roomy)");
+        assert!(trigger_optimistic_memo_rework(
+            &mut memos,
+            memo_id,
+            "roomy",
+            "conv-r".into(),
+            8_000
+        )
+        .is_err());
+        assert!(trigger_optimistic_memo_rework(
+            &mut memos,
+            "memo:missing",
+            "roomy",
+            "conv-r".into(),
+            8_000
+        )
+        .is_err());
+        assert!(active_optimistic_memos(&memos).is_empty());
+    }
+
+    #[test]
+    fn redline_ttl_clamps_and_expired_dedup_settles_by_timeout_first() {
+        let mut decisions = BTreeMap::new();
+        let mut memos = BTreeMap::new();
+        // Below-minimum TTL clamps up to the floor; above-maximum down to cap.
+        let low = evaluate_decision_proposal(
+            1,
+            CallerRole::ProjectCoordinatorL1,
+            tier3(1, "DROP COLUMN legacy_blob"),
+            &mut decisions,
+            &mut memos,
+            10_000,
+        )
+        .unwrap();
+        let GateEvaluationOutcome::SuspendNodeForRedline {
+            decision_id,
+            expires_at_ms,
+            ..
+        } = low
+        else {
+            panic!("redline")
+        };
+        assert_eq!(expires_at_ms, 10_000 + MIN_REDLINE_TTL_MS);
+        // Re-proposing after expiry settles the old card by its fallback
+        // and suspends a fresh one — never a zombie with a past expiry.
+        let fresh_at = expires_at_ms + 1;
+        let again = evaluate_decision_proposal(
+            1,
+            CallerRole::ProjectCoordinatorL1,
+            tier3(1, "DROP COLUMN legacy_blob"),
+            &mut decisions,
+            &mut memos,
+            fresh_at,
+        )
+        .unwrap();
+        let GateEvaluationOutcome::SuspendNodeForRedline {
+            decision_id: id2,
+            deduplicated_existing,
+            expires_at_ms: exp2,
+        } = again
+        else {
+            panic!("redline")
+        };
+        assert_eq!(id2, decision_id, "same identity re-suspends");
+        assert!(!deduplicated_existing);
+        assert!(exp2 > fresh_at, "fresh card must be live");
+        assert_eq!(decisions.len(), 1);
+        assert!(matches!(
+            decisions[&decision_id].state,
+            DecisionLifecycleState::PendingOwner { .. }
+        ));
+    }
+
+    #[test]
+    fn resolve_and_sweep_state_machine_edges_and_precedence() {
+        let mut decisions = BTreeMap::new();
+        let mut memos = BTreeMap::new();
+        let outcome = evaluate_decision_proposal(
+            1,
+            CallerRole::ProjectCoordinatorL1,
+            tier3(MAX_REDLINE_TTL_MS + 1, "DROP COLUMN legacy_blob"),
+            &mut decisions,
+            &mut memos,
+            10_000,
+        )
+        .unwrap();
+        let GateEvaluationOutcome::SuspendNodeForRedline {
+            decision_id,
+            expires_at_ms,
+            ..
+        } = outcome
+        else {
+            panic!("redline")
+        };
+        assert_eq!(
+            expires_at_ms,
+            10_000 + MAX_REDLINE_TTL_MS,
+            "ttl clamps at the cap"
+        );
+        // Resolve failures: unknown id, unknown option, at/after expiry.
+        assert!(resolve_redline_by_owner(&mut decisions, "dec:nope", "keep", 11_000).is_err());
+        assert!(resolve_redline_by_owner(&mut decisions, &decision_id, "ghost", 11_000).is_err());
+        assert!(
+            resolve_redline_by_owner(&mut decisions, &decision_id, "keep", expires_at_ms).is_err()
+        );
+        // Sweep precedence: revoked > terminal > dag > context > expiry.
+        let ctx = |revoked: bool, terminal: bool, rev: u64, sha: &str| {
+            let mut map = BTreeMap::new();
+            let mut terms = BTreeSet::new();
+            if terminal {
+                terms.insert("drop-col".to_owned());
+            }
+            map.insert(
+                "/workspace/p1".to_owned(),
+                ProjectLivenessContext {
+                    current_dag_revision: rev,
+                    context_sha256: sha.into(),
+                    revoked_current_directive: revoked,
+                    terminal_node_ids: terms,
+                },
+            );
+            map
+        };
+        let mut probe = decisions.clone();
+        let swept = sweep_stale_and_expired_decisions(
+            &mut probe,
+            &ctx(true, true, 99, "other"),
+            expires_at_ms + 1,
+        );
+        assert!(matches!(
+            swept[0].state,
+            DecisionLifecycleState::AutoInvalidatedStale {
+                stale_reason: StaleInvalidationReason::DirectiveRevoked,
+                ..
+            }
+        ));
+        let mut probe = decisions.clone();
+        let swept = sweep_stale_and_expired_decisions(
+            &mut probe,
+            &ctx(false, true, 99, "other"),
+            expires_at_ms + 1,
+        );
+        assert!(matches!(
+            swept[0].state,
+            DecisionLifecycleState::AutoInvalidatedStale {
+                stale_reason: StaleInvalidationReason::NodeAlreadyTerminal,
+                ..
+            }
+        ));
+        let mut probe = decisions.clone();
+        let swept = sweep_stale_and_expired_decisions(
+            &mut probe,
+            &ctx(false, false, 99, "other"),
+            expires_at_ms + 1,
+        );
+        assert!(matches!(
+            swept[0].state,
+            DecisionLifecycleState::AutoInvalidatedStale {
+                stale_reason: StaleInvalidationReason::DagRevisionAdvanced {
+                    expected: 2,
+                    actual: 99
+                },
+                ..
+            }
+        ));
+        let mut probe = decisions.clone();
+        let swept = sweep_stale_and_expired_decisions(
+            &mut probe,
+            &ctx(false, false, 2, "other"),
+            expires_at_ms + 1,
+        );
+        assert!(matches!(
+            swept[0].state,
+            DecisionLifecycleState::AutoInvalidatedStale {
+                stale_reason: StaleInvalidationReason::ContextFingerprintChanged,
+                ..
+            }
+        ));
+        // Unknown project context: only expiry applies; sweep is idempotent.
+        let mut probe = decisions.clone();
+        assert!(
+            sweep_stale_and_expired_decisions(&mut probe, &BTreeMap::new(), expires_at_ms - 1)
+                .is_empty()
+        );
+        let swept = sweep_stale_and_expired_decisions(&mut probe, &BTreeMap::new(), expires_at_ms);
+        assert_eq!(swept.len(), 1);
+        assert!(
+            sweep_stale_and_expired_decisions(&mut probe, &BTreeMap::new(), expires_at_ms + 5)
+                .is_empty(),
+            "second sweep transitions nothing"
+        );
+        // Successful resolve is terminal and cannot be repeated.
+        let resolved =
+            resolve_redline_by_owner(&mut decisions, &decision_id, "drop", 12_000).unwrap();
+        assert!(
+            matches!(resolved.state, DecisionLifecycleState::ResolvedByOwner { chosen_option_id, resolved_at_ms: 12_000 } if chosen_option_id == "drop")
+        );
+        assert!(resolve_redline_by_owner(&mut decisions, &decision_id, "keep", 12_001).is_err());
+    }
+
+    #[test]
+    fn directive_revocation_is_idempotent_and_validated() {
+        use crate::router::scoped_directive::mark_directive_revoked;
+        let mut bound = BTreeSet::new();
+        bound.insert("/workspace/p1".to_owned());
+        let (mut dir, _) = build_validated_scoped_directive(
+            EmitDirectiveInput {
+                owner_id: 1,
+                source_router_conv_id: "c".into(),
+                source_turn_id: "t".into(),
+                target_project_path: "/workspace/p1".into(),
+                clean_objective: "Do work".into(),
+                constraints: vec!["  keep  ".into(), " ".into()],
+                origin_kind: DirectiveOriginKind::GlobalRouterTriage,
+                now_ms: 100,
+            },
+            &bound,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        // Constraints are cleaned; objective trimming is consistent.
+        assert_eq!(dir.constraints, vec!["keep".to_owned()]);
+        assert!(mark_directive_revoked(&mut dir, "  ", 200).is_err());
+        let first = mark_directive_revoked(&mut dir, "owner revoked", 200).unwrap();
+        // Second revoke (even with another reason/time) keeps the first.
+        let second = mark_directive_revoked(&mut dir, "different reason", 999).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(dir.revoked_at_ms, Some(200));
+        assert_eq!(dir.revoke_reason.as_deref(), Some("owner revoked"));
+        // Unbound and reserved targets are rejected at build time.
+        let build = |target: &str| {
+            build_validated_scoped_directive(
+                EmitDirectiveInput {
+                    owner_id: 1,
+                    source_router_conv_id: "c".into(),
+                    source_turn_id: "t".into(),
+                    target_project_path: target.into(),
+                    clean_objective: "Do".into(),
+                    constraints: vec![],
+                    origin_kind: DirectiveOriginKind::GlobalRouterTriage,
+                    now_ms: 1,
+                },
+                &bound,
+                &BTreeSet::from(["/workspace/sys".to_owned()]),
+            )
+        };
+        assert!(build("/workspace/unbound").is_err());
+        assert!(build("/workspace/sys").is_err());
+        assert!(
+            build("/workspace/p1/../p1").is_err(),
+            "traversal respelling rejected"
+        );
     }
 }

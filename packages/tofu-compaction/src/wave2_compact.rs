@@ -7,7 +7,7 @@ use crate::anchor::{
 };
 use crate::common::{
     char_prefix, coerce_count, estimate_msg_tokens, is_request_message, py_is_truthy, py_round,
-    strict_int, val_to_py_str_or_empty,
+    reduction_pct as reduction_pct_of, strict_int, val_to_py_str_or_empty,
 };
 use crate::continuity::{narrative_without_continuity, read_continuity};
 use crate::handoff::{
@@ -212,7 +212,10 @@ pub fn compact_build_adopted_meta(payload: &Value) -> Value {
         .iter()
         .map(|m| history_entries(m).len())
         .sum();
-    let protected_history_count = retained_history_count as i64 - retained_entries_len as i64;
+    // Protected shell history is a count of carrier entries not selected
+    // this round; inconsistent caller counts clamp at zero, never negative.
+    let protected_history_count =
+        (retained_history_count as i64 - retained_entries_len as i64).max(0);
     let retained_history_estimated_tokens = estimate_total(&all_history_carriers);
 
     let summary_input = get("summary_input")
@@ -529,10 +532,7 @@ pub fn compact_unadopted_event_plan(payload: &Value) -> Value {
         "tokensBefore": tokens_before,
         "msgsBefore": msgs_before,
     });
-    let reduction_pct = py_round(
-        (1.0 - (tokens_after as f64) / (tokens_before.max(1) as f64)) * 100.0,
-        1,
-    );
+    let reduction_pct = reduction_pct_of(tokens_before, tokens_after);
     let dispatch_calls = summary_dispatch_calls(summary_usage);
 
     let mut event_kwargs = Map::new();
@@ -618,10 +618,7 @@ pub fn compact_head_truncate_settlement(payload: &Value) -> Value {
     }));
 
     let reduction_pct = if adopted {
-        py_round(
-            (1.0 - (tokens_after as f64) / (tokens_before.max(1) as f64)) * 100.0,
-            1,
-        )
+        reduction_pct_of(tokens_before, tokens_after)
     } else {
         0.0
     };
@@ -682,8 +679,8 @@ pub fn compact_done_event_payload(payload: &Value) -> Value {
     let msgs_before = coerce_count(meta.get("msgs_before"));
     let tokens_after = estimate_total(messages);
     let msgs_after = messages.len() as i64;
-    let reduction_raw = (1.0 - (tokens_after as f64) / (tokens_before.max(1) as f64)) * 100.0;
-    let reduction_pct = py_round(reduction_raw, 1);
+    let reduction_pct = reduction_pct_of(tokens_before, tokens_after);
+    let reduction_raw = reduction_pct;
 
     let lid = log_id(conv_id);
     let log_message = format!(

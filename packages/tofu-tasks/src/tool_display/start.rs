@@ -417,7 +417,13 @@ fn format_read_files(obj: &Map<String, Value>) -> String {
     };
     let reads_arr: Option<Vec<Value>> = match parsed_reads {
         Some(Value::Array(a)) if !a.is_empty() => Some(a),
-        None if obj.contains_key("path") => Some(vec![Value::Object(obj.clone())]),
+        // The batch `paths` shorthand is accepted by the tool itself;
+        // display derivation must resolve it too instead of "(empty)".
+        None => match obj.get("paths") {
+            Some(Value::Array(a)) if !a.is_empty() => Some(a.clone()),
+            _ if obj.contains_key("path") => Some(vec![Value::Object(obj.clone())]),
+            _ => None,
+        },
         _ => None,
     };
     let Some(reads) = reads_arr else {

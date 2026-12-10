@@ -20,6 +20,18 @@
     {"model_id": "MiniMax-M2.5-highspeed", "capabilities": ["text", "thinking", "cheap"], "rpm": 60},
     {"model_id": "MiniMax-M2.1", "capabilities": ["text", "thinking", "cheap"], "rpm": 30},
     {"model_id": "MiniMax-M2.1-highspeed", "capabilities": ["text", "thinking", "cheap"], "rpm": 60},
-    {"model_id": "MiniMax-M2", "capabilities": ["text", "thinking", "cheap"], "rpm": 30}
+    {"model_id": "MiniMax-M2", "capabilities": ["text", "thinking", "cheap"], "rpm": 30},
+    {"model_id": "MiniMax-H3", "capabilities": ["video_gen"], "context_window": 128000, "rpm": 60,
+     "display_name": "MiniMax H3"},
+    {"model_id": "MiniMax-H3-Highspeed", "capabilities": ["video_gen"], "context_window": 128000, "rpm": 60,
+     "display_name": "MiniMax H3 Highspeed"},
+    {"model_id": "MiniMax-H3-Lite", "capabilities": ["video_gen"], "context_window": 128000, "rpm": 60,
+     "display_name": "MiniMax H3 Lite"},
+    {"model_id": "MiniMax-Hailuo-2.3", "capabilities": ["video_gen"], "context_window": 128000, "rpm": 60,
+     "display_name": "MiniMax Hailuo 2.3"},
+    {"model_id": "MiniMax-Hailuo-2.3-Fast", "capabilities": ["video_gen"], "context_window": 128000, "rpm": 60,
+     "display_name": "MiniMax Hailuo 2.3 Fast"},
+    {"model_id": "MiniMax-Hailuo-02", "capabilities": ["video_gen"], "context_window": 128000, "rpm": 60,
+     "display_name": "MiniMax Hailuo 02"}
   ]
 }

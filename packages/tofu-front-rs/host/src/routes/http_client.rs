@@ -1303,15 +1303,38 @@ async fn resolve_provider_target(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let accesses = doc
+        .get("provider_accesses")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let req_model = requested_model.map(str::trim).filter(|s| !s.is_empty());
     let pref_prov = preferred_provider.map(str::trim).filter(|s| !s.is_empty());
 
-    let mut matched: Option<(String, String, String, String)> = None; // (model_id, wire_model, provider_id, conn_id)
+    // (model_id, wire_model, provider_id, conn_id, provider_access_id)
+    let mut matched: Option<(String, String, String, String, String)> =
+        if doc.contains_key("contract_version") {
+            match_v2_flat_target(
+                offerings,
+                deployments,
+                accesses,
+                req_model,
+                pref_prov,
+                capability,
+            )
+        } else {
+            None
+        };
 
-    // Search offerings first, then deployments.
+    // Search offerings first, then deployments. Legacy flat documents
+    // only: v2 documents carry no flat provider_id/model_id/wire_model
+    // fields and were matched by the join above.
     let mut candidates: Vec<&Map<String, Value>> = Vec::new();
     for item in offerings.iter().chain(deployments.iter()) {
+        if doc.contains_key("contract_version") {
+            break;
+        }
         if let Some(obj) = item.as_object() {
             if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
                 continue;
@@ -1378,11 +1401,12 @@ async fn resolve_provider_target(
             wire_model.to_owned(),
             prov_id.to_owned(),
             conn_id.to_owned(),
+            str_field(obj, "provider_access_id").to_owned(),
         ));
         break;
     }
 
-    let Some((model_id, wire_model, provider_id, conn_id)) = matched else {
+    let Some((model_id, wire_model, provider_id, conn_id, provider_access_id)) = matched else {
         return Err(match req_model {
             Some(m) => format!("Model {m:?} is not configured in owner model routing"),
             None => format!("No {capability} model configured in owner model routing"),
@@ -1392,7 +1416,7 @@ async fn resolve_provider_target(
     // Find connection for base_url + protocol.
     let conn_obj = connections.iter().filter_map(Value::as_object).find(|c| {
         (!conn_id.is_empty() && str_field(c, "connection_id") == conn_id)
-            || str_field(c, "provider_id") == provider_id
+            || (!provider_id.is_empty() && str_field(c, "provider_id") == provider_id)
     });
     let prov_obj = providers
         .iter()
@@ -1430,7 +1454,9 @@ async fn resolve_provider_target(
     // Resolve credential secret if present.
     let cred_obj = credentials.iter().filter_map(Value::as_object).find(|c| {
         c.get("enabled").and_then(Value::as_bool) != Some(false)
-            && str_field(c, "provider_id") == provider_id
+            && ((!provider_access_id.is_empty()
+                && str_field(c, "provider_access_id") == provider_access_id)
+                || (!provider_id.is_empty() && str_field(c, "provider_id") == provider_id))
     });
     let api_key = if let Some(cred) = cred_obj {
         let secret_ref = str_field(cred, "secret_reference");
@@ -1473,4 +1499,232 @@ async fn resolve_provider_target(
         extra_headers,
         paid_chat: None,
     })
+}
+
+/// Join a v2 routing document the way the stored shape actually looks:
+/// offering -> provider access -> provider_id, offering ->
+/// deployments (`wire_model_id` + `connection_id`). Returns
+/// `(model_id, wire_model, provider_id, conn_id, provider_access_id)`.
+/// Media callers pass the official model id as the request and the
+/// creator id as the preferred provider, so both spellings match.
+/// Pending-identity offerings (no official model reference) are
+/// non-callable drafts and never match.
+fn match_v2_flat_target(
+    offerings: &[Value],
+    deployments: &[Value],
+    accesses: &[Value],
+    requested_model: Option<&str>,
+    preferred_provider: Option<&str>,
+    capability: &str,
+) -> Option<(String, String, String, String, String)> {
+    let mut access_provider: HashMap<&str, (&str, bool)> = HashMap::new();
+    for access in accesses.iter().filter_map(Value::as_object) {
+        let access_id = str_field(access, "provider_access_id");
+        if !access_id.is_empty() {
+            access_provider.insert(
+                access_id,
+                (
+                    str_field(access, "provider_id"),
+                    access.get("enabled").and_then(Value::as_bool) != Some(false),
+                ),
+            );
+        }
+    }
+    let mut deps_by_offering: HashMap<&str, Vec<&Map<String, Value>>> = HashMap::new();
+    for dep in deployments.iter().filter_map(Value::as_object) {
+        deps_by_offering
+            .entry(str_field(dep, "offering_id"))
+            .or_default()
+            .push(dep);
+    }
+    for deps in deps_by_offering.values_mut() {
+        deps.sort_by_key(|dep| dep.get("priority").and_then(Value::as_i64).unwrap_or(100));
+    }
+    let requested_bare = requested_model.map(|r| r.rsplit('/').next().unwrap_or(r));
+    for offering in offerings.iter().filter_map(Value::as_object) {
+        if offering.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let Some(model) = offering.get("model").and_then(Value::as_object) else {
+            continue;
+        };
+        let model_id = str_field(model, "model_id");
+        if model_id.is_empty() {
+            continue;
+        }
+        let creator_id = str_field(model, "creator_id");
+        let cap_matches = capability == "chat"
+            || offering
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|c| {
+                        c.as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(capability))
+                    })
+                })
+            || str_field(offering, "kind").eq_ignore_ascii_case(capability);
+        if !cap_matches {
+            continue;
+        }
+        let access_id = str_field(offering, "provider_access_id");
+        let (provider_id, access_enabled) = access_provider
+            .get(access_id)
+            .copied()
+            .unwrap_or(("", true));
+        if access_id.is_empty() && provider_id.is_empty() {
+            continue;
+        }
+        if !access_enabled {
+            continue;
+        }
+        if let Some(pref) = preferred_provider {
+            let pref_matches = pref.eq_ignore_ascii_case(provider_id)
+                || pref.eq_ignore_ascii_case(creator_id)
+                || pref.eq_ignore_ascii_case(access_id);
+            if !pref_matches {
+                continue;
+            }
+        }
+        let offering_id = str_field(offering, "offering_id");
+        let Some(deps) = deps_by_offering.get(offering_id) else {
+            continue;
+        };
+        for dep in deps {
+            if dep.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let wire_model = str_field(dep, "wire_model_id");
+            if wire_model.is_empty() {
+                continue;
+            }
+            if let Some(want) = requested_model {
+                let bare = requested_bare.unwrap_or(want);
+                let matches_model = want.eq_ignore_ascii_case(model_id)
+                    || want.eq_ignore_ascii_case(wire_model)
+                    || want.eq_ignore_ascii_case(offering_id)
+                    || bare.eq_ignore_ascii_case(model_id)
+                    || bare.eq_ignore_ascii_case(wire_model);
+                if !matches_model {
+                    continue;
+                }
+            }
+            return Some((
+                model_id.to_owned(),
+                wire_model.to_owned(),
+                provider_id.to_owned(),
+                str_field(dep, "connection_id").to_owned(),
+                access_id.to_owned(),
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod v2_flat_target_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn v2_offering() -> Value {
+        json!([{
+            "offering_id": "off-kling-40",
+            "provider_access_id": "access-klingai",
+            "enabled": true,
+            "capabilities": ["video_gen"],
+            "model": {"creator_id": "kuaishou", "model_id": "kling-4.0"},
+        }])
+    }
+
+    fn v2_deployments() -> Value {
+        json!([{
+            "deployment_id": "dep-kling-40",
+            "offering_id": "off-kling-40",
+            "connection_id": "conn-klingai",
+            "wire_model_id": "kling-4.0",
+            "priority": 100,
+        }])
+    }
+
+    fn v2_accesses() -> Value {
+        json!([{
+            "provider_access_id": "access-klingai",
+            "provider_id": "klingai",
+            "enabled": true,
+        }])
+    }
+
+    fn matched(
+        requested: Option<&str>,
+        preferred: Option<&str>,
+    ) -> Option<(String, String, String, String, String)> {
+        let offerings = v2_offering();
+        let deployments = v2_deployments();
+        let accesses = v2_accesses();
+        match_v2_flat_target(
+            offerings.as_array().unwrap(),
+            deployments.as_array().unwrap(),
+            accesses.as_array().unwrap(),
+            requested,
+            preferred,
+            "video_gen",
+        )
+    }
+
+    #[test]
+    fn v2_join_matches_official_model_and_creator() {
+        assert_eq!(
+            matched(Some("kling-4.0"), Some("kuaishou")),
+            Some((
+                "kling-4.0".to_owned(),
+                "kling-4.0".to_owned(),
+                "klingai".to_owned(),
+                "conn-klingai".to_owned(),
+                "access-klingai".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn v2_join_matches_namespaced_wire_and_provider_key() {
+        let got = matched(Some("klingai/kling-4.0"), Some("klingai")).unwrap();
+        assert_eq!(got.1, "kling-4.0");
+        assert_eq!(got.2, "klingai");
+    }
+
+    #[test]
+    fn v2_join_rejects_wrong_creator_and_unknown_model() {
+        assert_eq!(matched(Some("kling-4.0"), Some("bytedance")), None);
+        assert_eq!(matched(Some("no-such-model"), None), None);
+        assert_eq!(matched(None, Some("bytedance")), None);
+    }
+
+    #[test]
+    fn v2_join_skips_pending_identity_offerings() {
+        let offerings = json!([{
+            "offering_id": "off-pending",
+            "provider_access_id": "access-klingai",
+            "enabled": true,
+            "capabilities": ["video_gen"],
+            "pending_model_id": "kling-99",
+        }]);
+        let deployments = json!([{
+            "deployment_id": "dep-pending",
+            "offering_id": "off-pending",
+            "connection_id": "conn-klingai",
+            "wire_model_id": "kling-99",
+        }]);
+        let accesses = v2_accesses();
+        assert_eq!(
+            match_v2_flat_target(
+                offerings.as_array().unwrap(),
+                deployments.as_array().unwrap(),
+                accesses.as_array().unwrap(),
+                Some("kling-99"),
+                None,
+                "video_gen",
+            ),
+            None
+        );
+    }
 }

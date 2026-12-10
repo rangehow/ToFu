@@ -1083,6 +1083,57 @@ pub(crate) fn visible_tool_segment(round: &Map<String, Value>, position: usize) 
     Value::Object(segment)
 }
 
+/// Append synthesized `tool_use` segments for rounds the projection's
+/// segment list does not cover yet, preserving existing segment order and
+/// identities. Terminal settlement runs this so a stable-attested patch
+/// indexed against the stored segment list keeps its producer numbering
+/// while settled tool blocks still materialize (thin: bodies stay on the
+/// rounds). Mirrors the seal repair in [`visible_shape`].
+pub(super) fn append_missing_tool_segments(projection: &mut Map<String, Value>) {
+    let rounds = projection
+        .get("toolRounds")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if rounds.is_empty() {
+        return;
+    }
+    let covered: std::collections::BTreeSet<String> = projection
+        .get("segments")
+        .and_then(Value::as_array)
+        .map(|segments| {
+            segments
+                .iter()
+                .filter(|segment| segment.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .filter_map(|segment| segment.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let missing: Vec<Value> = rounds
+        .iter()
+        .enumerate()
+        .filter_map(|(position, round)| {
+            let round = round.as_object()?;
+            if visible_round_is_synthetic(round) {
+                return None;
+            }
+            let call_id = round.get("toolCallId").and_then(Value::as_str)?;
+            if call_id.is_empty() || covered.contains(call_id) {
+                return None;
+            }
+            Some(visible_tool_segment(round, position))
+        })
+        .collect();
+    if !missing.is_empty() {
+        let segments = projection
+            .entry("segments".to_owned())
+            .or_insert_with(|| json!([]));
+        if let Some(segments) = segments.as_array_mut() {
+            segments.extend(missing);
+        }
+    }
+}
+
 fn visible_stable_segments(projection: &mut Map<String, Value>, actor: &str) {
     let preserved_notes =
         crate::turn_projection_segments::preserved_notes(projection.get("segments"));

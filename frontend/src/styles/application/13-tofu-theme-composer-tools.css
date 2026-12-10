@@ -398,6 +398,7 @@
 }
 [data-theme="tofu"] .ps-dd-provider-chip:hover,
 [data-theme="tofu"] .ps-dd-provider-chip[aria-expanded="true"]{background:#FBF3E4;border-color:#DCC9A6;color:var(--text-primary)}
+[data-theme="tofu"] .ps-dd-provider-chip--static:hover{background:#FFFEFA;border-color:#E2D5BB;color:var(--text-secondary)}
 [data-theme="tofu"] .ps-dd-provider-menu{
   background:#FFFEFA;
   border:1px solid #E2D5BB;

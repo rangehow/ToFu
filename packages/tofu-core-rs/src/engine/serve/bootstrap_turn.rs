@@ -291,6 +291,13 @@ pub(super) fn is_attended_checkpoint_recovery(
 
 /// Match every durable model entry to an explicit, paid result receipt. A
 /// crash between entry and receipt stands down even with an older checkpoint.
+/// Two session-owned shapes are not missing receipts: the routine
+/// `delta_reset(discard=false)` `announce_tools` emits after a round's
+/// receipt (presentation only), and a trailing round `settle_stopped`
+/// closed as `aborted` (a cancelled call the session settled stopped
+/// without marking usage incomplete). A discarded partial stream
+/// (`discard=true`), a fallback/retry reset, a failed trailing round and
+/// a crash-truncated round all still refuse.
 fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
     let mut usage = TurnUsageTotals::default();
     let mut pending = None;
@@ -323,7 +330,20 @@ fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
                 usage.record_round(round, model, event["tag"].as_str()?, &event["usage"]);
                 usage.estimated_cost_usd = cumulative;
             }
-            Some("model_fallback" | "retry_reset" | "delta_reset") => return None,
+            Some("round_end") => {
+                if event["reason"] == "aborted"
+                    && pending
+                        .is_some_and(|round| event["roundNum"].as_u64() == Some(u64::from(round)))
+                {
+                    pending = None;
+                }
+            }
+            Some("delta_reset") => {
+                if event["discard"] == Value::Bool(true) {
+                    return None;
+                }
+            }
+            Some("model_fallback" | "retry_reset") => return None,
             _ => {}
         }
     }
@@ -1243,5 +1263,93 @@ pub(super) fn recover_crashed_running_attempt(
             "tofu-engine serve: dispatch_attempt_worker({successor_attempt_id}) failed: {}: {}",
             err.code, err.message
         );
+    }
+}
+
+#[cfg(test)]
+mod attended_usage_tests {
+    use super::*;
+
+    fn round_start(round: u32) -> Value {
+        json!({"type": "round_start", "roundNum": round})
+    }
+
+    fn round_usage(round: u32) -> Value {
+        json!({
+            "type": "round_usage", "roundNum": round, "tag": format!("R{round}"),
+            "model": "gpt-4.1",
+            "usage": {"prompt_tokens": 90, "completion_tokens": 10,
+                      "estimated_cost_usd": 0.5},
+        })
+    }
+
+    fn paid_round(round: u32) -> Vec<Value> {
+        vec![
+            round_start(round),
+            round_usage(round),
+            json!({"type": "round_end", "roundNum": round, "reason": "tool_calls"}),
+        ]
+    }
+
+    #[test]
+    fn routine_announce_reset_after_the_receipt_keeps_the_paid_record() {
+        // `announce_tools` emits delta_reset(discard=false) on every tool
+        // round, after `record_reply_usage`; it is presentation, not usage.
+        let mut events = paid_round(1);
+        events.insert(
+            2,
+            json!({"type": "delta_reset", "roundNum": 1, "discard": false, "contentEpoch": 1}),
+        );
+        events.extend(paid_round(2));
+        let usage = attended_checkpoint_usage(&events).expect("paid rounds must match");
+        assert_eq!(usage.rounds, 2);
+        assert_eq!(usage.input_tokens, 180);
+        assert_eq!(usage.estimated_cost_usd, 1.0);
+    }
+
+    #[test]
+    fn a_discarded_partial_stream_still_refuses_the_checkpoint() {
+        let mut events = paid_round(1);
+        events.push(json!({"type": "delta_reset", "roundNum": 2, "discard": true}));
+        assert!(attended_checkpoint_usage(&events).is_none());
+    }
+
+    #[test]
+    fn a_user_stopped_trailing_round_needs_no_receipt() {
+        // settle_stopped closes the in-flight round as aborted with no
+        // usage entry; the session settled it and marked no incompleteness.
+        let mut events = paid_round(1);
+        events.push(round_start(2));
+        events.push(json!({"type": "round_end", "roundNum": 2, "reason": "aborted"}));
+        events.push(json!({"type": "done", "finishReason": "aborted"}));
+        let usage = attended_checkpoint_usage(&events).expect("stopped tail must match");
+        assert_eq!(usage.rounds, 1);
+    }
+
+    #[test]
+    fn a_crashed_trailing_round_without_round_end_still_refuses() {
+        let mut events = paid_round(1);
+        events.push(round_start(2));
+        assert!(attended_checkpoint_usage(&events).is_none());
+    }
+
+    #[test]
+    fn a_failed_trailing_round_without_a_receipt_still_refuses() {
+        let mut events = paid_round(1);
+        events.push(round_start(2));
+        events.push(json!({"type": "round_end", "roundNum": 2, "reason": "error"}));
+        assert!(attended_checkpoint_usage(&events).is_none());
+    }
+
+    #[test]
+    fn fallback_and_retry_resets_still_refuse_the_checkpoint() {
+        for reset in ["model_fallback", "retry_reset"] {
+            let mut events = paid_round(1);
+            events.push(json!({"type": reset, "roundNum": 2}));
+            assert!(
+                attended_checkpoint_usage(&events).is_none(),
+                "{reset} must refuse"
+            );
+        }
     }
 }

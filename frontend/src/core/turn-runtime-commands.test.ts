@@ -412,6 +412,27 @@ it('sends the confirmed suffix and revision without changing the conversation co
   expect(config).toEqual({ model: 'fixture' });
 });
 
+it('echoes the advertised resume anchor when operating a settled continue', async () => {
+  const f = fixture();
+  const interrupted = turn(3);
+  interrupted.status = 'interrupted';
+  interrupted.settlement = { resumeOptions: [
+    { operation: 'continue', anchor: { type: 'replay_only', contentChars: 0 } },
+  ] };
+  f.api.snapshot.mockResolvedValueOnce({ ...snapshot(), turns: [interrupted] });
+  await f.runtime.hydrateConversation(f.conversation);
+  f.api.createAttempt.mockResolvedValue(acknowledgement(true));
+
+  await f.runtime.operateConversation(f.conversation, 'turn', 'continue', {}, {
+    commandId: 'continue:turn:3',
+  });
+
+  expect(f.api.createAttempt).toHaveBeenCalledWith('conv', 'turn', expect.objectContaining({
+    operation: 'continue',
+    resumeAnchor: { type: 'replay_only', contentChars: 0 },
+  }));
+});
+
 it.each([
   ['undo', 'undoing', 'undoFileChanges'],
   ['redo', 'redoing', 'redoFileChanges'],

@@ -276,7 +276,8 @@ pub fn routing_fits_bucket(members: &[Value], input_tokens: i64, output_tokens: 
             .filter(|&v| v > 0);
         match (window, slot_window, output_limit) {
             (Some(w), Some(sw), Some(ol))
-                if output_tokens <= ol && input_tokens + output_tokens <= w.min(sw) => {}
+                if output_tokens <= ol
+                    && (input_tokens as i128) + (output_tokens as i128) <= w.min(sw) as i128 => {}
             _ => return false,
         }
     }
@@ -432,7 +433,7 @@ pub fn source_plan_budget_step(
     summary_max_tokens: i64,
     has_folded_observations: bool,
 ) -> Value {
-    let reserved_tokens = retained_tokens + summary_output_budget;
+    let reserved_tokens = retained_tokens.saturating_add(summary_output_budget);
     if reserved_tokens <= dispatch_target {
         return json!({
             "action": "fit",
@@ -441,12 +442,12 @@ pub fn source_plan_budget_step(
         });
     }
     if budget_tokens <= 1 {
-        let available = dispatch_target - retained_tokens;
+        let available = dispatch_target.saturating_sub(retained_tokens);
         if available >= summary_max_tokens {
             let next_sob = summary_output_budget.min(available);
             return json!({
                 "action": "fit",
-                "reservedTokens": retained_tokens + next_sob,
+                "reservedTokens": retained_tokens.saturating_add(next_sob),
                 "summaryOutputBudget": next_sob,
             });
         }
@@ -662,7 +663,7 @@ pub fn faithful_openclaw_plan_full(
     cache_prefix_count: usize,
     ignore_cache_prefix: bool,
 ) -> Value {
-    let threshold = (ctx_window - reserve).max(0);
+    let threshold = ctx_window.saturating_sub(reserve).max(0);
     let trigger = total > threshold;
     let lid = if conv_id.is_empty() {
         "?"

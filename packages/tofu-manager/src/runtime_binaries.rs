@@ -210,8 +210,9 @@ fn git_revision(project: &Path, environment: &Env) -> Result<Option<String>, Str
 /// yet in `build_environment["PATH"]`, prepend that parent directory to `PATH`
 /// so child `rustc`, `rustup`, and build scripts also resolve under minimal
 /// service environments (such as cron or systemd).
-pub fn resolve_cargo_for_build(build_environment: &mut Env) -> String {
+pub fn resolve_cargo_for_build(build_environment: &mut Env) -> Result<String, String> {
     let mut resolved: Option<PathBuf> = None;
+    let mut searched: Vec<PathBuf> = Vec::new();
 
     if let Some(path_var) = build_environment.get("PATH").filter(|v| !v.is_empty()) {
         for dir in std::env::split_paths(path_var) {
@@ -219,6 +220,7 @@ pub fn resolve_cargo_for_build(build_environment: &mut Env) -> String {
                 continue;
             }
             let candidate = dir.join("cargo");
+            searched.push(candidate.clone());
             if server_binary::is_executable_file(&candidate) {
                 resolved = Some(candidate);
                 break;
@@ -233,6 +235,7 @@ pub fn resolve_cargo_for_build(build_environment: &mut Env) -> String {
             .filter(|v| !v.is_empty())
         {
             let candidate = PathBuf::from(cargo_home).join("bin").join("cargo");
+            searched.push(candidate.clone());
             if server_binary::is_executable_file(&candidate) {
                 resolved = Some(candidate);
             }
@@ -246,14 +249,31 @@ pub fn resolve_cargo_for_build(build_environment: &mut Env) -> String {
             .filter(|v| !v.is_empty())
         {
             let candidate = PathBuf::from(home).join(".cargo").join("bin").join("cargo");
+            searched.push(candidate.clone());
             if server_binary::is_executable_file(&candidate) {
                 resolved = Some(candidate);
             }
         }
     }
 
+    // Never fall back to a bare "cargo": the build child runs with a
+    // cleared environment, so an unresolved name dies as an opaque
+    // spawn ENOENT that names neither the searched locations nor the
+    // intent. Fail here, where the searched paths are known.
     let Some(cargo_path) = resolved else {
-        return "cargo".to_owned();
+        let locations = searched
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "cargo executable not found; searched: {}",
+            if locations.is_empty() {
+                "PATH, CARGO_HOME and HOME (all unset or empty)".to_owned()
+            } else {
+                locations
+            }
+        ));
     };
 
     if let Some(parent) = cargo_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -280,7 +300,7 @@ pub fn resolve_cargo_for_build(build_environment: &mut Env) -> String {
         }
     }
 
-    cargo_path.to_string_lossy().into_owned()
+    Ok(cargo_path.to_string_lossy().into_owned())
 }
 
 fn run_cargo(
@@ -290,7 +310,7 @@ fn run_cargo(
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let mut build_environment = environment.clone();
-    let cargo = resolve_cargo_for_build(&mut build_environment);
+    let cargo = resolve_cargo_for_build(&mut build_environment)?;
     let argv = vec![
         cargo,
         "build".into(),
@@ -947,7 +967,7 @@ printf '%s' "$rustc_out" > "$target/release/rustc-probe.txt"
             ),
         ]);
         let mut resolved_env = env.clone();
-        let resolved = resolve_cargo_for_build(&mut resolved_env);
+        let resolved = resolve_cargo_for_build(&mut resolved_env).unwrap();
         assert_eq!(PathBuf::from(&resolved), cargo_bin.join("cargo"));
         let path_entries: Vec<PathBuf> =
             std::env::split_paths(resolved_env.get("PATH").unwrap()).collect();
@@ -969,7 +989,7 @@ printf '%s' "$rustc_out" > "$target/release/rustc-probe.txt"
             format!("{}:{}", cargo_bin.display(), empty_bin.display()),
         );
         let before_path = env.get("PATH").cloned().unwrap();
-        let resolved_again = resolve_cargo_for_build(&mut env);
+        let resolved_again = resolve_cargo_for_build(&mut env).unwrap();
         assert_eq!(PathBuf::from(resolved_again), cargo_bin.join("cargo"));
         assert_eq!(env.get("PATH").unwrap(), &before_path);
 
@@ -992,7 +1012,7 @@ printf '%s' "$rustc_out" > "$target/release/rustc-probe.txt"
             ("HOME".into(), fake_home.to_string_lossy().into_owned()),
         ]);
         let mut resolved_env = env.clone();
-        let resolved = resolve_cargo_for_build(&mut resolved_env);
+        let resolved = resolve_cargo_for_build(&mut resolved_env).unwrap();
         assert_eq!(PathBuf::from(&resolved), cargo_bin.join("cargo"));
         assert_eq!(
             std::env::split_paths(resolved_env.get("PATH").unwrap()).next(),
@@ -1005,8 +1025,8 @@ printf '%s' "$rustc_out" > "$target/release/rustc-probe.txt"
             "rustc-from-prepended-path"
         );
 
-        // When no cargo executable exists anywhere, fall back to bare "cargo"
-        // without mutating PATH.
+        // When no cargo executable exists anywhere, fail naming the
+        // searched locations, without mutating PATH.
         let mut bare_env = Env::from([
             ("PATH".into(), empty_bin.to_string_lossy().into_owned()),
             (
@@ -1014,7 +1034,9 @@ printf '%s' "$rustc_out" > "$target/release/rustc-probe.txt"
                 root.join("missing-home").to_string_lossy().into_owned(),
             ),
         ]);
-        assert_eq!(resolve_cargo_for_build(&mut bare_env), "cargo");
+        let error = resolve_cargo_for_build(&mut bare_env).unwrap_err();
+        assert!(error.contains("cargo executable not found"), "{error}");
+        assert!(error.contains("missing-home"), "{error}");
         assert_eq!(
             bare_env.get("PATH").unwrap(),
             &empty_bin.to_string_lossy().into_owned()

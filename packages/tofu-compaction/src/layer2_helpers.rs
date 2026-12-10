@@ -471,7 +471,11 @@ pub fn witness_mismatch(
     rounds_len: usize,
     actual_tool_prefix_digest: Option<&str>,
 ) -> Option<&'static str> {
-    let wobj = witness.as_object()?;
+    // A non-object witness can never prove a match: fail closed as
+    // unavailable instead of reporting "no mismatch" to the caller.
+    let Some(wobj) = witness.as_object() else {
+        return Some("unavailable");
+    };
     if wobj.get("policyDigest").and_then(Value::as_str) != Some(policy_digest) {
         return Some("settings_changed");
     }
@@ -651,12 +655,16 @@ pub fn sent_prompt_admission(
         .unwrap_or(0);
     let local_schema = admitted_local_schema.and_then(strict_int).unwrap_or(0);
     let sent_serving = if local_schema > 0 {
-        let num = sent_local_schema * serving_schema;
-        if num >= 0 {
-            (num + local_schema - 1) / local_schema
+        // JSON-supplied counts can overflow i64 multiplication in debug
+        // (panic) or wrap in release; widen before scaling, then clamp.
+        let num = i128::from(sent_local_schema) * i128::from(serving_schema);
+        let local = i128::from(local_schema);
+        let scaled = if num >= 0 {
+            (num + local - 1) / local
         } else {
-            num / local_schema
-        }
+            num / local
+        };
+        i64::try_from(scaled).unwrap_or(if scaled < 0 { i64::MIN } else { i64::MAX })
     } else {
         sent_local_schema
     };
@@ -674,7 +682,10 @@ pub fn sent_prompt_admission(
     );
     restated.insert("admittedTotalTokens".into(), Value::from(prev_total));
     restated.insert("toolSchemaTokens".into(), Value::from(sent_serving));
-    restated.insert("totalTokens".into(), Value::from(msg_tokens + sent_serving));
+    restated.insert(
+        "totalTokens".into(),
+        Value::from(msg_tokens.saturating_add(sent_serving)),
+    );
     Value::Object(restated)
 }
 
@@ -825,6 +836,9 @@ pub fn project_cost_compute(
     usd_to_cny: Option<&Value>,
     exchange_rate_source: Option<&str>,
 ) -> Option<Value> {
+    if input_tokens < 0 || output_tokens < 0 {
+        return None;
+    }
     let raw_obj = raw.as_object()?;
     if raw_obj.is_empty()
         || raw_obj

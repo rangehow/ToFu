@@ -13,7 +13,7 @@ import type { Translator } from '../../i18n';
 
 import { renderToolArtifactHeaderHtml } from './tool-artifact-presentation';
 import { renderRepoMapHeaderHtml } from './tool-repo-map-presentation';
-import { toolEffectOutcome } from './tool-effect-presentation';
+import { toolEffectOutcome, toolEffectReturned } from './tool-effect-presentation';
 import type { WriteGateRefusalPresentation } from './write-gate-refusal';
 
 type UnknownRecord = Readonly<Record<string, unknown>>;
@@ -194,13 +194,18 @@ export function createToolHeaderPresentation(
     // Non-batch refusal badges preserve their established semantic copy.
     if (refusal) return writeGateRefusal.renderBadgeHtml(refusal);
 
-    if (round.status === 'error'
-      || (round.status === 'failed' && (name === 'read_tool_artifact' || name === 'search_tool_artifact'))
-      || (name === 'write_file' && meta.writeOk === false && !text(meta.badge))) {
+    // A returned effect means the handler ran and captured a result, so an
+    // error status reports the operation's own outcome rather than a failed
+    // tool execution. When the producer stamped an outcome badge (a
+    // command's `exit 1`), it outranks the generic failure badge; without
+    // one the generic badge remains the honest verdict.
+    const label = text(meta.badge);
+    if (!(toolEffectReturned(round.executionEffect) && label)
+      && (round.status === 'error'
+        || (round.status === 'failed' && (name === 'read_tool_artifact' || name === 'search_tool_artifact'))
+        || (name === 'write_file' && meta.writeOk === false && !label))) {
       return badgeHtml(translate('tool.failed'), 'ptool-badge-err');
     }
-
-    const label = text(meta.badge);
     const isSettledSkillResult = ['load_skill', 'read_skill_resource'].includes(name)
       && ['done', 'completed'].includes(text(round.status));
     if (label && !isSettledSkillResult) {

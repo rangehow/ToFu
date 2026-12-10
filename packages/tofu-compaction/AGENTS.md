@@ -4,11 +4,15 @@
 
 `packages/tofu-compaction/` owns the pure compaction engine: budgets, token
 estimation, anchors, evidence/continuity, L1/L2 transforms, summary routing,
-manual/scheduled pipeline state, receipts and the compaction RPC surface.
+manual/scheduled pipeline state and receipts. It is a library crate (no RPC
+surface); consumers are `tofu-core-rs` (engine) and `tofu-server` (manual
+compaction).
 
-Entry points: `src/budget.rs`, `budget_v2.rs`, `anchor.rs`, `builtin_steps.rs`,
-`continuity.rs`, `evidence.rs`, `handoff.rs`, `history.rs`, `layer2_helpers.rs`,
-`manual.rs`, `persist.rs`, `receipt.rs`, `summary_*.rs`, `tokens.rs`, `rpc.rs`.
+Entry points: `src/tokens.rs`, `common.rs`, `anchor.rs`, `history.rs`,
+`handoff.rs`, `continuity.rs`, `evidence.rs`, `manual.rs`, `methods.rs`,
+`layer2_helpers.rs`, `orchestration_helpers.rs`, `pipeline_resume.rs`,
+`prompt.rs`, `receipt.rs`, `summary_cost.rs`, `summary_evidence.rs`,
+`summary_failure.rs`, `summary_policy.rs`, `wave2_compact.rs`.
 
 ## Boundaries
 

@@ -11,7 +11,9 @@
       "capabilities": [
         "text",
         "vision",
-        "thinking", "cheap"],
+        "thinking",
+        "cheap"
+      ],
       "context_window": 500000
     },
     {
@@ -31,6 +33,30 @@
         "thinking",
         "cheap"
       ]
+    },
+    {
+      "model_id": "grok-imagine-video-1.5",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Grok Imagine Video 1.5"
+    },
+    {
+      "model_id": "grok-imagine-video-1.5-lite",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Grok Imagine Video 1.5 Lite"
+    },
+    {
+      "model_id": "grok-imagine-video",
+      "capabilities": [
+        "video_gen"
+      ],
+      "context_window": 128000,
+      "display_name": "Grok Imagine Video"
     }
   ],
   "catalog_source": {

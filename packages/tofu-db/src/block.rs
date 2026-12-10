@@ -265,10 +265,22 @@ pub(crate) mod packed_filter_counters {
 pub(crate) struct CarriedRecoveryLookup {
     locations: BTreeMap<BlockId, (Option<(PayloadSegmentReference, u32)>, bool)>,
     complete: bool,
+    /// The persisted recovery witness matched CONTROL's payload manifest:
+    /// every selected ID's presence was proven when its transaction
+    /// committed against a catalog no newer than the witnessed one, so
+    /// replay existence checks trust the witness instead of reading the
+    /// catalog. Byte reads still verify through the ordinary paths.
+    witnessed: bool,
     history: Option<(
         Arc<crate::history_payload::Catalog>,
         crate::history_payload::RecoveryLookup,
     )>,
+}
+
+impl CarriedRecoveryLookup {
+    pub(crate) fn witnessed_present(&self, id: BlockId) -> bool {
+        self.witnessed && self.locations.contains_key(&id)
+    }
 }
 
 #[cfg(test)]
@@ -670,12 +682,17 @@ impl PreparedBlockPayload {
 
 enum DeferredBlockInput<'a> {
     Bytes(Cow<'a, [u8]>),
+    /// Identity computed by the caller from these exact immutable bytes
+    /// (batch preparation hashes each payload once; restaging must not
+    /// hash the same bytes a second time).
+    Identified(BlockId, Cow<'a, [u8]>),
     Prepared(&'a PreparedBlockPayload),
 }
 impl AsRef<[u8]> for DeferredBlockInput<'_> {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Bytes(bytes) => bytes.as_ref(),
+            Self::Identified(_, bytes) => bytes.as_ref(),
             Self::Prepared(payload) => payload.bytes.as_slice(),
         }
     }
@@ -687,12 +704,14 @@ impl DeferredBlockInput<'_> {
     fn id(&self) -> BlockId {
         match self {
             Self::Bytes(bytes) => BlockId::for_payload(bytes),
+            Self::Identified(id, _) => *id,
             Self::Prepared(payload) => payload.id,
         }
     }
     fn into_shared(self) -> Arc<Vec<u8>> {
         match self {
             Self::Bytes(bytes) => Arc::new(bytes.into_owned()),
+            Self::Identified(_, bytes) => Arc::new(bytes.into_owned()),
             Self::Prepared(payload) => payload.shared(),
         }
     }
@@ -988,6 +1007,7 @@ pub struct BlockStore {
     history_source_handle_limit: AtomicUsize,
     payload_routing: RwLock<crate::payload_routing::PayloadRouting>,
     read_hints: RwLock<crate::payload_hints::PayloadHints>,
+    recovery_witness: RwLock<Option<crate::recovery_witness::RecoveryWitness>>,
     packed_filter: RwLock<PackedBlockFilter>,
     /// Runs once inside the next install, right before its catalog swap.
     #[cfg(test)]
@@ -1901,6 +1921,7 @@ impl BlockStore {
             cache: RwLock::new(BlockPayloadCache::new(DEFAULT_BLOCK_CACHE_BYTES)),
             payload_segments: Some(payload_segments),
             read_hints: RwLock::new(read_hints),
+            recovery_witness: RwLock::new(None),
             payload_manifest: RwLock::new(None),
             history_payloads: RwLock::new(None),
             history_source_handles: Mutex::new(HistorySourceHandles::default()),
@@ -1976,6 +1997,15 @@ impl BlockStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
+        if loaded_format.is_none() {
+            // Both scans have now proved support: loose block headers
+            // above and, when a segment store exists, its header scan
+            // during open (which persists on its own; this call then
+            // no-ops). Persisting before the segment open would leave a
+            // watermark claiming support for segments never proven if
+            // the open then failed.
+            store_format.persist_initial_if_absent();
+        }
         let read_hints = crate::payload_hints::PayloadHints::load(
             data_dir,
             vfs.as_ref(),
@@ -1983,6 +2013,7 @@ impl BlockStore {
                 .as_ref()
                 .map_or(0, |store| store.routing_budget_bytes()),
         );
+        let recovery_witness = crate::recovery_witness::load(data_dir, vfs.as_ref());
         let overflowed_shards =
             overflowed_shards(vfs.as_ref(), &data_dir.join(OVERFLOW_DIRECTORY))?;
         Ok(Self {
@@ -1991,6 +2022,7 @@ impl BlockStore {
             cache: RwLock::new(BlockPayloadCache::new(DEFAULT_BLOCK_CACHE_BYTES)),
             payload_segments,
             read_hints: RwLock::new(read_hints),
+            recovery_witness: RwLock::new(recovery_witness),
             payload_manifest: RwLock::new(None),
             history_payloads: RwLock::new(None),
             history_source_handles: Mutex::new(HistorySourceHandles::default()),
@@ -2340,13 +2372,24 @@ impl BlockStore {
     }
 
     pub fn put(&self, payload: &[u8]) -> io::Result<BlockId> {
-        let id = BlockId::for_payload(payload);
+        self.put_with_id(BlockId::for_payload(payload), payload)
+    }
+
+    /// `put` with identity the caller already computed from these exact
+    /// immutable bytes (batch preparation); the durable probe and loose
+    /// publication verify content exactly as `put` does.
+    pub(crate) fn put_with_id(&self, id: BlockId, payload: &[u8]) -> io::Result<BlockId> {
         match self.get(id) {
             Ok(existing) => {
                 if existing != payload {
                     return Err(invalid_data("content-addressed block collision"));
                 }
                 self.note_relink(id);
+                // A legacy loose file may never have been fsynced; this
+                // dedupe path references it without writing, so stage the
+                // pending-sync mark (a no-op for catalogued blocks) before
+                // any checkpoint can retire the referencing WAL records.
+                self.stage_pending_sync(id)?;
                 return Ok(id);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -2490,6 +2533,19 @@ impl BlockStore {
     /// safely carried again and ordinary materialization verifies/reuses it.
     pub(crate) fn put_deferred_blob(&self, payload: &[u8]) -> io::Result<(BlockId, bool)> {
         self.put_deferred_content(Cow::Borrowed(payload), false)
+    }
+
+    /// `put_deferred` with identity the caller already computed from these
+    /// exact immutable bytes; staging and dedupe probes are unchanged.
+    pub(crate) fn put_deferred_with_id(
+        &self,
+        id: BlockId,
+        payload: &[u8],
+    ) -> io::Result<(BlockId, bool)> {
+        self.put_deferred_input(
+            DeferredBlockInput::Identified(id, Cow::Borrowed(payload)),
+            true,
+        )
     }
 
     pub(crate) fn put_deferred_prepared(
@@ -2715,6 +2771,7 @@ impl BlockStore {
         let mut lookup = CarriedRecoveryLookup {
             locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
             complete: true,
+            witnessed: false,
             history: None,
         };
         // One pass over every catalogued index builds the catalog location
@@ -2765,6 +2822,66 @@ impl BlockStore {
         }
         self.prepare_history_recovery_until(&mut lookup, should_stop)?;
         Ok(lookup)
+    }
+
+    /// Whether the persisted recovery witness names `manifest_block_id`:
+    /// CONTROL's current payload manifest is exactly the catalog the last
+    /// publication witnessed (recovery_witness.rs).
+    pub(crate) fn recovery_witness_matches(
+        &self,
+        manifest_block_id: BlockId,
+        durable_sequence: u64,
+    ) -> bool {
+        self.recovery_witness
+            .read()
+            .map(|witness| {
+                witness.as_ref().is_some_and(|witness| {
+                    witness.manifest_block_id == manifest_block_id
+                        // A witness claiming to cover sequences beyond the
+                        // durable WAL head is torn or stale relative to the
+                        // recovered log: fail closed to the full scan.
+                        && witness.covered_sequence <= durable_sequence
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Records the recovery witness for a catalog publication that is
+    /// already durable in both CONTROL slots. Best-effort by contract: a
+    /// failed save leaves the previous witness (or none), and the next
+    /// open falls back to the full catalog scan.
+    pub(crate) fn record_recovery_witness(
+        &self,
+        manifest_block_id: BlockId,
+        covered_sequence: u64,
+    ) -> io::Result<()> {
+        let witness = crate::recovery_witness::RecoveryWitness {
+            manifest_block_id,
+            covered_sequence,
+        };
+        let authority = self.root.parent().unwrap_or(&self.root).to_path_buf();
+        crate::recovery_witness::save(&authority, self.vfs.as_ref(), witness)?;
+        *self
+            .recovery_witness
+            .write()
+            .map_err(|_| io::Error::other("recovery witness lock poisoned"))? = Some(witness);
+        Ok(())
+    }
+
+    /// Witness-hit recovery preparation: no catalog pass at all. Carried
+    /// payloads still restage from their WAL copies during replay, and
+    /// identifier-only references trust the witness for existence; every
+    /// actual byte read keeps its ordinary verified path.
+    pub(crate) fn prepare_witnessed_carried_recovery(
+        &self,
+        ids: BTreeSet<BlockId>,
+    ) -> CarriedRecoveryLookup {
+        CarriedRecoveryLookup {
+            locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
+            complete: false,
+            witnessed: true,
+            history: None,
+        }
     }
 
     /// The history root is installed after packed-reference preparation.
@@ -3662,13 +3779,16 @@ impl BlockStore {
         }
         let mut flushed = materialized.clone();
         for id in sync_only {
-            if flushed.insert(id) {
-                shards
-                    .entry(self.shard_directory(id))
-                    .or_default()
-                    .sync_only
-                    .push(id);
-            }
+            // A marked block that is also a payload still needs its mark
+            // synced: the payload path no longer fsyncs verified existing
+            // copies, so deduping the mark away would drop the only sync
+            // a legacy unsynced file receives.
+            flushed.insert(id);
+            shards
+                .entry(self.shard_directory(id))
+                .or_default()
+                .sync_only
+                .push(id);
         }
         self.publish_loose_shards(&shards, stop)?;
         let mut pending = self
@@ -3782,17 +3902,21 @@ impl BlockStore {
             };
             match existing {
                 // A complete loose file is content-pinned by the atomic
-                // rename, so rewriting it would be wasted IO. Its name may
-                // still await the directory barrier of an interrupted batch,
-                // and an older engine published names before syncing.
+                // rename, so rewriting it would be wasted IO — and its
+                // bytes are already durable: a published name exists only
+                // after `write_loose_synced` fsynced the temp file before
+                // the rename. Files a legacy engine published before
+                // syncing carry sync_only recovery marks, which the marks
+                // loop below syncs in this same batch. The directory
+                // barrier below still runs for this shard: an interrupted
+                // earlier batch may have renamed without finishing its
+                // barrier, and this batch now relies on that name.
                 Some((existing, path)) => {
                     if existing.as_slice() != payload.as_slice() {
                         return Err(invalid_data("content-addressed block collision"));
                     }
                     self.note_relink(*id);
-                    if self.sync_loose_file(&path)? {
-                        published_in(path.parent().expect("a loose file has its directory"));
-                    }
+                    published_in(path.parent().expect("a loose file has its directory"));
                 }
                 None => {
                     if !shard_ready {

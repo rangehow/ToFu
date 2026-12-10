@@ -557,18 +557,34 @@ impl MaintenanceScheduler {
             .name("tofu-db-overlay-drain".to_owned())
             .stack_size(config.worker_stack_bytes)
             .spawn(move || {
-                run_overlay_drain(
-                    &drain_database,
-                    drain_search_projection.as_ref(),
-                    &drain_shared,
-                )
+                // A panicked worker must surface through the observer
+                // (health flips ready) instead of dying silently while
+                // every other component stays green.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_overlay_drain(
+                        &drain_database,
+                        drain_search_projection.as_ref(),
+                        &drain_shared,
+                    )
+                }))
+                .is_err()
+                {
+                    note_worker_panic(&drain_shared, "overlay drain");
+                }
             })?;
         let worker_shared = Arc::clone(&shared);
         let worker = match thread::Builder::new()
             .name("tofu-db-maintenance".to_owned())
             .stack_size(config.worker_stack_bytes)
-            .spawn(move || run_worker(&database, search_projection.as_ref(), &worker_shared))
-        {
+            .spawn(move || {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_worker(&database, search_projection.as_ref(), &worker_shared)
+                }))
+                .is_err()
+                {
+                    note_worker_panic(&worker_shared, "scope");
+                }
+            }) {
             Ok(worker) => worker,
             Err(error) => {
                 request_stop(&shared);
@@ -628,6 +644,21 @@ impl Drop for MaintenanceScheduler {
 
 /// Asks both threads to stop and wakes them; false when the state lock was
 /// poisoned (the stop flag and the wake are still delivered).
+/// Records a worker panic as the scheduler's terminal error so
+/// `require_healthy` (and therefore `system.health`) reports the dead
+/// lane instead of an idle one.
+fn note_worker_panic(shared: &Shared, role: &str) {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.terminal_error.is_none() {
+        state.terminal_error = Some(ErrorSnapshot::capture(&io::Error::other(format!(
+            "maintenance {role} worker panicked"
+        ))));
+    }
+}
+
 fn request_stop(shared: &Shared) -> bool {
     shared
         .stop

@@ -56,17 +56,26 @@ pub fn raw_turn_boundary_from_costs(
     }
     let n = user_indices.len();
     let mut boundary = user_indices[n - 1];
+    // A missing cost is unknown, not free: preservation stops at the first
+    // turn whose cost was not measured, because fitting the budget cannot
+    // be proven for it. The newest turn is always preserved (its cost may
+    // exceed the budget on its own; admission refuses downstream instead).
     let mut preserved = turn_costs.get(n - 1).copied().unwrap_or(0);
     for (count, k) in (1usize..).zip((0..n.saturating_sub(1)).rev()) {
         if count >= max_turns {
             break;
         }
-        let tt = turn_costs.get(k).copied().unwrap_or(0);
-        if preserved + tt > budget_tokens {
+        let Some(tt) = turn_costs.get(k).copied() else {
+            break;
+        };
+        let Some(total) = preserved.checked_add(tt) else {
+            break;
+        };
+        if total > budget_tokens {
             break;
         }
         boundary = user_indices[k];
-        preserved += tt;
+        preserved = total;
     }
     boundary
 }
@@ -161,6 +170,10 @@ pub fn assemble_manual_plan_indices(
     boundary: usize,
     selected_hot: &HashSet<(usize, usize)>,
 ) -> Value {
+    // Callers pass a turn boundary inside the transcript; clamp rather than
+    // panic on a stale or foreign boundary (the slices below use `take`
+    // for the prefix but index `boundary..` for the reserve).
+    let boundary = boundary.min(raw_messages.len());
     let sys_end = system_end(raw_messages);
     let anchor_idx_opt =
         objective_anchor_index(raw_messages).filter(|&ai| sys_end <= ai && ai < boundary);

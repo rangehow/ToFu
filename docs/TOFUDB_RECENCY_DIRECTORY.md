@@ -114,6 +114,31 @@ authority (operating-system file caches were not dropped): five-run medians
 drop from 71.4 to 10.8 ms on local XFS and from 69.7 to 10.6 ms on DolphinFS.
 These are component timings, not production sidebar or warm-up latency.
 
+## Byte-bounded catalog pages (2026-12-10)
+
+Problem: a catalog page was bounded by row limit only. Once an owner's
+projected headers outgrew the 8 MiB legacy document budget, the whole page
+was refused (`conversation catalog response exceeds 8 MiB`), so history
+growth alone broke every list caller — including coordinator
+delegation paths that only needed the newest rows.
+
+Decision: `encode_catalog_page` admits the newest whole rows that fit
+`MAX_LEGACY_DOCUMENT_BYTES` and reports `has_more` when bytes truncated the
+page, so callers continue from the last returned row's cursor (the
+`queueBackgroundPages` page contract in `contracts/tofudb_ir_v1.json`). A
+single row that cannot fit an otherwise empty page is still refused. The
+coordinator `list_conversations` tool pages this catalog with a
+`projectPath`-only settings projection instead of one full-settings list.
+Plain (non-catalog) lists keep their fail-closed byte-budget semantics: they
+have no `has_more` signal, so silently shortening them would hide rows.
+
+Alternatives rejected: raising the budget moves the same wall; truncating
+inside a row breaks the whole-row page contract.
+
+Verification: `catalog_page_shrinks_to_the_byte_budget_and_reports_more`,
+`catalog_page_refuses_only_a_single_oversized_row`, and the coordinator
+tool's `list_conversations_tests`.
+
 ## Invariants (certification surface)
 
 1. A list served from the directory is byte-identical to the legacy

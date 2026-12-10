@@ -74,6 +74,26 @@ A media Model without official facts stays a non-callable draft. A provider
 projection may mark official media pricing/profile absent; it may not invent a
 price, a duration or a capability.
 
+The ready video-generation catalog is closed to exact maintained identities
+in `lib/model_info/media_model_facts.json`: Google Veo/Gemini Omni, the
+MiniMax H3 flagship trio and legacy Hailuo family, Alibaba Wan 2.1–3.0,
+ByteDance Seedance 2.0/2.5, the Kling 2.5–4.0 family, xAI Grok Imagine
+Video, Runway Gen-4.5/Gen-4 Turbo/Aleph 2.0/Act-Two, and PixVerse
+V5/V5.6/V6/C1/V6 Max. A provider-template media recipe may seed its missing
+Creator Model into the compiled bundle — capabilities copied verbatim from
+the recipe, never defaulted to `text` — and admission still decides
+readiness from those facts, so a video wire id without facts stays a
+non-callable draft instead of registering as a chat model. Listed-model
+import applies the same fact lookup (canonical-key indexed). Execution
+flavors follow each provider's documented task protocol (MiniMax V1/V2,
+Ark Seedance, DashScope native, Kling new API, xAI, Runway Dev, PixVerse);
+reference/editing-only models (Wan r2v/videoedit/animate/vace, Runway
+Aleph/Act-Two) register but cannot be driven by prompt+frame generation.
+Two deliberate exclusions: OpenAI Sora shut down on 2026-09-24 and is not
+listed, and Luma Ray publishes credits-only pricing with no USD/CNY rate, so
+it cannot be represented in the media-pricing schema without inventing a
+conversion.
+
 ## Local model artifact publication
 
 A local model is a Model plus a ProviderAccess/Connection/Offering whose

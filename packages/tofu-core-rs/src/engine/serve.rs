@@ -56,12 +56,11 @@ use super::session::{
 };
 use super::storage_v2::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,
-    dispatch_attempt_worker, field_patch_operations, heartbeat_worker_job,
-    list_compaction_archives, read_attempt, read_checkpoint_archive, read_turn_record,
-    retire_attempt_interrupted, start_attempt_with_project_grant, verify_worker_claim_state,
-    worker_cancellation_requested, CheckpointArchive, PreparedTurnEvent, SteerRequeue,
-    StorageCredentialRedactor, StorageIdentity, StorageProjection, StorageV2DurableStore,
-    WorkerClaim,
+    dispatch_attempt_worker, heartbeat_worker_job, list_compaction_archives, read_attempt,
+    read_checkpoint_archive, read_turn_record, retire_attempt_interrupted,
+    start_attempt_with_project_grant, verify_worker_claim_state, worker_cancellation_requested,
+    CheckpointArchive, PreparedTurnEvent, SteerRequeue, StorageCredentialRedactor, StorageIdentity,
+    StorageProjection, StorageV2DurableStore, WorkerClaim,
 };
 use super::tools::{
     DomainCliPool, McpHostClient, ProductionToolPort, SearchProviderKind, WebToolConfig,
@@ -87,7 +86,6 @@ mod execute_job;
 mod resource_context;
 mod signals_and_leases;
 
-pub(crate) use adapters::NoopRequeue as ServeNoopRequeue;
 use adapters::{
     ConversationWakeSink, HeartbeatGuard, NoopRequeue, ResidentApprovalGate, ResidentDurableStore,
     ResidentStreamingProvider,

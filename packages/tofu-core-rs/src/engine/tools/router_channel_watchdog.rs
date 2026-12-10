@@ -293,8 +293,8 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
             ) {
                 return ToolRun::Finished {
                     output: format!(
-                        "Error creating project coordinator conversation: [{}] {}",
-                        err.code, err.message
+                        "Error creating project coordinator conversation: {}",
+                        err.diagnostic()
                     ),
                     is_error: true,
                 };
@@ -389,7 +389,7 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                     is_error: false,
                 },
                 Err(err) => ToolRun::Finished {
-                    output: format!("Error updating project settings: [{}] {}", err.code, err.message),
+                    output: format!("Error updating project settings: {}", err.diagnostic()),
                     is_error: true,
                 },
             }
@@ -928,10 +928,7 @@ pub(super) fn tool_owner_settings(cc: &CoordinationContext<'_>, args: &Value) ->
                 is_error: false,
             },
             Err(err) => ToolRun::Finished {
-                output: format!(
-                    "Error updating owner settings: [{}] {}",
-                    err.code, err.message
-                ),
+                output: format!("Error updating owner settings: {}", err.diagnostic()),
                 is_error: true,
             },
         }
@@ -1893,8 +1890,8 @@ pub(super) fn tool_watchdog_configure_review(
         },
         Err(err) => ToolRun::Finished {
             output: format!(
-                "Error updating watchdog review schedule: [{}] {}",
-                err.code, err.message
+                "Error updating watchdog review schedule: {}",
+                err.diagnostic()
             ),
             is_error: true,
         },

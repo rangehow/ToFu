@@ -2390,16 +2390,16 @@ fn execute_batch_publishes_child_live_events() {
     assert_eq!(completes.len(), 2, "{events:?}");
     assert_eq!(starts[0]["toolName"], "read_files");
     assert_eq!(starts[0]["parentToolCallId"], "call-exec");
-    assert_eq!(starts[0]["toolCallId"], "call-exec__gw_0");
+    assert_eq!(starts[0]["toolCallId"], "call-exec__gw_8700000_0");
     assert!(
         starts[0]["toolArgs"]
             .as_str()
             .is_some_and(|args| args.contains("hello.txt")),
         "{starts:?}"
     );
-    assert_eq!(starts[0]["query"], "hello.txt");
+    assert_eq!(starts[0]["query"], "Read 1 file: hello.txt");
     assert_eq!(starts[0]["llmRound"], 1);
-    assert_eq!(completes[0]["toolCallId"], "call-exec__gw_0");
+    assert_eq!(completes[0]["toolCallId"], "call-exec__gw_8700000_0");
     assert!(
         completes[0]["toolContent"]
             .as_str()
@@ -2440,30 +2440,29 @@ fn execute_program_publishes_synthetic_parent_and_children() {
     let events = captured.lock().unwrap().clone();
     let synthetic_starts: Vec<&Value> = events
         .iter()
-        .filter(|(kind, fields)| kind == "tool_start" && fields["_programSynthetic"] == true)
+        .filter(|(kind, fields)| kind == "program_start" && fields["programCallId"] == "call-prog")
         .map(|(_, fields)| fields)
         .collect();
     let synthetic_completes: Vec<&Value> = events
         .iter()
-        .filter(|(kind, fields)| kind == "tool_complete" && fields["_programSynthetic"] == true)
+        .filter(|(kind, fields)| kind == "program_output" && fields["programCallId"] == "call-prog")
         .map(|(_, fields)| fields)
         .collect();
     assert_eq!(synthetic_starts.len(), 1, "{events:?}");
     assert_eq!(synthetic_completes.len(), 1, "{events:?}");
-    assert_eq!(synthetic_starts[0]["_programCallId"], "call-prog");
-    assert_eq!(synthetic_starts[0]["programCode"], program);
-    assert_eq!(synthetic_starts[0]["programStatus"], "running");
+    assert_eq!(synthetic_starts[0]["code"], program);
+    assert_eq!(synthetic_starts[0]["status"], "running");
     assert_eq!(synthetic_starts[0]["llmRound"], 2);
     assert!(
         synthetic_starts[0].get("toolCallId").is_none(),
         "synthetic parent must not masquerade as the gateway call: {events:?}"
     );
     let done = synthetic_completes[0];
-    assert_eq!(done["programStatus"], "completed");
-    assert_eq!(done["childCallIds"], json!(["call-prog__gw_0"]));
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["childCallIds"], json!(["call-prog__gw_8700000_0"]));
     assert_eq!(done["childToolNames"], json!(["read_files"]));
-    assert_eq!(done["programStats"]["tool_calls"], 1);
-    assert_eq!(done["programStats"]["successful_tool_calls"], 1);
+    assert_eq!(done["stats"]["tool_calls"], 1);
+    assert_eq!(done["stats"]["successful_tool_calls"], 1);
     // The child itself is a normal parented live round.
     assert!(
         events.iter().any(|(kind, fields)| {

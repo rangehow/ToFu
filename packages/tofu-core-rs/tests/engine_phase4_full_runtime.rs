@@ -1379,7 +1379,10 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
         seq: AtomicU64::new(1),
     };
     let sink = CollectSink(Mutex::new(Vec::new()));
-    let mut ctx_cfg = ContextBudgetConfig::new(conv_id, 1800, 200);
+    // Window calibrated to the unified cheap estimator (chars/3): at
+    // 1800 the pressure history alone trips compaction on round 1,
+    // before the L1 offload this test exercises can happen.
+    let mut ctx_cfg = ContextBudgetConfig::new(conv_id, 2400, 200);
     ctx_cfg.max_inline_tool_chars = 3000;
 
     let opening = "Keep the original reports for the audit.";

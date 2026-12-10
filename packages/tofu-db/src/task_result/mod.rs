@@ -24,6 +24,10 @@ use crate::generated_tofudb_ir::{
 use crate::versioned_document::{self, PutRequest};
 
 const FULL_LOGICAL_NAMESPACE: &str = "task_results";
+/// Append-only per-checkpoint segment records for in-progress headless
+/// tasks: the checkpoint head omits the growing arrays and names the last
+/// included segment version in `_segmented.upto`; readers assemble.
+const SEGMENT_NAMESPACE: &str = "task_results_segments";
 const REPLAY_LOGICAL_NAMESPACE: &str = "task_result_replay";
 const MAX_TASK_ID_CHARACTERS: usize = 512;
 const MAX_CONVERSATION_ID_CHARACTERS: usize = 512;
@@ -1254,6 +1258,126 @@ pub(crate) fn owned_record_version(
         .map(|header| header.version))
 }
 
+/// Rebuild the growing arrays of a segmented in-progress task record from
+/// its append-only segment records (versions at or below the head's
+/// `_segmented.upto`). Segments place payloads at absolute `from` indices;
+/// a `from == [0, 0, 0]` segment restarts the arrays (compaction rewrote
+/// history). Incomplete coverage is corruption, never a partial record.
+fn assemble_segments(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+    value: &mut Map<String, Value>,
+) -> io::Result<()> {
+    let Some(marker) = value.get("_segmented").cloned() else {
+        return Ok(());
+    };
+    let upto = marker
+        .get("upto")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_data("task result segment marker is malformed"))?;
+    let declared: Vec<usize> = marker
+        .get("lens")
+        .and_then(Value::as_array)
+        .filter(|lens| lens.len() == 3)
+        .ok_or_else(|| invalid_data("task result segment marker is malformed"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| invalid_data("task result segment marker is malformed"))
+        })
+        .collect::<io::Result<Vec<usize>>>()?;
+    // Segments are generic versioned records under the composite record
+    // key space; probe each checkpoint version in order and skip versions
+    // whose checkpoint carried no delta (the producer skips those writes).
+    let mut segments: Vec<(u64, Value)> = Vec::new();
+    for version in 0..=upto {
+        let logical_key = format!("{task_id}:{version:06}");
+        let key = versioned_document::record_key(
+            transaction.tenant_id(),
+            transaction.owner_user_id(),
+            SEGMENT_NAMESPACE,
+            &logical_key,
+        )?;
+        let Some(raw) = versioned_document::get_with_blob_owner_bounded(
+            database,
+            transaction,
+            &key,
+            SEGMENT_NAMESPACE,
+            &logical_key,
+            transaction.owner_user_id(),
+            MAX_TASK_RESULT_DOCUMENT_BYTES + DOCUMENT_ENVELOPE_OVERHEAD_BYTES,
+        )?
+        else {
+            continue;
+        };
+        let envelope: Value = serde_json::from_slice(&raw)
+            .map_err(|_| invalid_data("task result segment envelope is malformed"))?;
+        let payload = envelope
+            .get("value")
+            .cloned()
+            .ok_or_else(|| invalid_data("task result segment payload is missing"))?;
+        segments.push((version, payload));
+    }
+    fn place(target: &mut Vec<Value>, from: usize, items: &[Value]) {
+        if target.len() < from + items.len() {
+            target.resize(from + items.len(), Value::Null);
+        }
+        target[from..from + items.len()].clone_from_slice(items);
+    }
+    let mut rounds: Vec<Value> = Vec::new();
+    let mut segs: Vec<Value> = Vec::new();
+    let mut msgs: Vec<Value> = Vec::new();
+    for (_, payload) in &segments {
+        let from = payload
+            .get("from")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid_data("task result segment origin is malformed"))?;
+        let from: Vec<usize> = from
+            .iter()
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| invalid_data("task result segment origin is malformed"))
+            })
+            .collect::<io::Result<Vec<usize>>>()?;
+        if from.len() != 3 {
+            return Err(invalid_data("task result segment origin is malformed"));
+        }
+        if from == [0, 0, 0] {
+            rounds.clear();
+            segs.clear();
+            msgs.clear();
+        }
+        let items = |field: &str| -> io::Result<Vec<Value>> {
+            match payload.get(field) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Array(items)) => Ok(items.clone()),
+                Some(_) => Err(invalid_data("task result segment payload is malformed")),
+            }
+        };
+        place(&mut rounds, from[0], &items("rounds")?);
+        place(&mut segs, from[1], &items("segments")?);
+        place(&mut msgs, from[2], &items("messages")?);
+    }
+    for assembled in [&rounds, &segs, &msgs] {
+        if assembled.iter().any(Value::is_null) {
+            return Err(invalid_data("task result segments are incomplete"));
+        }
+    }
+    if [rounds.len(), segs.len(), msgs.len()] != declared[..] {
+        return Err(invalid_data("task result segments are incomplete"));
+    }
+    value.insert("toolRounds".into(), Value::Array(rounds));
+    value.insert("segments".into(), Value::Array(segs));
+    value.insert("messages_snapshot".into(), Value::Array(msgs));
+    value.remove("_segmented");
+    Ok(())
+}
+
 pub(crate) fn record_get(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1298,6 +1422,7 @@ pub(crate) fn record_get(
             "task result payload owner differs from its header",
         ));
     }
+    assemble_segments(database, transaction, task_id, value)?;
     // Abort/recovery advance the compact header without rewriting MiB of
     // content. The header is the version and lifecycle authority, not the
     // historical payload envelope's version. Preserve all other fields.

@@ -28,10 +28,13 @@
 //! Entry points, in loop order before each provider request:
 //! `restore_checklist` → (caller measures tokens) → `AdmissionBudget::resolve`
 //! → `admit` → on `CompactionRequired`: build a `CompactionCandidate` (the L1
-//! projection is the caller's), `summary_verdict` on the summary outcome
-//! (retrying credential failures with `credential_retry`), `carry_checklist`,
-//! re-measure, `CompactionCandidate::adoption` → archive through the store →
-//! `PendingAdoption::commit` → `admit_after_compaction`.
+//! projection is the caller's), `summary_verdict` on the summary outcome,
+//! `carry_checklist`, re-measure, `CompactionCandidate::adoption` → archive
+//! through the store → `PendingAdoption::commit` → `admit_after_compaction`.
+//! `credential_retry` is the pre-ingress prepare-recovery policy: in this
+//! composition route/credential resolution already happened before dispatch,
+//! so verdict failures are typed (`summary_verdict`) and settled honestly
+//! by the caller instead of retried here.
 //! Token counts are inputs; the token counter is not part of this module.
 //! Pure: no I/O, no clock (elapsed time is an input).
 
@@ -243,6 +246,7 @@ pub enum SummaryFailure {
     Cancelled,
     DispatchFailed,
     CredentialsUnavailable,
+    PermissionDenied,
 }
 
 impl SummaryFailure {
@@ -253,6 +257,7 @@ impl SummaryFailure {
             SummaryFailure::Cancelled => "summary_cancelled",
             SummaryFailure::DispatchFailed => "summary_dispatch_failed",
             SummaryFailure::CredentialsUnavailable => "summary_credentials_unavailable",
+            SummaryFailure::PermissionDenied => "summary_permission_denied",
         }
     }
 }
@@ -281,6 +286,14 @@ pub fn summary_verdict(outcome: &ProviderOutcome) -> Result<String, SummaryFailu
         ProviderOutcome::Cancelled { .. } => Err(SummaryFailure::Cancelled),
         ProviderOutcome::ContentFilter { .. } | ProviderOutcome::Dropped { .. } => {
             Err(SummaryFailure::Incomplete)
+        }
+        // Auth refusals (401/403) reached the provider with rejected
+        // credentials: type the cause instead of a generic dispatch
+        // failure. No credential-prepare retry applies here — route and
+        // credential resolution already happened at composition time,
+        // before this dispatch existed to retry.
+        ProviderOutcome::HttpError { status, .. } if matches!(status, 401 | 403) => {
+            Err(SummaryFailure::PermissionDenied)
         }
         ProviderOutcome::HttpError { .. } | ProviderOutcome::Internal { .. } => {
             Err(SummaryFailure::DispatchFailed)
@@ -676,6 +689,50 @@ mod tests {
             reasoning_blocks: Vec::new(),
         };
         assert_eq!(summary_verdict(&with_call), Err(SummaryFailure::Incomplete));
+    }
+
+    #[test]
+    fn auth_refusals_are_typed_and_refuse_with_their_cause() {
+        for status in [401u16, 403] {
+            let refused = ProviderOutcome::HttpError {
+                status,
+                detail: "unauthorized".into(),
+                partial_text: String::new(),
+            };
+            assert_eq!(
+                summary_verdict(&refused),
+                Err(SummaryFailure::PermissionDenied)
+            );
+            assert_eq!(
+                SummaryFailure::PermissionDenied.code(),
+                "summary_permission_denied"
+            );
+        }
+        for status in [400u16, 404, 429, 500, 503] {
+            let failed = ProviderOutcome::HttpError {
+                status,
+                detail: "boom".into(),
+                partial_text: String::new(),
+            };
+            assert_eq!(
+                summary_verdict(&failed),
+                Err(SummaryFailure::DispatchFailed),
+                "status {status}"
+            );
+        }
+        // Over the ceiling, the typed cause survives into the refusal
+        // instead of collapsing to a generic compaction failure.
+        let budget = AdmissionBudget::resolve(200_000, 32_000);
+        let kept = CompactionResult::Kept {
+            failure: Some(SummaryFailure::PermissionDenied.code().to_owned()),
+        };
+        assert_eq!(
+            admit_after_compaction(measured(budget.hard_ceiling + 1, 0), &budget, &kept),
+            Admission::Refuse(Refusal::CompactionFailed {
+                reason: "summary_permission_denied".into(),
+                total_tokens: budget.hard_ceiling + 1,
+            })
+        );
     }
 
     fn history() -> Vec<Message> {

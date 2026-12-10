@@ -15,7 +15,7 @@ import { renderSendAgentMessageHtml } from './send-agent-message-presentation';
 
 import { renderToolArtifactHeaderHtml, renderToolArtifactRequestHtml } from './tool-artifact-presentation';
 import { toolFailureText } from './tool-failure-presentation';
-import { toolEffectOutcome } from './tool-effect-presentation';
+import { toolEffectOutcome, toolEffectReturned } from './tool-effect-presentation';
 import { toolResourceReviewPresentation, type ToolResourceReviewRequest } from './resource-review';
 import { renderRepoMapHeaderHtml } from './tool-repo-map-presentation';
 import { resolveToolResultText, toolResultSurfacePolicy } from './tool-result-surfaces';
@@ -1180,11 +1180,19 @@ export function createToolResultPresentation(
     const grouped = reviews.length > 1;
     // An unknown effect is named by the header chip and explained by the
     // effect notice; a reason line here would only repeat the chip.
+    // A returned effect means the tool ran and captured its result: when the
+    // prose carries no extractable reason (multiline command output ending
+    // in `[exit code: 1]`), inventing "the tool failed" would mislabel a
+    // completed execution whose own program reported the error. The folded
+    // body is the evidence; the header badge carries the outcome instead.
+    const returned = toolEffectReturned(round.executionEffect);
     const failure = grouped ? translate('tool.resourcesRequireApproval') : review ? translate(review.label)
       : failed && effectOutcome === 'not_started'
       ? toolFailureText(authoritative.text, translate('tool.notStartedTip'))
       : failed && effectOutcome ? ''
       : failed && header.failureText ? header.failureText
+      : failed && returned ? toolFailureText(authoritative.text,
+        renderToolArtifactHeaderHtml(round, translate) ? translate('toolArtifact.failureDetails') : '')
       : failed ? toolFailureText(authoritative.text, translate(
       renderToolArtifactHeaderHtml(round, translate) ? 'toolArtifact.failureDetails' : 'tool.failedTip',
     )) : '';

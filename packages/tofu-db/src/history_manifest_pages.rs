@@ -60,7 +60,27 @@ impl HistoryManifest {
         }
         let mut pages = Vec::new();
         let mut level = Vec::new();
-        for segments in self.segments.chunks(segments_per_page) {
+        // Leaves are aligned to absolute sequence ranges
+        // ([anchor*cap+1, (anchor+1)*cap] sequences), not to positions in
+        // the retained window. Front-trimming any number of segments
+        // changes only the leaf holding the trim point, and appending
+        // grows only the last leaf, so every other leaf keeps its content
+        // address across slices (DB-4: a front-cut slice must not rewrite
+        // the whole manifest). Each segment spans at least one sequence,
+        // so an aligned leaf never holds more than `segments_per_page`
+        // segments and stays within the same encoded bound as before.
+        let cap = segments_per_page as u64;
+        let mut start = 0;
+        while start < self.segments.len() {
+            let anchor = self.segments[start].first_sequence.saturating_sub(1) / cap;
+            let mut end = start + 1;
+            while end < self.segments.len()
+                && self.segments[end].first_sequence.saturating_sub(1) / cap == anchor
+            {
+                end += 1;
+            }
+            let segments = &self.segments[start..end];
+            start = end;
             let last = segments.last().unwrap();
             let leaf = HistoryManifest {
                 checkpoint_sequence: last.last_sequence,
@@ -131,6 +151,42 @@ impl HistoryManifest {
     pub(crate) fn store(&mut self, blocks: &BlockStore) -> io::Result<BlockId> {
         let pages = self.encode_pages()?;
         Self::publish_pages(&pages, blocks)
+    }
+
+    /// Stores this manifest, skipping pages whose content address is
+    /// already in `present` (the previous manifest's durable page set:
+    /// membership proves the block was synced-loose before that
+    /// publication's CONTROL commit, and content addressing proves it is
+    /// this exact page). A front-trim slice therefore writes only the
+    /// changed leaf and its ancestor path instead of the whole manifest,
+    /// at any backlog size. Pages are still published child-before-parent
+    /// and CONTROL remains the commit point, exactly as in `store`.
+    pub(crate) fn store_skipping_present(
+        &mut self,
+        blocks: &BlockStore,
+        present: &BTreeSet<BlockId>,
+    ) -> io::Result<BlockId> {
+        let pages = self.encode_pages()?;
+        Self::publish_pages_skipping_present(&pages, blocks, present)
+    }
+
+    /// `publish_pages` minus the pages already durable under `present`.
+    /// Returns the root (last page) ID either way.
+    pub(crate) fn publish_pages_skipping_present(
+        pages: &[Vec<u8>],
+        blocks: &BlockStore,
+        present: &BTreeSet<BlockId>,
+    ) -> io::Result<BlockId> {
+        let mut root = None;
+        for page in pages {
+            let id = BlockId::for_payload(page);
+            root = Some(if present.contains(&id) {
+                id
+            } else {
+                blocks.put_loose(page)?
+            });
+        }
+        root.ok_or_else(|| invalid_input("history manifest has no pages"))
     }
 
     pub(crate) fn publish_pages(pages: &[Vec<u8>], blocks: &BlockStore) -> io::Result<BlockId> {
@@ -414,6 +470,108 @@ mod tests {
             dependencies,
             pages.keys().copied().filter(|id| *id != root).collect()
         );
+    }
+
+    #[test]
+    fn aligned_leaves_survive_front_trim_and_append() {
+        fn leaves(pages: &BTreeMap<BlockId, Vec<u8>>) -> Vec<(u64, BlockId)> {
+            let mut leaves: Vec<(u64, BlockId)> = Vec::new();
+            for (id, bytes) in pages {
+                let Ok(references) = HistoryManifest::page_references(bytes) else {
+                    continue;
+                };
+                if references.child_pages.is_empty() {
+                    if let Some(first) = references.segments.first() {
+                        leaves.push((first.first_sequence, *id));
+                    }
+                }
+            }
+            leaves.sort();
+            leaves
+        }
+        let mut source = manifest(13);
+        let (_, pages) = encoded(&mut source, 2, 2);
+        let original = leaves(&pages);
+        assert_eq!(original.len(), 7);
+
+        // Trimming a non-multiple of the leaf capacity changes only the
+        // first leaf; every later leaf keeps its content address.
+        let mut trimmed = manifest(13);
+        trimmed.segments.drain(..3);
+        trimmed.checkpoint_sequence = 13;
+        trimmed.checkpoint_hash = trimmed.segments.last().unwrap().terminal_hash;
+        let (_, trimmed_pages) = encoded(&mut trimmed, 2, 2);
+        let kept = leaves(&trimmed_pages);
+        assert!(kept.len() >= 4);
+        for (first_sequence, id) in &kept[1..] {
+            assert!(
+                original.contains(&(*first_sequence, *id)),
+                "leaf at {first_sequence} kept its address after trim"
+            );
+        }
+
+        // Appending grows only the last leaf; every prior leaf is stable.
+        let mut appended = manifest(14);
+        let (_, appended_pages) = encoded(&mut appended, 2, 2);
+        let grown = leaves(&appended_pages);
+        for (first_sequence, id) in &original[..original.len() - 1] {
+            assert!(
+                grown.contains(&(*first_sequence, *id)),
+                "leaf at {first_sequence} kept its address after append"
+            );
+        }
+    }
+
+    #[test]
+    fn skipping_present_pages_writes_only_the_changed_path() {
+        use crate::vfs::{DeterministicVfs, Operation, Vfs};
+        use std::path::Path;
+        use std::sync::Arc;
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(Path::new("/data")).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let blocks = BlockStore::initialize_with_vfs(
+            Path::new("/data"),
+            Arc::clone(&vfs) as Arc<dyn crate::vfs::Vfs>,
+        )
+        .unwrap();
+        let mut source = manifest(13);
+        let pages = source.encode_pages_with_bounds(2, 2).unwrap();
+        let present: BTreeSet<BlockId> = pages
+            .iter()
+            .map(|page| BlockId::for_payload(page))
+            .collect();
+        HistoryManifest::publish_pages(&pages, &blocks).unwrap();
+        let full_writes = vfs
+            .trace()
+            .unwrap()
+            .iter()
+            .filter(|op| **op == Operation::Write)
+            .count();
+
+        // Trim and publish through the skipping path: only the changed
+        // leaf and its ancestor path are written, and the root loads.
+        let mut trimmed = manifest(13);
+        trimmed.segments.drain(..3);
+        trimmed.checkpoint_sequence = 13;
+        trimmed.checkpoint_hash = trimmed.segments.last().unwrap().terminal_hash;
+        let trimmed_pages = trimmed.encode_pages_with_bounds(2, 2).unwrap();
+        vfs.arm_fault(None).unwrap();
+        let root =
+            HistoryManifest::publish_pages_skipping_present(&trimmed_pages, &blocks, &present)
+                .unwrap();
+        let writes = vfs
+            .trace()
+            .unwrap()
+            .iter()
+            .filter(|op| **op == Operation::Write)
+            .count();
+        assert!(
+            writes * 2 < full_writes,
+            "skipping publish wrote {writes} pages, full publish wrote {full_writes}"
+        );
+        let loaded = HistoryManifest::load(root, |id| blocks.get(id)).unwrap();
+        assert_eq!(loaded.segments, trimmed.segments);
     }
 
     #[test]

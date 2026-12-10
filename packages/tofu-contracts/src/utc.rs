@@ -308,4 +308,50 @@ mod tests {
         );
         assert!(parse_with_offset("2026-02-29T00:00:00Z", |_| 0).is_none());
     }
+
+    #[test]
+    fn millisecond_round_trip_is_identity_and_sub_ms_never_rounds_down() {
+        // Millisecond-aligned instants survive format -> parse exactly.
+        for millis in [0u64, 1, 999, 1_700_000_000_123, 4_102_444_800_000] {
+            let text = format_timestamp_millis(millis);
+            assert_eq!(
+                parse_with_offset(&text, |_| 0),
+                Some(millis),
+                "round trip via {text}"
+            );
+        }
+        // Sub-millisecond remainders round UP (a timer must never fire
+        // before the persisted instant), never down to the truncated ms.
+        let base = parse_with_offset("2026-12-04T01:02:03Z", |_| 0).unwrap();
+        assert_eq!(
+            parse_with_offset("2026-12-04T01:02:03.0009Z", |_| 0),
+            Some(base + 1)
+        );
+        assert_eq!(
+            parse_with_offset("2026-12-04T01:02:03.0019Z", |_| 0),
+            Some(base + 2)
+        );
+        assert_eq!(
+            parse_with_offset("2026-12-04T01:02:03.0010Z", |_| 0),
+            Some(base + 1),
+            "exact millisecond fractions stay exact"
+        );
+        assert_eq!(
+            parse_with_offset("2026-12-04T01:02:03.0000Z", |_| 0),
+            Some(base)
+        );
+        // Impossible fields are rejected rather than normalized.
+        for bad in [
+            "2026-13-04T01:02:03Z",
+            "2026-12-32T01:02:03Z",
+            "2026-12-04T24:02:03Z",
+            "2026-12-04T01:60:03Z",
+            "2026-12-04T01:02:60Z",
+            "2026-12-04T01:02:03+25:00",
+            "2026-12-04T01:02:03.",
+            "04-12-2026T01:02:03Z",
+        ] {
+            assert!(parse_with_offset(bad, |_| 0).is_none(), "must reject {bad}");
+        }
+    }
 }

@@ -2,7 +2,7 @@
  * its manifest. Entry: publishViteGeneration. Dependencies: explicit graph
  * validator, budget and browser checks, filesystem; no retention decisions.
  */
-import { copyFile, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 async function atomicCopy(source, destination) {
@@ -35,9 +35,11 @@ export async function publishViteGeneration({
   }
   if (previousManifest) {
     await publishManifest(join(liveDir, 'previous-manifest.json'), previousManifest);
-  } else {
-    await rm(join(liveDir, 'previous-manifest.json'), { force: true });
   }
+  // A null previousManifest means the previous graph could not be read
+  // (e.g. one pruned asset failed whole-graph validation). Deleting the
+  // fallback here would destroy the only serving fallback exactly when
+  // the new primary might be unloadable, so leave it untouched.
   // Every referenced byte is present before the atomic serving commit.
   await publishManifest(join(liveDir, 'manifest.json'), manifest);
   return assets;

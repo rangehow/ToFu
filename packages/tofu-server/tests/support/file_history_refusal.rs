@@ -135,7 +135,6 @@ fn verify(sqlite: bool) {
             "/api/v4/project/undo",
             &json!({"projectPath":project,"taskId":task}),
         ),
-        post("/api/v4/project/undo-all", &json!({"projectPath":project})),
         post(
             "/api/v4/project/redo",
             &json!({"projectPath":project,"taskId":task}),

@@ -298,9 +298,11 @@ pub fn parse_context_overflow(error_text: &str) -> (Option<i64>, Option<i64>) {
 }
 
 pub fn usable_context(context_limit: i64, output_reserve: i64, compaction_reserve: i64) -> i64 {
-    let raw = context_limit - output_reserve - compaction_reserve;
+    let raw = context_limit
+        .saturating_sub(output_reserve)
+        .saturating_sub(compaction_reserve);
     let floor = ((context_limit as f64) * MIN_USABLE_RATIO) as i64;
-    raw.max(floor)
+    raw.max(floor).max(0)
 }
 
 pub fn build_context_policy(

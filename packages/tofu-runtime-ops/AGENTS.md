@@ -2,18 +2,18 @@
 
 ## Scope
 
-`packages/tofu-runtime-ops/` owns runtime operations for rootless VMs, desktop
-and remote execution, and runtime distribution: process launch/supervision,
-desktop bridge helpers, packaging/platform adapters and the runtime-ops RPC.
+`packages/tofu-runtime-ops/` owns runtime operations for rootless VMs and
+the desktop bridge: rootless QEMU preflight/bootstrap, desktop
+adapter/bridge/device-wait/pairing operations, and shared serverctl helpers.
 
-Entry points: `src/rootless_vm/`, `src/desktop/`, `src/desktop_dist/`,
-`src/serverctl/`, `src/rpc.rs`.
+Entry points: `src/rootless_vm/` (with the `tofu-runtime-ops-cli` binary in
+`src/bin/tofu_runtime_ops_cli.rs`), `src/desktop/`
+(`adapter`, `bridge`, `device_waits`, `node_registry`, `pairing`, `schemas`),
+`src/serverctl/common.rs`, `src/error.rs`.
 
-`desktop_dist` retains distribution metadata, mirror and installer-art
-helpers only. The Python-era PyInstaller builder, Windows toolchain and
-NSIS wrapper were retired with the Python tree; the shipped desktop payload is
-staged by `scripts/stage_native_bundle.sh` and launched by
-`packages/tofu-cli/src/desktop_launcher.rs`.
+The shipped desktop payload is staged by `scripts/stage_native_bundle.sh`
+and launched by `packages/tofu-cli/src/desktop_launcher.rs`; this crate
+owns the bridge operations those payloads speak, not packaging.
 
 ## Boundaries
 

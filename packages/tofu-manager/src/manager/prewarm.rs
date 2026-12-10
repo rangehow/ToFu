@@ -117,9 +117,12 @@ fn prewarm_decision(
     if serving_revision == revision {
         return PrewarmDecision::AlreadyServing;
     }
-    if prior_revision == revision
-        && matches!(prior_status, "building" | "ready" | "error" | "superseded")
-    {
+    // A failed prewarm is not latched for the revision: the reconcile
+    // tick is the retry cadence and the spawn gate prevents overlap, so
+    // a transient spawn-class failure (e.g. cargo ENOENT) recovers on a
+    // later tick instead of pinning this revision unprewarmable until a
+    // new commit lands.
+    if prior_revision == revision && matches!(prior_status, "building" | "ready" | "superseded") {
         return PrewarmDecision::AlreadyAttempted;
     }
     PrewarmDecision::Schedule
@@ -505,13 +508,17 @@ mod tests {
             prewarm_decision("running", "new", "", "", "new"),
             PrewarmDecision::AlreadyServing
         );
-        for status in ["building", "ready", "error", "superseded"] {
+        for status in ["building", "ready", "superseded"] {
             assert_eq!(
                 prewarm_decision("running", "old", "new", status, "new"),
                 PrewarmDecision::AlreadyAttempted,
                 "{status}"
             );
         }
+        assert_eq!(
+            prewarm_decision("running", "old", "new", "error", "new"),
+            PrewarmDecision::Schedule
+        );
         assert_eq!(
             prewarm_decision("running", "old", "older", "ready", "new"),
             PrewarmDecision::Schedule

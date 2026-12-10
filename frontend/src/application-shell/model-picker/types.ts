@@ -36,6 +36,7 @@ export interface ModelPickerPorts {
   brand(model: PickerModel): string; icon(brand: string, size: number): string;
   text(key: string, params?: Record<string, unknown>): string;
   select(model: PickerModel): unknown; openSettings(): void;
+  restartRuntime?: () => void;
 }
 export function isCurrentModel(model: PickerModel, selection: PickerSelection): boolean {
   if (model.model_id !== selection.modelId) return false;

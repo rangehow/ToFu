@@ -246,6 +246,7 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
     },
     icon: (brand, size) => typeof _brandSvg === 'function' ? _brandSvg(brand, size) : '', text: t,
     select: model => (model.external_runtime || model.routing_v2) ? selectModelRoute(model) : selectModel(model.model_id),
+    restartRuntime: () => { if (typeof restartServer === 'function') restartServer(); },
     openSettings: () => { if (typeof runtimeScope.openSettings === 'function') runtimeScope.openSettings(); if (typeof runtimeScope.switchSettingsTab === 'function') runtimeScope.switchSettingsTab('preset'); },
   });
   if (typeof retainedCompositionLifecycle !== 'undefined') retainedCompositionLifecycle.add(() => _modelPickerUi?.destroy());

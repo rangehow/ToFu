@@ -421,9 +421,15 @@ pub(super) async fn run_opencode_cli(routes: &NativeRoutes) -> Value {
     };
     let data_dir = routes.data_dir().to_path_buf();
     let free_ids = fetch_opencode_free_ids().await;
-    tokio::task::spawn_blocking(move || run_opencode_cli_at(&executable, &data_dir, &free_ids))
-        .await
-        .unwrap_or_else(|_| json!({"state": "unavailable"}))
+    let mut status =
+        tokio::task::spawn_blocking(move || run_opencode_cli_at(&executable, &data_dir, &free_ids))
+            .await
+            .unwrap_or_else(|_| json!({"state": "unavailable"}));
+    // The CLI can be healthy while the resident engine predates this build;
+    // surface that so the UI can offer a runtime update instead of failing
+    // silently at send time.
+    status["engineReady"] = json!(opencode_turn_ready(routes).await);
+    status
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {

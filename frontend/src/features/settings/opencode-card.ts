@@ -51,9 +51,11 @@ function createCard() {
   const actions = document.createElement('div');
   actions.className = 'oauth-provider-actions';
   const install = createButton({label: t('settings.oauthOpencodeInstallRetry'), variant: 'primary', size: 'sm', wrap: true});
+  const updateRuntime = createButton({label: t('settings.oauthOpencodeUpdateRuntime'), variant: 'primary', size: 'sm', wrap: true});
   const refresh = createButton({label: t('settings.oauthOpencodeRefresh'), size: 'sm', wrap: true});
   install.hidden = true;
-  actions.append(install, refresh);
+  updateRuntime.hidden = true;
+  actions.append(install, updateRuntime, refresh);
   header.append(icon, name, method, status, actions);
 
   const account = document.createElement('p');
@@ -64,18 +66,21 @@ function createCard() {
   installNotice.setAttribute('aria-live', 'polite');
   const setup = document.createElement('p');
   setup.className = 'oauth-provider-desc';
-  card.append(header, account, installNotice, setup);
-  return {card, status, method, account, installNotice, setup, install, refresh};
+  const stale = document.createElement('p');
+  stale.className = 'oauth-provider-desc';
+  card.append(header, account, installNotice, setup, stale);
+  return {card, status, method, account, installNotice, setup, stale, install, updateRuntime, refresh};
 }
 
 function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleScope {
   const scope = createLifecycleScope();
-  const {card, status, method, account, installNotice, setup, install, refresh} = createCard();
+  const {card, status, method, account, installNotice, setup, stale, install, updateRuntime, refresh} = createCard();
   const current = () => !scope.signal.aborted && session.isCurrent() && card.isConnected;
   const api = () => (featureRegistry.Api as {oauth: ReturnType<typeof createOauthEndpoints>}).oauth;
   let state: CardState = 'unavailable';
   let pending: 'status' | 'install' | null = null;
   let models: OpencodeModel[] = [];
+  let engineReady = true;
   let installFailed = false;
   let installMessage: (() => string) | null = null;
   // Install a missing CLI once per mount without asking, like Antigravity;
@@ -95,6 +100,11 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
       : pending === 'install' ? 'settings.oauthOpencodeInstalling' : stateLabels[state]);
     install.hidden = !(state === 'missing_cli' && installFailed);
     install.disabled = pending !== null;
+    const engineStale = state === 'ready' && !engineReady;
+    stale.hidden = !engineStale;
+    if (engineStale) stale.textContent = t('settings.oauthOpencodeEngineStale');
+    updateRuntime.hidden = !engineStale;
+    updateRuntime.disabled = pending !== null;
     refresh.disabled = pending !== null;
     account.hidden = state !== 'ready';
     if (state === 'ready') {
@@ -112,6 +122,7 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
     method.textContent = t('settings.subscriptionAccountMethodCli');
     refresh.textContent = t('settings.oauthOpencodeRefresh');
     install.textContent = t('settings.oauthOpencodeInstallRetry');
+    updateRuntime.textContent = t('settings.oauthOpencodeUpdateRuntime');
     if (installMessage) installNotice.textContent = installMessage();
     render();
   }
@@ -157,6 +168,7 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
       const result = await api().opencodeStatus({signal: scope.signal});
       if (!current()) return;
       state = (Object.hasOwn(stateLabels, result.state) ? result.state : 'unavailable') as CardState;
+      engineReady = result.engineReady !== false;
       models = Array.isArray(result.models) ? result.models : [];
       if (state === 'ready' && models.length > 0) {
         window.dispatchEvent(new CustomEvent('tofu:ext-models', {
@@ -193,6 +205,9 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
   scope.listen(window, 'tofu:language-change', translate);
   scope.listen(refresh, 'click', () => { void run('status'); });
   scope.listen(install, 'click', () => { void installCli(); });
+  scope.listen(updateRuntime, 'click', () => {
+    (globalThis as {restartServer?: () => void}).restartServer?.();
+  });
   setInstallNotice(null);
   translate();
   panel.prepend(card);

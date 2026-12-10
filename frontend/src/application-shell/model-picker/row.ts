@@ -33,8 +33,12 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
   choose.append(icon, name);
   if (model.availability === 'no_route') {
     const notice = document.createElement('span'); notice.className = 'ps-dd-provider-tag';
-    notice.textContent = ports.text('mobile.depthUnavailable');
-    choose.title = ports.text('mobile.depthNoRoute');
+    // External runtimes report no_route when the resident engine predates
+    // CLI-backed turns; say so plainly instead of the generic unavailable.
+    const outdated = model.external_runtime ? ports.text('modelPicker.runtimeOutdated') : '';
+    notice.textContent = outdated && outdated !== 'modelPicker.runtimeOutdated'
+      ? outdated : ports.text('mobile.depthUnavailable');
+    choose.title = notice.textContent;
     choose.append(notice);
   }
   row.append(choose);

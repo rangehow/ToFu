@@ -33,6 +33,7 @@ export type OpencodeState = 'unsupported' | 'missing_cli' | 'login_required' | '
 export interface OpencodeStatus {
   state: OpencodeState;
   models?: OpencodeModel[];
+  engineReady?: boolean;
 }
 export interface OpencodeInstallResult {
   provider: string;

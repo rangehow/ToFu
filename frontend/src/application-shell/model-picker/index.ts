@@ -1,6 +1,6 @@
 /** Composer model-picker composition. One DOM scope, render-local indices and provider popup; actions delegate to existing model/persistence authority. */
 import { createLifecycleScope } from '../../lifecycle';
-import { createMenuItem } from '../../ui';
+import { createButton, createMenuItem } from '../../ui';
 import { createModelPickerFilter } from './filter';
 import { planModelPicker } from './plan';
 import { createProviderMenu } from './provider-menu';
@@ -74,6 +74,19 @@ export function createModelPicker(ports: ModelPickerPorts) {
     if (!models.length) {
       const loading = document.createElement('div'); loading.className = 'ps-dd-loading'; loading.dataset.i18n = 'toolbar.loadingModels';
       loading.textContent = ports.text('toolbar.loadingModels'); root.append(loading);
+    }
+    // A CLI runtime the resident engine predates is disabled row-by-row;
+    // one banner with the fix beats N identical dead rows.
+    if (models.some(model => model.external_runtime && model.availability === 'no_route')) {
+      const banner = document.createElement('div'); banner.className = 'ps-dd-hint';
+      const text = document.createElement('span');
+      text.textContent = ports.text('modelPicker.runtimeOutdated');
+      const update = createButton({ label: ports.text('modelPicker.runtimeUpdateAction'), variant: 'primary', size: 'sm', wrap: true }, document);
+      update.onclick = event => {
+        event.stopPropagation();
+        if (!scope.signal.aborted && version === generation) { close(); ports.restartRuntime?.(); }
+      };
+      banner.append(text, update); root.append(banner);
     }
     if (plan.recents.length) { label(ports.text('toolbar.recentModels'), JSON.stringify(['recent'])); for (const model of plan.recents) root.append(row(model, JSON.stringify(['recent'])).element); }
     for (const group of plan.groups) {

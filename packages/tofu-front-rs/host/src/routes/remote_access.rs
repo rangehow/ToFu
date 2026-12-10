@@ -983,6 +983,10 @@ pub(crate) async fn hub_summary(
     let (cfg, _) = load_config(routes, owner).await?;
     let data_dir = routes.data_dir();
     let cloudflared_installed = find_binary(&data_dir, "cloudflared").is_some();
+    let local_port = routes
+        .remote_access_supervisor()
+        .map(|s| s.local_port())
+        .unwrap_or(15000);
     let runtime = match routes.remote_access_supervisor() {
         Some(sup) => sup.snapshot().await,
         None => TunnelRuntimeSnapshot {
@@ -990,11 +994,20 @@ pub(crate) async fn hub_summary(
             ..Default::default()
         },
     };
-    let public_url = runtime.public_url.clone().or_else(|| {
-        (cfg.provider == TunnelProvider::CustomUrl)
-            .then(|| cfg.custom_public_url.clone())
-            .flatten()
-    });
+    let tailscale = probe_tailscale(local_port).await;
+    let public_url = runtime
+        .public_url
+        .clone()
+        .or_else(|| {
+            (cfg.provider == TunnelProvider::CustomUrl)
+                .then(|| cfg.custom_public_url.clone())
+                .flatten()
+        })
+        .or_else(|| {
+            (cfg.provider == TunnelProvider::Tailscale)
+                .then(|| tailscale.suggested_url.clone())
+                .flatten()
+        });
     let active = runtime.state == TunnelState::Running && public_url.is_some();
     Ok(RemoteAccessHubSummary {
         active,
@@ -1006,7 +1019,7 @@ pub(crate) async fn hub_summary(
         },
         public_url,
         cloudflared_installed,
-        tailscale_running: false,
+        tailscale_running: tailscale.running,
     })
 }
 
@@ -1507,19 +1520,29 @@ async fn serve(
             .filter(|s| !s.is_empty())
             .map(normalize_public_url)
             .transpose();
+        let local_port = routes
+            .remote_access_supervisor()
+            .map(|s| s.local_port())
+            .unwrap_or(15000);
         let target_url = match explicit_url {
             Ok(Some(u)) => u,
-            Ok(None) => match runtime_url.or(cfg.custom_public_url) {
-                Some(u) => u,
-                None => {
-                    return v4_bad_request(
-                        method,
-                        "Start a public tunnel or configure a public URL before generating a mobile login QR.",
-                        path,
-                        request_id,
-                    )
+            Ok(None) => {
+                let candidate = match runtime_url.or(cfg.custom_public_url) {
+                    Some(u) => Some(u),
+                    None => probe_tailscale(local_port).await.suggested_url,
+                };
+                match candidate {
+                    Some(u) => u,
+                    None => {
+                        return v4_bad_request(
+                            method,
+                            "Start a public tunnel or configure a public URL before generating a mobile login QR.",
+                            path,
+                            request_id,
+                        )
+                    }
                 }
-            },
+            }
             Err(e) => return v4_bad_request(method, e, path, request_id),
         };
         let ttl_days = parsed

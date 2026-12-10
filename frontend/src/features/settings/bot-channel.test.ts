@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { BotAccountView, ChannelThreadPage, OutboxPage } from '../../api/channels.generated';
+import type { AuditPage, BotAccountView, ChannelThreadPage, OutboxPage } from '../../api/channels.generated';
 import zh from '../../i18n/locales/zh.json';
 
 const runtime = vi.hoisted(() => ({ Api: undefined as unknown }));
@@ -54,6 +54,29 @@ const outbox: OutboxPage = {
   ],
 };
 
+const auditPage: AuditPage = {
+  items: [
+    {
+      id: 'aud1',
+      thread: 'wecom:gid:mzxw6',
+      threadTitle: '项目群',
+      text: '[Tofu 代发] 已同步进度。',
+      replyTo: null,
+      state: 'sent',
+      origin: { kind: 'tool', conversationId: 'router-conv', turnId: 't1' },
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_000_000,
+      externalId: 'ext-1',
+      error: null,
+      attachments: [],
+      approvalCode: '',
+      authority: 'third_party',
+      decision: { kind: 'approved', by: 'owner_settings', atMs: 1_700_000_000_000, turnId: '' },
+    },
+  ],
+  nextBefore: '1700000000000:aud1',
+};
+
 function fakeApi(view: BotAccountView = account()) {
   return {
     channels: {
@@ -63,6 +86,10 @@ function fakeApi(view: BotAccountView = account()) {
       updateBotThread: vi.fn(async () => threads.items[1]),
       outbox: vi.fn(async (channel: string) => ({
         items: outbox.items.filter((item) => item.thread.startsWith(`${channel}:`)),
+      })),
+      audit: vi.fn(async (channel: string) => ({
+        items: auditPage.items.filter((item) => item.thread.startsWith(`${channel}:`)),
+        nextBefore: channel === 'wecom' ? auditPage.nextBefore : null,
       })),
       approveOutbox: vi.fn(async () => outbox.items[0]),
       discardOutbox: vi.fn(async () => outbox.items[0]),
@@ -126,10 +153,13 @@ describe('bot platform settings panels', () => {
       .toEqual(['settings.bots.wecom.step1', 'settings.bots.wecom.step2', 'settings.bots.wecom.step3']);
     expect(text).toContain('项目群');
     expect(text).toContain('[Tofu 代发] 周报已发出。');
+    expect(text).toContain('settings.channels.approvalCode:{"code":"0A1B2C"}');
+    expect(text).toContain('[Tofu 代发] 已同步进度。');
     expect(text).not.toContain('qq only');
     expect(text).not.toContain(WECHAT_HINT);
     expect(api.channels.botAccount).toHaveBeenCalledWith('wecom', expect.anything());
     expect(api.channels.outbox).toHaveBeenCalledWith('wecom', expect.anything());
+    expect(api.channels.audit).toHaveBeenCalledWith('wecom', '', expect.anything());
     // The command chat's mode is fixed; other chats get a mode and a reply policy select.
     const rows = [...root().querySelectorAll('.channel-row')];
     expect(rows).toHaveLength(2);

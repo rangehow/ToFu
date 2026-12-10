@@ -9,8 +9,12 @@ use tokio::sync::Mutex as AsyncMutex;
 
 const CHANNEL: &str = "office";
 const TASK: &str = "__office__";
+const BUSY: &str = "busy";
 const REPORTS: &str = "coordinator_reports";
+const DECISIONS: &str = "decisions";
+const DOCUMENTS: &str = "documents";
 const BOARDS: &str = "coordinator_boards";
+const ALARMS: &str = "alarms";
 
 struct Baseline {
     stream: String,
@@ -198,18 +202,29 @@ impl OfficeReports {
             });
         }
         let baseline = baseline.as_ref().expect("initialized Office baseline");
+        let p = &baseline.projection;
+        let facts: Vec<&Value> = p
+            .busy
+            .facts
+            .values()
+            .chain(p.boards.facts.values())
+            .chain(p.reports.facts.values())
+            .chain(p.decisions.facts.values())
+            .chain(p.documents.facts.values())
+            .chain(p.alarms.facts.values())
+            .collect();
         Ok(json!({
             "contract": "tofu.office-facts/v1",
             "streamId": baseline.stream,
             "seq": baseline.sequence,
-            "facts": baseline.projection.boards.facts.values().chain(baseline.projection.reports.facts.values()).collect::<Vec<_>>(),
+            "facts": facts,
             "coverage": {
-                "busy": "unsupported",
-                "reports": baseline.projection.reports.coverage,
-                "decisions": "unsupported",
-                "documents": "unsupported",
-                "boards": baseline.projection.boards.coverage,
-                "alarms": "unsupported",
+                "busy": p.busy.coverage,
+                "reports": p.reports.coverage,
+                "decisions": p.decisions.coverage,
+                "documents": p.documents.coverage,
+                "boards": p.boards.coverage,
+                "alarms": p.alarms.coverage,
             }
         }))
     }
@@ -218,17 +233,41 @@ impl OfficeReports {
 impl Baseline {
     fn commit(&mut self, routes: &NativeRoutes, owner: i64, mut next: OfficeProjection) {
         let old = &self.projection;
+        let busy_available = next.busy.coverage != "unavailable";
         let reports_available = next.reports.coverage != "unavailable";
+        let decisions_available = next.decisions.coverage != "unavailable";
+        let documents_available = next.documents.coverage != "unavailable";
         let boards_available = next.boards.coverage != "unavailable";
+        let alarms_available = next.alarms.coverage != "unavailable";
         let mut groups = Map::new();
+        if busy_available {
+            groups.insert(BUSY.into(), json!(next.busy.facts));
+        }
         if reports_available {
             groups.insert(REPORTS.into(), json!(next.reports.facts));
+        }
+        if decisions_available {
+            groups.insert(DECISIONS.into(), json!(next.decisions.facts));
+        }
+        if documents_available {
+            groups.insert(DOCUMENTS.into(), json!(next.documents.facts));
         }
         if boards_available {
             groups.insert(BOARDS.into(), json!(next.boards.facts));
         }
-        let mut current: BTreeMap<_, _> =
-            old.reports.facts.iter().chain(&old.boards.facts).collect();
+        if alarms_available {
+            groups.insert(ALARMS.into(), json!(next.alarms.facts));
+        }
+        let mut current: BTreeMap<_, _> = old
+            .busy
+            .facts
+            .iter()
+            .chain(&old.reports.facts)
+            .chain(&old.decisions.facts)
+            .chain(&old.documents.facts)
+            .chain(&old.boards.facts)
+            .chain(&old.alarms.facts)
+            .collect();
         if boards_available {
             // An identical wire revision in a new binding still means the board changed.
             for (key, binding) in &next.board_bindings {
@@ -246,15 +285,34 @@ impl Baseline {
             &json!({
                 "facts": current,
                 "groups_index": {
+                    (BUSY): old.busy.facts.keys().collect::<Vec<_>>(),
                     (REPORTS): old.reports.facts.keys().collect::<Vec<_>>(),
+                    (DECISIONS): old.decisions.facts.keys().collect::<Vec<_>>(),
+                    (DOCUMENTS): old.documents.facts.keys().collect::<Vec<_>>(),
                     (BOARDS): old.boards.facts.keys().collect::<Vec<_>>(),
+                    (ALARMS): old.alarms.facts.keys().collect::<Vec<_>>(),
                 },
                 "groups": groups,
             }),
         )
         .expect("Office facts use the shared projection");
+        if !busy_available {
+            std::mem::swap(&mut next.busy.facts, &mut self.projection.busy.facts);
+        }
         if !reports_available {
             std::mem::swap(&mut next.reports.facts, &mut self.projection.reports.facts);
+        }
+        if !decisions_available {
+            std::mem::swap(
+                &mut next.decisions.facts,
+                &mut self.projection.decisions.facts,
+            );
+        }
+        if !documents_available {
+            std::mem::swap(
+                &mut next.documents.facts,
+                &mut self.projection.documents.facts,
+            );
         }
         if !boards_available {
             std::mem::swap(&mut next.boards.facts, &mut self.projection.boards.facts);
@@ -262,6 +320,9 @@ impl Baseline {
                 &mut next.board_bindings,
                 &mut self.projection.board_bindings,
             );
+        }
+        if !alarms_available {
+            std::mem::swap(&mut next.alarms.facts, &mut self.projection.alarms.facts);
         }
         self.projection = next;
         let Some(hub) = routes.push_hub() else {

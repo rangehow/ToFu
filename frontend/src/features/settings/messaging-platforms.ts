@@ -15,6 +15,7 @@
  * Dependencies: the `Api.channels` facade, the coalesced server config read
  * (飞书 status), tab-activation, panel-read-session, i18n.
  */
+import { apiFailure } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
 import type { AccountState } from '../../api/channels.generated';
@@ -25,7 +26,7 @@ import { activateIndependentSettingsTab } from './tab-activation';
 
 export const MESSAGING_PLATFORMS = ['feishu', 'dx', 'github', 'wecom', 'qq', 'wechat'] as const;
 export type MessagingPlatform = typeof MESSAGING_PLATFORMS[number];
-export type PlatformSummary = 'connected' | 'connecting' | 'attention' | 'disabled' | 'notSetUp';
+export type PlatformSummary = 'connected' | 'connecting' | 'attention' | 'disabled' | 'notSetUp' | 'unavailable';
 
 const CONNECTING = new Set<AccountState>(['starting', 'authorizing', 'disconnected']);
 
@@ -68,11 +69,20 @@ export function mountMessagingPlatforms(): void {
   }
 }
 
+function isUnavailableChannelError(error: unknown): boolean {
+  const failure = apiFailure(error);
+  if (failure.status === 409) return true;
+  const code = typeof failure.code === 'string' ? failure.code : '';
+  return code === 'unavailable' || code.endsWith('_unavailable');
+}
+
 function setStatus(platform: MessagingPlatform, summary: PlatformSummary): void {
   const node = document.getElementById(`msgPlatformStatus_${platform}`);
   if (!node) return;
   node.dataset.state = summary;
-  node.textContent = t(`settings.messaging.status.${summary}` as const);
+  node.textContent = summary === 'unavailable'
+    ? t('settings.dbStateDown')
+    : t(`settings.messaging.status.${summary}` as const);
 }
 
 function channelsApi(): ChannelsEndpoints | null {
@@ -84,7 +94,10 @@ function refreshStatuses(): void {
   const current = () => !session || session.isCurrent();
   const signal = session?.scope.signal;
   const apply = (platform: MessagingPlatform, read: Promise<PlatformSummary>) => {
-    void read.then((summary) => { if (current()) setStatus(platform, summary); }, () => undefined);
+    void read.then(
+      (summary) => { if (current()) setStatus(platform, summary); },
+      (error) => { if (current() && isUnavailableChannelError(error)) setStatus(platform, 'unavailable'); },
+    );
   };
   void loadServerConfig(session).then((cfg) => {
     if (!cfg || !current()) return;

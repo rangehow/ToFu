@@ -162,7 +162,19 @@ async fn update_antigravity_binding(
     use super::oauth::AntigravityCliOperation;
 
     let clear_missing_cli = matches!(operation, AntigravityCliOperation::Probe);
+    let probe_like = matches!(
+        operation,
+        AntigravityCliOperation::Probe | AntigravityCliOperation::Logout
+    );
     let mut result = super::oauth::run_antigravity_cli(routes, operation).await;
+    if probe_like {
+        // This mutation just paid for a fresh probe; the settings-status
+        // cache must not keep serving the pre-mutation answer.
+        routes
+            .ext_cli_probes
+            .store_antigravity(result.clone())
+            .await;
+    }
     let ready = match result["state"].as_str() {
         Some("ready") => true,
         Some("login_required") => false,
@@ -818,6 +830,7 @@ pub(crate) async fn handle(
                     } else {
                         json!({"state":"unsupported"})
                     };
+                    routes.ext_cli_probes.invalidate_antigravity().await;
                     return Some(v4_json_response(
                         method,
                         StatusCode::OK,
@@ -833,6 +846,7 @@ pub(crate) async fn handle(
                     } else {
                         json!({"provider":"antigravity","status":"failed","reason":"install_failed"})
                     };
+                    routes.ext_cli_probes.invalidate_antigravity().await;
                     return Some(v4_json_response(
                         method,
                         StatusCode::OK,
@@ -848,6 +862,7 @@ pub(crate) async fn handle(
                     } else {
                         json!({"provider":"opencode","status":"failed","reason":"install_failed"})
                     };
+                    routes.ext_cli_probes.invalidate_opencode().await;
                     return Some(v4_json_response(
                         method,
                         StatusCode::OK,

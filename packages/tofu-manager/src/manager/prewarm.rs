@@ -41,6 +41,9 @@ pub(super) struct PrewarmGate {
     inhibit: usize,
     cancel: Option<Arc<AtomicBool>>,
     handle: Option<JoinHandle<()>>,
+    /// Committed revision the active prewarm is building, so a restart for
+    /// the same revision can join it instead of cancelling and rebuilding.
+    revision: Option<String>,
 }
 
 /// Exclusive preparation guard held by `LifecycleManager::restart`.
@@ -62,6 +65,13 @@ impl Drop for RestartPreparationGuard<'_> {
             .unwrap_or_else(|error| error.into_inner());
         gate.inhibit = gate.inhibit.saturating_sub(1);
     }
+}
+
+/// A restart joins (rather than cancels) an active prewarm only when the
+/// prewarm is building exactly the committed revision the restart will
+/// resolve and serve.
+fn restart_joins_prewarm(prewarm_revision: Option<&str>, head: Option<&str>) -> bool {
+    matches!((prewarm_revision, head), (Some(revision), Some(head)) if revision == head)
 }
 
 fn source_head(root: &Path) -> Option<String> {
@@ -120,18 +130,30 @@ impl LifecycleManager {
     /// cancelled subprocess holding `.gate.lock` or cargo locks) to exit
     /// completely, inhibit new prewarms, and acquire `restart_preparation`.
     pub(super) fn acquire_restart_preparation(&self) -> RestartPreparationGuard<'_> {
-        let active = {
+        let (cancel, handle, revision) = {
             let mut gate = self
                 .prewarm_gate
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             gate.inhibit = gate.inhibit.saturating_add(1);
-            (gate.cancel.take(), gate.handle.take())
+            (gate.cancel.take(), gate.handle.take(), gate.revision.take())
         };
-        if let Some(cancel) = active.0 {
-            cancel.store(true, Ordering::SeqCst);
+        // A prewarm building the revision this restart will serve is not
+        // wasted work: join it and let the restart reuse its cached
+        // generation instead of cancelling minutes of compilation and
+        // rebuilding the same binaries synchronously (the old worker kept
+        // serving throughout either way, so joining costs no downtime).
+        // Any other revision is stale for this restart and is cancelled.
+        let join_same_revision = restart_joins_prewarm(
+            revision.as_deref(),
+            source_head(&self.source_root).as_deref(),
+        );
+        if !join_same_revision {
+            if let Some(cancel) = cancel {
+                cancel.store(true, Ordering::SeqCst);
+            }
         }
-        if let Some(handle) = active.1 {
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
         let lock = self
@@ -153,7 +175,9 @@ impl LifecycleManager {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             gate.inhibit = gate.inhibit.saturating_add(1);
-            (gate.cancel.take(), gate.handle.take())
+            let active = (gate.cancel.take(), gate.handle.take());
+            gate.revision = None;
+            active
         };
         if let Some(cancel) = active.0 {
             cancel.store(true, Ordering::SeqCst);
@@ -175,6 +199,7 @@ impl LifecycleManager {
         {
             gate.cancel = None;
             gate.handle = None;
+            gate.revision = None;
         }
     }
 
@@ -258,6 +283,7 @@ impl LifecycleManager {
             Ok(handle) => {
                 gate.cancel = Some(cancel);
                 gate.handle = Some(handle);
+                gate.revision = Some(revision.clone());
             }
             Err(error) => {
                 let mut s = self.lock();
@@ -331,6 +357,33 @@ impl LifecycleManager {
                 return;
             }
         }
+        // Cancel a build whose revision stops being HEAD promptly instead
+        // of compiling a generation no restart will ever select. Commits
+        // can land faster than a full generation build; without this every
+        // landing queued another minutes-long stale build behind the last.
+        let watch_stop = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let root = self.source_root.clone();
+            let expected = revision.clone();
+            let cancel = Arc::clone(&cancel);
+            let stop = Arc::clone(&watch_stop);
+            std::thread::Builder::new()
+                .name("tofu-prewarm-head-watch".to_string())
+                .spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        match source_head(&root) {
+                            Some(head) if head == expected => {}
+                            Some(_) => {
+                                cancel.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                            None => return,
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                })
+                .ok()
+        };
         let began = Instant::now();
         let result = (|| -> Result<String, String> {
             let (server_env, port) = {
@@ -364,9 +417,22 @@ impl LifecycleManager {
             }
             Ok(runtime.generation)
         })();
+        watch_stop.store(true, Ordering::SeqCst);
+        if let Some(watcher) = watcher {
+            let _ = watcher.join();
+        }
         let seconds = (began.elapsed().as_secs_f64() * 10.0).round() / 10.0;
         match result {
             Ok(generation) => {
+                if matches!(source_head(&self.source_root), Some(head) if head != revision) {
+                    self.finish_prewarm(
+                        &revision,
+                        "superseded",
+                        None,
+                        "checkout moved during prewarm",
+                    );
+                    return;
+                }
                 self.finish_prewarm(&revision, "ready", Some((generation.as_str(), seconds)), "");
                 crate::mlog!(
                     Info,
@@ -450,6 +516,15 @@ mod tests {
             prewarm_decision("running", "old", "older", "ready", "new"),
             PrewarmDecision::Schedule
         );
+    }
+
+    #[test]
+    fn restart_joins_only_a_prewarm_for_the_current_head() {
+        assert!(restart_joins_prewarm(Some("abc"), Some("abc")));
+        assert!(!restart_joins_prewarm(Some("abc"), Some("def")));
+        assert!(!restart_joins_prewarm(Some("abc"), None));
+        assert!(!restart_joins_prewarm(None, Some("abc")));
+        assert!(!restart_joins_prewarm(None, None));
     }
 
     #[test]

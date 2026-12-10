@@ -85,6 +85,58 @@ pub(super) async fn status(
     }
 }
 
+/// Per-workspace Git evidence for one row: the dirty report already parsed
+/// into its wire shape, plus the raw checkpoint diff text. Rows that need
+/// neither carry `None` and keep the unscanned default in the assembly loop.
+type RowEvidence = Option<(Value, Option<String>)>;
+
+fn is_active_status(status: &str) -> bool {
+    matches!(
+        status,
+        "running" | "checkpointed" | "ready" | "integrating" | "quarantined" | "failed"
+    )
+}
+
+/// Compute every workspace's porcelain + checkpoint-diff evidence
+/// concurrently. These are independent read-only Git subprocesses; running
+/// them serially made this status read linear in the number of registered
+/// workspaces (hundreds of subprocess spawns), so the dashboard poll could
+/// not finish inside any client deadline. Handles are joined in spawn
+/// order, so the evidence stays aligned with the rows it was built from.
+fn row_evidence(rows: &[Value], root: &str, inventory_paths: &HashSet<&str>) -> Vec<RowEvidence> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                scope.spawn(move || -> RowEvidence {
+                    let workspace = row["workspace_path"].as_str()?;
+                    let status = row["state"].as_str()?;
+                    if !is_active_status(status) {
+                        return None;
+                    }
+                    let mut dirty = json!({"modified":0,"deleted":0,"untracked":0,"total":0,"scanned":false,"timedOut":false});
+                    if Path::new(workspace).is_dir() && inventory_paths.contains(workspace) {
+                        if let Ok(report) = integration_porcelain(Path::new(workspace)) {
+                            dirty = ic_parse_porcelain_z(&report);
+                        }
+                    }
+                    let diff = integration_checkpoint_diff(
+                        Path::new(root),
+                        row["base_sha"].as_str().unwrap_or_default(),
+                        row["checkpoint_sha"].as_str().unwrap_or_default(),
+                    )
+                    .ok();
+                    Some((dirty, diff))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().ok().flatten())
+            .collect()
+    })
+}
+
 fn project_status(git: &Value, state: &Value, owner: i64, autorun: bool) -> Option<Value> {
     let root = git["root"].as_str()?;
     let inventory = ic_parse_worktree_inventory(git["worktrees"].as_str()?);
@@ -92,26 +144,27 @@ fn project_status(git: &Value, state: &Value, owner: i64, autorun: bool) -> Opti
         .iter()
         .filter_map(|item| item["path"].as_str())
         .collect();
+    let rows = state["rows"].as_array()?;
+    let evidence = row_evidence(rows, root, &inventory_paths);
     let mut registered = HashSet::new();
     let mut counts = BTreeMap::<&str, usize>::new();
     let mut workspaces = Vec::new();
     let gate = git["integrationGate"].as_str();
     let mut unscanned = 0;
-    for row in state["rows"].as_array()? {
+    for (index, row) in rows.iter().enumerate() {
         if row["user_id"] != owner || row["project_root"] != root {
             return None;
         }
         let workspace = row["workspace_path"].as_str()?;
         let status = row["state"].as_str()?;
         let exist = Path::new(workspace).is_dir();
-        let active = matches!(
-            status,
-            "running" | "checkpointed" | "ready" | "integrating" | "quarantined" | "failed"
-        );
+        let active = is_active_status(status);
         let mut dirty = json!({"modified":0,"deleted":0,"untracked":0,"total":0,"scanned":false,"timedOut":false});
-        if active && exist && inventory_paths.contains(workspace) {
-            if let Ok(report) = integration_porcelain(Path::new(workspace)) {
-                dirty = ic_parse_porcelain_z(&report);
+        let mut diff = None;
+        if active {
+            if let Some((scanned_dirty, scanned_diff)) = &evidence[index] {
+                dirty = scanned_dirty.clone();
+                diff = scanned_diff.clone();
             }
         }
         if active && dirty["scanned"] != true {
@@ -120,15 +173,6 @@ fn project_status(git: &Value, state: &Value, owner: i64, autorun: bool) -> Opti
         registered.insert(workspace);
         *counts.entry(status).or_default() += 1;
         let origin = &row["origin"];
-        let diff = active
-            .then(|| {
-                integration_checkpoint_diff(
-                    Path::new(root),
-                    row["base_sha"].as_str().unwrap_or_default(),
-                    row["checkpoint_sha"].as_str().unwrap_or_default(),
-                )
-            })
-            .and_then(Result::ok);
         // Match the existing integration status file-list bound while counting every file.
         let diffstat = ic_parse_numstat(diff.as_deref().unwrap_or_default(), 200);
         workspaces.push(json!({

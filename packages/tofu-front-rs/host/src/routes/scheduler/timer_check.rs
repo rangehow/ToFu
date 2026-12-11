@@ -55,18 +55,68 @@ pub(super) async fn check_paid_model(
     timer_id: &str,
     timer: &Value,
 ) -> Result<Option<Value>, TaskExecutionFailure> {
+    if tofu_contracts::timer_management::model_check_instruction(timer).is_none() {
+        return Ok(None);
+    }
+    let paid_billing = !principal.via_open_mode
+        && !principal.account_user_id.is_empty()
+        && crate::routes::billing::billing_enabled(&routes.data_dir());
+    if paid_billing {
+        if let Some(result) = recover_paid_model(routes, principal, owner, timer_id, timer).await? {
+            return Ok(Some(result));
+        }
+    }
+    // Allow personal/open-mode model-check timers using an unbilled wallet (`""`)
+    // instead of returning 503 when billing is off or open mode is active.
+    let wallet = if paid_billing {
+        principal.account_user_id.clone()
+    } else {
+        String::new()
+    };
+    let tenant = principal.tenant_id.clone().unwrap_or_default();
+    evaluate_model_timer(routes, owner, tenant, wallet, timer_id, timer).await
+}
+
+/// Evaluate a due model-check timer from the background timer loop in
+/// personal/open mode (unbilled). Hosted billed deployments with authenticated
+/// owner credentials require an authenticated wallet principal and are skipped.
+pub(super) async fn check_model_background(
+    routes: &NativeRoutes,
+    owner: u64,
+    timer_id: &str,
+    timer: &Value,
+) -> Result<Option<Value>, TaskExecutionFailure> {
+    if tofu_contracts::timer_management::model_check_instruction(timer).is_none() {
+        return Ok(None);
+    }
+    if crate::routes::billing::billing_enabled(&routes.data_dir()) {
+        let mut cred_query = Map::new();
+        cred_query.insert("owner_user_id".into(), json!(owner));
+        cred_query.insert("tenant_id".into(), json!(""));
+        let has_credentials = routes
+            .query("credential.exists", cred_query)
+            .await
+            .ok()
+            .and_then(|res| res.get("exists").and_then(Value::as_bool))
+            .unwrap_or(false);
+        if has_credentials {
+            return Ok(None);
+        }
+    }
+    evaluate_model_timer(routes, owner, String::new(), String::new(), timer_id, timer).await
+}
+
+async fn evaluate_model_timer(
+    routes: &NativeRoutes,
+    owner: u64,
+    tenant: String,
+    wallet: String,
+    timer_id: &str,
+    timer: &Value,
+) -> Result<Option<Value>, TaskExecutionFailure> {
     let Some(instruction) = tofu_contracts::timer_management::model_check_instruction(timer) else {
         return Ok(None);
     };
-    if let Some(result) = recover_paid_model(routes, principal, owner, timer_id, timer).await? {
-        return Ok(Some(result));
-    }
-    if principal.via_open_mode
-        || principal.account_user_id.is_empty()
-        || !crate::routes::billing::billing_enabled(&routes.data_dir())
-    {
-        return Ok(None);
-    }
     let Some(executor) = routes.task_execution().cloned() else {
         return Ok(None);
     };
@@ -121,19 +171,21 @@ pub(super) async fn check_paid_model(
     let Some(poll_count) = timer["poll_count"].as_i64() else {
         return Ok(None);
     };
+    let margin = if wallet.is_empty() {
+        0.0
+    } else {
+        crate::routes::billing::read_default_margin(&routes.data_dir())
+    };
     let request = PaidTimerCheckRequest {
         owner,
-        tenant: principal.tenant_id.clone().unwrap_or_default(),
+        tenant,
         timer: timer_id.to_owned(),
         model,
         preferred_provider,
         offering: reference_text("offering_id").map(str::to_owned),
         instruction: instruction.to_owned(),
         poll_count,
-        billing: CompactionBilling {
-            wallet: principal.account_user_id.clone(),
-            margin: crate::routes::billing::read_default_margin(&routes.data_dir()),
-        },
+        billing: CompactionBilling { wallet, margin },
     };
     tokio::task::spawn_blocking(move || executor.check_paid_timer(request))
         .await

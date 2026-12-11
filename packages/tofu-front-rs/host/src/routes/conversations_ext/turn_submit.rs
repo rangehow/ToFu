@@ -19,7 +19,7 @@ use tofu_conversation_sync::workspace::resolve_workspace_config;
 
 use super::turn_references::owned_references;
 use super::*;
-use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code};
+use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code, RouteStorageError};
 use tofu_oauth::antigravity;
 
 /// A validated external-runtime Turn selection admitted by turn submit.
@@ -201,6 +201,7 @@ struct TextInput<'a> {
     images: Option<&'a Value>,
     videos: Option<&'a Value>,
     folder_id: Option<&'a Value>,
+    origin: Option<&'a Value>,
 }
 
 fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
@@ -220,12 +221,14 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             images: None,
             videos: None,
             folder_id: None,
+            origin: None,
         });
     } else {
         let input = input.as_object()?;
         if input.iter().any(|(key, value)| match key.as_str() {
             "content" | "text" | "timestamp" | "createdAt" | "_msgId" | "ctx" | "_ctx"
             | "replyQuotes" | "convRefs" | "attachments" | "videos" => false,
+            "origin" => !value.is_null() && !value.is_object(),
             "role" => value != "user",
             "type" => value != "text" && value != "message",
             // The composer stamps the selected sidebar folder on the message;
@@ -257,8 +260,60 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             images: input.get("images"),
             videos: input.get("videos"),
             folder_id: input.get("folderId").filter(|folder| !folder.is_null()),
+            origin: input.get("origin").filter(|origin| origin.is_object()),
         })
     }
+}
+
+fn normalize_turn_origin(
+    top_origin: Option<&Value>,
+    input_origin: Option<&Value>,
+    config_origin: Option<&Value>,
+) -> Option<Value> {
+    let source = top_origin
+        .or(input_origin)
+        .or(config_origin)
+        .and_then(Value::as_object)?;
+    let mut out = Map::new();
+    if let Some(initiator) = source
+        .get("initiator")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 64)
+    {
+        out.insert("initiator".into(), Value::String(initiator.to_owned()));
+    }
+    if let Some(channel) = source.get("channel").and_then(Value::as_object) {
+        let mut ch = Map::new();
+        for key in ["channel", "thread", "title"] {
+            if let Some(val) = channel
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 512)
+            {
+                ch.insert(key.into(), Value::String(val.to_owned()));
+            }
+        }
+        if let Some(event_ids) = channel.get("eventIds").and_then(Value::as_array) {
+            let clean_ids: Vec<Value> = event_ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+                .map(|s| Value::String(s.to_owned()))
+                .collect();
+            if !clean_ids.is_empty() {
+                ch.insert("eventIds".into(), Value::Array(clean_ids));
+            }
+        }
+        if !ch.is_empty() {
+            out.entry("initiator".to_owned())
+                .or_insert_with(|| Value::String("human".to_owned()));
+            out.insert("channel".into(), Value::Object(ch));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
 }
 
 pub(super) fn valid_reply_quotes(value: &Value) -> bool {
@@ -372,12 +427,62 @@ pub(crate) fn verify_managed_owner_workspace(
 ) -> Option<PathBuf> {
     let owner = i64::try_from(owner).ok()?;
     let tenant = attended_tenant(routes, principal, owner).ok()?;
+    verify_managed_owner_workspace_with_tenant(
+        routes,
+        tenant.as_deref(),
+        config,
+        owner,
+        conversation,
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_managed_owner_workspace_for_owner(
+    routes: &NativeRoutes,
+    config: &Map<String, Value>,
+    owner: u64,
+    conversation: &str,
+) -> Option<PathBuf> {
+    let owner_i64 = i64::try_from(owner).ok()?;
+    let tenant = if let Some(bound_owner) = routes.store.bound_sqlite_owner() {
+        if owner != bound_owner {
+            return None;
+        }
+        None
+    } else {
+        routes.store.bound_tenant_id().map(|id| id.to_string())
+    };
+    verify_managed_owner_workspace_with_tenant(
+        routes,
+        tenant.as_deref(),
+        config,
+        owner_i64,
+        conversation,
+    )
+}
+
+#[cfg(unix)]
+fn verify_managed_owner_workspace_with_tenant(
+    routes: &NativeRoutes,
+    tenant: Option<&str>,
+    config: &Map<String, Value>,
+    owner: i64,
+    conversation: &str,
+) -> Option<PathBuf> {
     let identity = validate_restore_execution_identity(identity_contract(), config, owner).ok()?;
-    if identity["kind"] != "user" || identity["tenant_id"] != json!(tenant) {
+    if identity["kind"] != "user" {
+        return None;
+    }
+    let resolved_tenant = match tenant {
+        Some(t) => Some(t.to_owned()),
+        None if routes.store.bound_sqlite_owner().is_some() => None,
+        None => identity["tenant_id"].as_str().map(str::to_owned),
+    };
+    if identity["tenant_id"] != json!(resolved_tenant) {
         return None;
     }
     let root = routes.data_dir().canonicalize().ok()?;
-    let tenant_root = workspace_runtime_root(&root, tenant.as_deref());
+    let tenant_root = workspace_runtime_root(&root, resolved_tenant.as_deref());
     tofu_conversation_sync::workspace::verify_workspace_binding(
         config,
         tenant_root.to_str()?,
@@ -616,15 +721,26 @@ pub(super) async fn submit(
     let Some(config) = parsed.get("config").and_then(Value::as_object) else {
         return bad_request("config object required");
     };
+    let inject_mode = match parsed.get("injectMode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "default" | "normal" => None,
+            "steer" => Some("steer"),
+            "queue" => Some("queue"),
+            _ => return bad_request("Invalid injectMode: expected 'steer' or 'queue'"),
+        },
+        Some(_) => return bad_request("injectMode must be a string"),
+    };
     if parsed.iter().any(|(key, value)| match key.as_str() {
         "commandId" | "config" | "message" | "inputTurn" | "conversation" | "parentTurnId"
-        | "laneId" => false,
+        | "laneId" | "injectMode" => false,
+        "origin" => !value.is_null() && !value.is_object(),
         "actor" => value != "assistant",
         "kind" => value != "reply",
         "inputActor" => value != "human",
         "inputKind" => value != "input",
         "requireParentIsLaneTail" | "requireParentNotStopped" => !value.is_boolean(),
-        "runId" | "injectMode" => meaningful(value),
+        "runId" => meaningful(value),
         _ => true,
     }) {
         return unsupported("This Turn requires its declared execution owner");
@@ -649,10 +765,16 @@ pub(super) async fn submit(
         images,
         videos,
         folder_id,
+        origin: input_origin,
     }) = text_input(&parsed)
     else {
         return unsupported("This Turn input requires its declared execution owner");
     };
+    let turn_origin = normalize_turn_origin(
+        parsed.get("origin").filter(|v| v.is_object()),
+        input_origin,
+        config.get("origin").filter(|v| v.is_object()),
+    );
     if quotes.is_some_and(|quotes| !valid_reply_quotes(quotes)) {
         return bad_request("replyQuotes must be an array of strings");
     }
@@ -1093,9 +1215,15 @@ pub(super) async fn submit(
         }
         config.insert(COORDINATOR_REPORT_SCOPE.into(), scope);
     }
+    if let Some(origin) = &turn_origin {
+        config.insert("origin".into(), origin.clone());
+    }
     let mut input_projection = json!({
         "role":"user","content":text,"timestamp":request_started_at_ms,"_msgId":command,
     });
+    if let Some(origin) = &turn_origin {
+        input_projection["origin"] = origin.clone();
+    }
     if let Some(quotes) = quotes.filter(|quotes| meaningful(quotes)) {
         input_projection["replyQuotes"] = quotes.clone();
     }
@@ -1126,6 +1254,79 @@ pub(super) async fn submit(
                 .collect(),
         );
     }
+
+    if inject_mode == Some("queue") {
+        return enqueue_turn_input(
+            routes,
+            method,
+            path,
+            request_id,
+            owner,
+            conversation_id,
+            &command,
+            &input_projection,
+            &config,
+            request_started_at_ms,
+            false,
+        )
+        .await;
+    }
+
+    if inject_mode == Some("steer") {
+        if let Some((attempt_id, task_id)) =
+            find_active_steerable_attempt(routes, owner, conversation_id).await
+        {
+            match commit_live_steer(
+                routes,
+                owner,
+                conversation_id,
+                &attempt_id,
+                &task_id,
+                &command,
+                text,
+                input_projection.get("images"),
+                turn_origin.as_ref(),
+            )
+            .await
+            {
+                Ok(result) => {
+                    routes.notify_conv_changed(owner, conversation_id, None, false);
+                    return v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({
+                            "steered": true,
+                            "injectMode": "steer",
+                            "attemptId": attempt_id,
+                            "taskId": task_id,
+                            "conversationId": conversation_id,
+                            "commandId": command,
+                            "result": result,
+                        }),
+                        request_id,
+                    );
+                }
+                Err(_) => {
+                    // Steer window closed or attempt transitioned; fall back cleanly to queue.
+                    return enqueue_turn_input(
+                        routes,
+                        method,
+                        path,
+                        request_id,
+                        owner,
+                        conversation_id,
+                        &command,
+                        &input_projection,
+                        &config,
+                        request_started_at_ms,
+                        true,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     let mut payload = plan["pairKwargs"].as_object().cloned().unwrap_or_default();
     if plan_mode {
         payload.insert(
@@ -1136,7 +1337,7 @@ pub(super) async fn submit(
     payload.extend(Map::from_iter([
         ("conversation_id".into(), json!(conversation_id)),
         ("user_id".into(), json!(owner)),
-        ("input_projection".into(), input_projection),
+        ("input_projection".into(), input_projection.clone()),
         ("dispatch_worker".into(), json!(true)),
         ("require_new_conversation".into(), json!(document.is_none())),
         ("require_lane_idle".into(), json!(true)),
@@ -1179,6 +1380,55 @@ pub(super) async fn submit(
             v4_json_response(method, StatusCode::OK, &Value::Object(result), request_id)
         }
         Ok(_) => unavailable(),
+        Err(error) if error.code == "turn_in_progress" && inject_mode == Some("steer") => {
+            if let Some((attempt_id, task_id)) =
+                find_active_steerable_attempt(routes, owner, conversation_id).await
+            {
+                if let Ok(result) = commit_live_steer(
+                    routes,
+                    owner,
+                    conversation_id,
+                    &attempt_id,
+                    &task_id,
+                    &command,
+                    text,
+                    input_projection.get("images"),
+                    turn_origin.as_ref(),
+                )
+                .await
+                {
+                    routes.notify_conv_changed(owner, conversation_id, None, false);
+                    return v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({
+                            "steered": true,
+                            "injectMode": "steer",
+                            "attemptId": attempt_id,
+                            "taskId": task_id,
+                            "conversationId": conversation_id,
+                            "commandId": command,
+                            "result": result,
+                        }),
+                        request_id,
+                    );
+                }
+            }
+            enqueue_turn_input(
+                routes,
+                method,
+                path,
+                request_id,
+                owner,
+                conversation_id,
+                &command,
+                &input_projection,
+                &config,
+                request_started_at_ms,
+                true,
+            )
+            .await
+        }
         Err(error) if error.code == "database_not_found" => {
             v4_not_found(method, "Conversation not found", path, request_id)
         }
@@ -1197,6 +1447,175 @@ pub(super) async fn submit(
                 &error.code,
                 "Conversation lane changed before admission",
                 path,
+                request_id,
+            )
+        }
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+async fn find_active_steerable_attempt(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation_id: &str,
+) -> Option<(String, String)> {
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner)),
+        ("task_kinds".into(), json!(["conversation-attempt"])),
+    ]);
+    let Value::Array(rows) = routes.query("worker_job.active.list", payload).await.ok()? else {
+        return None;
+    };
+    for row in rows {
+        let Some(obj) = row.as_object() else {
+            continue;
+        };
+        if let Some(uid) = obj.get("userId").and_then(Value::as_i64) {
+            if uid != owner {
+                continue;
+            }
+        }
+        let matches_conv = obj
+            .get("conversationId")
+            .or_else(|| obj.get("convId"))
+            .or_else(|| row.pointer("/payload/conversationId"))
+            .and_then(Value::as_str)
+            == Some(conversation_id);
+        if !matches_conv {
+            continue;
+        }
+        let task_id = obj
+            .get("taskId")
+            .or_else(|| obj.get("task_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)?;
+        let attempt_id = obj
+            .get("attemptId")
+            .or_else(|| row.pointer("/payload/attemptId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                task_id
+                    .strip_prefix("conversation-attempt:")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })?;
+        return Some((attempt_id, task_id));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_live_steer(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation_id: &str,
+    attempt_id: &str,
+    task_id: &str,
+    command_id: &str,
+    text: &str,
+    images: Option<&Value>,
+    origin: Option<&Value>,
+) -> Result<Value, RouteStorageError> {
+    let mut author = Map::from_iter([("actor".to_owned(), json!("human"))]);
+    if let Some(origin) = origin {
+        author.insert("origin".to_owned(), origin.clone());
+    }
+    let author_val = Value::Object(author);
+    let payload = Map::from_iter([
+        ("conversation_id".into(), json!(conversation_id)),
+        ("user_id".into(), json!(owner)),
+        ("attempt_id".into(), json!(attempt_id)),
+        ("command_id".into(), json!(command_id)),
+        ("text".into(), json!(text)),
+        (
+            "images".into(),
+            images
+                .filter(|v| v.is_array())
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        ),
+        ("author".into(), author_val.clone()),
+    ]);
+    let receipt = format!(
+        "conversation-steer:{}",
+        sha256_hex(format!("{conversation_id}\n{attempt_id}\n{command_id}").as_bytes())
+    );
+    let committed = routes
+        .command("turn.steer.commit", payload, Some(receipt))
+        .await?;
+    if let Some(port) = routes.dispatch_effects() {
+        let task_id_owned = task_id.to_owned();
+        let command_owned = command_id.to_owned();
+        let text_owned = text.to_owned();
+        let author_owned = author_val;
+        let _ = tokio::task::spawn_blocking(move || {
+            port.notify_steer(
+                owner,
+                &task_id_owned,
+                &command_owned,
+                &text_owned,
+                Some(&author_owned),
+            )
+        })
+        .await;
+    }
+    Ok(committed)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_turn_input(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    owner: i64,
+    conversation_id: &str,
+    command_id: &str,
+    input_projection: &Value,
+    config: &Map<String, Value>,
+    created_at_ms: i64,
+    fell_back_from_steer: bool,
+) -> Response<BoxBody> {
+    let digest = sha256_hex(format!("{conversation_id}\n{command_id}").as_bytes());
+    let queue_id = format!("q-{}", &digest[..24]);
+    let mut message = input_projection.clone();
+    if let Some(obj) = message.as_object_mut() {
+        if let Some(content) = obj.get("content").cloned() {
+            obj.entry("text".to_owned()).or_insert(content);
+        }
+    }
+    let payload = Map::from_iter([
+        ("conv_id".into(), json!(conversation_id)),
+        ("user_id".into(), json!(owner)),
+        ("queue_id".into(), json!(queue_id)),
+        ("kind".into(), json!("real")),
+        ("priority".into(), json!(100)),
+        ("message".into(), message),
+        ("config".into(), Value::Object(config.clone())),
+        ("created_at_ms".into(), json!(created_at_ms)),
+    ]);
+    let receipt = format!("conversation-queue:{queue_id}");
+    match routes
+        .command("queue.enqueue", payload, Some(receipt))
+        .await
+    {
+        Ok(item) => {
+            routes.notify_conv_changed(owner, conversation_id, None, false);
+            v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "queued": true,
+                    "injectMode": "queue",
+                    "fellBackFromSteer": fell_back_from_steer,
+                    "queueId": queue_id,
+                    "conversationId": conversation_id,
+                    "commandId": command_id,
+                    "item": item,
+                }),
                 request_id,
             )
         }
@@ -1706,6 +2125,215 @@ mod tests {
         assert_eq!(
             writes[0].1["input_projection"]["videos"][0]["attachmentId"],
             "vid_0123456789abcdef"
+        );
+        drop(writes);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    struct SteerQueueStore {
+        tenant: u64,
+        active_jobs: Value,
+        reject_steer: bool,
+        writes: Mutex<Vec<(String, Map<String, Value>)>>,
+    }
+
+    impl crate::routes::ApiStoragePort for SteerQueueStore {
+        fn bound_tenant_id(&self) -> Option<u64> {
+            Some(self.tenant)
+        }
+
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "conversation.get" => Ok(json!({"metadata":{"rev":4,"settings":{}}})),
+                "worker_job.active.list" => Ok(self.active_jobs.clone()),
+                other => panic!("unexpected query {other}: {payload:?}"),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push((operation.to_owned(), payload.clone()));
+            match operation {
+                "turn.steer.commit" if self.reject_steer => Err(RouteStorageError::new(
+                    "database_conflict",
+                    "The steer execution window is already closed",
+                    false,
+                    None,
+                    None,
+                )),
+                "turn.steer.commit" => Ok(json!({"committed": true})),
+                "queue.enqueue" => Ok(json!({"queued": true, "queueId": payload["queue_id"]})),
+                "turn.create_pair" => Ok(json!({
+                    "ok": true,
+                    "_needsStart": false,
+                    "conversationRevision": 5,
+                    "attempt": {"attemptId": "att-new", "taskId": "conversation-attempt:att-new"}
+                })),
+                other => panic!("unexpected command {other}: {payload:?}"),
+            }
+        }
+    }
+
+    struct RecordingSteerPort {
+        steers: Mutex<Vec<(i64, String, String, String, Option<Value>)>>,
+    }
+
+    impl crate::project_dispatch_service::DispatchEffectPort for RecordingSteerPort {
+        fn notify_steer(
+            &self,
+            owner: i64,
+            task_id: &str,
+            command_id: &str,
+            text: &str,
+            author: Option<&Value>,
+        ) -> bool {
+            self.steers.lock().unwrap().push((
+                owner,
+                task_id.to_owned(),
+                command_id.to_owned(),
+                text.to_owned(),
+                author.cloned(),
+            ));
+            true
+        }
+
+        fn abort_worker(
+            &self,
+            _owner: i64,
+            _project: &str,
+            _cmd: &tofu_project::dag_pump::AbortWorkerCommand,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn spawn_worker(
+            &self,
+            _owner: i64,
+            _project: &str,
+            _cmd: &tofu_project::dag_pump::SpawnWorkerCommand,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn inject_mode_queue_enqueues_and_preserves_channel_origin() {
+        let store = Arc::new(SteerQueueStore {
+            tenant: 37,
+            active_jobs: json!([]),
+            reject_steer: false,
+            writes: Mutex::default(),
+        });
+        let data_dir = std::env::temp_dir().join(format!("tofu-turn-queue-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let mut body = browser_body();
+        body["injectMode"] = json!("queue");
+        body["origin"] = json!({
+            "initiator": "human",
+            "channel": {
+                "channel": "wechat",
+                "thread": "wx-thread-1",
+                "eventIds": ["ev-1", "ev-2"],
+                "title": "Mobile Chat"
+            }
+        });
+        let (status, resp) = request(&routes, "conv-busy", "chat", Some("37"), body).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["data"]["queued"], true);
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, "queue.enqueue");
+        assert_eq!(writes[0].1["conv_id"], "conv-busy");
+        assert_eq!(writes[0].1["kind"], "real");
+        assert_eq!(
+            writes[0].1["message"]["origin"]["channel"]["thread"],
+            "wx-thread-1"
+        );
+        assert_eq!(
+            writes[0].1["config"]["origin"]["channel"]["eventIds"],
+            json!(["ev-1", "ev-2"])
+        );
+        drop(writes);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn inject_mode_steer_commits_notifies_and_falls_back_to_queue_when_closed() {
+        let active_jobs = json!([{
+            "userId": 7,
+            "conversationId": "conv-live",
+            "taskId": "conversation-attempt:att-live",
+            "attemptId": "att-live"
+        }]);
+        let store = Arc::new(SteerQueueStore {
+            tenant: 37,
+            active_jobs: active_jobs.clone(),
+            reject_steer: false,
+            writes: Mutex::default(),
+        });
+        let steer_port = Arc::new(RecordingSteerPort {
+            steers: Mutex::default(),
+        });
+        let data_dir = std::env::temp_dir().join(format!("tofu-turn-steer-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_dispatch_effects(steer_port.clone());
+
+        let mut body = browser_body();
+        body["injectMode"] = json!("steer");
+        body["origin"] = json!({
+            "channel": {"channel": "wechat", "thread": "wx-steer", "eventIds": ["ev-9"], "title": "Phone"}
+        });
+        let (status, resp) = request(&routes, "conv-live", "chat", Some("37"), body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["data"]["steered"], true);
+        assert_eq!(resp["data"]["attemptId"], "att-live");
+        {
+            let writes = store.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].0, "turn.steer.commit");
+            assert_eq!(writes[0].1["attempt_id"], "att-live");
+            assert_eq!(
+                writes[0].1["author"]["origin"]["channel"]["thread"],
+                "wx-steer"
+            );
+            let notified = steer_port.steers.lock().unwrap();
+            assert_eq!(notified.len(), 1);
+            assert_eq!(notified[0].1, "conversation-attempt:att-live");
+        }
+
+        // Closed steer window falls back cleanly to queue.enqueue.
+        let closed_store = Arc::new(SteerQueueStore {
+            tenant: 37,
+            active_jobs,
+            reject_steer: true,
+            writes: Mutex::default(),
+        });
+        let closed_routes = NativeRoutes::with_store(closed_store.clone()).with_data_dir(&data_dir);
+        let (status, resp) = request(&closed_routes, "conv-live", "chat", Some("37"), body).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["data"]["queued"], true);
+        assert_eq!(resp["data"]["fellBackFromSteer"], true);
+        let writes = closed_store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].0, "turn.steer.commit");
+        assert_eq!(writes[1].0, "queue.enqueue");
+        assert_eq!(
+            writes[1].1["message"]["origin"]["channel"]["thread"],
+            "wx-steer"
         );
         drop(writes);
         let _ = std::fs::remove_dir_all(data_dir);

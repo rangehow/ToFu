@@ -319,6 +319,30 @@ impl ResidentControlHandler {
             });
     }
 
+    /// Trigger all registered owner-scoped channel outbox executors.
+    pub fn wake_channel_outbox_for_owner(&self, owner_user_id: u64) -> bool {
+        let wakes: Vec<ChannelWakeCallback> = {
+            let map = self
+                .owner_channels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&owner_user_id)
+                .map(|list| list.iter().map(|e| Arc::clone(&e.wake)).collect())
+                .unwrap_or_default()
+        };
+        if !wakes.is_empty() {
+            for wake in wakes {
+                wake();
+            }
+            return true;
+        }
+        !self
+            .hosted_channels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     /// Populate per-owner cached device policy (evicted synchronously by `device_policy_reconcile`).
     pub fn cache_device_policy(&self, owner_user_id: u64, policy: Value) {
         self.device_policy_cache
@@ -508,14 +532,27 @@ impl ControlHandler for ResidentControlHandler {
                         )
                     });
                 let block_id = format!("{STEER_BLOCK_PREFIX}{command_id}");
-                let record = json!({
+                let author = request
+                    .params
+                    .get("author")
+                    .filter(|value| value.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({"actor": "human", "text": text}));
+                let mut record = json!({
                     "blockId": block_id,
                     "commandId": command_id,
                     "count": 1,
                     "previews": [{"text": py_prefix(text, INJECTION_PREVIEW_CHARS)}],
-                    "author": {"actor": "human", "text": text},
+                    "author": author,
                     "deliveryState": "pending",
                 });
+                if let Some(images) = request
+                    .params
+                    .get("images")
+                    .filter(|value| value.is_array())
+                {
+                    record["images"] = images.clone();
+                }
                 match self
                     .registry
                     .enqueue_steer(request.owner_id, &request.task_id, record)
@@ -768,27 +805,8 @@ impl ControlHandler for ResidentControlHandler {
                 probe(request.owner_id, Value::Object(request.params.clone()))
             }
             "channel_outbox_wake" => {
-                let wakes: Vec<ChannelWakeCallback> = {
-                    let map = self
-                        .owner_channels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    map.get(&request.owner_id)
-                        .map(|list| list.iter().map(|e| Arc::clone(&e.wake)).collect())
-                        .unwrap_or_default()
-                };
-                if !wakes.is_empty() {
-                    for wake in wakes {
-                        wake();
-                    }
-                    return Ok(json!({"woken": true}));
-                }
-                let has_channels = !self
-                    .hosted_channels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty();
-                Ok(json!({"woken": has_channels}))
+                let woken = self.wake_channel_outbox_for_owner(request.owner_id);
+                Ok(json!({"woken": woken}))
             }
             "channel_outbox_state" => {
                 let mut channels: Vec<String> = {
@@ -1080,7 +1098,7 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
         "steer" => {
             params
                 .keys()
-                .all(|key| matches!(key.as_str(), "text" | "commandId"))
+                .all(|key| matches!(key.as_str(), "text" | "commandId" | "author" | "images"))
                 && params.get("text").and_then(Value::as_str).is_some_and(|t| {
                     !t.trim().is_empty() && t.chars().count() <= MAX_STEER_TEXT_CHARS
                 })
@@ -1088,6 +1106,12 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     v.as_str()
                         .is_some_and(|id| !id.is_empty() && id.chars().count() <= 256)
                 })
+                && params
+                    .get("author")
+                    .is_none_or(|v| v.is_null() || v.is_object())
+                && params
+                    .get("images")
+                    .is_none_or(|v| v.is_null() || v.is_array())
         }
         "paper_build" => {
             params.len() == 5

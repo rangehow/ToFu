@@ -17,6 +17,27 @@ pub(super) async fn check_workspace(
     if principal.via_open_mode {
         return Ok(None);
     }
+    check_workspace_inner(routes, Some(principal), owner, timer_id, timer).await
+}
+
+/// Evaluate a workspace-file condition timer from the background sweep loop
+/// using the owner's durable execution identity and workspace binding.
+pub(super) async fn check_workspace_background(
+    routes: &NativeRoutes,
+    owner: u64,
+    timer_id: &str,
+    timer: &Value,
+) -> Result<Option<Value>, RouteStorageError> {
+    check_workspace_inner(routes, None, owner, timer_id, timer).await
+}
+
+async fn check_workspace_inner(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    owner: u64,
+    timer_id: &str,
+    timer: &Value,
+) -> Result<Option<Value>, RouteStorageError> {
     let Some(relative) = workspace_file_condition(timer) else {
         return Ok(None);
     };
@@ -61,13 +82,22 @@ pub(super) async fn check_workspace(
     let Some(config) = attempt["config"].as_object() else {
         return Ok(None);
     };
-    let Some(root) = crate::routes::conversations_ext::verify_managed_owner_workspace(
-        routes,
-        principal,
-        config,
-        owner,
-        conversation,
-    ) else {
+    let root = match principal {
+        Some(principal) => crate::routes::conversations_ext::verify_managed_owner_workspace(
+            routes,
+            principal,
+            config,
+            owner,
+            conversation,
+        ),
+        None => crate::routes::conversations_ext::verify_managed_owner_workspace_for_owner(
+            routes,
+            config,
+            owner,
+            conversation,
+        ),
+    };
+    let Some(root) = root else {
         return Ok(None);
     };
     let relative = relative.to_owned();

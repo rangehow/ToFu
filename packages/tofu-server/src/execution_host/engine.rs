@@ -182,10 +182,12 @@ impl SessionLauncher for CoreSessionLauncher {
             cold_resume: resumed,
         });
         let require_action_on_open_work = matches!(
-            task.context.get("sessionRole").and_then(Value::as_str),
-            Some("project_coordinator_l1" | "global_router")
-        ) || task.context.get("dagCoordinatorWake")
-            == Some(&Value::Bool(true));
+            task.context
+                .get("sessionRole")
+                .or_else(|| task.context.get("session_role"))
+                .and_then(Value::as_str),
+            Some("global_router_l0" | "project_coordinator_l1" | "attended_project_coordinator")
+        );
         let runtime = RuntimeOptions {
             context_budget: ports.context_budget.clone(),
             scheduled_summary: None,

@@ -96,6 +96,65 @@ fn stopped_sql_turn_birth_returns_the_abort_receipt_without_sync_or_worker_write
     backend.close();
 }
 
+/// Worker admission already names the direct conversation-executor path, so a
+/// producer that omits the optional `dispatch_mode` declaration must still birth
+/// a worker Turn. A queued binding on worker admission stays a protocol error.
+#[test]
+fn worker_admission_without_a_dispatch_mode_declaration_births_a_worker_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::start(Config::for_data_dir(directory.path().to_path_buf())).unwrap();
+    let pair = invoke(
+        &backend,
+        "turn.create_pair",
+        "delegate-turn",
+        json!({
+            "conversation_id":"delegated-worker","user_id":11,"command_id":"delegate-turn",
+            "input_actor":"virtual_user",
+            "input_projection":{"content":"Add parser tests"},
+            "conversation_defaults":{"allowCreate":true},
+            "dispatch_worker":true,
+            "config":{"model":"fixture"},
+        }),
+    )
+    .unwrap();
+    assert_eq!(pair["attempt"]["status"], "pending");
+    assert!(pair["attempt"]["taskId"].as_str().is_some_and(|task| !task.is_empty()), "{pair}");
+
+    let queued_worker = invoke(
+        &backend,
+        "turn.create_pair",
+        "queued-worker",
+        json!({
+            "conversation_id":"queued-worker-lane","user_id":11,"command_id":"queued-worker",
+            "input_actor":"human",
+            "input_projection":{"content":"Queued worker dispatch"},
+            "conversation_defaults":{"allowCreate":true},
+            "queue_binding":{"queueId":"queued-worker-queue"},
+            "dispatch_worker":true,
+            "config":{"model":"fixture"},
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(queued_worker.code, "database_protocol_error");
+    assert!(
+        queued_worker.message.contains("Worker admission requires a non-queued executor Turn"),
+        "{queued_worker:?}"
+    );
+    let absent = backend
+        .query(
+            |session| {
+                (registry()["conversation.get"].handler)(
+                    session,
+                    json!({"conv_id":"queued-worker-lane","user_id":11}).as_object().unwrap(),
+                )
+            },
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+    assert!(absent.is_null(), "{absent}");
+    backend.close();
+}
+
 #[test]
 fn attended_sql_regenerate_rolls_back_the_attempt_if_worker_queueing_fails() {
     use sha2::{Digest, Sha256};

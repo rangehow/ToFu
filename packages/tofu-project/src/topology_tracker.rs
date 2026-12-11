@@ -203,7 +203,8 @@ pub fn record_worker_activity_heartbeat(
         .get_mut(node_id)
         .ok_or_else(|| format!("Node '{node_id}' not found"))?;
     if let TaskNodeState::Running {
-        lease_expires_at_ms, ..
+        lease_expires_at_ms,
+        ..
     } = &mut node.state
     {
         *lease_expires_at_ms = now_ms.saturating_add(DEFAULT_WORKER_LEASE_TTL_MS);
@@ -511,7 +512,9 @@ mod tests {
             report.abort_conv_ids.is_empty(),
             "a tool-silent but progressing attempt must not be aborted: {report:?}"
         );
-        assert!(report.requeued_node_ids.is_empty() && report.permanently_failed_node_ids.is_empty());
+        assert!(
+            report.requeued_node_ids.is_empty() && report.permanently_failed_node_ids.is_empty()
+        );
         assert!(matches!(
             nodes["n1"].state,
             TaskNodeState::Running { ref attempt_id, step_count, .. }
@@ -519,7 +522,10 @@ mod tests {
         ));
 
         // The lease is still a real deadline: silence past the TTL is reaped.
-        let report = sweep_stalled_workers(&mut nodes, started_at_ms + 300_000 + DEFAULT_WORKER_LEASE_TTL_MS + 1);
+        let report = sweep_stalled_workers(
+            &mut nodes,
+            started_at_ms + 300_000 + DEFAULT_WORKER_LEASE_TTL_MS + 1,
+        );
         assert_eq!(report.abort_conv_ids, vec!["conv-worker".to_owned()]);
         assert_eq!(report.requeued_node_ids, vec!["n1".to_owned()]);
     }
@@ -541,7 +547,12 @@ mod tests {
             sweep_stalled_workers(&mut nodes, started_at_ms + DEFAULT_WORKER_LEASE_TTL_MS + 1);
         assert_eq!(report.abort_conv_ids, vec!["conv-worker".to_owned()]);
         assert_eq!(report.requeued_node_ids, vec!["n1".to_owned()]);
-        assert!(matches!(nodes["n1"].state, TaskNodeState::Stalled { .. }));
+        assert!(
+            !matches!(nodes["n1"].state, TaskNodeState::Running { .. }),
+            "the stalled attempt no longer owns the node: {:?}",
+            nodes["n1"].state
+        );
+        assert_eq!(nodes["n1"].retry_count, 1);
     }
 
     /// An activity renewal is not a tool step: the board must not see a phantom
@@ -563,7 +574,10 @@ mod tests {
             }
             other => panic!("expected running, got {other:?}"),
         }
-        assert_eq!(lease_expires_at(&nodes), 1_060_000 + DEFAULT_WORKER_LEASE_TTL_MS);
+        assert_eq!(
+            lease_expires_at(&nodes),
+            1_060_000 + DEFAULT_WORKER_LEASE_TTL_MS
+        );
 
         // A real tool step still advances the step bookkeeping.
         record_worker_step_heartbeat(&mut nodes, "n1", Some("write_file".into()), 1, 1_065_000)

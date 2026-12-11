@@ -1307,6 +1307,59 @@ async fn the_sweeper_still_aborts_a_worker_with_no_progress_at_all() {
     );
 }
 
+/// The lease renewal is what keeps a live attempt safe when the execution
+/// owner's probe momentarily answers `Unknown` (a transient storage blip): the
+/// attempt already proved progress, so a later probe gap must not abort it. On
+/// the unpatched tree the lease stayed frozen at the last tool step and this
+/// second tick aborted a working worker.
+#[tokio::test]
+async fn a_probe_gap_never_aborts_an_attempt_that_already_proved_progress() {
+    let now = 5_000_000i64;
+    let store = DispatchStore::new();
+    store.seed_head(7, PROJECT, head_state(2, &["progressing"]), 1);
+    store.seed(
+        7,
+        PROJECT,
+        "task_nodes",
+        "progressing",
+        stalled_node_doc("progressing", 2, "conv-progressing", now - 120_000),
+    );
+    let port = RecordingEffects::new(Arc::clone(&store));
+    port.set_probe("active");
+    let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+        .with_dispatch_effects(Arc::clone(&port) as Arc<dyn DispatchEffectPort>);
+
+    project_dispatch_service::sweep_active_projects(
+        &routes,
+        7,
+        Some(Arc::clone(&port) as Arc<dyn DispatchEffectPort>),
+        now,
+    )
+    .await
+    .expect("first sweep succeeds");
+
+    // The next tick cannot reach the execution owner (transient failure).
+    port.set_probe("unknown");
+    project_dispatch_service::sweep_active_projects(
+        &routes,
+        7,
+        Some(Arc::clone(&port) as Arc<dyn DispatchEffectPort>),
+        now + 15_000,
+    )
+    .await
+    .expect("second sweep succeeds");
+
+    let calls = port.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|(kind, key)| kind == "abort" && key == "conv-progressing"),
+        "progress already renewed the lease; a probe gap must not abort: {calls:?}"
+    );
+    let (node, _) = store.doc(7, PROJECT, "task_nodes", "progressing");
+    assert_eq!(node["state"]["status"], json!("running"));
+}
+
 #[tokio::test]
 async fn a_coordinator_wake_is_delivered_once_after_the_commit() {
     let store = seeded_store();

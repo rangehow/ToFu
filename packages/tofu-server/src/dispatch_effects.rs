@@ -1163,12 +1163,9 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 // of tool steps. Ask that authority before calling a live
                 // attempt stalled; an attempt with no live claim still falls
                 // through to `Stalled` so the watchdog keeps working.
-                let durable = self
-                    .conversations
-                    .as_ref()
-                    .and_then(|conversations| {
-                        conversations.durable_worker_probe(owner, conversation).ok()
-                    });
+                let durable = self.conversations.as_ref().and_then(|conversations| {
+                    conversations.durable_worker_probe(owner, conversation).ok()
+                });
                 if matches!(durable, Some(WorkerProbe::Active)) {
                     return Ok(WorkerProbe::Active);
                 }

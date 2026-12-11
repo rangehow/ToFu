@@ -49,8 +49,9 @@ use tofu_project::dag_pump::{
 };
 use tofu_project::project_lifecycle::{FollowUpAction, ProjectLifecycle};
 use tofu_project::topology_tracker::{
-    build_topology_board_snapshot, mark_worker_running, record_worker_activity_heartbeat,
-    sweep_stalled_workers, DagTaskNode, TaskNodeState,
+    build_topology_board_snapshot, mark_worker_running, record_worker_progress,
+    sweep_stalled_workers, worker_exceeded_no_progress_budget, DagTaskNode, TaskNodeState,
+    WORKER_NO_PROGRESS_BUDGET_MS,
 };
 
 use crate::routes::{
@@ -854,6 +855,17 @@ pub enum WorkerProbe {
     },
 }
 
+/// Forward-progress evidence beyond tool steps. A live attempt that thinks,
+/// generates or streams output advances `assistant_units` without ever calling
+/// a tool, which is what separates real work from a wedged turn that only
+/// keeps its durable claim alive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerProgress {
+    /// Monotone count of assistant output units the owner observed for this
+    /// attempt (streamed segments / tokens). `0` means "no evidence".
+    pub assistant_units: u64,
+}
+
 /// Verification request handed to the execution owner when a writable or
 /// acceptance-checked node enters `Verifying`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -877,6 +889,15 @@ pub struct VerificationOutcome {
 pub trait DispatchEffectPort: Send + Sync + 'static {
     fn probe_worker(&self, _owner: i64, _conversation: &str) -> Result<WorkerProbe, String> {
         Ok(WorkerProbe::Unknown)
+    }
+
+    /// Forward-progress evidence the execution owner can prove beyond tool
+    /// cadence. `None` (the default) means the owner has no such counter, and
+    /// the sweeper falls back to the node's own step/file counters — the
+    /// no-progress budget still bounds a wedged turn, it just cannot credit
+    /// tool-silent generation.
+    fn worker_progress(&self, _owner: i64, _conversation: &str) -> Option<WorkerProgress> {
+        None
     }
     fn verify_node(
         &self,
@@ -1947,32 +1968,47 @@ async fn sweep_project(
             let before = snapshot.active_nodes();
             let mut active = before.clone();
             // Renew the durable lease of every attempt the execution owner still
-            // reports live. The lease used to advance only on a tool step, so a
-            // worker that thought, generated, or wrote a long report for longer
-            // than the three-minute TTL lost its lease mid-work and was aborted
-            // with an empty answer. Executor liveness (a streamed step, the
-            // durable worker-job heartbeat, or a live-turn probe) is the real
-            // progress signal, so the sweeper persists it as a lease renewal
-            // before deciding anything about the node.
-            let progressing: Vec<String> = active
+            // reports live, and record the forward progress it proves. The lease
+            // used to advance only on a tool step, so a worker that thought,
+            // generated, or wrote a long report for longer than the three-minute
+            // TTL lost its lease mid-work and was aborted with an empty answer.
+            // Executor liveness (a streamed step, the durable worker-job
+            // heartbeat, or a live-turn probe) renews the lease, but only real
+            // output moves the progress fingerprint: a wedged turn keeps its
+            // claim healthy through `HeartbeatGuard` while producing nothing.
+            let progressing: Vec<(String, String)> = active
                 .values()
-                .filter(|node| {
-                    matches!(
-                        &node.state,
-                        TaskNodeState::Running { attempt_id, .. } if live.contains(attempt_id)
-                    )
+                .filter_map(|node| match &node.state {
+                    TaskNodeState::Running {
+                        attempt_id,
+                        worker_conv_id,
+                        ..
+                    } if live.contains(attempt_id) => {
+                        Some((node.node_id.clone(), worker_conv_id.clone()))
+                    }
+                    _ => None,
                 })
-                .map(|node| node.node_id.clone())
                 .collect();
-            for node_id in progressing {
-                if let Err(error) = record_worker_activity_heartbeat(&mut active, &node_id, now_ms) {
-                    eprintln!("tofu-front-host: lease renewal failed for node {node_id}: {error}");
+            for (node_id, conversation_id) in progressing {
+                let assistant_units = port
+                    .worker_progress(user_id, &conversation_id)
+                    .map_or(0, |progress| progress.assistant_units);
+                if let Err(error) =
+                    record_worker_progress(&mut active, &node_id, assistant_units, now_ms)
+                {
+                    eprintln!(
+                        "tofu-front-host: lease renewal failed for node {node_id}: {error}"
+                    );
                 }
             }
             let mut eligible: BTreeMap<String, DagTaskNode> = active
                 .iter()
                 .filter(|(_, node)| {
+                    // A live durable claim exempts the node from the lease
+                    // deadline, but never from the no-progress budget: that is
+                    // the one death mode a healthy heartbeat cannot hide.
                     !matches!(&node.state, TaskNodeState::Running { attempt_id, .. } if live.contains(attempt_id))
+                        || worker_exceeded_no_progress_budget(node, now_ms)
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
@@ -1993,11 +2029,19 @@ async fn sweep_project(
                             if worker_conv_id == conversation_id
                     )
                 }) {
+                    let reason = if stalled.no_progress_node_ids.contains(&node.node_id) {
+                        format!(
+                            "Worker made no forward progress for {}s while its claim stayed live; watchdog recovered the node",
+                            WORKER_NO_PROGRESS_BUDGET_MS / 1000
+                        )
+                    } else {
+                        "Worker lease or verification stalled; watchdog recovered the node"
+                            .to_owned()
+                    };
                     abort_commands.push(AbortWorkerCommand {
                         node_id: node.node_id.clone(),
                         worker_conv_id: conversation_id.clone(),
-                        reason: "Worker lease or verification stalled; watchdog recovered the node"
-                            .to_owned(),
+                        reason,
                     });
                 }
             }
@@ -3159,6 +3203,8 @@ mod tests {
                 step_count: 0,
                 last_tool_name: None,
                 touched_files_count: 0,
+                last_progress_at_ms: 0,
+                progress_units: 0,
             };
         }
         let board = board_value(&snapshot);

@@ -1058,6 +1058,7 @@ fn execute_conversation_attempt(
                     Some(&ctx.data_root),
                     ctx.owner_user_id,
                 );
+                let cancel_reason = cancel.reason();
                 settle_channel_outbox_delivery(
                     ctx,
                     conversation_id,
@@ -1068,6 +1069,7 @@ fn execute_conversation_attempt(
                     status,
                     &content,
                     error["message"].as_str().or_else(|| error["code"].as_str()),
+                    cancel_reason.as_deref(),
                 );
                 drain_next_queued_turn(ctx, conversation_id, &attempt_config);
             }
@@ -3049,6 +3051,7 @@ fn execute_conversation_attempt(
                     &ctx.data_root,
                 );
             }
+            let cancel_reason = cancel.reason();
             settle_channel_outbox_delivery(
                 ctx,
                 conversation_id,
@@ -3061,6 +3064,7 @@ fn execute_conversation_attempt(
                 error_obj["detail"]
                     .as_str()
                     .or_else(|| error_obj["message"].as_str()),
+                cancel_reason.as_deref(),
             );
         }
         Err((code, detail)) => {
@@ -3091,6 +3095,7 @@ fn execute_conversation_attempt(
                 "failed",
                 "",
                 Some(&detail),
+                None,
             );
         }
     }
@@ -3277,6 +3282,143 @@ fn record_dag_worker_checkpoint_failure(
 
 /// On terminal settlement of a channel-originated turn or a failed nonhuman
 /// notice turn on the Global Router (docs/CHANNELS.md C5), enqueue the canonical
+/// Extract a single-line notice subject header (when present) so command-chat
+/// failure warnings identify which background notice failed without dumping its body.
+fn extract_notice_subject(input_content: &str) -> Option<String> {
+    let first_line = input_content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let stripped = first_line
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(first_line)
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let normalized = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+/// Decide the outbound channel message and idempotency key for a settled Turn,
+/// or `None` when no channel message should be enqueued.
+///
+/// Uses `engine::abort::abort_cause` as the single authority for cancellation
+/// classification (`docs/CHANNELS.md` C5):
+/// - Genuine failures (`failed`, or system guard/fence/reaper interruptions)
+///   alert the owner with a concrete, non-redundant reason and notice subject.
+/// - Expected non-error pauses and owner-initiated stops/preemptions on
+///   background nonhuman notices (`AbortInitiator::Person`, `ServerRestart`,
+///   `LeadHold`) are suppressed from channel outbox spam.
+#[allow(clippy::too_many_arguments)]
+fn classify_terminal_channel_delivery(
+    turn_id: &str,
+    terminal_status: &str,
+    is_nonhuman_notice: bool,
+    is_silent: bool,
+    trimmed_answer: &str,
+    input_content: &str,
+    error_detail: Option<&str>,
+    cancel_reason: Option<&str>,
+    server_shutting_down: bool,
+) -> Option<(String, String)> {
+    if terminal_status == "succeeded" {
+        if is_nonhuman_notice && (is_silent || trimmed_answer.is_empty()) {
+            return None;
+        }
+        if trimmed_answer.is_empty() {
+            return None;
+        }
+        return Some((trimmed_answer.to_owned(), turn_id.to_owned()));
+    }
+
+    let distinct_detail = error_detail
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(terminal_status));
+
+    let effective_reason = cancel_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if server_shutting_down && terminal_status == "cancelled" {
+                Some("server_shutdown")
+            } else {
+                None
+            }
+        });
+    let abort_lookup = super::super::abort::abort_cause(effective_reason.unwrap_or(""));
+    let system_label = effective_reason
+        .map(super::super::abort::system_abort_label)
+        .filter(|s| !s.is_empty());
+    let reason_text = distinct_detail.or(system_label.as_deref());
+
+    if is_nonhuman_notice {
+        if terminal_status == "cancelled" {
+            match abort_lookup.cause.initiator {
+                // Owner-initiated stop/preemption, planned server restart, or
+                // lead hold are non-error pauses rather than actionable faults.
+                super::super::abort::AbortInitiator::Person
+                | super::super::abort::AbortInitiator::ServerRestart
+                | super::super::abort::AbortInitiator::LeadHold
+                    if distinct_detail.is_none() =>
+                {
+                    eprintln!(
+                        "tofu-engine serve: suppressing channel notice-warning for cancelled nonhuman notice turn={turn_id} reason={}",
+                        effective_reason.unwrap_or("cancelled")
+                    );
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
+        let mut msg = match (terminal_status == "cancelled", reason_text) {
+            (true, Some(reason)) => {
+                format!("⚠️ A background Global Router notice review was interrupted: {reason}")
+            }
+            (true, None) => {
+                "⚠️ A background Global Router notice review was interrupted.".to_owned()
+            }
+            (false, Some(reason)) => {
+                format!(
+                    "⚠️ A background Global Router notice review ended ({terminal_status}): {reason}"
+                )
+            }
+            (false, None) => {
+                format!("⚠️ A background Global Router notice review ended ({terminal_status}).")
+            }
+        };
+        if let Some(subject) = extract_notice_subject(input_content) {
+            msg.push_str("\nNotice: ");
+            msg.push_str(&subject);
+        }
+        return Some((msg, format!("{turn_id}:notice-warning")));
+    }
+
+    let msg = if terminal_status == "cancelled" {
+        match abort_lookup.cause.initiator {
+            super::super::abort::AbortInitiator::ServerRestart => {
+                "⚠️ Your request was interrupted by a server restart. Please resend it if still needed."
+                    .to_owned()
+            }
+            super::super::abort::AbortInitiator::Person if distinct_detail.is_none() => {
+                "⚠️ Your request was cancelled.".to_owned()
+            }
+            _ => match reason_text {
+                Some(reason) => format!("⚠️ Your request ended ({terminal_status}): {reason}"),
+                None => "⚠️ Your request was cancelled.".to_owned(),
+            },
+        }
+    } else {
+        match reason_text {
+            Some(reason) => format!("⚠️ Your request ended ({terminal_status}): {reason}"),
+            None => format!("⚠️ Your request ended ({terminal_status})."),
+        }
+    };
+    Some((msg, format!("{turn_id}:terminal:{terminal_status}")))
+}
+
 /// `channels.v1` outbox record + active index and wake the channel executor.
 #[allow(clippy::too_many_arguments)]
 fn settle_channel_outbox_delivery(
@@ -3289,6 +3431,7 @@ fn settle_channel_outbox_delivery(
     terminal_status: &str,
     raw_content: &str,
     error_detail: Option<&str>,
+    cancel_reason: Option<&str>,
 ) {
     if conversation_id.is_empty() || turn_id.is_empty() {
         return;
@@ -3364,10 +3507,19 @@ fn settle_channel_outbox_delivery(
     let trimmed = clean_content.trim();
     let is_silent = super::super::intent_stall::is_silent_turn(raw_content);
 
-    // Deliberate silence on a succeeded nonhuman notice records no outbox reply.
-    if terminal_status == "succeeded" && is_nonhuman_notice && (is_silent || trimmed.is_empty()) {
+    let Some((outbound_text, idempotency_key)) = classify_terminal_channel_delivery(
+        turn_id,
+        terminal_status,
+        is_nonhuman_notice,
+        is_silent,
+        trimmed,
+        input_content,
+        error_detail,
+        cancel_reason,
+        ctx.shutdown.load(Ordering::SeqCst),
+    ) else {
         return;
-    }
+    };
 
     let origin_thread = channel_origin
         .as_ref()
@@ -3386,33 +3538,6 @@ fn settle_channel_outbox_delivery(
             }
         }
         None => return,
-    };
-
-    let (outbound_text, idempotency_key) = if terminal_status == "succeeded" {
-        if trimmed.is_empty() {
-            return;
-        }
-        (trimmed.to_owned(), turn_id.to_owned())
-    } else if is_nonhuman_notice {
-        let detail = error_detail
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(terminal_status);
-        (
-            format!(
-                "⚠️ A background Global Router notice review ended ({terminal_status}): {detail}"
-            ),
-            format!("{turn_id}:notice-warning"),
-        )
-    } else {
-        let detail = error_detail
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(terminal_status);
-        (
-            format!("⚠️ Your request ended ({terminal_status}): {detail}"),
-            format!("{turn_id}:terminal:{terminal_status}"),
-        )
     };
 
     // Preserve any deliverable attachments published on the turn projection.
@@ -3435,6 +3560,7 @@ fn settle_channel_outbox_delivery(
             "attemptId": attempt_id,
             "terminalStatus": terminal_status,
             "nonhumanNotice": is_nonhuman_notice,
+            "cancelReason": cancel_reason,
         }),
     ) {
         if let Some(wake) = &ctx.channel_outbox_wake {
@@ -4650,6 +4776,7 @@ mod settlement_and_queue_tests {
             "succeeded",
             "All systems green [END_TURN: done]",
             None,
+            None,
         );
         assert_eq!(outbox_hits.load(Ordering::SeqCst), 1);
         let expected_id1 = tofu_channels_router::channels::runtime::outbox_item_id(
@@ -4719,8 +4846,37 @@ mod settlement_and_queue_tests {
             "succeeded",
             "[SILENT]",
             None,
+            None,
         );
         assert_eq!(outbox_hits.load(Ordering::SeqCst), 1);
+
+        // 2b. Planned server_shutdown / user_abort / lead_hold cancellation on a
+        // nonhuman notice must NOT emit a false-alarm channel warning!
+        for benign_reason in [
+            Some("server_shutdown"),
+            Some("user_abort"),
+            Some("real_message_preempts_vu"),
+            Some("lead_hold"),
+            None,
+        ] {
+            settle_channel_outbox_delivery(
+                &ctx,
+                "conv-router-1",
+                &turn2,
+                &att2,
+                SessionRole::GlobalRouterL0,
+                &cfg1,
+                "cancelled",
+                "",
+                None,
+                benign_reason,
+            );
+            assert_eq!(
+                outbox_hits.load(Ordering::SeqCst),
+                1,
+                "benign cancel reason {benign_reason:?} must not enqueue outbox alert"
+            );
+        }
 
         // 3. Failed nonhuman notice on Global Router (C5) -> explicit failure warning in outbox!
         settle_channel_outbox_delivery(
@@ -4733,6 +4889,7 @@ mod settlement_and_queue_tests {
             "failed",
             "",
             Some("provider_timeout"),
+            None,
         );
         assert_eq!(outbox_hits.load(Ordering::SeqCst), 2);
         let expected_id2 = tofu_channels_router::channels::runtime::outbox_item_id(
@@ -4753,13 +4910,100 @@ mod settlement_and_queue_tests {
                 None,
             )
             .unwrap();
+        let text2 = item2["value"]["text"].as_str().unwrap_or("");
+        assert!(text2.contains("provider_timeout"), "{item2}");
         assert!(
-            item2["value"]["text"]
-                .as_str()
-                .unwrap_or("")
-                .contains("provider_timeout"),
-            "{item2}"
+            text2.contains("Notice: [Project Report] Background heartbeat"),
+            "warning must name which notice failed: {item2}"
         );
+
+        // 3b. Pure classification checks for system-fault interruptions, no
+        // `(status): status` duplication, and human request restart messaging.
+        assert!(classify_terminal_channel_delivery(
+            "t-shut",
+            "cancelled",
+            true,
+            false,
+            "",
+            "[Worker Settlement Notice · assignment_id=asgn-1]\nBody",
+            None,
+            None,
+            true,
+        )
+        .is_none());
+
+        let (reaper_msg, reaper_key) = classify_terminal_channel_delivery(
+            "t-reap",
+            "cancelled",
+            true,
+            false,
+            "",
+            "[Worker Settlement Notice · assignment_id=asgn-2]\nBody",
+            None,
+            Some(crate::engine::abort::STUCK_NO_PROGRESS),
+            false,
+        )
+        .expect("stuck-task reaper interruption on nonhuman notice must still alert");
+        assert_eq!(reaper_key, "t-reap:notice-warning");
+        assert!(reaper_msg.contains("stuck-task reaper"), "{reaper_msg}");
+        assert!(
+            reaper_msg.contains("Notice: Worker Settlement Notice · assignment_id=asgn-2"),
+            "{reaper_msg}"
+        );
+        assert!(
+            !reaper_msg.contains("(cancelled): cancelled"),
+            "{reaper_msg}"
+        );
+
+        let (no_dup_fail, _) = classify_terminal_channel_delivery(
+            "t-fail",
+            "failed",
+            true,
+            false,
+            "",
+            "",
+            Some("failed"),
+            None,
+            false,
+        )
+        .expect("failed nonhuman notice must alert");
+        assert_eq!(
+            no_dup_fail,
+            "⚠️ A background Global Router notice review ended (failed)."
+        );
+
+        let (human_restart, human_restart_key) = classify_terminal_channel_delivery(
+            "t-human-restart",
+            "cancelled",
+            false,
+            false,
+            "",
+            "Check my deploys",
+            None,
+            Some("server_shutdown"),
+            true,
+        )
+        .expect("human request interrupted by restart must get clear explanation");
+        assert_eq!(human_restart_key, "t-human-restart:terminal:cancelled");
+        assert!(human_restart.contains("server restart"), "{human_restart}");
+        assert!(
+            !human_restart.contains("(cancelled): cancelled"),
+            "{human_restart}"
+        );
+
+        let (human_stop, _) = classify_terminal_channel_delivery(
+            "t-human-stop",
+            "cancelled",
+            false,
+            false,
+            "",
+            "Check my deploys",
+            None,
+            Some("user_abort"),
+            false,
+        )
+        .expect("human request cancelled by user gets clean copy");
+        assert_eq!(human_stop, "⚠️ Your request was cancelled.");
 
         // 4. `drain_next_queued_turn` dequeues a queued turn, dispatches worker job, and wakes!
         // Create a fresh idle conversation so `require_lane_idle` succeeds.

@@ -135,10 +135,32 @@ impl ServerConfig {
         validate_no_tls()?;
         let listen = resolve_listen()?;
         let project_root = project_root();
-        let static_root =
-            env_path("TOFU_FRONT_STATIC").unwrap_or_else(|| project_root.join("static"));
-        let index_file =
-            env_path("TOFU_FRONT_INDEX").unwrap_or_else(|| project_root.join("index.html"));
+        let static_root = env_path("TOFU_FRONT_STATIC").unwrap_or_else(|| {
+            let direct = project_root.join("static");
+            if direct.is_dir() {
+                direct
+            } else {
+                let slotted = project_root.join("current/static");
+                if slotted.is_dir() {
+                    slotted
+                } else {
+                    direct
+                }
+            }
+        });
+        let index_file = env_path("TOFU_FRONT_INDEX").unwrap_or_else(|| {
+            let direct = project_root.join("index.html");
+            if direct.is_file() {
+                direct
+            } else {
+                let slotted = project_root.join("current/index.html");
+                if slotted.is_file() {
+                    slotted
+                } else {
+                    direct
+                }
+            }
+        });
         let data_dir = tofu_front_host::data_dir();
         let storage = resolve_storage(&data_dir)?;
         Ok(Self {

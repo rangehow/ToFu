@@ -13,6 +13,7 @@
 pub mod call_ids;
 pub mod canonical;
 pub mod engine;
+pub mod engine_cli;
 pub mod family;
 pub mod pyjson;
 pub mod reasoning;

@@ -224,7 +224,7 @@ fn resolve_managed_proxy_for_url(parsed: &url::Url) -> Option<String> {
         .and_then(|spec| spec.proxy_url().map(|u| u.as_str().to_owned()))
 }
 
-fn shared_reqwest_client_for_url(
+pub(crate) fn shared_reqwest_client_for_url(
     parsed: &url::Url,
     follow_redirects: bool,
 ) -> Result<reqwest::Client, OutboundError> {

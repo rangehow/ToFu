@@ -62,6 +62,7 @@ pub mod output_clean;
 pub mod package_network;
 pub mod post_edit_checks;
 pub mod proc_pycache_core;
+pub mod project_cli;
 pub mod project_lifecycle;
 pub mod pycache_policy;
 pub mod radar_queue_core;

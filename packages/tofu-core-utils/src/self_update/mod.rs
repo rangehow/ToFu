@@ -1,7 +1,29 @@
-//! Pure-Rust `self_update` domain module.
+//! Pure-Rust `self_update` domain module: semantic versioning, host platform/ABI
+//! resolution, Ed25519-signed release manifests, hardened `.tar.zst`/`.tar.gz`
+//! extraction, and atomic versioned release slots with rollback.
 
+pub mod archive;
+pub mod manifest;
+pub mod platform;
+pub mod slots;
 mod version;
 
+pub use archive::{
+    extract_tar_archive, pack_directory_tar, sha256_file_with_len, verify_file_sha256,
+};
+pub use manifest::{
+    ArchiveArtifact, ArchiveCompression, BinaryDigest, DownloadChoice, PlatformArtifact,
+    ReleaseChannel, ReleaseError, ReleaseManifest, ReleaseSignature, ReleaseSigningKeypair,
+    TrustedPublicKey, TrustedReleaseKeys, RELEASE_MANIFEST_SCHEMA, RELEASE_PUBLIC_KEY_FORMAT,
+    RELEASE_SECRET_KEY_FORMAT, RELEASE_SIGNATURE_FORMAT,
+};
+pub use platform::{normalize_arch, normalize_os, HostPlatform};
+pub use slots::{
+    locate_slot_binary, preflight_slot, read_slot_metadata, validate_packaged_vite_manifest,
+    write_slot_metadata, ReleaseInstallState, ReleaseSlotMetadata, ReleaseSlotStore,
+    RollbackRecord, UpdateLockGuard, UpdatePlan, RELEASE_SLOT_FILE, RELEASE_SLOT_SCHEMA,
+    RELEASE_STATE_FILE, RELEASE_STATE_SCHEMA, UPDATE_LOCK_FILE,
+};
 pub use version::parse_semver;
 
 #[cfg(test)]

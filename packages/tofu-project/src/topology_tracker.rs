@@ -251,6 +251,7 @@ pub fn record_worker_step_heartbeat(
         step_count,
         last_tool_name,
         touched_files_count,
+        last_progress_at_ms,
         ..
     } = &mut node.state
     {

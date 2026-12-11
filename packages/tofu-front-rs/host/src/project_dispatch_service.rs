@@ -1935,7 +1935,7 @@ async fn sweep_project(
         routes,
         user_id,
         project_path,
-        Some(port),
+        Some(Arc::clone(&port)),
         |snapshot| {
             let context = project_liveness_context(snapshot);
             let mut contexts = BTreeMap::new();

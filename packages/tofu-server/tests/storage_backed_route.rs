@@ -4873,3 +4873,221 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
         assert_eq!(node["value"]["state"]["status"], "succeeded", "{node}");
     }
 }
+
+#[test]
+fn orphaned_non_worker_turns_recover_on_boot_and_via_attempt_abort() {
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    let root = scratch("orphan-turn-recovery");
+    let backend = fake_authority_for_project(Some(root.join("db")));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        backend.port,
+        TOKEN.as_bytes(),
+        1,
+        Some(1),
+    ))
+    .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+    // 1. Seed a conversation with an orphaned legacy non-worker pending attempt
+    //    (matching the real `sched-wake:...` failure mode) BEFORE server boot.
+    let conv_boot = "conv-orphan-boot";
+    client
+        .command(
+            "conversation.create",
+            json!({
+                "conv_id": conv_boot,
+                "user_id": 1,
+                "settings": {"model": "fixture"},
+            })
+            .as_object(),
+            Some("orphan-boot-conv"),
+            None,
+        )
+        .unwrap();
+    let pre_boot_pair = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": conv_boot,
+                "user_id": 1,
+                "command_id": "orphan-boot-pair",
+                "lane_id": "main",
+                "input_actor": "human",
+                "input_kind": "input",
+                "output_actor": "assistant",
+                "kind": "reply",
+                "dispatch_mode": "conversation_executor",
+                "dispatch_worker": false,
+                "input_projection": {"role": "user", "content": "pre-boot wake"},
+            })
+            .as_object(),
+            Some("orphan-boot-pair"),
+            None,
+        )
+        .unwrap();
+    let pre_boot_attempt_id = pre_boot_pair["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .command(
+            "turn.attempt.bind",
+            json!({
+                "attempt_id": pre_boot_attempt_id,
+                "task_id": "sched-wake:system-1-router-watchdog:2026-12-08T16:37:14",
+                "user_id": 1,
+            })
+            .as_object(),
+            Some("orphan-boot-bind"),
+            None,
+        )
+        .unwrap();
+
+    // Verify it currently blocks new turns with turn_in_progress.
+    let blocked = client.command(
+        "turn.create_pair",
+        json!({
+            "conversation_id": conv_boot,
+            "user_id": 1,
+            "command_id": "orphan-boot-blocked",
+            "lane_id": "main",
+            "input_actor": "human",
+            "input_kind": "input",
+            "output_actor": "assistant",
+            "kind": "reply",
+            "dispatch_mode": "conversation_executor",
+            "dispatch_worker": false,
+            "input_projection": {"role": "user", "content": "should fail before recovery"},
+        })
+        .as_object(),
+        Some("orphan-boot-blocked"),
+        None,
+    );
+    assert!(
+        blocked.is_err(),
+        "pre-boot pending attempt must block new turn"
+    );
+
+    // 2. Boot tofu-server: startup recovery must automatically settle the
+    //    orphaned non-worker attempt to `interrupted` before serving traffic.
+    let server = start_server_in(root, backend.port, |_, _| {});
+    let after_boot = client
+        .query(
+            "turn.attempt.get",
+            json!({"attempt_id": pre_boot_attempt_id, "user_id": 1}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        after_boot["status"], "interrupted",
+        "startup turn.recover must settle pre-boot orphaned attempt: {after_boot}"
+    );
+
+    // 3. Create a post-boot orphaned non-worker attempt (unbound to any live
+    //    in-process task) and verify `POST /api/v4/attempts/{id}/abort` recovers
+    //    it cleanly instead of returning 409 `attempt_abort_unconfirmed`.
+    let post_pair = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": conv_boot,
+                "user_id": 1,
+                "command_id": "orphan-post-pair",
+                "lane_id": "main",
+                "input_actor": "human",
+                "input_kind": "input",
+                "output_actor": "assistant",
+                "kind": "reply",
+                "dispatch_mode": "conversation_executor",
+                "dispatch_worker": false,
+                "input_projection": {"role": "user", "content": "post-boot orphan"},
+            })
+            .as_object(),
+            Some("orphan-post-pair"),
+            None,
+        )
+        .unwrap();
+    let post_attempt_id = post_pair["attempt"]["attemptId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .command(
+            "turn.attempt.bind",
+            json!({
+                "attempt_id": post_attempt_id,
+                "task_id": "sched-wake:post-boot-orphan",
+                "user_id": 1,
+            })
+            .as_object(),
+            Some("orphan-post-bind"),
+            None,
+        )
+        .unwrap();
+
+    let abort_path = format!("/api/v4/attempts/{post_attempt_id}/abort");
+    let mut stream = TcpStream::connect(server.address).unwrap();
+    stream
+        .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST {abort_path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "abort of orphaned non-worker attempt must succeed with 200, got: {resp}"
+    );
+    assert!(
+        resp.contains("\"status\":\"interrupted\"") || resp.contains("\"status\": \"interrupted\""),
+        "expected interrupted status in abort response: {resp}"
+    );
+
+    let after_abort = client
+        .query(
+            "turn.attempt.get",
+            json!({"attempt_id": post_attempt_id, "user_id": 1}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(after_abort["status"], "interrupted", "{after_abort}");
+
+    // Conversation is now completely unblocked for subsequent turns!
+    let unblocked = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": conv_boot,
+                "user_id": 1,
+                "command_id": "orphan-unblocked",
+                "lane_id": "main",
+                "input_actor": "human",
+                "input_kind": "input",
+                "output_actor": "assistant",
+                "kind": "reply",
+                "dispatch_mode": "conversation_executor",
+                "dispatch_worker": false,
+                "input_projection": {"role": "user", "content": "unblocked turn"},
+            })
+            .as_object(),
+            Some("orphan-unblocked"),
+            None,
+        )
+        .expect("conversation must be unblocked after orphan recovery");
+    assert!(
+        unblocked["attempt"]["attemptId"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected new attemptId after orphan recovery: {unblocked}"
+    );
+}

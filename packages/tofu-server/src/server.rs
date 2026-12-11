@@ -75,6 +75,12 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
             &[("minted", "false".to_owned()), ("error", error)],
         ),
     }
+    recover_orphaned_turns_on_boot(
+        &composition.native_routes,
+        composition.storage_owner_id,
+        &logger,
+    )
+    .await;
     composition.lifecycle.transition(LifecycleState::Ready);
 
     let report = composition.boot_report();
@@ -237,6 +243,42 @@ fn local_login_url(listen: std::net::SocketAddr, token: &str) -> String {
         std::net::IpAddr::V4(ip) => ip.to_string(),
     };
     format!("http://{host}:{}/?token={token}", listen.port())
+}
+
+/// Recover orphaned non-worker attempts (e.g. legacy `sched-wake:*` or
+/// pre-restart in-process turns) for every active owner before serving traffic.
+async fn recover_orphaned_turns_on_boot(
+    routes: &tofu_front_host::routes::NativeRoutes,
+    storage_owner_id: Option<u64>,
+    logger: &Logger,
+) {
+    for (owner, outcome) in routes
+        .recover_orphaned_turns_on_boot(storage_owner_id)
+        .await
+    {
+        match outcome {
+            Ok(recovered) if recovered > 0 => {
+                logger.info(
+                    "server.turn_recover",
+                    &[
+                        ("owner", owner.to_string()),
+                        ("recovered", recovered.to_string()),
+                    ],
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                logger.warn(
+                    "server.turn_recover.failed",
+                    &[
+                        ("owner", owner.to_string()),
+                        ("code", error.code),
+                        ("detail", error.message),
+                    ],
+                );
+            }
+        }
+    }
 }
 
 /// Wait for a process termination request. SIGTERM is the supervisor's normal

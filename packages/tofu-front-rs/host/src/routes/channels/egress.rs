@@ -26,9 +26,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::WebSocketStream;
 use url::Url;
 
-use tofu_core_utils::network_auth::mihomo_healer::{
-    self, ControllerEndpoint, HealOutcome, LoopbackControllerClient,
-};
+use tofu_core_utils::network_auth::mihomo_healer::{self, HealOutcome, LoopbackControllerClient};
 use tofu_core_utils::network_auth::origin_key;
 use tofu_core_utils::network_auth::route_specs::{
     NetworkRoutePolicy, ProxyEnvironment, RequestRoute,
@@ -523,17 +521,7 @@ fn heal_origin_blocking(http_url: &str) -> HealOutcome {
         cache.last_attempt.insert(origin.clone(), now);
     }
 
-    let endpoint = mihomo_healer::discover_controller().or_else(|| {
-        let secret = std::env::var("MIHOMO_SECRET")
-            .or_else(|_| std::env::var("CLASH_SECRET"))
-            .ok();
-        let ep = ControllerEndpoint::parse_loopback("127.0.0.1:19090", secret).ok()?;
-        let client =
-            LoopbackControllerClient::new(ep.clone()).with_timeout(Duration::from_millis(500));
-        client.get_version().ok().map(|_| ep)
-    });
-
-    let Some(endpoint) = endpoint else {
+    let Some(endpoint) = mihomo_healer::discover_controller() else {
         return HealOutcome::NoAction {
             reason: "no local Mihomo/Clash controller detected".to_owned(),
         };
@@ -728,6 +716,21 @@ pub async fn http_request(
         .await
         {
             Ok(resp) => return Ok(resp),
+            Err(EgressError::ConnectFailed(detail))
+                if detail.to_ascii_lowercase().contains("connection refused") =>
+            {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                return send_http_once(
+                    &healed_route,
+                    &parsed_method,
+                    &url,
+                    headers,
+                    body,
+                    timeout,
+                    max_bytes,
+                )
+                .await;
+            }
             Err(err) => return Err(err),
         }
     }
@@ -827,7 +830,16 @@ pub async fn connect_websocket(
     }
 
     if let Some(healed_route) = try_heal_route(&http_url).await {
-        return connect_websocket_once(&healed_route, &http_url, extra_headers).await;
+        match connect_websocket_once(&healed_route, &http_url, extra_headers).await {
+            Ok(ws) => return Ok(ws),
+            Err(EgressError::ConnectFailed(detail))
+                if detail.to_ascii_lowercase().contains("connection refused") =>
+            {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                return connect_websocket_once(&healed_route, &http_url, extra_headers).await;
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     Err(last_err.unwrap_or_else(|| {

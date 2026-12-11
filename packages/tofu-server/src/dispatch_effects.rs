@@ -1153,10 +1153,26 @@ impl DispatchEffectPort for NativeDispatchEffects {
         if let Ok(status) = self.host.status(actor, conversation) {
             if status.terminal.is_none() {
                 let idle_ms = now_unix_ms().saturating_sub(status.last_activity_at_ms as i64);
-                if idle_ms > DEFAULT_WORKER_LEASE_TTL_MS {
-                    return Ok(WorkerProbe::Stalled);
+                if idle_ms <= DEFAULT_WORKER_LEASE_TTL_MS {
+                    return Ok(WorkerProbe::Active);
                 }
-                return Ok(WorkerProbe::Active);
+                // In-process idleness only counts published events, not model
+                // generation: a worker that thinks or writes for minutes emits
+                // no event, yet its durable worker-job claim is renewed by
+                // `HeartbeatGuard` every `HEARTBEAT_INTERVAL_MS` independently
+                // of tool steps. Ask that authority before calling a live
+                // attempt stalled; an attempt with no live claim still falls
+                // through to `Stalled` so the watchdog keeps working.
+                let durable = self
+                    .conversations
+                    .as_ref()
+                    .and_then(|conversations| {
+                        conversations.durable_worker_probe(owner, conversation).ok()
+                    });
+                if matches!(durable, Some(WorkerProbe::Active)) {
+                    return Ok(WorkerProbe::Active);
+                }
+                return Ok(WorkerProbe::Stalled);
             }
         }
         if let Some(endpoint) = self.live_resident_endpoint() {

@@ -41,11 +41,19 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+pub mod egress;
+pub mod inbound_delivery;
 mod outbox_approval;
+pub mod qq_bridge;
 #[cfg(unix)]
 mod registered_workspace;
+pub mod supervisor;
+#[cfg(test)]
+#[path = "channels/tests.rs"]
+mod supervisor_tests;
 pub mod wechat;
 pub mod wechat_bridge;
+pub mod wecom_bridge;
 
 const CHANNELS_NAMESPACE: &str = "channels.v1";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
@@ -711,6 +719,16 @@ async fn store_list(
     before: &str,
     limit: usize,
 ) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
+    store_list_with(&routes.store, prefix, after, before, limit).await
+}
+
+async fn store_list_with(
+    store: &RouteStore,
+    prefix: &str,
+    after: &str,
+    before: &str,
+    limit: usize,
+) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
     let mut payload = Map::new();
     payload.insert(
         "namespace".to_owned(),
@@ -725,7 +743,7 @@ async fn store_list(
     if !before.is_empty() {
         payload.insert("before_key".to_owned(), Value::String(before.to_owned()));
     }
-    let result = routes.query("record.list", payload).await?;
+    let result = store.query("record.list", payload).await?;
     let Some(rows) = result.as_array() else {
         return Ok(Vec::new());
     };
@@ -736,10 +754,17 @@ async fn store_scan(
     routes: &NativeRoutes,
     prefix: &str,
 ) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
+    store_scan_with(&routes.store, prefix).await
+}
+
+async fn store_scan_with(
+    store: &RouteStore,
+    prefix: &str,
+) -> Result<Vec<Map<String, Value>>, RouteStorageError> {
     let mut all = Vec::new();
     let mut after = String::new();
     loop {
-        let rows = store_list(routes, prefix, &after, "", RECORD_LIST_MAX).await?;
+        let rows = store_list_with(store, prefix, &after, "", RECORD_LIST_MAX).await?;
         let count = rows.len();
         let last_key = rows
             .last()
@@ -2552,12 +2577,6 @@ async fn handle_bot_account_update(
 
     let enabled_opt = parsed.get("enabled").and_then(Value::as_bool);
     let login_opt = parsed.get("login").and_then(Value::as_bool);
-    // These settings withdraw persisted authority or cancel setup. They
-    // do not call a remote platform or change account credentials.
-    let stop_only = !parsed.is_empty()
-        && parsed.iter().all(|(field, value)| {
-            matches!(field.as_str(), "enabled" | "pair" | "login") && *value == false
-        });
 
     let key = format!("u{owner_id}/account/{channel}");
     let (account_opt, _) = match store_get(routes, &key).await {
@@ -2713,32 +2732,24 @@ async fn handle_bot_account_update(
         }
     }
 
-    let unavailable = match channel {
-        "qq" => "qq_unavailable",
-        "wechat" => "wechat_unavailable",
-        _ => "channel_runtime_unavailable",
-    };
-    if channel == "qq" && resolved_secret.is_some() && app_id.is_some() {
-        return Some(channel_error(
-            method,
-            unavailable,
-            "Live QQ probing requires the native channel runtime",
-            path,
-            request_id,
-        ));
-    }
-    if !stop_only && (was_enabled || enabled_opt == Some(true)) {
-        return Some(channel_error(
-            method,
-            unavailable,
-            "Enabling this channel requires the native channel runtime",
-            path,
-            request_id,
-        ));
+    // Verify QQ credentials with one live token request before persisting to
+    // the vault or account record (C12/C14).
+    let config_dir = routes.config_dir();
+    if channel == "qq" {
+        if let (Some(sec), Some(aid)) = (resolved_secret.as_deref(), app_id.as_deref()) {
+            let endpoints = routes.qq_endpoints_override();
+            if let Err(err) =
+                qq_bridge::probe_credentials(aid, sec, Some(&config_dir), endpoints.as_ref()).await
+            {
+                let (code, detail) = match err {
+                    qq_bridge::QQProbeError::AuthFailed(detail) => ("auth_failed", detail),
+                    qq_bridge::QQProbeError::Unavailable(detail) => ("qq_unavailable", detail),
+                };
+                return Some(channel_error(method, code, &detail, path, request_id));
+            }
+        }
     }
 
-    // Changes requiring a platform session were already refused above.
-    let config_dir = routes.config_dir();
     if let Some(sec) = pasted_secret {
         let cfg = config_dir.clone();
         let name = own_vault_name.clone();
@@ -2762,12 +2773,14 @@ async fn handle_bot_account_update(
         .as_ref()
         .and_then(Option::as_ref)
         .map(|(name, managed)| json!({"name":name,"managed":managed}));
-    let pairing_code =
-        if parsed.get("pair").and_then(Value::as_bool) == Some(true) || resolved_secret.is_some() {
-            new_pairing_code()
-        } else {
-            String::new()
-        };
+    let pairing_code = if parsed.get("pair").and_then(Value::as_bool) == Some(true)
+        || resolved_secret.is_some()
+        || enabled_opt == Some(true)
+    {
+        new_pairing_code()
+    } else {
+        String::new()
+    };
     let mut saved_account = None;
     for _ in 0..4 {
         let (cur_opt, version) = match store_get(routes, &key).await {
@@ -2775,20 +2788,6 @@ async fn handle_bot_account_update(
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         };
         let current = cur_opt.unwrap_or_default();
-        if !stop_only
-            && current
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        {
-            return Some(channel_error(
-                method,
-                unavailable,
-                "The active account requires the native channel runtime",
-                path,
-                request_id,
-            ));
-        }
         let plan = tofu_channels_router::channels::platforms::bots_apply_update(&json!({
             "current": current,
             "channel": channel,
@@ -2830,9 +2829,7 @@ async fn handle_bot_account_update(
         );
         return Some(v4_storage_problem(method, &error, path, request_id, false));
     };
-    if channel == "wechat" {
-        routes.wechat_bridge_wake().notify_one();
-    }
+    routes.channel_supervisor_wake().notify_one();
 
     if let (Some(cu), Some(prev)) = (&cred_update, current_cred) {
         let prev_managed = prev

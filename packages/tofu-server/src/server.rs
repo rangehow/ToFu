@@ -52,10 +52,9 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     if let Some(supervisor) = composition.native_routes.remote_access_supervisor() {
         supervisor.set_local_port(local.port());
     }
-    tofu_front_host::routes::channels::wechat_bridge::start(
-        Arc::clone(&composition.native_routes),
-        composition.storage_owner_id.unwrap_or(1),
-    );
+    let channel_supervisor = tofu_front_host::routes::channels::supervisor::start(Arc::clone(
+        &composition.native_routes,
+    ));
     match composition.host.bootstrap_personal_admin_key().await {
         Ok(Some(token)) => {
             let url = local_login_url(local, &token);
@@ -201,6 +200,7 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         sweeper.abort();
         let _ = sweeper.await;
     }
+    channel_supervisor.stop().await;
     served.map_err(|error| ServerError::Serve(error.to_string()))?;
     if let Some(supervisor) = composition.native_routes.remote_access_supervisor() {
         let _ = supervisor.stop().await;

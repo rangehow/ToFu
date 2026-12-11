@@ -166,6 +166,7 @@ pub(super) async fn approve(
 
     // A wake is advisory. The item and its active index are already committed.
     if item.get("state").and_then(Value::as_str) != Some("sent") {
+        routes.channel_outbox_wake().notify_one();
         if let Some(execution) = routes.task_execution().cloned() {
             let _ = tokio::task::spawn_blocking(move || execution.wake_channel_outbox(owner)).await;
         }

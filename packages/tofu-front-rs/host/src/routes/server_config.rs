@@ -138,8 +138,8 @@ fn feishu_config_view(saved: &Map<String, Value>) -> Value {
         .unwrap_or_else(|| json!([]));
     let status = if configured {
         json!({
-            "state": "disconnected",
-            "detail": "The Feishu bot is not running; save the settings again",
+            "state": "runtime_unavailable",
+            "detail": "Feishu native bot runtime is not enabled on this server",
         })
     } else {
         json!({"state": "disabled", "detail": ""})

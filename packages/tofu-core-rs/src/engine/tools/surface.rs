@@ -853,7 +853,11 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "review_project_work",
-        "Inspect, rework, reject, or accept (and optionally merge/land) a Worker's worktree changes.",
+        "Inspect, rework, reject, or accept (and optionally merge/land) a Worker's worktree changes. \
+         With land=true the result carries `landed`: true only when the Worker branch actually \
+         contributed commits to the project checkout (verified with git merge-base --is-ancestor, \
+         with `landed_sha`/`branch_tip`/`base`); a branch with no commits beyond base returns \
+         ok=true with landed=false and a `reason` saying nothing was landed.",
         json!({
             "type": "object",
             "properties": {

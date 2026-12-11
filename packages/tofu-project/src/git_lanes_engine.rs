@@ -680,14 +680,42 @@ fn take_spare_rust(root: &Path, target: &Path, caller_env: &HashMap<String, Stri
     false
 }
 
+/// Read the managed-folder manifest.
+///
+/// The manifest records which paths ToFu owns in a repository whose contents it
+/// manages, so a damaged copy must never be read as "no paths are managed". A
+/// damaged manifest is quarantined as `tofu-managed.json.corrupt-<ts>` with one
+/// structured diagnostic and served from the last known good copy; only when
+/// that copy is missing too does the folder fall back to "unmanaged", which is
+/// exactly its state before the first adoption.
 fn read_managed_manifest(common_dir: &Path) -> Option<Value> {
     let path = common_dir.join("tofu-managed.json");
-    let raw = fs::read_to_string(&path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    if validate_manifest(&val) {
-        Some(val)
-    } else {
+    let loaded = crate::state_file::load_document(
+        &path,
+        "managed-folder-manifest",
+        |bytes| {
+            let val: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            if validate_manifest(&val) {
+                Ok(val)
+            } else {
+                Err("the managed-folder manifest has an unknown shape".into())
+            }
+        },
+        || Value::Null,
+    )
+    .ok()?;
+    if let Some(recovery) = loaded.recovery {
+        eprintln!(
+            "tofu: recovered the managed-folder manifest from {} at {} ({})",
+            recovery.restored.as_str(),
+            recovery.store.display(),
+            recovery.detail
+        );
+    }
+    if loaded.value.is_null() {
         None
+    } else {
+        Some(loaded.value)
     }
 }
 
@@ -3219,6 +3247,72 @@ pub fn gom_threshold_git(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_damaged_managed_manifest_is_quarantined_instead_of_read_as_unmanaged() {
+        let fixture = TempDirGuard::new("lanes-manifest-damage-").unwrap();
+        let common = fixture.path().join("common");
+        fs::create_dir_all(&common).unwrap();
+        let manifest = common.join("tofu-managed.json");
+        let damaged = b"{\"version\": 1, \"paths\": [\"src/lib.rs\"";
+        fs::write(&manifest, damaged).unwrap();
+
+        // No trusted copy: the folder reads as unmanaged, the read never fails,
+        // and the damaged bytes and a diagnostic are preserved.
+        assert!(read_managed_manifest(&common).is_none());
+        let quarantined: Vec<_> = fs::read_dir(&common)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(
+            quarantined.len(),
+            1,
+            "the only copy of the manifest is kept"
+        );
+        assert_eq!(fs::read(&quarantined[0]).unwrap(), damaged);
+        let recorded = crate::state_file::recovery_records(&manifest);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["kind"], "managed-folder-manifest");
+        assert_eq!(recorded[0]["restored"], "empty");
+    }
+
+    #[test]
+    fn a_damaged_managed_manifest_recovered_from_its_last_known_good_copy_keeps_its_paths() {
+        let fixture = TempDirGuard::new("lanes-manifest-recover-").unwrap();
+        let common = fixture.path().join("common");
+        fs::create_dir_all(&common).unwrap();
+        let manifest = common.join("tofu-managed.json");
+        let trusted = serde_json::to_vec(&crate::deep_retire_part4::mr_build_manifest(
+            &["src/lib.rs".to_owned()],
+            &[],
+            "baseline-commit",
+            1024,
+            512,
+            None,
+            &[],
+        ))
+        .unwrap();
+        assert!(validate_manifest(
+            &serde_json::from_slice(&trusted).unwrap()
+        ));
+        crate::state_file::write_document(&manifest, "managed-folder-manifest", &trusted).unwrap();
+        // Truncate the primary the way an interrupted in-place writer would.
+        crate::state_file::write_atomic(&manifest, &trusted[..trusted.len() / 2]).unwrap();
+
+        let recovered = read_managed_manifest(&common).expect("the manifest is recoverable");
+        assert!(validate_manifest(&recovered));
+        assert_eq!(
+            serde_json::to_vec(&recovered).unwrap(),
+            trusted,
+            "the served manifest is the last known good document"
+        );
+        assert_eq!(
+            crate::state_file::recovery_records(&manifest)[0]["restored"],
+            "last-known-good"
+        );
+    }
 
     #[test]
     fn concurrent_lanes_create_and_remove_with_admin_lock_populate_and_clean_cleanly() {

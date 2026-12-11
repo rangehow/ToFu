@@ -1,5 +1,5 @@
 //! Bounded runtime health table and failure classification, ported from
-//! `lib/model_routing/health.py`.
+//! `packages/tofu-model-routing/src`.
 
 use serde_json::{json, Value};
 

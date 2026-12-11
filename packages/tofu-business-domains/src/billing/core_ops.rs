@@ -60,7 +60,7 @@ pub fn stable_id(prefix: &str, parts: &[String]) -> String {
     format!("{prefix}{}", &digest[..32])
 }
 
-/// Deterministic `_command_id(operation, payload)` matching `payments/_common.py`.
+/// Deterministic `_command_id(operation, payload)` matching `payments/_common`.
 pub fn command_id(operation: &str, payload: &Value) -> RpcResult<String> {
     let digest = canonical_sha256_utf8(payload).map_err(RpcError::value_error)?;
     Ok(stable_id("cmd_", &[operation.to_owned(), digest]))

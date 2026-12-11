@@ -78,7 +78,7 @@ pub fn base64url_nopad(input: &[u8]) -> String {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Travel slot extraction (port of travel_slots.py)
+//  Travel slot extraction (port of travel_slots)
 // ═══════════════════════════════════════════════════════
 
 const FLIGHT_CUES: &[&str] = &[
@@ -1835,7 +1835,7 @@ pub fn parse_hotel_query(q: &str, today: NaiveDate) -> Option<HotelSlots> {
 }
 
 // ═══════════════════════════════════════════════════════
-//  FlyAI signing & formatting (port of travel_flyai.py)
+//  FlyAI signing & formatting (port of travel_flyai)
 // ═══════════════════════════════════════════════════════
 
 pub fn sign_flyai_headers(

@@ -47,7 +47,7 @@ Schema: [`project_brain_v1.schema.json`](../../contracts/project_brain_v1.schema
 | Backup-backed cutover and restart reconciliation | `packages/tofu-turn-lifecycle/` |
 | Read projection and human command HTTP API | `packages/tofu-front-rs/host/src/routes/` |
 | Retained browser UI | `frontend/src/runtime/sections/project-brain.js` |
-| Git candidate/quarantine and canonical delivery | lib/integration_control.py, `packages/tofu-project/` |
+| Git candidate/quarantine and canonical delivery | packages/tofu-project/src/git_landing_engine.rs, `packages/tofu-project/` |
 | Registered task roots and terminal delivery intent | `packages/tofu-tasks/` |
 
 Restart recovery records workspace terminal intent through
@@ -182,7 +182,7 @@ Problem: broad project feeds distract ordinary workers. Decision: only the exact
 **Problem (2026-11-07).** Conversations editing the same code did not know about each
 other. The former file overlap advisory compared project-relative paths of tasks running
 at the same instant in the same process: a write in `.tofu/worktrees/a/lib/` never
-matched lib/x.py in another worktree, the API host and the execution host saw different
+matched packages/tofu-core-utils/src in another worktree, the API host and the execution host saw different
 peers, work that was unlanded but idle was invisible, and the advice named no one. Yet
 34% of the landings between 11-01 and 11-07 had a branch living at the same time that
 changed the same source file. The earlier Board asked agents to post and claim work, which they

@@ -1,7 +1,7 @@
 /** Browser relay for nodes behind an SSO edge: this signed-in tab carries a desktop node's polls.
  *
  * A node that cannot pass the Home's login wall opens a loopback broker on 127.0.0.1:15180–15189
- * (lib/desktop_agent/_browser_relay.py). This page takes each job from the broker (`/v1/take`), sends it to
+ * (packages/tofu-node/src). This page takes each job from the broker (`/v1/take`), sends it to
  * the Home with the browser's own cookies and hands the exact status and body back (`/v1/result`). Only the
  * Home's poll and pair paths are forwarded; cookies never leave the browser. The broker protocol and the
  * relayed bodies are the node owner's contract and are forwarded verbatim. Discovery runs only after an
@@ -14,7 +14,7 @@ import { t } from '../../i18n';
 
 export type RelayState = 'idle' | 'scanning' | 'notfound' | 'forwarding' | 'connected' | 'error';
 
-/** The node's broker port range (lib/desktop_agent/_browser_relay.py). */
+/** The node's broker port range (packages/tofu-node/src). */
 const BROKER_PORT_FIRST = 15180;
 const BROKER_PORT_LAST = 15189;
 /** Broker deadlines of HEAD's relay: status probe, one held take, a result post. */

@@ -1,10 +1,10 @@
 //! Route facts that shape a request before protocol translation: declared
-//! gateway traits (`lib/provider/gateway_profiles.py`), selected-route
-//! features (`lib/llm/route_features.py`), model-family predicates
-//! (`lib/model_info/_family.py`), prompt-cache affinity
-//! (`lib/llm/cache_affinity.py`), the tool-name budget
-//! (`lib/llm/tool_wire.py`), Anthropic cache breakpoints
-//! (`lib/llm/cache.py`). Tool-schema projection lives in `schema.rs`.
+//! gateway traits (`packages/tofu-model-routing/src`), selected-route
+//! features (`packages/tofu-core-rs/src/engine`), model-family predicates
+//! (`packages/tofu-core-utils/src/pricing`), prompt-cache affinity
+//! (`packages/tofu-core-rs/src/engine`), the tool-name budget
+//! (`packages/tofu-core-rs/src/engine`), Anthropic cache breakpoints
+//! (`packages/tofu-core-rs/src/engine`). Tool-schema projection lives in `schema.rs`.
 //!
 //! Environment overrides Python reads (`TOFU_CACHE_MID_MODE`,
 //! `TOFU_CACHE_MARKERS_NONCLAUDE`) are fixed at their defaults: the mid-history

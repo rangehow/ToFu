@@ -1,6 +1,6 @@
 //! Deterministic bounded patches for live Turn projection documents.
 //!
-//! This is the Rust authority twin of `lib/turn_projection_patch.py` and the
+//! This is the Rust authority twin of `packages/tofu-core-utils/src/turn_projection.rs` and the
 //! browser projection-patch runtime. It owns only pure JSON diff/application;
 //! Turn revision fencing, durable patch heads, and event publication remain in
 //! the Turn transaction layer.

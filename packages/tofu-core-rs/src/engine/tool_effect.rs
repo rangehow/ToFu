@@ -3,14 +3,14 @@
 //! receipts and new-write admission after an unresolved file operation.
 //!
 //! Replaces (pure policy only; the loop performs every commit and query):
-//! - `lib/tasks_pkg/executor/_effects.py` (`begin_tool_effect`,
+//! - `packages/tofu-tasks/src` (`begin_tool_effect`,
 //!   `finish_tool_effect`, `tool_exception_result`, `tool_timeout_result`,
 //!   `restart_unstarted_result`, `effect_inspection_action`);
-//! - `lib/tools/restart_effect_class.py` (`cut_call_effect_class`,
+//! - `packages/tofu-core-rs/src/tools_catalog` (`cut_call_effect_class`,
 //!   `repeatable_cut_call`; the `run_command` shell classifier is supplied by
 //!   the caller);
-//! - `lib/tools/effect_interruption.py` (`record_interrupted_file_effects`);
-//! - `lib/tasks_pkg/executor/_file_recovery.py` (`check_file_recovery`,
+//! - `packages/tofu-core-rs/src/tools_catalog` (`record_interrupted_file_effects`);
+//! - `packages/tofu-tasks/src` (`check_file_recovery`,
 //!   `recovery_receipt`).
 //!
 //! Contract: `docs/contracts/TOOL_EFFECT_RECOVERY.md`; restart rules in
@@ -328,7 +328,7 @@ pub fn settle_effect(effect: &ExecutionEffect, run: &ToolRun) -> ExecutionEffect
 }
 
 /// `typed_tool_error` with its bounds: code ≤ 96, next action ≤ 300 and
-/// message ≤ 500 characters (`lib/tools/result_envelope.py`). The settlement
+/// message ≤ 500 characters (`packages/tofu-core-rs/src/tools_catalog`). The settlement
 /// owner renders the envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedToolError {
@@ -1490,7 +1490,7 @@ mod tests {
 
     /// Row "Non-read-only calls commit an intent with an exact storage ack
     /// before entry; reads pay nothing" (TOOL_EFFECT_RECOVERY.md;
-    /// tests/tasks_pkg/test_tool_outcome_finality.py, test_tool_effect_barrier.py).
+    /// packages/tofu-tasks/src, test_tool_effect_barrier).
     #[test]
     fn mutating_durable_call_commits_a_contracted_intent_before_entry() {
         let planned = plan_effect(
@@ -1570,7 +1570,7 @@ mod tests {
 
     /// Row "`entered` is not success; post-entry exceptions are `unknown`; only
     /// typed pre-entry refusals become `not_started`"
-    /// (tests/tasks_pkg/test_tool_admission_refusal_effect.py).
+    /// (packages/tofu-tasks/src).
     #[test]
     fn entered_is_not_success_and_only_typed_pre_entry_refusal_is_not_started() {
         let effect = entered(RecoveryPolicy::Reconcile);
@@ -1624,7 +1624,7 @@ mod tests {
     }
 
     /// Row "A failing `__str__` cannot replace the original failure or its
-    /// recovery class" (DEFENSIVE_PATTERNS.md; tests/tasks_pkg/test_tool_diagnostic_recovery.py
+    /// recovery class" (DEFENSIVE_PATTERNS.md; packages/tofu-tasks/src
     /// test_unprintable_failure_keeps_original_classification_and_settlement).
     #[test]
     fn unprintable_diagnostic_keeps_the_original_failure_class() {
@@ -1710,7 +1710,7 @@ mod tests {
 
     /// Row "A lost-executor `write_file` gets a non-retryable `tool_effect_unknown`
     /// receipt" (TOOL_EFFECT_RECOVERY.md "Lost-executor interruption receipts";
-    /// lib/tools/effect_interruption.py, selected-authority tests).
+    /// packages/tofu-core-rs/src/tools_catalog, selected-authority tests).
     #[test]
     fn lost_executor_write_gets_a_non_retryable_unknown_receipt() {
         let mut effect = entered(RecoveryPolicy::Reconcile);
@@ -1873,7 +1873,7 @@ mod tests {
     }
 
     /// Row "a new write to that target needs an earlier-round inspection and,
-    /// if still unknown, a human gate" (tests/tasks_pkg/test_file_recovery_admission.py
+    /// if still unknown, a human gate" (packages/tofu-tasks/src
     /// test_only_earlier_complete_current_executor_observations_satisfy_admission,
     /// test_known_facts_permit_a_new_call_only_after_an_observed_round,
     /// test_unknown_facts_need_a_new_disclosed_human_decision_not_an_old_grant).
@@ -1991,7 +1991,7 @@ mod tests {
 
     /// Row "After restart, only `unknown`-class cut calls block resume; a call
     /// stopped before it ran is repeatable" (RUN_CONTINUITY.md;
-    /// tests/tools/test_restart_effect_class.py test_a_tool_declaration_decides_first,
+    /// packages/tofu-core-rs/tests test_a_tool_declaration_decides_first,
     /// test_a_reconciling_tool_other_than_run_command_needs_a_decision).
     #[test]
     fn only_unknown_class_cut_calls_block_resume_and_unstarted_calls_repeat() {

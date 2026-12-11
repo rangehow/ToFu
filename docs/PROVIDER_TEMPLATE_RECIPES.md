@@ -1,6 +1,6 @@
 # Provider offering recipes
 
-**Owner:** lib/provider/provider_template_recipes.py
+**Owner:** packages/tofu-model-routing/src
 **Machine contract:** `contracts/provider_offering_recipe_v1.schema.json`
 **Bundled sources:** `lib/model_info/data/*.json` (package catalog), then
 `static/provider_templates/*.json` (deployment overrides), then
@@ -74,7 +74,7 @@ Multiple wire deployments for that offering belong in its ordered
 A template's authored `contract.reasoning_efforts` and `default_reasoning_effort` apply only to exact IDs listed in `contract.models`. An individual `contract.models[id]` may override these defaults: Astra declares `ultra` there while GPT-5.6 retains `max`. Normalization imports those facts into the recipes' executable profile, without hardcoded model families or guessed future generations. Recipe declarations remain legitimate provider-scoped overrides of the model contract. An adjacent unlisted ID remains unknown. Installation uses the existing non-writing compiler and owner-scoped save path; this does not silently replace profiles in already-saved routes.
 
 
-The same declared profile follows pooled and request-owned slots across Chat Completions, Responses and Messages. `responses.feature_profile` selects a dialect, not every optional feature: installed feature bindings and protocol/subscription limits still apply. Unconfigured reasoning keeps the isolated compatibility path; this does not remove model-name policy from unrelated image/context subsystems. Offline specifications: `test_route_inference_contract.py`, `test_discovery_inference_profiles.py` and `test_reasoning_contract_compiler.py`.
+The same declared profile follows pooled and request-owned slots across Chat Completions, Responses and Messages. `responses.feature_profile` selects a dialect, not every optional feature: installed feature bindings and protocol/subscription limits still apply. Unconfigured reasoning keeps the isolated compatibility path; this does not remove model-name policy from unrelated image/context subsystems. Offline specifications: `test_route_inference_contract`, `test_discovery_inference_profiles` and `test_reasoning_contract_compiler`.
 
 ## Categories and inventory evidence
 
@@ -159,7 +159,7 @@ replace an already installed managed Codex ProviderAccess either.
 
 ## Dynamic feed
 
-**Owner:** lib/provider/provider_template_feed.py
+**Owner:** packages/tofu-model-routing/src
 **Cache:** `data/config/provider_template_feed.json` (machine-written; holds
 no secrets and inherits the `data/` export exclusion)
 **Spec:** the owning crate's test suite
@@ -481,7 +481,7 @@ interchangeable with the same vendor's pay-as-you-go keys and base URLs.
 Problem: an authored subscription roster becomes stale while the provider's
 authenticated `/models` listing is fresh at Connect time. Decision:
 `subscription-plans.ts` probes the plan endpoint with the pasted key before
-staging; lib/provider/subscription_catalog.py writes the secret-free
+staging; packages/tofu-model-routing/src writes the secret-free
 normalized listing as a same-key JSON drop-in under
 `<config_path>/provider_templates/`. The existing hot-reloaded four-layer
 catalog makes that last-good snapshot the static cold-start list until the next

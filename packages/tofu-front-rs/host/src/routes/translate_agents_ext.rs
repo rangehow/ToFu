@@ -1,6 +1,6 @@
 //! Native Rust handlers for Translate & Agent Façade endpoints
-//! (mirrors `routes/api_v1/translate.py`, `routes/_task_routes.py`, and
-//! `routes/api_v1/agents.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`, `packages/tofu-front-rs/host/src/routes`, and
+//! `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/translate/poll/{task_id}`
 //! - `POST` `/api/v4/translate/poll-batch`
 //! - `POST` `/api/v4/translate/abort/{task_id}`

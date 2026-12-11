@@ -816,7 +816,7 @@ fn append_event(
     state.next_event_sequence = state.next_event_sequence.max(sequence.saturating_add(1));
     Ok(true)
 }
-// Keep in exact lockstep with `lib/goal_runs/contract.py::goal_run_policy`:
+// Keep in exact lockstep with `packages/tofu-orchestration/src`:
 // `goal_start` admits only this canonical policy, so any contract-side
 // evolution must land here in the same change or every GoalRun start is
 // rejected as `database_protocol_error`.

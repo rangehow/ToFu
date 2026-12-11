@@ -1,7 +1,7 @@
 //! Native Rust handlers for the Skill-package API surface
-//! (mirrors `routes/api_v1/skills.py`, `lib/skills/settings.py`,
-//! `lib/skills/registry.py`, `lib/skills/paths.py`, `lib/skills/env.py`,
-//! `lib/skills/load.py`, and `lib/skills/catalog.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`, `packages/tofu-knowledge-studio/src/skills`,
+//! `packages/tofu-knowledge-studio/src/skills`, `packages/tofu-knowledge-studio/src/skills`, `packages/tofu-knowledge-studio/src/skills`,
+//! `packages/tofu-knowledge-studio/src/skills`, and `packages/tofu-knowledge-studio/src/skills`):
 //! - `GET` / `HEAD` `/api/v4/skills`
 //! - `GET` / `HEAD` `/api/v4/skills/catalog`
 //! - `GET` / `HEAD` `/api/v4/skills/{skill_id}/files`

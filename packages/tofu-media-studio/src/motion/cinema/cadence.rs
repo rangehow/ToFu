@@ -1,6 +1,6 @@
 //! Video frame decoding, AI-generated clip cadence/judder detection, and anchor
-//! crest drift contact-sheet generation (pure-Rust port of `analysis/cadence.py`
-//! + `gen/clipcheck.py`, with unified phase indexing so callers never hit the
+//! crest drift contact-sheet generation (pure-Rust port of `analysis/cadence`
+//! + `gen/clipcheck`, with unified phase indexing so callers never hit the
 //!   `(q - 1) % 4` off-by-one bug).
 
 use std::io;

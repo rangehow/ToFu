@@ -56,7 +56,7 @@ const SKIPPED_PREVIEW_UNITS = 60;
 const RESPONSE_PREVIEW_UNITS = 80;
 const RESPONSE_UNITS = 32_768;
 const REPLY_QUOTE_UNITS = 4_096;
-/** The ask_human `withdraw.reason` schema bound (lib/tools/human_guidance.py). */
+/** The ask_human `withdraw.reason` schema bound (packages/tofu-core-rs/src/tools_catalog). */
 const WITHDRAWN_REASON_UNITS = 2_000;
 
 export const TOOL_HUMAN_GUIDANCE_PRESENTATION_LIMITS = Object.freeze({

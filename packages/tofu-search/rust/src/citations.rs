@@ -1,4 +1,4 @@
-//! Port of `verify/parse.py` and the DOI/arXiv patterns it shares with
+//! Port of `verify/parse` and the DOI/arXiv patterns it shares with
 //! `search/vertical/{doi,arxiv}.py`.
 //!
 //! Each regular expression is replaced by a scanner with the same leftmost,

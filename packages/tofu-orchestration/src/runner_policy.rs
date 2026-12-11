@@ -1,7 +1,7 @@
 //! Pure-Rust agent runner policy & chat flow projection helpers
-//! (`agent_runner.py`, `chat_launch.py`, `chat_completion.py`, `chat_failure.py`,
-//! `chat_autopilot.py`, `chat_event_sink.py`, `chat_live_turn.py`,
-//! `chat_flow_adapter.py`, `chat_flow_runtime.py`).
+//! (`agent_runner`, `chat_launch`, `chat_completion`, `chat_failure`,
+//! `chat_autopilot`, `chat_event_sink`, `chat_live_turn`,
+//! `chat_flow_adapter`, `chat_flow_runtime`).
 
 use serde_json::{json, Map, Value};
 
@@ -32,7 +32,7 @@ const CHILD_PROJECTION_KEYS: &[&str] = &[
     "modifiedFileList",
 ];
 
-// ── Agent Runner policy (agent_runner.py) ───────────────────────────────
+// ── Agent Runner policy (agent_runner) ───────────────────────────────
 
 pub fn validate_runner_config(
     worker_context_policy: &str,

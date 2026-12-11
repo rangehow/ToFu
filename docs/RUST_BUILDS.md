@@ -324,7 +324,7 @@ place; the remote path makes new ones unnecessary.
 Pod cgroup `cpu.stat` sampled every 10 s, with the host's live `rustc`
 count (2026-11-18). Window A: four concurrent local cold `cargo test
 --offline` builds of tofu-core-rs, the way Workers build today. Window B: the
-same four builds through `remote_cargo.py`. Other Workers' local builds kept
+same four builds through `remote_cargo`. Other Workers' local builds kept
 running in both windows, so B's throttling is theirs.
 
 | | A: 4 local builds | B: 4 remote builds | other time, other Workers' rustc only |

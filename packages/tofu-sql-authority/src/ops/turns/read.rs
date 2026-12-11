@@ -1,4 +1,4 @@
-//! `operations_pkg/_turns_read.py`: turn/attempt reads, event replay pages
+//! `operations_pkg/_turns_read`: turn/attempt reads, event replay pages
 //! and conversation-sync snapshots (`turn.visible.sync` lives in
 //! `visible.rs`).
 

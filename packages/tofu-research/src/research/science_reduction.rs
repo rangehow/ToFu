@@ -1,5 +1,5 @@
 //! Stream complete reported scientific receipts without retaining payload history
-//! (ports `lib/research/science_reduction.py`).
+//! (ports `packages/tofu-research/src/research`).
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{as_exact_i64, canonical_digest, is_hex64};

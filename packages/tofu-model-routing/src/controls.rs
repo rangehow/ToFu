@@ -1,6 +1,6 @@
 //! Pure-Rust reasoning control choices, restoration tables, and composer control
-//! projection — ported from `lib/model_routing/controls.py` and the control
-//! resolution rules of `lib/llm/reasoning.py`.
+//! projection — ported from `packages/tofu-model-routing/src` and the control
+//! resolution rules of `packages/tofu-core-rs/src/engine`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -102,7 +102,7 @@ fn clamp_preset(value: &str, efforts: &[String], reasoning: &Map<String, Value>)
     order.into_iter().next()
 }
 
-/// Pure-Rust reasoning control resolution matching `lib/llm/reasoning.py:resolve_reasoning_control`.
+/// Pure-Rust reasoning control resolution matching `packages/tofu-core-rs/src/engine`.
 pub fn resolve_reasoning_control(
     reasoning: &Map<String, Value>,
     mode_in: &str,

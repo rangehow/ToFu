@@ -1,5 +1,5 @@
-//! `operation_domains/browser.py`: bounded owner-scoped storage for
-//! non-executable browser observations (`operations_pkg/_browser.py`).
+//! `operation_domains/browser`: bounded owner-scoped storage for
+//! non-executable browser observations (`operations_pkg/_browser`).
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;

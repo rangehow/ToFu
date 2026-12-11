@@ -1,5 +1,5 @@
 //! Pure-Rust content classification, exclude rendering, manifest validation,
-//! shared-path linking, and policy helpers for `lib/project_mod/managed_repository.py`.
+//! shared-path linking, and policy helpers for `packages/tofu-project/src`.
 //!
 //! Zero `unsafe`, zero new crates.
 

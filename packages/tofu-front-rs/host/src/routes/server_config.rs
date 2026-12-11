@@ -1,6 +1,6 @@
 //! Native Rust handlers for server configuration, experiment capabilities,
 //! cost-experiment reporting, and network proxy-test validation
-//! (mirrors `routes/config.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/experiments/capabilities`
 //! - `GET` / `HEAD` `/api/v4/cost-experiments/report`
 //! - `GET` / `HEAD` `/api/v4/server-config`

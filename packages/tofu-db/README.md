@@ -132,7 +132,7 @@ publishes a checksummed generation manifest last, and can rebuild an empty
 offline target after a bounded capacity preflight, using a durable generation-pinned resumable marker. Retention GC uses restartable plans and at most 1 GiB of on-volume sorted mark runs instead of a database-sized in-memory set. Its 65,536-reference admission buffer stays bounded after repeated budget or I/O failures: a retained full run must flush successfully before another reference is admitted. The generated `contracts/tofudb_ir_v1.json` currently declares all 351 registered operations executable. This is semantic
 operation coverage; complete migration, logical replay and release certification
 remain separate requirements.
-The explicit `migration::restore_document` library entry point preserves positive snapshot versions/timestamps and exact JSON bytes through the existing owner-bound inline/Blob codec. It inserts or verifies an identical record under an expected authority UUID, and joins its caller's transaction so domain indexes and progress can publish atomically. `lib/storage_authority_sql/migration/tofudb_migration_import.py` is the operator offline importer for tenant-user, conversation-header, credential, provider, billing, and record current-state replay: the explicit `migration-session --data-dir <existing-absolute-target> --tenant-id <id> --owner-id <id> --execute` child owns an exclusive authority lease and only private stdin/stdout. Migration-only `tenant.user` restore claims the source `owner_user_id` and advances the sequence; live `tenant.user.create` still allocates. Conversation headers reuse live create/get/list/count with preserved timestamps; turns stay a later domain. Its bounded requests carry the expected UUID; the allowlist and limits derive from `offlineMigration.operatorSession`. Generic records preserve raw JSON, version and timestamp, enumerate all owner keys in pages of 128, and verify point reads before incremental checkpoints. Restart tolerates matching commits ahead of the checkpoint. The task-result domain adapter (`migration.task.result.restore/get/scan` in `task_result/migration.rs`) replays the exact stored `task_results` document with its version/timestamp and atomically rebuilds its header, replay projection, summary, live and cost-experiment indexes in the same authority transaction, with independent catalog enumeration; abort tombstones must arrive merged into the source document exactly as the checkpoint semantic writes them. Managed continuation and paper record namespaces still require dedicated adapters. Wallet metadata differences fail verification. The Python CLI now takes `--binary` and `--target` instead of a live TCP endpoint/token; old plan checkpoints fail binding. Each imported document is bounded to 8 MiB and each pipe frame to 16 MiB + 8 KiB. Complete domain migration, rollback and application selection remain uncertified.
+The explicit `migration::restore_document` library entry point preserves positive snapshot versions/timestamps and exact JSON bytes through the existing owner-bound inline/Blob codec. It inserts or verifies an identical record under an expected authority UUID, and joins its caller's transaction so domain indexes and progress can publish atomically. `packages/tofu-sql-authority/src` is the operator offline importer for tenant-user, conversation-header, credential, provider, billing, and record current-state replay: the explicit `migration-session --data-dir <existing-absolute-target> --tenant-id <id> --owner-id <id> --execute` child owns an exclusive authority lease and only private stdin/stdout. Migration-only `tenant.user` restore claims the source `owner_user_id` and advances the sequence; live `tenant.user.create` still allocates. Conversation headers reuse live create/get/list/count with preserved timestamps; turns stay a later domain. Its bounded requests carry the expected UUID; the allowlist and limits derive from `offlineMigration.operatorSession`. Generic records preserve raw JSON, version and timestamp, enumerate all owner keys in pages of 128, and verify point reads before incremental checkpoints. Restart tolerates matching commits ahead of the checkpoint. The task-result domain adapter (`migration.task.result.restore/get/scan` in `task_result/migration.rs`) replays the exact stored `task_results` document with its version/timestamp and atomically rebuilds its header, replay projection, summary, live and cost-experiment indexes in the same authority transaction, with independent catalog enumeration; abort tombstones must arrive merged into the source document exactly as the checkpoint semantic writes them. Managed continuation and paper record namespaces still require dedicated adapters. Wallet metadata differences fail verification. The Python CLI now takes `--binary` and `--target` instead of a live TCP endpoint/token; old plan checkpoints fail binding. Each imported document is bounded to 8 MiB and each pipe frame to 16 MiB + 8 KiB. Complete domain migration, rollback and application selection remain uncertified.
 
 `paper_build_artifact.rs` implements retained build uploads, exact chunk retries,
 streaming digest checks, read leases and bounded reclamation. Append admission
@@ -180,14 +180,14 @@ refer to the prior operator-certified build).
 As of 2026-09-10 the following certification evidence is green against release
 binary `c6cda189b8379938f8f275d38d6a16a9d15da6f1fce27c52042fd63962017a3f`
 (retained under `data/`): the semantic differential gate passes 160/160
-(`tests/tofudb/test_tofudb_differential.py`); `certify-filesystem` and
+(`packages/tofu-db/tests`); `certify-filesystem` and
 `certify-resource-gate` both pass with all `*_exceeded` flags false
 (`run-2026-09-10-final/`,
 `run-2026-09-10-final/`); and the medium-scale
 comparison wins all measured workloads against both SQLite and PostgreSQL
 (`data/tofudb-authoritative-results-2026-09-10.md`). The explicit resumable
 migration importer and its rollback certification are covered by
-`tests/tofudb/test_tofudb_migration_import.py` / `test_tofudb_migration_boundaries.py`
+`packages/tofu-db/tests` / `test_tofudb_migration_boundaries`
 (71 passing) and operator-run end-to-end evidence under
 `run-2026-09-10/`; remaining source tables without
 a domain adapter and application selection are still uncertified.
@@ -197,7 +197,7 @@ a domain adapter and application selection are still uncertified.
 length plus CRC32C framing, Hello negotiation, correlation/deadline/owner/
 tenant/command/schema identity, guarded allocation admission, bounded error
 envelopes, a redacted and zeroized 256-bit Hello capability, and 1 MiB blob
-chunks. The Python `scripts/tofudb_v2_client.py` harness optionally uses installed
+chunks. The Python `packages/tofu-xtask/src` harness optionally uses installed
 `orjson` for large text payloads after a bounded 4,096-value/32-depth compatibility
 walk. Eligible encodings are byte-identical to the stdlib path; floats, custom
 objects, unsupported shapes, missing acceleration and encoding failures retain
@@ -700,7 +700,7 @@ candidate atomically inside the settlement transaction and reports `stored` or
 fault-injection regressions prove every put recovers one atomic prefix and
 replays to the same checkpoint.
 
-`scripts/tofudb_perf_compare.py` compares ten client-stack workloads: eight
+`packages/tofu-db/tests/bench_suite.rs` compares ten client-stack workloads: eight
 sequential phases, one concurrent phase (one writer plus four readers), and
 one maintenance phase (graceful stop plus reopen walls on the seeded
 authority).
@@ -827,7 +827,7 @@ target of an encrypted source is rejected rather than silently downgraded.
 
 ## Signed release packaging
 
-`scripts/release_package.py` builds the deterministic tarball and its SHA-256
+`packages/tofu-xtask/src` builds the deterministic tarball and its SHA-256
 checksum manifest. Passing `--signing-key <secret-key.json>` additionally
 emits `<base>.SHA256SUMS.sig`, a detached Ed25519 signature over the exact
 manifest bytes (the secret half is zeroized after signing). The release

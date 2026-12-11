@@ -32,7 +32,7 @@ registry in `packages/tofu-server/src/logging.rs`, the incident record schema in
 4. Diagnostic logs and Request Inspector archives preserve original credential
    values. There is no automatic credential detection, field-name filtering,
    regex substitution or content-scrubbing pass. BoundedFormatter and the
-   JSON-safe value helpers in lib/log_record_values.py enforce only physical
+   JSON-safe value helpers in packages/tofu-core-utils/src enforce only physical
    record size and recursive structure limits. Raw SSE payload capture remains
    explicit opt-in and bounded; archive request values and retained response
    bytes are kept without rewriting. Existing incomplete/scrubbed archives
@@ -103,7 +103,7 @@ request). Spec:
 
 ## Shared rotating files
 
-**Problem.** The API host (`server.py`) and the resident execution host
+**Problem.** The API host (`tofu-server`) and the resident execution host
 (`serverctl_pkg.execution_host`, which imports `server`) each build this logging
 runtime on the same `logs/` directory, so every handler-owned stream (`app`,
 `access`, `error`, `vendor`, `frontend`, `incident`) has one writer per process.
@@ -230,7 +230,7 @@ an hour on average (319 in the busiest hour), and `error.log` and the incident
 index 18 an hour (92 at most), mostly its liveness warnings about its engine.
 Specs: the owning crate's test suite.
 
-The host's logging code (lib/server/server_logging.py, `packages/tofu-server/src/logging.rs`) is
+The host's logging code (packages/tofu-server/src, `packages/tofu-server/src/logging.rs`) is
 not part of its replacement identity (`native_storage_host.prepare_plan`): a
 logging-only change reaches the host at its next drained replacement instead of
 forcing one. The shared-rotation protocol therefore has to stay compatible with
@@ -378,7 +378,7 @@ are paired with the same task without passing identifiers into the memory
 or compaction package. Each start/complete contains only
 bounded conversation/Turn/Attempt/task/owner identifiers, a fixed stage, wall-clock
 `observedAtMs`, completion outcome/monotonic `durationMs` and the closed
-completion details above (`_TASK_STARTUP_DETAILS` in lib/observability.py).
+completion details above (`_TASK_STARTUP_DETAILS` in packages/tofu-core-utils/src/key_stats).
 Identity never becomes metric labels. No config, prompt, file list, error text,
 polling loop or new durable store is introduced. Existing model/tool/compaction execution clocks
 and browser perception receipts cover the subsequent boundaries.
@@ -403,7 +403,7 @@ in the owning crate's test suite.
 
 Workspace isolation records `workspace_snapshot` and each `workspace_snapshot_observation`, `workspace_input_ref`, `workspace_metadata`, `workspace_checkout` and `workspace_registration`. Repository/destination admission has separate `*_lock_wait` and `*_lock_hold` stages; wait starts before lockfile filesystem I/O, and hold starts only after admission. Nested stages inherit only the outer caller's explicitly bounded identity through a reset-on-exit context, never config or paths. Startup histograms retain finite buckets through 600 seconds; longer observations remain in the count/sum and infinity bucket. **Problem:** the former inclusive binding/materialization timers exposed latency but could not attribute it to contention, snapshot CPU/I/O or checkout. **Decision:** reuse the paired anchors and closed stage registry rather than another watchdog, lock-owner database or polling thread. Missing completions still do not prove a hang, and these new records certify production coverage only after code reload. Tool `project_admission` is an inclusive total of root registration, argument routing and scoped-guidance acquisition, not pure lock wait; `undo_journal_lock_wait` measures journal admission while `post_commit_wait` and `post_commit_callback` distinguish ordered presentation delay after release.
 
-Workspace tools distinguish registry-lock acquisition (`workspace_registry_wait`), lockfile filesystem setup (`workspace_lock_io`), local condition sleeping (`workspace_local_wait`) and blocked cross-process flock backoff (`workspace_flock_wait`). The sleep timers are measured backoff, not blocker identity or the total kernel-call duration. Lockfile filesystem work runs outside registry ownership; an active-opening counter under the same registry lock fences fork until each FD is registered or closed. Fork waits on the registry condition (releasing it while waiting), then retains the lock across fork. Cancellation cannot interrupt a filesystem syscall, but unrelated edits can now acquire/release their leases while it is blocked. No namespace migration, new thread, queue or durable lock-owner registry is introduced. A call scope keeps its first 20 phase names; a later name is omitted rather than growing state. The owner-defined vocabulary is larger, but only tools with an execution budget open a scope and none of them takes a workspace lease (`run_command` dependency setup can, but `run_command` has no budget), so one timed call records at most 20 names. Slow-tool records are completion-only and over-budget-only, not an all-call latency population. Specs: the owning crate's test suite and the real-Git startup evidence case in `test_integration_delivery.py`.
+Workspace tools distinguish registry-lock acquisition (`workspace_registry_wait`), lockfile filesystem setup (`workspace_lock_io`), local condition sleeping (`workspace_local_wait`) and blocked cross-process flock backoff (`workspace_flock_wait`). The sleep timers are measured backoff, not blocker identity or the total kernel-call duration. Lockfile filesystem work runs outside registry ownership; an active-opening counter under the same registry lock fences fork until each FD is registered or closed. Fork waits on the registry condition (releasing it while waiting), then retains the lock across fork. Cancellation cannot interrupt a filesystem syscall, but unrelated edits can now acquire/release their leases while it is blocked. No namespace migration, new thread, queue or durable lock-owner registry is introduced. A call scope keeps its first 20 phase names; a later name is omitted rather than growing state. The owner-defined vocabulary is larger, but only tools with an execution budget open a scope and none of them takes a workspace lease (`run_command` dependency setup can, but `run_command` has no budget), so one timed call records at most 20 names. Slow-tool records are completion-only and over-budget-only, not an all-call latency population. Specs: the owning crate's test suite and the real-Git startup evidence case in `test_integration_delivery`.
 
 A record carries only identity that exists when it is written. A stage's start
 keeps the identity known at entry; identity the stage creates joins its
@@ -456,7 +456,7 @@ startup log. The Turn Trace names the same windows from the startup prompts as
 `startup` stage spans (`docs/contracts/TURN_TRACE_CONTRACT.md`, 编排窗口与锚点身份),
 so a settled task explains them without these log lines. Specs:
 the owning crate's test suite and
-`test_spawn_serving_loop.py`.
+`test_spawn_serving_loop`.
 
 ## Per-task Turn timing summary
 
@@ -640,7 +640,7 @@ and `kind`:
 
 | `kind` | Written by | Fields |
 |---|---|---|
-| `authority_refusal` | `handlers/_adapter.py`, a lead tool returning a structured `{"error"}` result | `task`, `conv`, `turn`, `tool`, `code`, `error` |
+| `authority_refusal` | `handlers/_adapter`, a lead tool returning a structured `{"error"}` result | `task`, `conv`, `turn`, `tool`, `code`, `error` |
 | `turn_trace_summary` | `turn_trace.finalize_trace_projection`, once per lead task (same fold as `[TurnTraceSummary]`) | `task`, `conv`, `turn`, `status`, `coverage`, `coverageReason`, `rounds`, `summary` (the document summary without `overBudget`) |
 | `turn_trace_rounds` | same settlement | `task`, `conv`, `turn`, `columns`, `rows`: one row per round from the complete fold, before the span cap (`docs/contracts/TURN_TRACE_CONTRACT.md`) |
 | `round_prep_timing` | `round_prep_timing.finish_round_prep`, every lead `[RoundPrepTiming]` record | the record itself |
@@ -700,7 +700,7 @@ archive writer) therefore sat on every round's critical path. Measured
 provider rounds; a refused commit held its provider call p50 47 s, p90 290 s
 (27,349 s in total), and a capacity refusal cannot succeed on replay.
 Decision: `RawArchiveCapture.commit` is a non-blocking handoff to one
-background writer in lib/raw_archive.py that persists captures in
+background writer in packages/tofu-db/src/history_payload.rs that persists captures in
 submission order. One writer, because the authority serializes commits;
 parallel writers would contend with the event and turn writes sharing it.
 Pending captures are bounded by resident bytes (request document plus the
@@ -814,7 +814,7 @@ or parts above the whole budget, else `attempt_limit` while the Attempt is
 still above its budget, else `quota_exhausted` for the tenant budget. A
 request/response pair whose compressed parts exceed 16 MiB never reaches the
 engine whole: the capture stores a compressed prefix marked `attempt_limit`
-(lib/raw_archive.py).
+(packages/tofu-db/src/history_payload.rs).
 
 Archives written before the age index existed are indexed from the
 conversation removal index by a persistent owner cursor, and bodies written
@@ -981,7 +981,7 @@ page before it can report anything, so it left no server-side trace and was
 known only from the owner's screenshot. **Decision:** two channels feed one
 typed, owner-scoped record kind (`schema: tofu.client-crash/v1`,
 [`contracts/client_crash_v1.schema.json`](../contracts/client_crash_v1.schema.json))
-in the client-report store (`packages/tofu-server/src/logging.rs`, lib/client_report_store.py):
+in the client-report store (`packages/tofu-server/src/logging.rs`, packages/tofu-front-rs/host/src/routes/client_support.rs):
 
 - **Unclean exit, detected by the next page.** `frontend/src/core/page-crash-journal.ts`
   writes an alive marker (`tofu.crash.v1.alive`) into this tab's
@@ -1399,7 +1399,7 @@ file.
 Problem: a GIL-independent faulthandler timer traverses interpreter frames
 while other threads execute, return, and destroy generators; the diagnostic
 itself can fault while reading stale code metadata. Decision: recoverable
-stalls use lib/server/server_fault_watchdog.py, retaining Python frame objects
+stalls use packages/tofu-server/src, retaining Python frame objects
 with `sys._current_frames()` and formatting only filename/function/line
 metadata. No locals or source files are read. The loop thread is prioritized;
 all other threads fit the existing per-process byte budget, with explicit
@@ -1454,7 +1454,7 @@ health-wedge and shared-cgroup OOM accounting retain their existing authority.
 Inspect an explicit saved core offline:
 
 ```bash
-python3 scripts/inspect_native_crash.py --core /path/to/core --executable /path/to/python3 --output /path/to/new-report.json
+cargo run --locked --offline -p tofu-xtask -- --core /path/to/core --executable /path/to/python3 --output /path/to/new-report.json
 ```
 
 The tool validates ELF completeness, hashes the supplied executable, disables
@@ -1770,7 +1770,7 @@ outside tracked source and do not include credentials or conversation contents.
 Compare the saved observations without importing or starting the application:
 
 ```sh
-python3 scripts/analyze_agent_load.py before.prom after.prom --elapsed-seconds 60
+cargo run --locked --offline -p tofu-xtask -- before.prom after.prom --elapsed-seconds 60
 ```
 
 The elapsed value is the measured observation interval, not a polling setting.
@@ -1952,8 +1952,8 @@ scheduled delay is not claimed as active worker or model time.
 Observation faults cannot replace output or exceptions. New evidence contains
 no prompts, response/reasoning bodies, URLs/query strings, header maps, key names,
 key values or exception text. Exact local tests:
-`test_diagnostic_timing.py`, `test_http_translation_timing.py`, and
-`test_translation_phase_metrics.py`, plus existing deadline/budget/HTTP suites.
+`test_diagnostic_timing`, `test_http_translation_timing`, and
+`test_translation_phase_metrics`, plus existing deadline/budget/HTTP suites.
 A Python 3.12 component probe measured 20,000 trivial calls at 0.043 µs baseline
 versus 0.120 µs through an inactive observer; 1,000 active phase scopes with
 tracemalloc and a no-op sink took 19.615 ms, retaining 48 samples and all 1,000

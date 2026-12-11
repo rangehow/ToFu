@@ -1,4 +1,4 @@
-//! Hierarchical survey map/reduce planner (ports `lib/research/survey_hierarchy.py`
+//! Hierarchical survey map/reduce planner (ports `packages/tofu-research/src/research`
 //! pure logic; model dispatch and the derived checkpoint files stay in Python).
 //!
 //! Owns the exact batch boundaries, evidence-card identity, recursive reduction

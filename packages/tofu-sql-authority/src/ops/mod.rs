@@ -1,4 +1,4 @@
-//! Semantic operation registry (`operation_registry.py`, `OperationSpec`).
+//! Semantic operation registry (`operation_registry`, `OperationSpec`).
 //!
 //! Each domain module mirrors one `operation_domains/<domain>.py` and
 //! registers its handlers. `catalog_tests` pins kind and receipt metadata

@@ -1,6 +1,6 @@
 //! Bounded contracts shared by memory tools, APIs, storage, and search.
 //!
-//! Pure-Rust authority replacing `lib/memory/contracts.py` logic.
+//! Pure-Rust authority replacing `packages/tofu-memory/src` logic.
 
 use std::collections::HashSet;
 use std::fmt;

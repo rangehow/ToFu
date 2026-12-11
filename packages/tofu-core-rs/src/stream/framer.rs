@@ -1,4 +1,4 @@
-//! `lib/llm/_sse_framer.py` `SSEFramer` over one complete body.
+//! `packages/tofu-core-rs/src/engine` `SSEFramer` over one complete body.
 
 use super::errors::{unsupported, Flow};
 
@@ -102,7 +102,7 @@ impl Framer {
     }
 }
 
-/// Incremental SSE byte framer (`lib/llm/_sse_framer.py` `SSEFramer`) that
+/// Incremental SSE byte framer (`packages/tofu-core-rs/src/engine` `SSEFramer`) that
 /// emits complete `Frame`s as chunks arrive, preserving multi-byte UTF-8
 /// characters, initial BOM stripping, and CRLF pairs across chunk boundaries.
 #[derive(Default)]

@@ -1,5 +1,5 @@
-//! `operation_domains/scheduler.py`: scheduled task and proactive poll
-//! operations (`operations_pkg/_timers.py`, scheduler half).
+//! `operation_domains/scheduler`: scheduled task and proactive poll
+//! operations (`operations_pkg/_timers`, scheduler half).
 
 mod isoformat;
 mod manual_delivery;
@@ -32,7 +32,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "scheduler.poll.log", OperationSpec::query(scheduler_poll_log));
 }
 
-/// `lib/scheduler/contract.py::DUE_CLAIM_INTERVAL_SECONDS`.
+/// `packages/tofu-scheduler/src`.
 const DUE_CLAIM_INTERVAL_SECONDS: i64 = 55;
 
 const SCHEDULER_COLUMNS: &[&str] = &[

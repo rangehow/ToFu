@@ -1,4 +1,4 @@
-//! Pure-Rust core for `lib/desktop/bridge.py`.
+//! Pure-Rust core for `packages/tofu-front-rs/host/src/desktop_domain`.
 
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};

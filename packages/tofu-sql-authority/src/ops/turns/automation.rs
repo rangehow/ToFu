@@ -1,8 +1,8 @@
 //! What `_turn_attempt_start` composes beyond the turn tables: private ports
-//! of `lib/automations/events.py` (`validate_start_context`,
+//! of `packages/tofu-business-domains/src/automations` (`validate_start_context`,
 //! `subscription_prefixes`, `task_started_job`; shared owner: automations),
-//! `operations_pkg/_worker_jobs.py::_worker_job_enqueue_owned` (shared owner:
-//! worker_jobs) and `lib/storage/worker_execution.py::execution_witness`.
+//! `operations_pkg/_worker_jobs::_worker_job_enqueue_owned` (shared owner:
+//! worker_jobs) and `packages/tofu-storage-client/src`.
 //! The subscription probe is the core domain's registered `record.list`
 //! handler, which Python calls directly (`_record_list`).
 
@@ -24,7 +24,7 @@ const DEFINITION_SCHEMA: &str = include_str!("../../../../../contracts/automatio
 pub const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const WORKER_EXECUTION_WITNESS_FORMAT: &str = "tofu.conversation-worker-execution/v1";
 const WORKER_EXECUTION_PROCESS_FIELDS: [&str; 5] = ["host", "boot", "pid_namespace", "pid", "started"];
-/// `_worker_jobs.py` bounds.
+/// `_worker_jobs` bounds.
 const MAX_CLOCK_MS: i64 = 9_223_372_036_854_775_000;
 const MAX_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_JOB_PAYLOAD_BYTES: usize = 1024 * 1024;

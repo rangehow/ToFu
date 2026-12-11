@@ -1,4 +1,4 @@
-//! Native Rust `tofu healthcheck` command replacing `healthcheck.py`.
+//! Native Rust `tofu healthcheck` command replacing `healthcheck`.
 //!
 //! Supports two modes:
 //! - `--runtime [--port N] [--wait SEC] [--require-browser] [--json]`:

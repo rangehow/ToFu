@@ -92,7 +92,7 @@ web_search / fetch_url 工具,**直接复用** `_execute_report_tool`(它复用 
 |---|---|---|
 | paper 报告引擎 | `packages/tofu-paper/` | threading.Event 中止 + 内容缓冲 + 事件投影,最全范本 |
 | paper QA 引擎 | `packages/tofu-paper/` | 最小接入,适合入门抄 |
-| paper 综述/洞察/立意/自由检索 | `survey.py` / `insight_engine/_synthesize.py` / `ideate.py` / `recommend_engine/_research.py` | facade 打补丁纪律(测试 patch 引擎属性而非 dispatch 本体) |
+| paper 综述/洞察/立意/自由检索 | `survey` / `insight_engine/_synthesize` / `ideate` / `recommend_engine/_research` | facade 打补丁纪律(测试 patch 引擎属性而非 dispatch 本体) |
 | scheduler timer | `packages/tofu-scheduler/` | `AbortSignal.never()` 的无中止路径范本 |
 | 视频分镜作者 | `packages/tofu-media-studio/` | 窄工具集 + 每场景 token 预算 + 失败降级范本 |
 | root chat | `packages/tofu-tasks/` | typed policy hooks + task wire/event 投影；主迁移范本 |

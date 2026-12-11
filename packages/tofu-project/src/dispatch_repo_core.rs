@@ -1,10 +1,10 @@
 //! Pure-Rust core logic for `lib/project_dispatch/` service, admission, and repository.
 //!
 //! Covers:
-//! - `service.py`: rework verification, bound execution checks, view & result projections
-//! - `admission.py`: task/carrier/config/workspace validation, model/tool occurrence state
+//! - `service`: rework verification, bound execution checks, view & result projections
+//! - `admission`: task/carrier/config/workspace validation, model/tool occurrence state
 //!   machines, interrupted-tool settlement, acknowledgement, watermarks, unconfirmed messages
-//! - `repository.py`: continuation gap diagnosis, batch request derivation, deterministic
+//! - `repository`: continuation gap diagnosis, batch request derivation, deterministic
 //!   identities, stop keys, record/batch semantic verification, update immutability, wake
 //!   predecessor verification, publication & review mutation rules.
 
@@ -137,7 +137,7 @@ fn py_repr_value(v: &Value) -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Service (`service.py`)
+//  Service (`service`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn svc_validate_bound_exec(
@@ -302,7 +302,7 @@ pub fn svc_check_rework(rework_of: &Value, predecessor: &Value) -> ProjectResult
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Admission (`admission.py`)
+//  Admission (`admission`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn adm_asks_human(profile: &Value) -> bool {
@@ -1205,7 +1205,7 @@ pub fn adm_bind_account_plan(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Repository (`repository.py`)
+//  Repository (`repository`)
 // ═══════════════════════════════════════════════════════════════════
 
 #[allow(clippy::too_many_arguments)]

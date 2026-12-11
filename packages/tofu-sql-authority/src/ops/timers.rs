@@ -1,5 +1,5 @@
-//! `operation_domains/timers.py`: durable scheduler timer operations
-//! (`operations_pkg/_timers.py`, timer half).
+//! `operation_domains/timers`: durable scheduler timer operations
+//! (`operations_pkg/_timers`, timer half).
 
 pub(crate) mod py;
 

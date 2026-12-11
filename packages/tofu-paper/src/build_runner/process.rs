@@ -1,5 +1,5 @@
 //! Supervise one TeX command, its descendants and its output
-//! (`lib/paper/builds/process.py` + `process_worker.py`).
+//! (`packages/tofu-paper/src` + `process_worker`).
 //!
 //! The command runs under the node's process supervisor
 //! (`exec::spawn_supervised_argv`): cancellation, a deadline or an output

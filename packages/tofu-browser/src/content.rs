@@ -1,5 +1,5 @@
 //! Target-aware browser content acceptance, HTML parsing, record projection, and rendering
-//! (`lib/browser/content.py`).
+//! (`packages/tofu-browser/src`).
 
 use regex::Regex;
 use serde_json::{json, Map, Value};

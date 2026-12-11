@@ -1,4 +1,4 @@
-//! Pure-Rust channel delivery rendering & owner-assistant helpers (`lib/channels/delivery.py`, `lib/channels/assistant.py`).
+//! Pure-Rust channel delivery rendering & owner-assistant helpers (`packages/tofu-channels-router/src/channels`, `packages/tofu-channels-router/src/channels`).
 
 use std::collections::{HashMap, HashSet};
 

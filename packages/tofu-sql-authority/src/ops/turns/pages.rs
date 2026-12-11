@@ -1,4 +1,4 @@
-//! Private port of `lib/storage/turn_projection_pages.py`: the frame-bounded
+//! Private port of `packages/tofu-storage-client/src`: the frame-bounded
 //! `turn.projection.page` plan over one public Turn.
 
 use serde_json::{json, Value};

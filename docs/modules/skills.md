@@ -15,7 +15,7 @@ This domain owns discoverable instruction packages. A skill can improve model be
 | On-demand instruction/resource reads | `lib/skills/` |
 | Explicit selection and usage receipts | `lib/skills/` |
 | Repository development guides | `.agents/skills/` |
-| Offline curated catalog and merged discovery | `lib/skills/`, `discovery.py` |
+| Offline curated catalog and merged discovery | `lib/skills/`, `discovery` |
 | Bounded ClawHub search and exact-version resolution | `lib/skills/` |
 | ZIP validation and sealed staging | `packages/tofu-knowledge-studio/src/skills/installer.rs` |
 | Owner-global ZIP activation | `packages/tofu-front-rs/host/src/routes/skills/install_zip.rs` |
@@ -103,7 +103,7 @@ Alternatives rejected: copying the markers (a stale record would describe
 bytes it no longer seals); letting `--replace` override `global-edited` (a bulk
 `--scan --apply --replace` cannot review each row). Packages without a seal,
 such as hand copies, stay `differs`, whose direction the owner must check.
-`test_skill_global_policy.py` and `test_skill_installation_contract.py` pin
+`test_skill_global_policy` and `test_skill_installation_contract` pin
 this.
 
 Connector companion skills (2026-11-01). Problem: an MCP connector supplies
@@ -126,7 +126,7 @@ and a curated skills-catalog entry (it requires a pinned GitHub archive of this
 repository). the owning crate's test suite pins install, update, keep,
 owner isolation and failure isolation.
 
-Internal exports carry installed packages. An internal `export.py` run restores
+Internal exports carry installed packages. An internal `export` run restores
 both install stores — `.tofu/skills` and `data/skills` — after its bulk copy,
 which strips them along with every other `*` `.tofu` artifact and the root
 `data/` tree. The restore merges one package directory at a time: a package
@@ -152,7 +152,7 @@ Opensource and personal exports carry no owner-installed skill catalogue;
 personal exports can still carry the reviewed internal source bundle above. `PROJECT_SKILL_ROOTS` therefore keeps
 `exported_in=()` for the runtime root (it describes the tree, not the restore
 pass); the owning crate's test suite locks the pass to roots the
-scanner actually reads. `export.py --handoff` reaches the same state through
+scanner actually reads. `export --handoff` reaches the same state through
 `tofu_state.tar.gz`, which lists both stores in its carried state dirs.
 Index, selection and tools extract `path` from records or legacy strings;
 invalid entries are ignored and project access off excludes all project roots.
@@ -384,10 +384,10 @@ not rewrite the frozen index mid-task.
 
 | Change | Start here | Verify |
 |---|---|---|
-| Context/index budget | `injection.py`, context provider | complete XML, token cap, frozen snapshot |
-| Discovery/read behavior | `discovery.py`, `load.py` | stable ranking, opaque ids, paging, symlink rejection, empty-manifest notice, missing-resource recovery |
-| Online discovery | `online_catalog.py`, search API, feature module | no preload, query/result/cache caps, fail-soft outage, untrusted metadata label |
-| Package policy | `installer.py`, `catalog.py` | digest, archive limits, collision, rollback tests |
+| Context/index budget | `injection`, context provider | complete XML, token cap, frozen snapshot |
+| Discovery/read behavior | `discovery`, `load` | stable ranking, opaque ids, paging, symlink rejection, empty-manifest notice, missing-resource recovery |
+| Online discovery | `online_catalog`, search API, feature module | no preload, query/result/cache caps, fail-soft outage, untrusted metadata label |
+| Package policy | `installer`, `catalog` | digest, archive limits, collision, rollback tests |
 | Approval/dispatch | ToolSpec, dispatch pipeline, handler | auto-mode gate, unattended rejection, one-use receipt |
 | Browser package upload | `features/skills/package-installer.ts`, feature adapters | ZIP rejection, scope, one active upload, fixed drag listeners, visible failure |
 | Owner/API/UI | paths, registry, API route, feature module | owner isolation, multipart-only route, unavailable card |

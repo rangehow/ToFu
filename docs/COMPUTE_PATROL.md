@@ -231,7 +231,7 @@ notice.
 - Files under `data/compute_patrol/u<owner>/hope/`.
 - One scheduler `command` task (the probe).
 - Watchdog store: `patrol` signals, written by the intake once it is live after
-  a restart. Until then the intake runs dry (`status.py`) and real flags are
+  a restart. Until then the intake runs dry (`status`) and real flags are
   relayed by hand.
 
 ## Alternatives rejected

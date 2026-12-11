@@ -1,7 +1,7 @@
 //! Pure-Rust Git/FS orchestration engines for Batch 1C:
-//! `integration_radar.py`, `merge_queue.py`, `green_spine.py`,
-//! `verification.py`, `landing_verification.py`, `lane_cli.py`, and
-//! `task_spares.py`.
+//! `integration_radar`, `merge_queue`, `green_spine`,
+//! `verification`, `landing_verification`, `lane_cli`, and
+//! `task_spares`.
 //!
 //! Zero `unsafe`, zero new Cargo crates.
 
@@ -179,7 +179,7 @@ fn run_git_with_private_index(
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 1. integration_radar.py pure-Rust Git & grouping ops
+// 1. integration_radar pure-Rust Git & grouping ops
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[allow(clippy::too_many_arguments)]
@@ -383,7 +383,7 @@ pub fn radar_group_written_rust(base_dir: &str, paths: &[String], ceiling_env: &
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 2. merge_queue.py pure-Rust Git & state ops
+// 2. merge_queue pure-Rust Git & state ops
 // ═════════════════════════════════════════════════════════════════════════════
 
 fn mq_rev_rust(cwd: &Path, revision: &str, env: &HashMap<String, String>) -> ProjectResult<String> {
@@ -690,7 +690,7 @@ pub fn mq_repair_command_id(top: &str, branch: &str, fingerprint: &str) -> Strin
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 4. verification.py & landing_verification.py pure-Rust Git ops
+// 4. verification & landing_verification pure-Rust Git ops
 // ═════════════════════════════════════════════════════════════════════════════
 
 pub fn ver_repo_top_rust(top: &str, env: &HashMap<String, String>) -> ProjectResult<String> {
@@ -1246,7 +1246,7 @@ pub fn lv_native_candidates_rust(
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 5. task_spares.py & lane_cli.py helpers
+// 5. task_spares & lane_cli helpers
 // ═════════════════════════════════════════════════════════════════════════════
 
 pub fn ts_prepare_scan_rust(

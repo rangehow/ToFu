@@ -1,7 +1,7 @@
 //! Wave 14E pure-Rust Git & worktree integration engines for:
-//! - `lib/project_mod/lanes.py`
-//! - `lib/project_mod/stale_residue.py`
-//! - `lib/project_mod/git_object_maintenance.py`
+//! - `packages/tofu-project/src`
+//! - `packages/tofu-project/src`
+//! - `packages/tofu-project/src`
 //!
 //! Zero `unsafe` code, zero new Cargo dependencies, 100% `--locked --offline`.
 
@@ -2674,7 +2674,7 @@ pub fn lanes_prepare_spare_step(
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-//  stale_residue.py pure-Rust Git + FS engine
+//  stale_residue pure-Rust Git + FS engine
 // ═══════════════════════════════════════════════════════════════════════
 
 fn cl_git(
@@ -3032,7 +3032,7 @@ pub fn sr_discard_git(
 }
 
 // ═══════════════════════════════════════════════════════════════════════
-//  git_object_maintenance.py pure-Rust Git engine
+//  git_object_maintenance pure-Rust Git engine
 // ═══════════════════════════════════════════════════════════════════════
 
 fn gom_git(

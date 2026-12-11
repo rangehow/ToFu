@@ -1,6 +1,6 @@
 //! Model-facing file globs matching ripgrep `--iglob` / `globset` dialect.
 //!
-//! Pure-Rust port of `lib/project_mod/glob_match.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 
 use std::collections::BTreeSet;
 

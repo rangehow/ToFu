@@ -1599,7 +1599,7 @@ async fn build_portfolio_state(
         is_first_page = false;
     }
 
-    // Counts use open_items + first_page_closed (mirrors routes/api_v1/router.py).
+    // Counts use open_items + first_page_closed (mirrors packages/tofu-front-rs/host/src/routes).
     let mut proposed = 0usize;
     let mut started = 0usize;
     let mut delivered = 0usize;

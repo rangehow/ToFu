@@ -295,7 +295,7 @@ impl GraphNavigator {
     }
 }
 
-// ── Canvas layout (_layout.py) ──────────────────────────────────────────
+// ── Canvas layout (_layout) ──────────────────────────────────────────
 
 fn is_finite_coord(val: Option<&Value>) -> bool {
     let Some(v) = val else {
@@ -537,7 +537,7 @@ pub fn project_definition_layout(defn: &Value) -> Value {
     projected
 }
 
-// ── Inline-subflow macro expansion (_subflow_expansion.py) ──────────────
+// ── Inline-subflow macro expansion (_subflow_expansion) ──────────────
 
 pub fn expand_subflows(
     definition: &Value,
@@ -569,7 +569,7 @@ pub fn expand_subflows(
     })
 }
 
-// ── Dry-run plan compiler (plan.py) ─────────────────────────────────────
+// ── Dry-run plan compiler (plan) ─────────────────────────────────────
 
 pub fn compile_plan(definition: &Value) -> Value {
     let verdict = crate::validation::validate_definition(definition, 0, &BTreeSet::new());
@@ -696,7 +696,7 @@ pub fn compile_plan(definition: &Value) -> Value {
     })
 }
 
-// ── Dynamic fanout expansion validation & DAG check (fanout_runtime.py) ──
+// ── Dynamic fanout expansion validation & DAG check (fanout_runtime) ──
 
 pub fn validate_fanout_expansion_specs(text: &str) -> Result<Value, String> {
     if text.len() > 64 * 1024 {
@@ -838,7 +838,7 @@ pub fn validate_fanout_expansion_specs(text: &str) -> Result<Value, String> {
         return Err("fanout contains duplicate ids or unknown dependencies".to_string());
     }
 
-    // Kahn's algorithm cycle check matching lib/swarm/planner.py::resolve_execution_order.
+    // Kahn's algorithm cycle check matching packages/tofu-orchestration/src
     let mut in_degree: BTreeMap<String, usize> = ids_set.iter().map(|id| (id.clone(), 0)).collect();
     let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (id, deps) in &deps_by_id {

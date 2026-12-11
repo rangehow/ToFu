@@ -1,5 +1,5 @@
 //! Native Rust handlers for motion-video static contracts, environment probe,
-//! input validation, and finished job delivery (mirrors `routes/api_v1/motion.py`):
+//! input validation, and finished job delivery (mirrors `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/motion/status` (render-chain binary probe + TTS check)
 //! - `GET` / `HEAD` `/api/v4/motion/shot-recipes` (static catalog)
 //! - `GET` / `HEAD` `/api/v4/motion/audio-contract` (static audio plan template)

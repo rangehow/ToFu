@@ -6,7 +6,7 @@
 //! - `POST` `/v1/messages/count_tokens`
 //!
 //! Returns unwrapped provider-native JSON/SSE shapes (NOT `{data, meta}` v4 envelopes),
-//! matching `routes/compat_openai.py` and `routes/compat_anthropic.py`.
+//! matching `packages/tofu-front-rs/host/src/routes` and `packages/tofu-front-rs/host/src/routes`.
 
 use crate::auth::AuthContext;
 use crate::routes::http_client::{

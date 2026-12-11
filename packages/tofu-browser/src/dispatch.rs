@@ -1,4 +1,4 @@
-//! Strict dispatch argument translation, error envelopes, and client routing (`lib/browser/dispatch.py`).
+//! Strict dispatch argument translation, error envelopes, and client routing (`packages/tofu-browser/src`).
 
 use regex::Regex;
 use serde_json::{json, Map, Value};

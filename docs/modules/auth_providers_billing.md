@@ -54,29 +54,29 @@ saved snapshot intact. The read does not start or rerun a probe.
 
 | Concern | Owner |
 |---|---|
-| Request authentication boundary | `packages/tofu-front-rs/host/src/routes/`, lib/auth_mode.py |
+| Request authentication boundary | `packages/tofu-front-rs/host/src/routes/`, packages/tofu-front-rs/host/src/auth_mode.rs |
 | Principal and ownership types | `packages/tofu-front-rs/host/` |
 | API credential verification/CRUD | `packages/tofu-front-rs/host/` |
 | HTTP/WebSocket credential selection | `packages/tofu-front-rs/host/` |
-| Model/provider authority | `packages/tofu-model-routing/`, `domain.py` |
-| Request route resolution/lifecycle | `packages/tofu-model-routing/`, `dispatch_adapter.py` |
+| Model/provider authority | `packages/tofu-model-routing/`, `domain` |
+| Request route resolution/lifecycle | `packages/tofu-model-routing/`, `dispatch_adapter` |
 | Storage-free run authority for child invocations | `packages/tofu-model-routing/` |
-| Caller-controlled egress policy | lib/byo/byo_egress.py |
+| Caller-controlled egress policy | packages/tofu-core-utils/src |
 | Subscription OAuth | `packages/tofu-oauth/` |
 | Unified subscription identity, companion API credits, and channel tiers | `packages/tofu-model-routing/src/subscriptions.rs`, `subscriptions_py.rs` |
 | Kimi Code plan-key connection and retained OAuth status | `frontend/src/features/settings/oauth-accounts.ts`, `packages/tofu-core-rs/src/engine/oauth.rs` |
 | Codex device login | `packages/tofu-front-rs/host/src/routes/oauth_device.rs` |
-| Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, lib/provider/provider_template_recipes.py |
+| Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, packages/tofu-model-routing/src |
 | Codex account usage / earned resets | `packages/tofu-oauth/` |
 | Provider-specific outbound identity | `packages/tofu-oauth/` |
-| Pricing and cost math | lib/pricing/, lib/cost.py |
-| Dynamic charge conversion / shared charge result | `packages/tofu-business-domains/`, `cost_types.py` |
+| Pricing and cost math | lib/pricing/, packages/tofu-core-utils/src/cost_engine.rs |
+| Dynamic charge conversion / shared charge result | `packages/tofu-business-domains/`, `cost_types` |
 | Frozen native invoice and child fee witnesses | `packages/tofu-business-domains/` |
-| Wallet and ledger | `packages/tofu-business-domains/`, `ledger.py` |
+| Wallet and ledger | `packages/tofu-business-domains/`, `ledger` |
 | Reserve/settle choreography | `packages/tofu-business-domains/` |
 | Task-backed HTTP billing preparation | `packages/tofu-front-rs/host/src/routes/` |
-| Rate limiting | lib/rate_limit/rate_limit_api.py, `rate_limit_store.py` |
-| HTTP adapters | `packages/tofu-front-rs/host/src/routes/`, `keys.py`, `providers.py`, `oauth.py`, `billing.py` |
+| Rate limiting | packages/tofu-core-utils/src, `rate_limit_store` |
+| HTTP adapters | `packages/tofu-front-rs/host/src/routes/`, `keys`, `providers`, `oauth`, `billing` |
 
 ## Unified subscription & companion API credit ("API 增金") authority
 
@@ -87,7 +87,7 @@ the native traversal code; the retired PyO3 re-export modules were removed with
 the Python tree) is the single backend semantic authority for:
 - **Canonical subscription identity & alias folding**: maps `oauth_<id>`, `sub_credit_<id>`, and `kimi_code` onto their canonical subscription ID (`kimi_code` folds into `kimi` as a single subscription supporting OAuth + plan-key + companion API credit).
 - **Companion API credit presets**: every built-in subscription declares its official companion API endpoint, discovery protocol, template key, console link, and optional custom `base_url` override (with custom-endpoint fallback for any future/custom subscription).
-- **Linked `sub_credit_<canonical>` provider lifecycle**: `method: "api_credit"` accounts on `/api/v4/oauth/accounts/commands` verify keys via `discover_models` after `validate_egress_url`, store secrets in the owner-scoped encrypted credential vault (`tofu.credential-secret/v1`), normalize companion offerings to default `priority = 100`, keep independent `api_credit` default-account selection from `primary` accounts (`account_default_scope`), preserve primary seat counts in `subscription_pricing.py`, and remove `sub_credit_<canonical>` cleanly when the last credit key is removed.
+- **Linked `sub_credit_<canonical>` provider lifecycle**: `method: "api_credit"` accounts on `/api/v4/oauth/accounts/commands` verify keys via `discover_models` after `validate_egress_url`, store secrets in the owner-scoped encrypted credential vault (`tofu.credential-secret/v1`), normalize companion offerings to default `priority = 100`, keep independent `api_credit` default-account selection from `primary` accounts (`account_default_scope`), preserve primary seat counts in `subscription_pricing`, and remove `sub_credit_<canonical>` cleanly when the last credit key is removed.
 - **Deterministic channel-tier routing**: candidate scoring places `subscription_primary` (tier 0) → `subscription_api_credit` (tier 1) → `standalone` BYO (tier 2) at equal owner priority, and when pinned to a subscription provider overflows to its linked `sub_credit_<canonical>` (`preferred_provider_rank = 1`, reason `subscription_credit_overflow`) before standalone providers. Explicit owner priority overrides (`priority < 100`) still win.
 - **Unified Settings UI**: Models, Providers, and Subscription Login share the theme-aware warm-paper design tokens across Tofu/Light/Dark themes with minimal explanatory prose; every subscription detail mounts the Companion API Credit panel (`frontend/src/features/settings/subscription-api-credit.ts`) sharing the single inventory read; Providers replaces `window.prompt` with a native dialog (`provider-custom-dialog.ts`) and adds source filters/badges (`provider-source.ts`) with one-click navigation to Subscription Login.
 
@@ -242,7 +242,7 @@ does not change aggregate admission or authorize future references to missing
 secrets. Verification: the owning crate's test suite and
 the owning crate's test suite.
 
-Credential and OAuth secrets use owner-scoped Sidecar operations. Model-routing secrets are authenticated ciphertext via lib/secret_envelope.py; only request route materialization decrypts them, and HTTP projections expose hints. Importing provider metadata or the secret-envelope contract does not initialize Fernet or touch the personal key file. Cryptography and the deployment key load only at an explicit seal/open/bound-payload operation; binding validation and failure behavior remain identical there. The personal key file is read once per file identity (device, inode, size, mtime, ctime) and reused while one stat still reports that identity, so a route group decrypting several credentials pays one stat each instead of a directory check, an exclusive-create attempt, a read and a permission stat on the data volume; replacing, rewriting, re-permissioning or deleting the file reads or creates it again (the owning crate's test suite).
+Credential and OAuth secrets use owner-scoped Sidecar operations. Model-routing secrets are authenticated ciphertext via packages/tofu-front-rs/host/src/routes/fernet.rs; only request route materialization decrypts them, and HTTP projections expose hints. Importing provider metadata or the secret-envelope contract does not initialize Fernet or touch the personal key file. Cryptography and the deployment key load only at an explicit seal/open/bound-payload operation; binding validation and failure behavior remain identical there. The personal key file is read once per file identity (device, inode, size, mtime, ctime) and reused while one stat still reports that identity, so a route group decrypting several credentials pays one stat each instead of a directory check, an exclusive-create attempt, a read and a permission stat on the data volume; replacing, rewriting, re-permissioning or deleting the file reads or creates it again (the owning crate's test suite).
 
 ProviderAccess aggregates and credential references are owner/tenant keyed;
 Provider IDs are locators, not authorization. Aggregate mutations use revision
@@ -259,7 +259,7 @@ Every outbound use of a caller-controlled `base_url` passes
 `validate_egress_url` at use time. Registration-time validation improves UX but
 cannot replace the use-time check because DNS may change.
 
-The guard resolves every address and always denies metadata/link-local, multicast, reserved, and unspecified destinations, including the metadata endpoints outside link-local space (Alibaba Cloud `100.100.100.200`, AWS IPv6 `fd00:ec2::254`). Private and loopback model servers are supported for self-hosted installs; multi-user deployments should enable `TOFU_BYO_BLOCK_PRIVATE` (every non-global address, including RFC 6598 shared space) and `TOFU_BYO_BLOCK_LOOPBACK`. The public-only lib/safe_fetch.py policy accepts only globally routable addresses. An allow-list is an explicit operator decision, not an automatic fallback. Exact HTTPS origins in `lib.proxy.SUBSCRIPTION_HOSTS` (port 443, no URL userinfo) may defer failed local DNS to the existing subscription proxy/owner desktop egress boundary. Resolved dangerous addresses still fail; arbitrary BYO hosts require local validation. Local DNS failure alone must not remove a subscription model.
+The guard resolves every address and always denies metadata/link-local, multicast, reserved, and unspecified destinations, including the metadata endpoints outside link-local space (Alibaba Cloud `100.100.100.200`, AWS IPv6 `fd00:ec2::254`). Private and loopback model servers are supported for self-hosted installs; multi-user deployments should enable `TOFU_BYO_BLOCK_PRIVATE` (every non-global address, including RFC 6598 shared space) and `TOFU_BYO_BLOCK_LOOPBACK`. The public-only packages/tofu-core-utils/src/network_auth policy accepts only globally routable addresses. An allow-list is an explicit operator decision, not an automatic fallback. Exact HTTPS origins in `lib.proxy.SUBSCRIPTION_HOSTS` (port 443, no URL userinfo) may defer failed local DNS to the existing subscription proxy/owner desktop egress boundary. Resolved dangerous addresses still fail; arbitrary BYO hosts require local validation. Local DNS failure alone must not remove a subscription model.
 
 Provider discovery, balance probes, ephemeral dispatch slots, and custom-tool
 webhooks must reuse this policy. Adding a new network path without the guard is
@@ -287,7 +287,7 @@ The native direct-stream relay follows the same steps without persisting a Turn:
 Problem: a subscription login could provision an old authored roster and wait
 for a later worker sweep; only Codex had an owner-initiated `/models` refresh,
 while Claude, Kimi and plan-key subscriptions kept stale first-run templates.
-Decision: lib/provider/subscription_catalog.py is the common owner. Every
+Decision: packages/tofu-model-routing/src is the common owner. Every
 successful OAuth login settles that provider's authenticated catalog before its
 readiness response; the one explicit owner-initiated status read from opening
 Settings settles every connected OAuth subscription. Coding-plan Connect probes
@@ -344,7 +344,7 @@ rejected: a global or TTL readiness cache can hide revocation; skipping route co
 catalog presence into authorization. The 216-model isolated ABBA medians were
 23.8/23.5 ms before and 11.7/12.1 ms after, with repository reads and compilers
 both reduced from two to one per status response. These exclude storage/network
-I/O. `test_oauth_status_snapshot.py` verifies parity, fresh revocation, owner
+I/O. `test_oauth_status_snapshot` verifies parity, fresh revocation, owner
 isolation and recovery after a failed snapshot.
 
 Problem: one status response resolved the borrowed Codex login four times
@@ -374,7 +374,7 @@ reads, 653 to 336 ms idle and 15.8 to 6.0 s under contention, with identical
 bodies. The remaining reconciling cost is dominated by the hot provider-template
 reload in `_upsert_oauth_provider` while the Codex catalog lists models the
 directory lacks; it has no exact cheaper witness yet.
-`test_oauth_status_credential_reads.py` counts resolutions and authority reads
+`test_oauth_status_credential_reads` counts resolutions and authority reads
 and proves a snapshot never outlives its response.
 
 Optional Deployment probes start tasks and requested cells on demand. The fixed `TOOL_MAX_PARALLEL_WORKERS` hint governs idle reuse, with no active call or matrix-size quota. Idle workers retire; unsaved terminal outcomes remain available as secret-free fallbacks. Results update a Deployment through its owner CAS aggregate, preserving authorization and enabled state.
@@ -402,7 +402,7 @@ Decision: a billing stop is the provider's own statement that this credential ca
 
 Alternatives rejected: a longer slot-local quota cooldown (does not survive the next request's fresh route group, and is a tuning knob); keeping last-resort promotion for a sole billing-dead key (reproduces the measured one-402-per-request burn); enabling strict billing-stop admission for all attended dispatch (would also drop the retained credential-health last-resort reprieve and let a stale manual ON outrank a fresh stop); leaving capacity key-health-blind outside strict admission (the indefinite poll).
 
-Verification: the owning crate's test suite (failing first on the previous lib: re-pick of a stopped credential, healable capacity, endless no-slot polling, one more provider call), `test_key_stats_model_exhaustion.py` (promotion expectations rewritten with the incident, manual-ON and strict-admission precedence), `test_key_stats_no_429_auto_disable.py`, `test_credential_health_attribution.py`, the owning crate's test suite and `test_gateway_errors_accounting.py`.
+Verification: the owning crate's test suite (failing first on the previous lib: re-pick of a stopped credential, healable capacity, endless no-slot polling, one more provider call), `test_key_stats_model_exhaustion` (promotion expectations rewritten with the incident, manual-ON and strict-admission precedence), `test_key_stats_no_429_auto_disable`, `test_credential_health_attribution`, the owning crate's test suite and `test_gateway_errors_accounting`.
 
 
 Daily credential attribution: `PermissionError_.is_credential_error` identifies 401 rejection (excluding missing-credential delivery errors) and explicit invalid/revoked/expired credentials in a 403. A model/region/policy 403, harness failure, unknown exception, network outage, 5xx or ordinary 429 cannot disable a key. `credential_failures` alone joins successes in the existing minimum attempt / health-rate gate; `failure` remains request telemetry. Historical failures without that evidence stay informational. Picker and Settings share one predicate; the displayed disable reason retains the credential rejection even after unrelated failures. Billing stops, day rollover, manual overrides and the last-resort guard retain their existing scopes.
@@ -490,7 +490,7 @@ Measurement: a synthetic microbenchmark on local xfs on the shared host, with in
 
 ### Key-health exit flush
 
-Problem: interpreter exit ran `shutdown_key_stats` with a 5 s deadline that no contract recorded (production shutdown has its own process backstop, `TOFU_SHUTDOWN_HARD_SECS` in lib/server/server_shutdown.py). Processes that record and exit together queue their exit commits on the store's flock, and every commit also read the server config, and on a first commit imported the face module, while holding it. Once that queue outlasted the deadline the exiting thread stopped joining the flush worker, could not take `_persist_lock` from the worker's commit in progress, returned False, and the process died with the worker's batch and everything recorded after it. `test_cross_process_counters_and_overrides_do_not_lose_updates` flaked about once in 20 runs on a loaded host.
+Problem: interpreter exit ran `shutdown_key_stats` with a 5 s deadline that no contract recorded (production shutdown has its own process backstop, `TOFU_SHUTDOWN_HARD_SECS` in packages/tofu-server/src). Processes that record and exit together queue their exit commits on the store's flock, and every commit also read the server config, and on a first commit imported the face module, while holding it. Once that queue outlasted the deadline the exiting thread stopped joining the flush worker, could not take `_persist_lock` from the worker's commit in progress, returned False, and the process died with the worker's batch and everything recorded after it. `test_cross_process_counters_and_overrides_do_not_lose_updates` flaked about once in 20 runs on a loaded host.
 
 Decision: delete the deadline. Exit never abandons a commit it can still complete ("Joined producers" in [DEFENSIVE_PATTERNS.md](../DEFENSIVE_PATTERNS.md)): `shutdown_key_stats` joins the worker however long its commit waits for the flock, then commits what was recorded after that commit took its batch. The flock covers only reading, applying, folding and the atomic fsync'd write: `_namespace_fold_map` (the config read and import) runs before it. A failed commit still returns False after one attempt and keeps its mutations pending; production shutdown stays bounded by its hard deadline.
 
@@ -525,7 +525,7 @@ Measurement (scratch harness, shared host, fresh processes alternating base/fix,
 `packages/tofu-oauth/` keeps a private, reconstructible last-good personal
 catalogue: normalized rows, account fingerprint, and ETag, never a token. The worker carries its resolved owner and tenant through every refresh and provisioning path, including cache hits, pending admission and fallback; account fingerprints remain a separate credential-switch fence. Login
 or row changes reset to three minutes; stable 200/304 responses and errors back
-off 6→12→24→48→60 minutes. Logout ends it; unauthenticated launch creates none. `codex_version.py` returns a pinned floor/last-good version without waiting for npm. One demand-driven owned worker coalesces refreshes, with a monotonic 60-second failure backoff and reset/shutdown publication fences; no executor or timer is added. Problem: cold/stale request preflight blocked on registry latency and concurrent calls duplicated work. Decision: background cache refresh; alternatives rejected: synchronous npm checks or one worker per request. Spec: `test_codex_version.py` (24 concurrent callers, one fetch).
+off 6→12→24→48→60 minutes. Logout ends it; unauthenticated launch creates none. `codex_version` returns a pinned floor/last-good version without waiting for npm. One demand-driven owned worker coalesces refreshes, with a monotonic 60-second failure backoff and reset/shutdown publication fences; no executor or timer is added. Problem: cold/stale request preflight blocked on registry latency and concurrent calls duplicated work. Decision: background cache refresh; alternatives rejected: synchronous npm checks or one worker per request. Spec: `test_codex_version` (24 concurrent callers, one fetch).
 Measurement (synthetic, Python 3.12.13): with a 250 ms fetch delay, 30 cold resolver calls had p95 250.841 ms before and 0.218 ms after; imports/token resolution/model inference are excluded. Across 20 batches of 24 readers, all returned before fetch release with one fetch per batch; live workers/retained handles were 1/1 while blocked, 0/1 after completion, and 0/0 after joined reset. Cache I/O used warm local temporary storage, not deployment FUSE; this is not an end-to-end Codex speed claim.
 
 ### ChatGPT/Codex subscription is not API credit
@@ -606,7 +606,7 @@ Owner and provider sources retain their evidence. Verify with
 the owning crate's test suite,
 `frontend/src/features/settings/subscription-usage.test.ts`, and
 the owning crate's test suite and
-`test_settings_subscription_progressive_browser.py`; viewport screenshots live
+`test_settings_subscription_progressive_browser`; viewport screenshots live
 under Git history and
 Git history
 
@@ -622,7 +622,7 @@ usage route remains independent of vendor reads.
 
 
 A coding plan's remaining allowance is provider accounting, never a local
-estimate: lib/provider/plan_quota.py holds the one registry that maps a
+estimate: packages/tofu-model-routing/src holds the one registry that maps a
 subscription provider id to the reader that asks that vendor, and
 `GET /api/v4/oauth/usage/quotas` publishes its answer as `planQuotas` beside
 the local `$/Tokens/Requests` record. That route may spend seconds on vendor
@@ -661,7 +661,7 @@ is 404 or the chat handler's 400. OpenCode Go is the readable counterpart
 readable plan: the same Bearer key reads `GET /alpha/whoami?limits=1` and then
 `GET /alpha/billing/credits?orgId=…`, whose `credits.windowLimits` states the
 rolling 5-hour (`fiveHour`) and `weekly` meters as used/cap credit values with
-an epoch-millisecond `resetAt`; lib/provider/command_code_usage.py publishes
+an epoch-millisecond `resetAt`; packages/tofu-model-routing/src publishes
 exactly those two windows and never a monthly percentage, because the payload
 states remaining credits rather than the plan's monthly pool. OpenDesign is
 the second `account_credential_required` case: its plan key authenticates the
@@ -715,7 +715,7 @@ profile (`bundles/yourprovider/gateway_profiles/friday.json`, `docs/PUBLIC_CORE.
 D3) declares those multipliers once (`claude_cache_multipliers`) and its exact
 provider ids (`yourprovider`, which a fresh install of the YourProvider template
 creates, and `example-corp`, the deployment's provider imported by the v1→v2
-cutover); lib/pricing/_provider.py installs, at import, one provider row per
+cutover); packages/tofu-core-utils/src/pricing installs, at import, one provider row per
 Claude-family `MODEL_PRICING` row for each of them. A core with no overlay
 installs none. The row keeps the creator's base
 input/output, currency, tiers and their evidence and replaces only the cache
@@ -784,9 +784,9 @@ offloaded; preparation stays on the request loop and settlement on its owning
 terminal caller. This consolidation reduces runtime duplication, not ledger
 operations, and establishes no whole-service latency improvement.
 
-Direct paid relays use `request_settlement.py` and the shared `reservation_admission.py` wallet barrier. The [direct request settlement contract](../contracts/HEADLESS_API.md#direct-request-settlement) owns complete physical-attempt invoices, unknown holds, cold recovery and limits.
+Direct paid relays use `request_settlement` and the shared `reservation_admission` wallet barrier. The [direct request settlement contract](../contracts/HEADLESS_API.md#direct-request-settlement) owns complete physical-attempt invoices, unknown holds, cold recovery and limits.
 
-`wallet_janitor.py` alone queries bounded stale reserves, skips known-running requests, and uses settlement's idempotent release; `janitor.py` is thread-free compatibility. Its durable five-minute task runs only for multi-user billing, so open/private/BYO-only modes poll zero times. `TOFU_BILLING_JANITOR=0` and the legacy TTL alias remain. Distributed scheduling invents no owner; `TODO(enterprise)` requires owner enumeration and durable in-flight leases.
+`wallet_janitor` alone queries bounded stale reserves, skips known-running requests, and uses settlement's idempotent release; `janitor` is thread-free compatibility. Its durable five-minute task runs only for multi-user billing, so open/private/BYO-only modes poll zero times. `TOFU_BILLING_JANITOR=0` and the legacy TTL alias remain. Distributed scheduling invents no owner; `TODO(enterprise)` requires owner enumeration and durable in-flight leases.
 
 Native billed roots with positive holds acknowledge one zero-value `native_admission` ledger entry before model dispatch. Registered children resolve that exact live root through the shared execution account; they do not invent a second wallet. `packages/tofu-business-domains/` owns this barrier and its root-local ACK cache. The ledger kind and guard vocabulary are generated from `contracts/tofudb_ir_v1.json`; the existing wallet transaction and immutable ledger remain the authority on both SQL and Tofu-DB.
 
@@ -806,10 +806,10 @@ Problem: the dynamic rate adapter also owned native child fee witnesses,
 account coverage and frozen credit folding. Checking each transferred row
 scanned every grant and hashed unrelated rows, multiplying work as actors grew.
 
-Decision: `cost.py` retains canonical dynamic pricing and unit conversion;
-`cost_types.py` owns their shared integer result. `native_cost.py` keeps frozen
+Decision: `cost` retains canonical dynamic pricing and unit conversion;
+`cost_types` owns their shared integer result. `native_cost` keeps frozen
 credit folding and its mutually dependent live/recovered witnesses together.
-Terminal capsules and wallet recovery remain with `native_settlement.py`.
+Terminal capsules and wallet recovery remain with `native_settlement`.
 Internal callers import the native owner directly; the public
 `cost.CostBreakdown` export remains the same shared type.
 
@@ -837,7 +837,7 @@ end-to-end execution.
 
 **Problem:** binary floating-point conversion lost integer credit units, while
 invalid or zero configured rates silently selected the default. **Decision:**
-`payments/amounts.py` converts exact decimal rates using the existing credit unit
+`payments/amounts` converts exact decimal rates using the existing credit unit
 and half-even rounding, independent of the caller's decimal context. Only an
 absent `credit_per_minor_unit` selects 1.0. Nonfinite/nonpositive rates, noninteger
 minor amounts, zero rounded credits and signed 64-bit overflow refuse before
@@ -861,7 +861,7 @@ Malformed signed facts return 400. A requested amount never substitutes for
 an absent or zero received amount.
 
 PaymentIntent identity is the sole Stripe settlement key, including expanded
-intent objects. `payments/stripe.py` joins authenticated facts to a durable local
+intent objects. `payments/stripe` joins authenticated facts to a durable local
 quote and binds its provider identity before settlement. Storage errors propagate
 for retry; transactional wallet/ledger idempotency and rollback remain authoritative.
 **Alternatives rejected:** crediting completion mints unpaid balance; a session
@@ -875,11 +875,11 @@ run on SQLite, PostgreSQL and both native transports.
 
 ### Stripe checkout quote and provider binding
 
-SQL ownership is explicit: `operation_domains/billing.py` declares operations;
-`operations_pkg/_billing_wallets.py` owns wallet/ledger/reservation transactions,
-`_billing_redeem.py` owns redemption and `_billing_payments.py` owns quotes,
+SQL ownership is explicit: `operation_domains/billing` declares operations;
+`operations_pkg/_billing_wallets` owns wallet/ledger/reservation transactions,
+`_billing_redeem` owns redemption and `_billing_payments` owns quotes,
 binding and settlement. Both credit producers call the same wallet owner;
-`_billing_values.py` holds only shared scalar/JSON validation. Native checkpoint
+`_billing_values` holds only shared scalar/JSON validation. Native checkpoint
 settlement imports the wallet owner directly. Keeping all implementations in the
 catalog or duplicating wallet application in each producer was rejected because
 it obscures transaction ownership and allows financial invariants to drift.
@@ -947,10 +947,10 @@ and seller ID; no second order store is introduced. Configure
 `payments.json:alipay.{app_id,seller_id,private_key_pem,alipay_public_key_pem}`.
 The requested seller is also present in `biz_content`.
 
-`payments/alipay_protocol.py` owns signing and authenticated immutable payment
-facts without configuration or storage IO; `payments/alipay.py` owns checkout
-and the local-order join. Both providers share `payments/amounts.py` conversion
-and `_common.py` persistence/settlement instead of duplicating money state.
+`payments/alipay_protocol` owns signing and authenticated immutable payment
+facts without configuration or storage IO; `payments/alipay` owns checkout
+and the local-order join. Both providers share `payments/amounts` conversion
+and `_common` persistence/settlement instead of duplicating money state.
 
 Notify requires RSA2, one scalar value per form field, a valid signature, and the
 configured app/seller. Paid notifications must also match the local order's
@@ -981,7 +981,7 @@ Each new checkout retains one pending record even if the buyer abandons it;
 cleanup must not treat that evidence as a reconstructible transport cache.
 
 Protocol references: [Alipay notification validation](https://developer.alibaba.com/docs/doc.htm?articleId=105902&docType=1&source=search&treeId=193)
-and [official page-pay request signing](https://github.com/alipay/alipay-sdk-python-all/blob/master/alipay/aop/api/DefaultAlipayClient.py).
+and [official page-pay request signing](https://github.com/alipay/alipay-sdk-python-all/blob/master/alipay/aop/api/DefaultAlipayClient).
 Verify `test_alipay_admission` and `test_alipay_payment_settlement`: independent
 RSA checks, bad merchant/amount/no-order refusals, opaque wallets, same-millisecond
 orders, storage restart, concurrent delivery, committed lost ACKs and public HTTP.
@@ -1117,7 +1117,7 @@ transport behavior, or runtime helper.
 
 ## Codex subscription recovery
 
-The existing bounded catalog worker doubles stable-poll intervals up to one hour, but wakes at least five minutes before a stored Codex access token's expiry. A near-expiry idle poll uses the same cross-process OAuth singleflight refresh as requests, even when the model catalog is still fresh; transient catalog/provisioning errors retry within 15 minutes. An explicitly revoked or absent refresh token is never replayed and cannot be renewed without the user's authorization. An explicit logout stops the catalog worker and forgets staged rows only after credential deletion succeeds. Last-admitted catalog rows remain available during transient network/auth outages, whereas freshly fetched rows are not published until model-routing admission succeeds. The repair cannot override deliberately disabled provider access or an explicit capability/credential restriction; see `docs/MODEL_REGISTRATION.md`. Browser/code login commits share the refresh/logout transaction boundary, so an old refresh cannot overwrite a completed new login. Failed refresh fallback re-reads current credentials and current time; expiry crossed during a wait, logout, and replacement login never return the pre-refresh bearer. Problem: slow network operations outlive credential snapshots. Decision: reuse the existing transaction lock and revalidate fallback authority; alternatives rejected: a second credential store, recursively locking generic `save_token`, or trusting stale expiry. Specs: `test_oauth_token_store.py` login/refresh and expiry-boundary regressions.
+The existing bounded catalog worker doubles stable-poll intervals up to one hour, but wakes at least five minutes before a stored Codex access token's expiry. A near-expiry idle poll uses the same cross-process OAuth singleflight refresh as requests, even when the model catalog is still fresh; transient catalog/provisioning errors retry within 15 minutes. An explicitly revoked or absent refresh token is never replayed and cannot be renewed without the user's authorization. An explicit logout stops the catalog worker and forgets staged rows only after credential deletion succeeds. Last-admitted catalog rows remain available during transient network/auth outages, whereas freshly fetched rows are not published until model-routing admission succeeds. The repair cannot override deliberately disabled provider access or an explicit capability/credential restriction; see `docs/MODEL_REGISTRATION.md`. Browser/code login commits share the refresh/logout transaction boundary, so an old refresh cannot overwrite a completed new login. Failed refresh fallback re-reads current credentials and current time; expiry crossed during a wait, logout, and replacement login never return the pre-refresh bearer. Problem: slow network operations outlive credential snapshots. Decision: reuse the existing transaction lock and revalidate fallback authority; alternatives rejected: a second credential store, recursively locking generic `save_token`, or trusting stale expiry. Specs: `test_oauth_token_store` login/refresh and expiry-boundary regressions.
 
 ## Coding-plan subscriptions
 
@@ -1286,7 +1286,7 @@ the owning crate's test suite.
 OpenCode publishes each Go plan's own meters at
 `GET https://opencode.ai/inference/go/v1/usage` with the plan's API key as a
 `Bearer` credential: `rolling` (5-hour), `weekly` and `monthly` each state
-`status`, the used `percent` and `resetsAt`. lib/provider/opencode_go_usage.py
+`status`, the used `percent` and `resetsAt`. packages/tofu-model-routing/src
 reads them for the connected plan on a Settings open and
 `GET /api/v4/oauth/usage/quotas` returns them as `planQuotas`; the plan card renders
 these provider meters beside the local record. A missing key (401), an
@@ -1352,12 +1352,12 @@ inference identity are covered by the loopback test in
 | Principal/scope semantics | `packages/tofu-front-rs/host/`, auth middleware | `contracts/identity_v1.yaml`, API contract |
 | API-key lifecycle | `packages/tofu-front-rs/host/` | Sidecar identity operations, redaction tests |
 | Model-routing entity/policy | `packages/tofu-model-routing/` | v2 contract, Sidecar operation, API and migration tests |
-| New provider network call | lib/byo/byo_egress.py | use-time guard tests and failure redaction |
-| OAuth wire behavior / Codex earned-reset signal | focused `packages/tofu-oauth/` module, `codex_usage.py` | `outbound.py`, provider integration tests, OAuth status projection, logout lifecycle, typed notification tests |
-| Subscription account lifecycle | `packages/tofu-oauth/`, `accounts.py`, `plan_accounts.py` | `contracts/oauth_accounts_v1.schema.json`, compiler/dispatch quota ranking, account API and Settings browser tests |
+| New provider network call | packages/tofu-core-utils/src | use-time guard tests and failure redaction |
+| OAuth wire behavior / Codex earned-reset signal | focused `packages/tofu-oauth/` module, `codex_usage` | `outbound`, provider integration tests, OAuth status projection, logout lifecycle, typed notification tests |
+| Subscription account lifecycle | `packages/tofu-oauth/`, `accounts`, `plan_accounts` | `contracts/oauth_accounts_v1.schema.json`, compiler/dispatch quota ranking, account API and Settings browser tests |
 | Daily key health/admission | lib/key_stats/ | dispatcher picker and optional-work policy tests, key-stats persistence specs |
-| Model rate / wallet/ledger mutation | lib/pricing/, `packages/tofu-business-domains/` | lib/cost.py tests, billing settlement, idempotency, rollback, janitor tests |
-| Rate policy | lib/rate_limit/rate_limit_api.py | shared store and response headers |
+| Model rate / wallet/ledger mutation | lib/pricing/, `packages/tofu-business-domains/` | packages/tofu-core-utils/src/cost_engine.rs tests, billing settlement, idempotency, rollback, janitor tests |
+| Rate policy | packages/tofu-core-utils/src | shared store and response headers |
 
 ## Test map
 
@@ -1369,13 +1369,13 @@ to locate renamed focused suites before broadening the gate.
 
 ## Native resolved request cost
 
-Problem: native execution lacks the canonical per-component fee arithmetic. Decision: tofu_runtime::pricing consumes normalized counters, their existing cache split and one resolved price bound to the exact total prompt count. It preserves lib/cost.py operation order and ties-to-even rounding for display and 9-digit USD billing components, thinking-only output and CNY conversion. Invalid prices, nonfinite results, invalid splits and stale prompt bindings refuse before a quote. It owns no wallet, prices, currency refresh, tier lookup or source/peak metadata; those remain the explicit existing owner-resolved snapshot. Zero usage returns no quote. Alternatives rejected: another model price table drifts; reselecting tiers per component changes the bill; ordinary Rust round differs from Python at half ties; quoting nonfinite values hides missing price evidence. The current Python oracle captures 1,710 synthetic resolved cases, including full cache, mixed vendor keys, CNY, free prices, wide counters and half ties. CI checks the unchanged Python bodies against the retained fixture before Rust parity. This native kernel is not yet selected by the production fee/wallet path; route-owned price binding and full entry migration remain required before a default cutover.
+Problem: native execution lacks the canonical per-component fee arithmetic. Decision: tofu_runtime::pricing consumes normalized counters, their existing cache split and one resolved price bound to the exact total prompt count. It preserves packages/tofu-core-utils/src/cost_engine.rs operation order and ties-to-even rounding for display and 9-digit USD billing components, thinking-only output and CNY conversion. Invalid prices, nonfinite results, invalid splits and stale prompt bindings refuse before a quote. It owns no wallet, prices, currency refresh, tier lookup or source/peak metadata; those remain the explicit existing owner-resolved snapshot. Zero usage returns no quote. Alternatives rejected: another model price table drifts; reselecting tiers per component changes the bill; ordinary Rust round differs from Python at half ties; quoting nonfinite values hides missing price evidence. The current Python oracle captures 1,710 synthetic resolved cases, including full cache, mixed vendor keys, CNY, free prices, wide counters and half ties. CI checks the unchanged Python bodies against the retained fixture before Rust parity. This native kernel is not yet selected by the production fee/wallet path; route-owned price binding and full entry migration remain required before a default cutover.
 
-Raw pricing usage now enters pricing_usage::normalize as a borrowed Value. The generated lib/cost.py aliases preserve first-truthy selection, zero-string nested fallback, null versus present cache fields, mixed native residual input and integer coercion. Python int/Unicode-derived read-only tables preserve supported decimal text and whitespace without depending on Rust Unicode versions. Selected malformed, negative, wide or unsupported counters refuse; they never become a free quote. This explicit native refusal is stricter than legacy display-only zero substitution. Normalization is not a complete financial observation: usage.rs and the existing shared account retain unknown-usage settlement authority. Alternatives: key-presence alone mistakes null for residual semantics; treating zero strings as absent changes alias ordering; copying the JSON or calling Python per request adds context-sized work; inferring finance from display counters refunds unknown dispatched usage. The same oracle now checks raw normalization, cache split and rounded fee components, plus all generated decimal/space entries.
+Raw pricing usage now enters pricing_usage::normalize as a borrowed Value. The generated packages/tofu-core-utils/src/cost_engine.rs aliases preserve first-truthy selection, zero-string nested fallback, null versus present cache fields, mixed native residual input and integer coercion. Python int/Unicode-derived read-only tables preserve supported decimal text and whitespace without depending on Rust Unicode versions. Selected malformed, negative, wide or unsupported counters refuse; they never become a free quote. This explicit native refusal is stricter than legacy display-only zero substitution. Normalization is not a complete financial observation: usage.rs and the existing shared account retain unknown-usage settlement authority. Alternatives: key-presence alone mistakes null for residual semantics; treating zero strings as absent changes alias ordering; copying the JSON or calling Python per request adds context-sized work; inferring finance from display counters refunds unknown dispatched usage. The same oracle now checks raw normalization, cache split and rounded fee components, plus all generated decimal/space entries.
 
 Native pricing_tiers::Card borrows one owner-supplied normalized card, validates finite rates/FX/multiplier and stable inclusive threshold order once, then selects one tier from actual totalInputTokens with a binary search. Equal thresholds retain first-match semantics; above the final threshold uses the final entry. Quote retains a borrowed tier reference, scalar resolved rates and the existing Cost. Explicit already-resolved peak policy scales input/output once; all cache components inherit that same selection. The Python normalizer/selector plus full compute_cost oracle checks 168 flat/tiered, boundary, duplicate, peak and currency cases. Alternatives: estimating from uncached input chooses the wrong tier; sorting/copying every quote adds repeated work; independent component selection changes invoices; adopting another provider table splits price authority. Card compilation and clock/date/route authorization remain existing host owners; no production settlement/wallet/default switch follows from this kernel alone.
 
-Native billing_credits::convert consumes canonical nine-decimal USD components and an explicit resolved nonnegative margin. It rounds input/output/cache-read/ cache-write individually with ties-to-even, sums integer micro-credits and truncates base*margin before checked total addition. The micro-per-USD constant is generated from lib/billing/cost.py, preserving existing wallet units. The unchanged Python conversion/margin bodies provide 8,565 supported comparisons, including half ties and the sub-cent 450-micro case; the same tests cover raw usage through native cost into credits. Invalid money/margins and component, sum, margin or total overflow refuse, never wrap or saturate. Alternatives: converting the four-decimal display total loses fees; summing USD first changes component rounding; resolving margin globally hides ownership; updating wallet units without migration corrupts balances. This pure adapter neither claims complete usage nor writes wallets/ledgers. Production settlement binding and default entry remain pending.
+Native billing_credits::convert consumes canonical nine-decimal USD components and an explicit resolved nonnegative margin. It rounds input/output/cache-read/ cache-write individually with ties-to-even, sums integer micro-credits and truncates base*margin before checked total addition. The micro-per-USD constant is generated from packages/tofu-business-domains/src/billing, preserving existing wallet units. The unchanged Python conversion/margin bodies provide 8,565 supported comparisons, including half ties and the sub-cent 450-micro case; the same tests cover raw usage through native cost into credits. Invalid money/margins and component, sum, margin or total overflow refuse, never wrap or saturate. Alternatives: converting the four-decimal display total loses fees; summing USD first changes component rounding; resolving margin globally hides ownership; updating wallet units without migration corrupts balances. This pure adapter neither claims complete usage nor writes wallets/ledgers. Production settlement binding and default entry remain pending.
 
 ## Native priced settlement transport
 
@@ -1395,9 +1395,9 @@ the owning crate's test suite and native cost projection.
 
 ### Native credits into existing wallet settlement
 
-Problem: Python terminal repricing changes settled Rust fees, and root-only quotes omit child consumption. Decision: native_task_cost folds original per-round integer components/margin into the unchanged atomic wallet settlement. Missing account, unknown/uncovered usage, invalid/duplicate rows and signed overflow refuse; known unsent zero consumption can release its hold. Pricing is marked before dispatch. transfer_native_child_fees admits same-model descendants; tree journals require checkpoint_tree_usage; ordinary Continue validates the owned source invoice. It validates captured attachment ancestry and settled actor usage before terminal ACK. Original quotes retain taskId/billableTaskId/sourceRound; immutable grants hash each row. Foreign, altered or duplicate rows refuse; detached retries verify without appending. Recovered actor completion preserves each historical `billableTaskId` instead of retagging the entire result to the new root. Problem: a child can contain several executor generations; selecting retry rows only by the current child ID loses its historical rows and replacing their payer assigns old debt to new work. Decision: the existing grant binds both the original child rows and their exact transferred producer/source-round/payer identities. An inherited prefix requires an acknowledged shared-account rebind with exactly matching original token consumption. Missing payer identity, changed prefixes and failed frontier ACKs refuse before parent projection. All rows cover cumulative consumption; only rows whose witnessed payer is the current root enter its wallet capsule. Alternatives rejected: omitting historical rows breaks full token coverage; retagging them charges prior work again; trusting a prefix without account rebinding creates an unproved billing exclusion. These witnesses remain local to the existing root lifetime and add no durable record or worker. They do not authorize actor execution: atomic native actor takeover and durable restoration of mixed-origin actor fees must still be connected before automatic Goal recovery. Verify `test_recovered_actor_fee_transfer.py` for multiple generations and altered proofs, and `test_recovered_actor_fee_wallet.py` for original/successor settlement and lost ACKs on SQLite, native daemon and embedded authorities. For 2/32/256 original-plus-fresh rounds, a seven-sample local measurement recorded median host transfer times of 252/2,177/16,359 µs and newly allocated immutable grant retention of 4,005/11,473/69,409 bytes. These cover fee validation/copying and both row-hash indexes; they exclude model execution, native handoff, storage and parent result serialization. Grant lifetime remains the root lifetime. Account locking precedes shared content locking and performs no I/O. Actor completion never certifies tree quiescence. Descendants transfer to the owned root with executor/source ordinal intact; intermediates acquire no wallet/Turn/recovery authority. No pool, ledger or wallet schema is added. Edges detach with actors; dictionary capacity/grants last with the root (512 live edges: 13,056 bytes on Python 3.12). Tree restore validates root/tree coverage precedes retained witnesses; capsules include transferred fees. Bare Continue validates source owner/accepted lineage, exact quotes and all capsule components before increasing spent budget once. Same-executor recovery still funds its unsettled rows; only a preceding foreign-task prefix stays paid elsewhere. Wallet retries/recovery consume the same capsule without replay. Alternatives: repricing loses paid rates; separate child wallets split ownership; ignored child usage undercharges. Tests: test_native_child_fee_transfer, test_native_task_cost, test_relay_billing_gate, test_native_priced_child_wallet_transfer and native_cost cases in test_native_task_terminal, test_native_priced_tree_checkpoint_handoff and test_native_invoice_prefix_restore. Default remains unqualified.
+Problem: Python terminal repricing changes settled Rust fees, and root-only quotes omit child consumption. Decision: native_task_cost folds original per-round integer components/margin into the unchanged atomic wallet settlement. Missing account, unknown/uncovered usage, invalid/duplicate rows and signed overflow refuse; known unsent zero consumption can release its hold. Pricing is marked before dispatch. transfer_native_child_fees admits same-model descendants; tree journals require checkpoint_tree_usage; ordinary Continue validates the owned source invoice. It validates captured attachment ancestry and settled actor usage before terminal ACK. Original quotes retain taskId/billableTaskId/sourceRound; immutable grants hash each row. Foreign, altered or duplicate rows refuse; detached retries verify without appending. Recovered actor completion preserves each historical `billableTaskId` instead of retagging the entire result to the new root. Problem: a child can contain several executor generations; selecting retry rows only by the current child ID loses its historical rows and replacing their payer assigns old debt to new work. Decision: the existing grant binds both the original child rows and their exact transferred producer/source-round/payer identities. An inherited prefix requires an acknowledged shared-account rebind with exactly matching original token consumption. Missing payer identity, changed prefixes and failed frontier ACKs refuse before parent projection. All rows cover cumulative consumption; only rows whose witnessed payer is the current root enter its wallet capsule. Alternatives rejected: omitting historical rows breaks full token coverage; retagging them charges prior work again; trusting a prefix without account rebinding creates an unproved billing exclusion. These witnesses remain local to the existing root lifetime and add no durable record or worker. They do not authorize actor execution: atomic native actor takeover and durable restoration of mixed-origin actor fees must still be connected before automatic Goal recovery. Verify `test_recovered_actor_fee_transfer` for multiple generations and altered proofs, and `test_recovered_actor_fee_wallet` for original/successor settlement and lost ACKs on SQLite, native daemon and embedded authorities. For 2/32/256 original-plus-fresh rounds, a seven-sample local measurement recorded median host transfer times of 252/2,177/16,359 µs and newly allocated immutable grant retention of 4,005/11,473/69,409 bytes. These cover fee validation/copying and both row-hash indexes; they exclude model execution, native handoff, storage and parent result serialization. Grant lifetime remains the root lifetime. Account locking precedes shared content locking and performs no I/O. Actor completion never certifies tree quiescence. Descendants transfer to the owned root with executor/source ordinal intact; intermediates acquire no wallet/Turn/recovery authority. No pool, ledger or wallet schema is added. Edges detach with actors; dictionary capacity/grants last with the root (512 live edges: 13,056 bytes on Python 3.12). Tree restore validates root/tree coverage precedes retained witnesses; capsules include transferred fees. Bare Continue validates source owner/accepted lineage, exact quotes and all capsule components before increasing spent budget once. Same-executor recovery still funds its unsettled rows; only a preceding foreign-task prefix stays paid elsewhere. Wallet retries/recovery consume the same capsule without replay. Alternatives: repricing loses paid rates; separate child wallets split ownership; ignored child usage undercharges. Tests: test_native_child_fee_transfer, test_native_task_cost, test_relay_billing_gate, test_native_priced_child_wallet_transfer and native_cost cases in test_native_task_terminal, test_native_priced_tree_checkpoint_handoff and test_native_invoice_prefix_restore. Default remains unqualified.
 ### Native terminal fee recovery
 
 **Uncertain usage and terminal outcomes.** Problem: refusing an invoice for unknown native usage also prevented an already failed Turn from being persisted. Decision: `native_settlement.terminal_metadata` permits error, interruption and abort outcomes to retain `nativePricingRequired=true` and `usageComplete=false` without a settlement capsule. The ordinary task-result/Turn writer still owns terminal publication; the existing wallet recovery owner continues to refuse settlement or refund until exact native evidence is available. Successful outcomes, missing financial accounts, invalid known quotes and mutation of an already frozen invoice retain their original validation. Alternatives rejected: a zero invoice would refund uncertain debt; withholding the failure record keeps the conversation running after execution has stopped. Verify `test_native_terminal_projection` and `test_goal_native_source_sigkill`, including committed whole-set handoff with a lost response, no subsequent provider call or effect admission, one durable consumed receipt, and repeated wallet recovery. The genuine crash fixture's target remains an explicit port composition; automatic pending dispatch and recovery after another process loss remain fenced.
 
-Problem: the reserve sweeper refunded a hold after process loss even when Rust fees were confirmed and terminal delivery had not acknowledged the wallet. Decision: reserve admission binds the opaque wallet subject explicitly. Native terminal projection freezes one closed-schema nativeBillingSettlement capsule before its outcome digest and the existing owned task-result CAS; metadata also marks native-required work before terminal. The capsule contains owner/task/wallet identity, original reservation, model and fixed integer component totals, not usage/history or a new ledger. NATIVE_BILLING_SETTLEMENT_SCHEMA in lib/billing/native_settlement.py is its machine-readable shape authority. The existing sweeper maps wallet subject through tenant.user.get, reads the owned terminal result, validates the capsule and calls the unchanged idempotent wallet settlement. Missing native terminal evidence, changed identity/reservation, invalid amounts and uncertain reads retain the hold as an error. Legacy orphan handling remains at its existing owner. Live delivery and recovery use the same frozen model/amount/note with schema-ordered components despite storage JSON key reordering; later caller aliases or price changes cannot change the command. Terminal retries additionally fence usage, round fees, reservation and capsule mutations. Alternatives: TTL refund loses paid work; replaying execution repeats effects; a second financial database splits authority; parsing an opaque wallet ID as a numeric repository owner bypasses the identity mapping. Tests clear live task/account state and run a fresh interpreter over the actual SQLite authority after terminal metadata publication; normal and lost-ACK cases retain exactly one debit/release. Real native sync/streaming tests verify capsule publication through canonical persistence. This covers committed terminal fee handoff, not a kill before terminal CAS, in-flight model takeover, missing initial checkpoint evidence, no-reserve recovery scanning, or production-default cutover.
+Problem: the reserve sweeper refunded a hold after process loss even when Rust fees were confirmed and terminal delivery had not acknowledged the wallet. Decision: reserve admission binds the opaque wallet subject explicitly. Native terminal projection freezes one closed-schema nativeBillingSettlement capsule before its outcome digest and the existing owned task-result CAS; metadata also marks native-required work before terminal. The capsule contains owner/task/wallet identity, original reservation, model and fixed integer component totals, not usage/history or a new ledger. NATIVE_BILLING_SETTLEMENT_SCHEMA in packages/tofu-business-domains/src/billing is its machine-readable shape authority. The existing sweeper maps wallet subject through tenant.user.get, reads the owned terminal result, validates the capsule and calls the unchanged idempotent wallet settlement. Missing native terminal evidence, changed identity/reservation, invalid amounts and uncertain reads retain the hold as an error. Legacy orphan handling remains at its existing owner. Live delivery and recovery use the same frozen model/amount/note with schema-ordered components despite storage JSON key reordering; later caller aliases or price changes cannot change the command. Terminal retries additionally fence usage, round fees, reservation and capsule mutations. Alternatives: TTL refund loses paid work; replaying execution repeats effects; a second financial database splits authority; parsing an opaque wallet ID as a numeric repository owner bypasses the identity mapping. Tests clear live task/account state and run a fresh interpreter over the actual SQLite authority after terminal metadata publication; normal and lost-ACK cases retain exactly one debit/release. Real native sync/streaming tests verify capsule publication through canonical persistence. This covers committed terminal fee handoff, not a kill before terminal CAS, in-flight model takeover, missing initial checkpoint evidence, no-reserve recovery scanning, or production-default cutover.

@@ -148,7 +148,7 @@ also inherit the artifact ancestry traversal cost.
 Turn criterion resolution reads one owned Turn and one requirement record per
 distinct Turn per acquisition, regardless of the number of referenced criteria.
 The owned Turn read includes its projection; no persistent cache or worker is
-added. `test_working_turn_criteria.py` pins request-local deduplication, both-store
+added. `test_working_turn_criteria` pins request-local deduplication, both-store
 restart behavior, ownership, acquisition failure and selective invalidation.
 
 Only current fact revisions are stored; this is not an append-only review
@@ -419,7 +419,7 @@ and rejection of a write after the Attempt settles.
 The `native_routes_wave3` and `native_routes_wave5` suites cover HTTP acquisition,
 decision CAS, lost acknowledgements and continued Turn requirements.
 
-Historical Python test inventory included `tests/*.py` for SQLite/native reload, lost ACK,
+Historical Python test inventory was replaced by `packages/tofu-sql-authority/tests/` and `packages/tofu-db/tests/` for SQLite/native reload, lost ACK,
 source ownership, exact quoting, targeted/transitive invalidation, owner
 protection, actual v4 requests, context budgets/cancellation, native prompt
 admission and common gateway settlement. Neighboring gates cover tool inventory,

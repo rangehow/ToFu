@@ -1,6 +1,6 @@
 //! GUI automation: `desktop_screenshot`, `desktop_gui_action`, `desktop_clipboard`.
 //!
-//! Port of `lib/desktop_agent/_gui.py` (`cmd_screenshot_desktop`,
+//! Port of `packages/tofu-node/src` (`cmd_screenshot_desktop`,
 //! `cmd_gui_action`, `cmd_clipboard`) with the Python node's params and result
 //! fields. The pyautogui behaviour those handlers relied on (instant moves
 //! below 0.1 s, linear tweens, the corner fail-safe, the 0.1 s pause after an
@@ -42,9 +42,9 @@ use std::time::Duration;
 const PYAUTOGUI_MINIMUM_DURATION: f64 = 0.1;
 /// pyautogui's shortest sleep between two tween steps.
 const PYAUTOGUI_MINIMUM_SLEEP: f64 = 0.05;
-/// `pyautogui.PAUSE` as `_gui.py` sets it: the settle time after an action.
+/// `pyautogui.PAUSE` as `_gui` sets it: the settle time after an action.
 const PYAUTOGUI_PAUSE: Duration = Duration::from_millis(100);
-/// `img.save(buf, format='JPEG', quality=75)` in `_gui.py`.
+/// `img.save(buf, format='JPEG', quality=75)` in `_gui`.
 const JPEG_QUALITY: u8 = 75;
 const DEFAULT_CONFIDENCE: f64 = 0.8;
 const FAIL_SAFE: &str = "Fail-safe triggered: the mouse pointer is in a corner of the screen. \

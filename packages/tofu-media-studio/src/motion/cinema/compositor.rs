@@ -1,6 +1,6 @@
 //! Unified multi-modality cinema compositor, curved anchor-following title renderer,
 //! contact-sheet generator, and A/B vertical comparison video renderer (pure-Rust
-//! generalization of `zahT3/china/v98.py` + `cut_v915.py`).
+//! generalization of `zahT3/china/v98` + `cut_v915`).
 //!
 //! Supported shot modalities:
 //! - `still` (anchored plate with per-frame zoom about locked anchor vertex)

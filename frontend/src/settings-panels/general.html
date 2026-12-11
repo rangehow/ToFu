@@ -142,7 +142,7 @@
             <!-- Mobile client downloads. Config-gated: the whole card stays
                  hidden until /api/health exposes mobile_client_url, so no dead
                  button ever ships before a release APK exists (see
-                 routes/common.py). Android carries a version badge served by
+                 packages/tofu-front-rs/host/src/routes/meta.rs). Android carries a version badge served by
                  the backend (mobile_client_version); the iOS row is an inert
                  "coming soon" until TOFU_IOS_CLIENT_URL is set. -->
             <div id="settingsMobileCard" style="display:none">

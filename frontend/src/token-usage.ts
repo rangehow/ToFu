@@ -1,4 +1,4 @@
-/** Token presentation only; billing authority is lib/cost.py's normalize_usage /
+/** Token presentation only; billing authority is packages/tofu-core-utils/src/cost_engine.rs's normalize_usage /
  * split_input_tokens. Prefer each settled cost field independently, then usage.
  * Unlike billing's additive zero identity, missing display counts stay unknown.
  * Omitted optional cache buckets contribute zero ONLY when splitting a known

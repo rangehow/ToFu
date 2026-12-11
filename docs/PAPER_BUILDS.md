@@ -63,12 +63,12 @@ renewal, release and eviction across processes. Expiry is checked on access and
 admission, with no resident cleanup worker. Invalid recent reader metadata stays
 protected until its bounded expiry; failed updates retain the previous file.
 
-Verify with `tests/*.py`,
+Verify with `packages/tofu-paper/src/` tests,
 the owning crate's test suite and resource/shutdown neighbor tests.
 
 ## Native compiler budget
 
-`process.py` supervises both TeX commands and toolchain version probes. By default it observes aggregate RSS and process counts without imposing a
+`process` supervises both TeX commands and toolchain version probes. By default it observes aggregate RSS and process counts without imposing a
 private memory ceiling or a 16-process refusal. An explicitly configured
 positive `TOFU_PAPER_BUILD_COMPILE_MAX_MIB` remains an operator RSS ceiling;
 unset or zero means no private ceiling, with no 1 GiB upper clamp. POSIX
@@ -551,7 +551,7 @@ journey in the owning crate's test suite.
 
 ## Retained manuscript storage
 
-`artifact_repository.py` is the owner-scoped application port. Sidecar's
+`artifact_repository` is the owner-scoped application port. Sidecar's
 `paper_artifacts` domain owns immutable 256 KiB chunks, upload witnesses,
 document pins and read leases in `storage_records`. Keeping bytes and references
 in the same authority makes ordinary database backups and logical replay carry
@@ -590,12 +590,12 @@ incomplete artifact stays selected until all its chunks are deleted. No resident
 added. Optional hydration starts on demand, buffers one chunk at a time and publishes only checksum-verified immutable cache data;
 reading an older retained build never advances the compiler's success pointer.
 
-`artifact_reader.py` exposes the same seekable artifact port for cache files and
+`artifact_reader` exposes the same seekable artifact port for cache files and
 retained chunks. Missing, unavailable or damaged cache data falls back to the
 owned durable build. HTTP reads hold a lease through completion/disconnect and
 fetch only needed chunks; source location opens only the manifest and SyncTeX.
 Sidecar checks each retained chunk against its sealed digest. Werkzeug owns
-Range and conditional headers in `file_serving.py`, including single-byte,
+Range and conditional headers in `file_serving`, including single-byte,
 suffix, If-Range, If-None-Match and HEAD responses; ETags use the artifact digest.
 The first requested chunk is checked before headers, and later read failures
 abort the response. Reads and cleanup run outside the serving loop; cancellation
@@ -781,7 +781,7 @@ and an explicit download link to the full log of that build.
 
 Update status appears once. Follow is opt-in and consumes only verified
 locations from the displayed build. A failed build preserves the previous PDF.
-Verify with `tests/*.py` and the journal-to-preview journey.
+Verify with `packages/tofu-paper/src/` tests and the journal-to-preview journey.
 
 ## Agent compile loop
 

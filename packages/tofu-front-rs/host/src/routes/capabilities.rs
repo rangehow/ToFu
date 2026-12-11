@@ -1,5 +1,5 @@
 //! Native Rust handlers for API v4 capabilities, tools inventory & system-prompt routes
-//! (mirrors `routes/api_v1/capabilities.py`, `routes/api_v1/tools.py` + `lib/tools/environment_capabilities.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`, `packages/tofu-front-rs/host/src/routes` + `packages/tofu-core-rs/src/tools_catalog`):
 //! - `GET` / `HEAD` `/api/v4/capabilities`
 //! - `POST` `/api/v4/capabilities/environment/refresh`
 //! - `GET` / `HEAD` `/api/v4/tools`

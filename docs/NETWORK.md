@@ -8,7 +8,7 @@ their domain owners.
 
 ## Routing and delivery
 
-lib/proxy.py owns configured proxies, bypass rules and eligible route
+packages/tofu-core-utils/src/network_auth owns configured proxies, bypass rules and eligible route
 construction. `packages/tofu-core-utils/src/network_auth.rs` owns reachability, concurrent probe sharing,
 preferred routes and recovery. Health belongs to an origin (scheme, host,
 effective port) and one concrete route, never to every destination behind a

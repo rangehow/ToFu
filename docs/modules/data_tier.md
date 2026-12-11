@@ -28,19 +28,19 @@ owners to the existing performance gates.
 | `packages/tofu-sql-authority/` | Sidecar only | External TLS PostgreSQL connections, durability/schema validation, Psycopg 3 demand-created connections, isolated read/write lease owners, idle reuse and SQLSTATE retry classification |
 | `packages/tofu-db/` | Supervised Rust authority | CONTROL/WAL engine, owner-scoped semantic operations and resource-budgeted `storage.v2` serving; selection and certification are separate ([native contract](../STORAGE_TOFUDB.md)) |
 | `packages/tofu-storage-client/` | Shared dependency-light policy | Launch-probed recent latency sample window for application and Sidecar metrics |
-| `packages/tofu-storage-client/` | Neutral shared contracts (application, Sidecar, storage-free runs) | Storage errors, JSON admission/encoding, wait-owner state, event residency policy, model-context revision and tool-assembly error types. They import no storage authority, execution runtime, route or browser owner. Historical `lib.agent_core.storage_*` / `model_context_revision` / `tool_errors` paths and `lib.storage.errors` / `protocol.py` re-export the same objects |
+| `packages/tofu-storage-client/` | Neutral shared contracts (application, Sidecar, storage-free runs) | Storage errors, JSON admission/encoding, wait-owner state, event residency policy, model-context revision and tool-assembly error types. They import no storage authority, execution runtime, route or browser owner. Historical `lib.agent_core.storage_*` / `model_context_revision` / `tool_errors` paths and `lib.storage.errors` / `protocol` re-export the same objects |
 | `packages/tofu-core-rs/src/engine/` | Execution registry; neutral vocabulary in `packages/tofu-conversation-sync/` | Event/phase string constants are neutral so storage-side Turn projection does not initialize the execution event registry; the registry and typed constructors stay here and re-export the constants |
 | `packages/tofu-turn-lifecycle/` | Application process | Owner-scoped conversation projections; metadata-first lazy transcript scans with recursive frame splitting and, given a time bound, newest-first message windows for one transcript no response can carry; validated interval-count projection |
 
 | `packages/tofu-turn-lifecycle/` | Application process | Strict owner/revision/rank/byte-cursor validation for bounded diagnostic reads; no projection hydration or physical storage knowledge |
 | `packages/tofu-sql-authority/`, `packages/tofu-db/src/conversation_diagnostic.rs` | Selected SQL / native authority | Read-only header/turn/chunk queries, byte slicing and integrity fences; behavioral contract in [diagnostic contract](../contracts/CONVERSATION_DIAGNOSTICS.md) |
-| `packages/tofu-sql-authority/`, `shipper.py` | Sidecar only | Opt-in measured-local SQLite write front, deployment lineage, capacity preflight, bounded-RPO durable shadow shipping and recovery |
+| `packages/tofu-sql-authority/`, `shipper` | Sidecar only | Opt-in measured-local SQLite write front, deployment lineage, capacity preflight, bounded-RPO durable shadow shipping and recovery |
 | `packages/tofu-sql-authority/` | Sidecar/control plane | Bounded filesystem capability report and pure, conservative adaptive backend/front policy; never moves authority bytes |
 | `packages/tofu-sql-authority/` | Sidecar only | Transactional dirty-set consumer; local SQLite demand readers share the connection owner with the authority; independent PostgreSQL projection transactions, corruption recovery, generation fencing and paged backfill |
 | `packages/tofu-sql-authority/` | Sidecar only | Owner-scoped metadata/full/window/activity projections; SQL paging/scalar timestamps for active Turns; bounded compatibility decoding for frozen archives |
-| `packages/tofu-sql-authority/`, `offline_compaction_archive_maintenance.py` | Sidecar archive boundary / stopped-server window | Backend-neutral lossless per-message storage codec; bounded owner-resolved consolidation of retired compaction snapshots |
-| `packages/tofu-sql-authority/`, `operations_pkg/_records.py`, `offline_task_result_maintenance.py` | Sidecar task-result boundary / stopped-server window | Selective backend-neutral field codec; public hydration, compact projections, and bounded version-neutral historical backfill |
-| `packages/tofu-sql-authority/`, `logical_shadow.py` | Sidecar only, explicit opt-in | Same-transaction durable logical outbox; asynchronous backend-neutral publisher; private checksummed filesystem sink; publisher health and backpressure |
+| `packages/tofu-sql-authority/`, `offline_compaction_archive_maintenance` | Sidecar archive boundary / stopped-server window | Backend-neutral lossless per-message storage codec; bounded owner-resolved consolidation of retired compaction snapshots |
+| `packages/tofu-sql-authority/`, `operations_pkg/_records`, `offline_task_result_maintenance` | Sidecar task-result boundary / stopped-server window | Selective backend-neutral field codec; public hydration, compact projections, and bounded version-neutral historical backfill |
+| `packages/tofu-sql-authority/`, `logical_shadow` | Sidecar only, explicit opt-in | Same-transaction durable logical outbox; asynchronous backend-neutral publisher; private checksummed filesystem sink; publisher health and backpressure |
 | `packages/tofu-sql-authority/` | Offline verifier / future projection worker | Authenticated bounded mutation replay to SQLite/PostgreSQL with an atomic durable checkpoint, ordered projection digests, deterministic canary sampling, explicit fail-closed cutover/rollback evidence |
 | `scripts/` | Explicit stopped-server window | Lease-owned retention, verified compaction, deferred performance-index installation, integrity/parity gates, atomic publication and rollback retention |
 | `packages/tofu-db/` | Explicit offline migration owner | Bounded pinned SQLite reads, verified identity-bound resume publication, and operator domain import; limits generated from `contracts/tofudb_ir_v1.json`; rollback, remaining domains, and cutover stay separate |
@@ -86,7 +86,7 @@ itself resolves identical replay and rejects stale divergent replay. Clean
 no-write results are not receipts. Both adapters execute the same catalog
 contract and return the same wire shapes and error codes.
 
-Generic record metadata reads share SQL/native implementations in `_records.py`
+Generic record metadata reads share SQL/native implementations in `_records`
 and `versioned_document.rs`; the wire contract is in [STORAGE.md](../STORAGE.md#retention-and-size-bounds).
 
 `task_results.checkpoint` has an additive guarded-v1 mode for independently
@@ -152,7 +152,7 @@ could make Python and Rust artifacts use different revisions of the same input.
 Decision: `scripts/` owns the authored generator.
 `ContractInputs` captures each JSON document on its first read and releases the
 per-invocation cache when generation ends. There is no process-wide cache or
-claim of an atomic snapshot across different files. `validation.py` composes
+claim of an atomic snapshot across different files. `validation` composes
 the existing domain guards in order; their compatibility literals, rejection
 behavior and authority remain unchanged. Named native, search, paper and Python
 projections share those inputs. `generation.OUTPUT_PATHS` is the single output
@@ -164,9 +164,9 @@ later invocations; splitting the large functions without consolidating reads
 would preserve the revision mismatch. Generating through a generic schema engine
 would replace existing admission and formatting semantics without a need.
 
-`test_contract_generator_inputs.py` covers one-read consistency, fresh subsequent
+`test_contract_generator_inputs` covers one-read consistency, fresh subsequent
 invocations, failure before publication and read-only drift checks.
-`test_native_search_volume_contract.py` covers cross-language search geometry.
+`test_native_search_volume_contract` covers cross-language search geometry.
 Run `make contracts-check` and the owning generator's `--check` mode in an
 isolated checkout; refactoring must preserve all generated output bytes.
 

@@ -1,6 +1,6 @@
 //! Lossless exact JSON parser & serializer preserving raw numeric tokens.
 //!
-//! Mirrors `lib/tools/result_projection_json.py` plus canonical sorted/ASCII
+//! Mirrors `packages/tofu-core-rs/src/tools_catalog` plus canonical sorted/ASCII
 //! JSON rendering (`ensure_ascii=True, sort_keys=True, separators=(',', ':')`
 //! and `ensure_ascii=False, sort_keys=True, separators=(',', ':')`).
 //!

@@ -1,6 +1,6 @@
 //! Native validation of the published Vite artifact and its authoring digest.
 //!
-//! Replaces `scripts/verify_frontend_dist.py`: the lifecycle preflight must
+//! Replaces `packages/tofu-xtask/src`: the lifecycle preflight must
 //! reject a missing, incomplete or stale graph before replacing a serving
 //! process, without a Python interpreter. The graph rules mirror
 //! `scripts/vite_asset_manifest.mjs` and the authoring digest mirrors

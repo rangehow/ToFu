@@ -1,5 +1,5 @@
 //! Pure-Rust write-path containment, temp-scratch classification, same-repo
-//! worktree detection, and modification attribution (`lib/project_mod/write_tools/_paths.py`).
+//! worktree detection, and modification attribution (`packages/tofu-project/src`).
 
 use serde_json::{json, Value};
 use std::fs;

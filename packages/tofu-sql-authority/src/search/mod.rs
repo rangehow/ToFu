@@ -1,6 +1,6 @@
-//! The conversation turn-search projection (`turn_search_projection.py`,
-//! `turn_search_query.py`, `turn_search_sources.py`, `turn_search_chunks.py`
-//! and the `SQLiteBackend` hooks of `adapters/sqlite.py`).
+//! The conversation turn-search projection (`turn_search_projection`,
+//! `turn_search_query`, `turn_search_sources`, `turn_search_chunks`
+//! and the `SQLiteBackend` hooks of `adapters/sqlite`).
 //!
 //! A reconstructible SQLite under `<data>/projections/` (or
 //! `TOFU_TURN_SEARCH_PROJECTION_DIR`) is fed by one background worker from

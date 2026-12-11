@@ -137,7 +137,7 @@ fn calls_of_one_round_run_at_the_same_time() {
 }
 
 /// Row "Tool effects: non-read-only calls commit an intent with an exact
-/// storage ack before entry" (tests/tasks_pkg/test_tool_outcome_finality.py):
+/// storage ack before entry" (packages/tofu-tasks/src):
 /// without the ack the handler never runs and the call settles not_started.
 #[test]
 fn a_mutating_call_without_an_acknowledged_intent_never_enters() {

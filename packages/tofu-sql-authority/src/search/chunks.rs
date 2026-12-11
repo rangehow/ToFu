@@ -1,4 +1,4 @@
-//! `turn_search_chunks.py`: search-only chunk extraction and the disposable
+//! `turn_search_chunks`: search-only chunk extraction and the disposable
 //! trigram index; no authority writes.
 
 use serde_json::Value;

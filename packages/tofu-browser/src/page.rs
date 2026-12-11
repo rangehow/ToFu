@@ -1,4 +1,4 @@
-//! Pure-Rust command planner, frame-authority validator, and receipt helpers for `lib/browser/page.py`.
+//! Pure-Rust command planner, frame-authority validator, and receipt helpers for `packages/tofu-browser/src`.
 
 use serde_json::{json, Map, Value};
 

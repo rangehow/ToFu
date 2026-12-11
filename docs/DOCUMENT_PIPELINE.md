@@ -37,7 +37,7 @@ owners.** `run_document_pipeline` declares eleven typed nodes as
 `AgentToolWorkflow`s and runs them through `lib.production.workflows.run_workflow`
 → `run_stages`: the same checkpoint, retry, suffix invalidation and
 cancellation semantics slides, film and long-form reports use. A document
-type (`types.py`: `paper`, `resume`, `longform`) varies required sections,
+type (`types`: `paper`, `resume`, `longform`) varies required sections,
 reviewer persona and rubric, and which audits apply; it never forks the graph.
 
 | # | Stage | Persisted artifact (`<workdir>/artifacts/`) | Gate (machine check) |
@@ -78,7 +78,7 @@ evidence stage sends each cited source file as its cited span: the fact's
 states (its decimals and percentages when it has any), plus a CSV/TSV header.
 A file with no cited span is named, not inlined.
 
-**Owner corrections are rules, not prompts.** `rules.py` is the registry. Each
+**Owner corrections are rules, not prompts.** `rules` is the registry. Each
 correction is one of: a `lint` rule (deterministic phrase check over the
 drafted prose), a `gate` rule (enforced by the named stage gate), or a
 `checklist` item (the independent reviewer must mark it pass/fail with a
@@ -149,7 +149,7 @@ Document-type rules live in the rule registry because they are product
 policy for every document of that type, and My Context items are cross-project
 and render into every Turn.
 
-**No invented numbers or citations: a hard gate.** `provenance.py` traces
+**No invented numbers or citations: a hard gate.** `provenance` traces
 every number in an output (percentages, decimals, counts, CI bounds,
 p-values, table cells, figure labels such as "Figure 1") and every
 `\cite`/`\bibitem` key to the sources: the draft (draft mode), each usable
@@ -171,14 +171,14 @@ revise edit (`draft.no-invented-numbers`), and `deliver` reruns it on the
 delivered text (an existing draft's changed files, or every written
 section) before it writes anything: any unsourced item refuses delivery as
 `deliver.provenance: unsourced number|citation <value> at <file:line>:
-<sentence>`. `scripts/document_pipeline.py provenance <workdir>` runs it
+<sentence>`. `packages/tofu-research/src/research provenance <workdir>` runs it
 read-only over a past run's applied edits and revised/rendered text, and
-`validate.py provenance-audit` over the style studies' revisions.
+`validate provenance-audit` over the style studies' revisions.
 Numbers spelled as words ("three") are not checked.
 
 **Citation truth: the deliver gate resolves every cited key.** The provenance
 gate above proves a `\cite` key exists in the bibliography, so a plausible
-fabricated entry still passes. `references.py` closes that gap by consuming
+fabricated entry still passes. `references` closes that gap by consuming
 the PID-anchored citation stack rather than parsing anything itself:
 `lib.paper.citations.collect_entries` reads the full bibliography (dossier
 plus novelty), and `lib.paper.citations.verify_entries` resolves every key the
@@ -232,7 +232,7 @@ citations), the hand-built diagnostic run 7 build, and the sample ACL paper
 `sample-draft-e2e-20261118` plus its `first-run-before-gate.patch`): **0
 unsourced, 0 rounded**. Runs 1–2 produced no text. No pipeline run of Paper 3
 and no resume run exists; Paper 3 was revised only in the style studies.
-Style studies (`validate.py provenance-audit` →
+Style studies (`validate provenance-audit` →
 evaluations/paper_style_corpus/provenance_audit.json (retired to git history)): 457 cached
 revisions (the shipped configuration's arms A and B on all 26 units, the
 ablation arms, the 16-unit rule A/B, the `ab` mode's bf16/Paper 3 pair),
@@ -254,7 +254,7 @@ relying on these counts.
 
 **The A/B judge is style-blind; the reviewer reads the registry.** The
 writer, the lints and the critique reviewer read every rule from
-`rules_for()` with its origin, so a correction recorded in `rules.py` reaches
+`rules_for()` with its origin, so a correction recorded in `rules` reaches
 them in the same change (the pilot's corrected voice rule once lost to a
 hardcoded "penalize hedging"). The blind and revise A/B judge
 (`pipeline._judge_pair`: the delivery gate and the revise adoption check)
@@ -279,7 +279,7 @@ no A/B, but they never reach the judge either.
 
 **One judge for every quality A/B.** `_judge_pair` is the only judge of a
 quality comparison: revise adoption, delivery, the style studies
-(`validate.py drafts` and `rules` through `pipeline_judges`) and the
+(`validate drafts` and `rules` through `pipeline_judges`) and the
 figure/table before/after (evaluations/ (retired to git history)). A table or
 figure pair is a pair of renders: a candidate `{"part": …, "images": [png]}`
 sends the same style-blind prompt followed by the images in candidate order.
@@ -290,7 +290,7 @@ pick-a-version prompt in `packages/tofu-research/src/research/`, the CLI and tho
 any `blind_pairwise` whose judge does not come from `_judge_pair`.
 Per-render rubric scores may be kept as diagnostics, never in a verdict.
 
-**Reviewer calibration.** The critique prompt (`review.py::review_messages`)
+**Reviewer calibration.** The critique prompt (`review::review_messages`)
 asks for an `overall` 1–10 accept likelihood. evaluations/ (retired to git history)
 sends the identical prompt over real ICLR 2025 submissions with public
 decisions (OpenReview data mirrored on Hugging Face; the OpenReview API itself
@@ -329,7 +329,7 @@ won twice). Documents pass whole texts (`digest_chars=None`); plan critics
 keep their original cut.
 
 **Reused owners.** Stage execution: `packages/tofu-media-studio/`,
-`workflows.py`. Compile: `lib.paper.latex_layout.compile_project`. Figure,
+`workflows`. Compile: `lib.paper.latex_layout.compile_project`. Figure,
 font, DPI and source checks: `lib.paper.checks` (`run_source_checks`, and the
 new file-level `run_pdf_file_checks` beside `run_pdf_checks`). Literature
 search: `lib.research.literature.AcademicDiscovery` with
@@ -353,7 +353,7 @@ exists, and a conformance check of every rendered PDF.
 ### Registry
 
 `packages/tofu-research/src/research/` (format
-`tofu.venue-templates/1`, owned by `venue_registry.py`) holds one **edition**
+`tofu.venue-templates/1`, owned by `venue_registry`) holds one **edition**
 per venue, year and kit. A `pinned` edition records:
 
 - `archive`: the official download URL, its sha256 and the date retrieved
@@ -446,7 +446,7 @@ Project leads must wire their actual build/submission launchers; a passing
 helper test does not prove their Makefiles select it. A per-project handoff
 is required before claiming deployment to the owner's workflow.
 
-`portfolio_policy.py` reads `ccf_official_list.json`: exact official **seventh
+`portfolio_policy` reads `ccf_official_list.json`: exact official **seventh
 edition (2026), announced 2026-03-31, corrected 2026-04-09**, linked by
 [CCF's official index](https://www.ccf.org.cn/Academic_Evaluation/By_category).
 The file pins the exact linked PDF URL and SHA-256 and quotes individual rows
@@ -661,7 +661,7 @@ catalogue format and `scripts/ conformance` are the
 general version, so a project needs no gate of its own. Its make target calls:
 
 ```sh
-scripts/document_pipeline.py conformance <paper_dir> --venue icml --year 2027 \
+packages/tofu-research/src/research conformance <paper_dir> --venue icml --year 2027 \
     [--track T] [--paper-type P] [--stage submission|rebuttal|camera_ready] \
     [--main main.tex] [--identities "Name One,Name Two"] [--json]
 ```
@@ -693,7 +693,7 @@ review of the current CFP remains necessary.
 
 1. Read the venue's official CFP / author-kit page. Never copy an older
    edition.
-2. `scripts/document_pipeline.py venue-pin <official archive URL> --sample
+2. `packages/tofu-research/src/research venue-pin <official archive URL> --sample
    <the kit's example .tex> [--kit-dir D] [--suffix .sty --suffix …]`. It
    prints the archive sha256, kit file hashes, the sample's measured `layout`
    and the anonymous lines the sample prints.
@@ -1095,13 +1095,13 @@ so the critique verdict is uncalibrated until that rerun.
 
 **Data rules.** Rules found by evidence (the corpus analysis of award-winning
 and highly cited papers against matched controls) plug in through
-`packages/tofu-research/src/research/` (`rules.py::DATA_RULES_PATH`):
+`packages/tofu-research/src/research/` (`rules::DATA_RULES_PATH`):
 `lint` rules (phrases, or a `metric` checked by `style_metrics.check`) and
 `checklist` items with exemplars, each with `origin` and `evidence`. Gate
 rules need code and are refused from data. A new checklist item requires the
 calibration rerun above. The same file may carry per-paper-type
 `outlines` (abstract move order, introduction paragraph roles, one exemplar
-per move); `rules.py::outline_guidance` renders them into `_writer_context`,
+per move); `rules::outline_guidance` renders them into `_writer_context`,
 so the outline, draft and revise prompts read them from the registry like
 every rule. The shipped `paper.style.*` rules, their effect sizes,
 exemplars, the skeletons and the validation are recorded in
@@ -1157,7 +1157,7 @@ retained edition/source mapping with synthetic counterpart bytes: matching
 fail, and missing/unsupported venue years refuse resolution. It does not
 claim verification of historical CVPR assets or source-level `confYear`
 metadata; that requires a separately verified edition-specific field contract.
-`test_venue_terms.py` adds resolution refusals
+`test_venue_terms` adds resolution refusals
 (missing year, unreleased year, unpinned, superseded) and the labelled draft.
 the owning crate's test suite specifies the provenance gate
 (the style-study case, rounding and percent records, layout vs content,

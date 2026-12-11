@@ -1,4 +1,4 @@
-//! Model display-name policy, ported from `lib/model_routing/display_names.py`.
+//! Model display-name policy, ported from `packages/tofu-model-routing/src`.
 //!
 //! Full Unicode support — no Python fallback required. A Model's `display_name`
 //! is presentation, never identity: the wire id stays exactly as the provider

@@ -20,7 +20,7 @@ reuse the same rendered detail. Argument previews retain their existing bound.
 The formatter's ordinary exception guard does not swallow process-control exits.
 Alternatives rejected: fallback errors obscure the operational cause; omitting
 failed occurrences loses effects and siblings; per-tool formatters duplicate policy.
-Verify `test_tool_diagnostic_recovery.py`, real root-loop continuation/terminal
+Verify `test_tool_diagnostic_recovery`, real root-loop continuation/terminal
 failure stopping, and installed native parallel recovery with joined workers.
 
 ## Fair admission must lapse on its own
@@ -64,7 +64,7 @@ the owning crate's test suite.
 
 ## Atomic file writers retain sole descriptor ownership
 
-Problem: lib/json_store.py removed its staging file after interrupted chmod
+Problem: packages/tofu-core-utils/src/json_store.rs removed its staging file after interrupted chmod
 or failed stream construction, but left the `mkstemp` descriptor open.
 Decision: the writer owns that descriptor throughout; `fdopen(closefd=False)`
 only borrows it. A `finally` closes it before publication, including after a
@@ -112,7 +112,7 @@ took its caller's default 0644, and dozens of `data/config` writers pass no
 mode (daily reports and `auth_sources.json` cookies were created 0644).
 Decision: `_publication_mode` drops group/other bits for every path under
 `lib.config_dir.CONFIG_DIR`; credential writers (daily reports,
-lib/auth_sources.py, settings save, vault, OAuth token store) also pass
+packages/tofu-front-rs/host/src/routes/auth_sources.rs, settings save, vault, OAuth token store) also pass
 `mode=0o600` so they stay private wherever their store lives. Alternatives
 rejected: `mode=0o600` at every call site alone (about forty writers; the next
 one forgets); inheriting the parent directory's mode (a fresh tree created
@@ -395,7 +395,7 @@ was rejected: an early `fd` answer on a small tree must not become a mandatory
 whole-tree wait.
 
 Specifications: the owning crate's test suite,
-`test_find_files_parallel.py`, and the complete neighboring tree-index,
+`test_find_files_parallel`, and the complete neighboring tree-index,
 scan-pressure and batch-demand suites.
 
 ## Background fan-out before demand submission
@@ -425,7 +425,7 @@ activity cannot refresh a stalled loop's liveness. Stop still joins that exact
 thread; no worker or timer is added. Alternatives rejected: awaiting write I/O
 in the heartbeat task delays liveness observation; writing the watchdog's
 current timestamp masks an actual loop stall. Owner:
-lib/server/server_loop_watchdog.py::_persist_loop_heartbeat; specs:
+packages/tofu-server/src; specs:
 the owning crate's test suite inject blocked storage,
 prove loop progress, preserve stale timestamps, and verify joined teardown.
 
@@ -466,8 +466,8 @@ callbacks share one isolated invocation path before/after close. Rejected:
 catch-by-catch cleanup leaves the next setup step unprotected; per-page retries
 create another recovery owner. No additional poller, queue or durable state.
 Specs: `core/conversation-sync.test.ts`, `core/connection-health.test.ts`,
-`tests/{setup,ownership}.py` and the
-real-EventSource/Surface browser test `test_visual_conversation_sync_recovery.py`.
+`packages/tofu-server/tests/` and the
+real-EventSource/Surface browser test `test_visual_conversation_sync_recovery`.
 Permanent EventSource closure uses that same timer and snapshot barrier; native
 CONNECTING errors retain browser retry. Snapshot success does not reset stream
 failure backoff, and wake/resume hints join the scheduled retry. The observer
@@ -509,8 +509,8 @@ coordinator's abort signal and existing 30-second deadline, check returned ident
 and cannot start a write after disposal. Rejected: treating view closure as command
 failure, aborting writes with read lifetimes, copying state into command contexts,
 or one cancellation controller/recovery loop per endpoint. Specs:
-`core/turn-runtime-commands.test.ts`, `test_vite_migration_residuals.py` and
-`test_frontend_attempt_stream_vite.py`.
+`core/turn-runtime-commands.test.ts`, `test_vite_migration_residuals` and
+`test_frontend_attempt_stream_vite`.
 
 Attempt callbacks have the same store identity boundary. Problem: runtime-global
 maps outlived deleted attempt rows, and closing an old lease could erase a newer
@@ -553,7 +553,7 @@ can retain live native threads and inherited descriptors. The common
 `packages/tofu-project/` owner treats that group as live and escalates
 termination before claiming quiescence. State-only zombie exclusion is rejected
 because it can release resources while writers remain. The independent native
-thread fixture in `test_process_group_thread_quiescence.py` verifies observation
+thread fixture in `test_process_group_thread_quiescence` verifies observation
 and retirement after the direct launcher has already been reaped.
 
 Cooperative tool cancellation: **Problem:** an acknowledged Stop could close the
@@ -619,7 +619,7 @@ value, including when propagated exceptions retain cleanup stack frames.
 No thread, queue, retry owner or durable record is added. Alternatives:
 immediate propagation leaks later resources; swallowing cancellation hides its
 cause; keeping closures until task expiry retains captured environments.
-`test_execution_session_cleanup.py` retains 100 terminal sessions whose callbacks
+`test_execution_session_cleanup` retains 100 terminal sessions whose callbacks
 captured 64 KiB each: 6,553,600 captured payload bytes become zero reachable payload
 bytes after settlement while all receipts remain. This measures ownership, not RSS.
 
@@ -736,7 +736,7 @@ they are never written to a path the producer could predict or pre-create.
 Subprocesses spawned to handle untrusted input receive a scrubbed environment:
 variables matching key/secret/token/password patterns do not propagate.
 Symlink-shaped paths are unlinked with `lstat` semantics, never followed into
-their target. Anchor: `runtime_guards.py` owns the process-launch boundary;
+their target. Anchor: `runtime_guards` owns the process-launch boundary;
 storage sidecar temp-file handling owns atomic rename.
 
 ## Long-running processes spawn helpers from their loaded source
@@ -798,7 +798,7 @@ the merge compiled the new caller against the boot-loaded `admission`; the
 ImportError ended the task as "Internal error" and broke every later summary
 in that worker until a restart.
 
-Decision: `server.py` (as `__main__`) and `asgi.py` install
+Decision: `tofu-server` (as `__main__`) and `tofu-server` install
 `PinnedImportSource` from `packages/tofu-server/` for the roots
 they put on `sys.path` (the checkout, the tofu-search source and installed
 first-party distributions served from the checkout, see
@@ -813,7 +813,7 @@ and a module whose file has changed primes `linecache` so tracebacks show the
 code that ran. `importlib.reload` reads the checkout on purpose (the vendored
 MCP registry hot reload). Files added after pinning load from the checkout;
 deleted modules still import from their pins. Only directories holding
-`__init__.py` are entered: on 2026-10-31 runtime data inside `lib/` held
+`__init__` are entered: on 2026-10-31 runtime data inside `lib/` held
 5,608,622 files in 341,314 directories. Measured on that checkout: 2,602 files
 of `lib`, `routes`, `bootstrap_pkg`, `serverctl_pkg`, `tofu_db`,
 `tofu_workers` and the root modules, 31.4 MiB held as 9.1 MiB of zlib bytes,
@@ -909,9 +909,9 @@ event registry) instead document their default branch explicitly; see
 A configuration error that can be detected at load time raises at load time;
 one that needs a resolved referent raises at the first point the referent is
 known. Missing referents are never silently skipped, and retired keys are
-rejected by name rather than ignored. Anchor: `runtime_guards.py`
+rejected by name rather than ignored. Anchor: `runtime_guards`
 `enforce_deployment_configuration()` (fatal boot gate), storage sidecar
-`preflight.py`.
+`preflight`.
 
 ## Artifact preparation resolves tools from the deployment environment
 
@@ -991,7 +991,7 @@ Normal TTL starts at
 the later of primary completion and last callback exit, without rewriting the
 public completion timestamp. Explicit
 owner removal/discard keeps its existing authority. Measurement in
-`test_task_worker_observation.py`: with TTL 10, completion at clock 100 and exit
+`test_task_worker_observation`: with TTL 10, completion at clock 100 and exit
 at 200, the carrier survives both TTL/capacity sweeps during execution, survives
 at exit, and expires at 211. Tracking adds two scalar fields per managed carrier;
 event retention budgets and durable storage are unchanged.
@@ -1061,8 +1061,8 @@ recovery authority for detached durability debt.
 Alternatives rejected: assuming a lost ACK means no write, cleaning a claim in
 `adopt`, persisting after push, retaining caller aliases or replacing the
 candidate with a storage-error outcome. Anchor:
-`packages/tofu-core-rs/src/engine/::finish`; specs: `test_terminal_candidate_retry.py`,
-`test_task_terminal_adoption.py` and the owning crate's test suite.
+`packages/tofu-core-rs/src/engine/::finish`; specs: `test_terminal_candidate_retry`,
+`test_task_terminal_adoption` and the owning crate's test suite.
 
 ## Worker startup transactions
 
@@ -1191,7 +1191,7 @@ their cardinality follows the executor's existing carrier demand rather than
 introducing a second thread budget.
 
 Tests live in the owning crate's test suite alongside
-`test_agent_worker_executor.py`; private seam names follow reservation ownership.
+`test_agent_worker_executor`; private seam names follow reservation ownership.
 Packaged search/trading worker copies are regenerated only from the stdlib owner
 by `scripts/`; fresh isolated-process imports verify
 both copies run the same 32-way rendezvous without booting the application.

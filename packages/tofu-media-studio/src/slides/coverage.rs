@@ -1,5 +1,5 @@
 //! Source coverage: figure index, headline inventory & gap assignment
-//! (`lib/slides/coverage.py`).
+//! (`packages/tofu-media-studio/src`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;

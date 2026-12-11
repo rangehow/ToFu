@@ -1,5 +1,5 @@
 //! Pure-Rust project context assembly, `.gitignore` maintenance, and guidance
-//! rendering (`lib/project_mod/indexer.py`, `lib/project_mod/instructions.py`).
+//! rendering (`packages/tofu-project/src`, `packages/tofu-project/src`).
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

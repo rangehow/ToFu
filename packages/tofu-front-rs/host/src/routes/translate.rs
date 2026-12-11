@@ -1,5 +1,5 @@
 //! Native Rust handlers for durable translation preview reads
-//! (mirrors `routes/api_v1/translate.py:translate_previews_v1`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/translate/previews/{conv_id}` (idle fast-path over
 //!   `worker_job.active.list`: when the owner has zero active chat worker jobs
 //!   for `conv_id`, returns `{"previews": []}` directly; active chat jobs fall

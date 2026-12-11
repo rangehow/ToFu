@@ -14,7 +14,7 @@ runner reports no difference beyond the tolerance list below.
 | Private inputs and expected outputs | `data/golden_documents/{inputs,expected}/` of the main checkout (gitignored) |
 | Runner | `scripts/` |
 | Executable specification | the owning crate's test suite |
-| Inert, single-operation candidate checker (not a Rust producer) | the owning crate's test suite, `test_rust_document_candidate.py` |
+| Inert, single-operation candidate checker (not a Rust producer) | the owning crate's test suite, `test_rust_document_candidate` |
 | How the synthetic inputs were made | the owning crate's test suite |
 
 ## Operations
@@ -44,10 +44,10 @@ documents rather than as in-test constructions.
 
 - **Synthetic, committed** (project-owned): a DOCX with tables, merged cells,
   CJK and a long body (complete and budgeted extraction); the hostile-markup,
-  hyperlink, table, chart and picture PPTX of `test_import_pptx_fidelity.py`;
+  hyperlink, table, chart and picture PPTX of `test_import_pptx_fidelity`;
   the 200-slide PPTX of the truncation tests; the bounded-pages PDF and the
-  figure/table-caption PDF of `test_pdf_classic_bounds.py` and
-  `test_figure_table_demand.py`; a PPTD deck with gradient, shadow, connector,
+  figure/table-caption PDF of `test_pdf_classic_bounds` and
+  `test_figure_table_demand`; a PPTD deck with gradient, shadow, connector,
   image, table and charts that exports with embedded fonts.
 - **Public real-world, committed**: unmodified copies, each with its source
   URL, licence and licence evidence in the manifest's `origin`:
@@ -76,17 +76,17 @@ digest.
 ## Implementation protocol
 
 ```
-python3 scripts/golden_documents.py check [--impl-cmd 'CMD {op} {input} {out} {params}'] \
+python3 packages/tofu-knowledge-studio/src check [--impl-cmd 'CMD {op} {input} {out} {params}'] \
     [--case GLOB] [--out DIR] [--report report.json] [--require-private]
-python3 scripts/golden_documents.py produce --impl-cmd ... --out DIR
-python3 scripts/golden_documents.py compare --out DIR
-python3 scripts/golden_documents.py freeze [--case GLOB]
+python3 packages/tofu-knowledge-studio/src produce --impl-cmd ... --out DIR
+python3 packages/tofu-knowledge-studio/src compare --out DIR
+python3 packages/tofu-knowledge-studio/src freeze [--case GLOB]
 ```
 
 `--impl-cmd` is any command template. The runner substitutes the operation id,
 the input path, an empty output directory and the parameters as JSON, runs it
 once per operation, and compares the result. Without `--impl-cmd` the Python
-implementation runs in-process; `python3 scripts/golden_documents.py
+implementation runs in-process; `python3 packages/tofu-knowledge-studio/src
 python-impl {op} {input} {out} {params}` is the same implementation behind
 the command protocol. A port can also write the output tree itself and run
 `compare --out`.
@@ -153,7 +153,7 @@ section and that file together.
 
 The expected outputs depend on the pinned document libraries (PyMuPDF and
 pymupdf4llm, python-pptx, python-docx), the registered design-system fonts
-(fixed-size sources from lib/design_sys/fonts.py, fetched into the font
+(fixed-size sources from packages/tofu-core-utils/src/design_sys, fetched into the font
 cache on first use), and Playwright Chromium for `slides.pptx_preview` and
 `slides.render_png`. Untrusted previews (`slides.import_html`,
 `slides.pptx_preview`) never download fonts and fall back to host fonts,

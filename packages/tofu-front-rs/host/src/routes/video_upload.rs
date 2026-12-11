@@ -1,5 +1,5 @@
 //! True streaming bounded-memory multipart upload handler for
-//! `POST /api/v4/videos/upload` (mirrors `routes/api_v1/videos.py`).
+//! `POST /api/v4/videos/upload` (mirrors `packages/tofu-front-rs/host/src/routes`).
 //!
 //! Invariant:
 //! - Incoming HTTP body chunks from `hyper::body::Incoming` are parsed through

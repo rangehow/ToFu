@@ -1,6 +1,6 @@
 //! Native Rust handlers for unified chat-attachment and video-status routes
-//! (mirrors `routes/api_v1/media.py` + `routes/api_v1/videos.py` +
-//! `lib/media_attachments.py` + `lib/chat_workspace.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-core-rs/src/engine/serve/attachment_input.rs` + `packages/tofu-core-utils/src`):
 //! - `GET` / `HEAD` `/api/v4/media/attachments/{attachment_id}`
 //! - `GET` / `HEAD` `/api/v4/media/attachments/{attachment_id}/source` (raw Range/conditional)
 //! - `DELETE` `/api/v4/media/attachments/{attachment_id}`
@@ -256,7 +256,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-/// Mirror `lib/media_attachments.py:attachment_ref`.
+/// Mirror `packages/tofu-core-rs/src/engine/serve/attachment_input.rs`.
 pub(crate) fn attachment_ref(doc: &Map<String, Value>) -> Map<String, Value> {
     let metadata = parse_media_metadata(doc);
     let attachment_id = doc

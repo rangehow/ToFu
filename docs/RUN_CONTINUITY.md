@@ -411,11 +411,11 @@ surface that reads a stop's cause shares one text). Residual: a call cut in
 its intent window after another call's lost reservation write in the same
 batch still reads the account as incomplete and keeps the restart-worded
 cancellation. Verification:
-`test_project_dispatch_restart_admission.py` (window R and its owner-Stop
+`test_project_dispatch_restart_admission` (window R and its owner-Stop
 twin; the `d8e7021b` pin, which fails with the pre-R3 `_validated_binding`),
-`test_poll_kill.py` (a restart-ended command and swarm wait),
+`test_poll_kill` (a restart-ended command and swarm wait),
 the owning crate's test suite (a task-handle wait),
-`test_coordinator_workers.py` (the Worker wait), `test_system_abort_cause.py`
+`test_coordinator_workers` (the Worker wait), `test_system_abort_cause`
 and the owning crate's test suite (real quiesce, boot
 recovery, and a resumed Worker that makes tool calls and completes).
 
@@ -448,7 +448,7 @@ The paid ledger still records every round that ran on the fallback;
 `fallback_rounds` / `model_fallback_receipt` derive the review-visible receipt
 from it (or from the in-process ledger for a live attempt), so a draft written
 partly on the fallback is never relabelled as primary-only work
-(`project_dispatch/service.py` `execution.result.modelFallback`).
+(`project_dispatch/service` `execution.result.modelFallback`).
 `last_authoring_model` is retained only because that receipt needs the last
 row's model; it no longer decides the resume's model.
 
@@ -508,7 +508,7 @@ authority; using global counters as local usage duplicates parallel charges.
 Actor restore and file reconciliation require the explicitly composed aggregate
 Goal claim/whole-set handoff described in EXECUTION_ACCOUNT_CONTINUITY. Personal
 launches retain cost evidence without wallet authority; defaults remain opt-in. Verify
-`test_native_flow_actor_checkpoint.py`, `test_native_actor_checkpoint_policy.py`
+`test_native_flow_actor_checkpoint`, `test_native_actor_checkpoint_policy`
 and native journal/handoff tests. Two ordinal maps follow active participants
 and delete child entries at close. At 1/32/256 actors their table storage was
 368/1,664/13,152 bytes, excluding referenced objects; one local snapshot was 370
@@ -538,7 +538,7 @@ compares header versions before and after the exact-version snapshot read.
 Missing state, live/unknown writers, inflight requests, changed versions and
 oversized content cannot produce a usable observation.
 
-`invocation_frontier.py` binds this observation to the unchanged registered
+`invocation_frontier` binds this observation to the unchanged registered
 direct child birth and original account root, and rechecks registration after
 reading. Completed children use their immutable completion receipts. No lease,
 capability, account restoration, wallet settlement or replay permission is
@@ -547,7 +547,7 @@ lineage; this port alone does not resume an interrupted child. Alternative
 rejected: acquiring individual leases during discovery partially mutates a set
 that may ultimately be refused. Verification covers actual SIGKILL, original
 prices, live-writer fencing, foreign ownership, read races and capability counts
-in `test_native_checkpoint_frontier.py`, `test_invocation_frontier.py` and native
+in `test_native_checkpoint_frontier`, `test_invocation_frontier` and native
 checkpoint journal/control tests. Storage remains with the selected journal;
 each successful observation performs three bounded header reads and one bounded
 snapshot read, without writes, additional workers or retained per-actor state.
@@ -753,7 +753,7 @@ machine-readable schema. Competing starters use distinct launch witnesses at
 the same sequence, so only one may admit effects; terminal/superseded runs
 reject subsequent effect admissions through ordinary atomic event projection.
 
-The cross-process lifecycle vocabulary lives in `run_status.py`; the event
+The cross-process lifecycle vocabulary lives in `run_status`; the event
 registry and storage election consume that same dependency-light contract.
 Production leaves now publish `execution_effect_prepared` before child setup.
 The child invocation owner awaits `execution_effect_started` only after setup
@@ -799,7 +799,7 @@ evidence to settle; shutdown leaves unresolved recovery debt. Shared backoff/liv
 queue, store or timer. Alternatives: longer retry ceilings still fail outages; effect replay duplicates work.
 Cancellation, receipt preparation and replay/context restoration failures revoke sibling admission while
 preserving original errors and already-admitted completions. Durable human suspension remains valid.
-`test_goal_journal_backpressure.py` injects 600 lost ACKs across 100 effects; with `test_journal_failure_fence.py`
+`test_goal_journal_backpressure` injects 600 lost ACKs across 100 effects; with `test_journal_failure_fence`
 it covers exact retries, Stop/shutdown and concurrently settling siblings. Native and SQL event pages
 stop before their 8 MiB byte boundary and continue from the last physical
 sequence, retaining every packet without clipping context. PostgreSQL/SQLite
@@ -1150,7 +1150,7 @@ and retries; treating missing usage as zero refunds unknown provider work.
 A recovered Goal must retain spent authorization. Problem: replaying a completed
 child projected its cost but left a fresh account at zero, and child-policy
 projection omitted root limits. Decision: registered Flow receipts freeze the
-existing `ExecutionBudget` through `budget_snapshot.py`; `recovery_account.py`
+existing `ExecutionBudget` through `budget_snapshot`; `recovery_account`
 selects one complete settled frontier dominating all model/tool counters. Goal
 recovery restores it once after accepted source/target lineage and ready-journal
 acknowledgement, before dispatch. The accepted source Attempt supplies identical
@@ -1159,13 +1159,13 @@ unsettled spending, missing bounded evidence or changed policy refuse. Identical
 restore retries never rewind new spending; inherited generations retain totals.
 Alternatives rejected: adding cumulative samples double-charges parallel leaves;
 fresh caps refund spent authorization. No wallet settlement or invoice is minted
-by this port. Verify `test_budget_snapshot.py` and `test_goal_recovery_account.py`
+by this port. Verify `test_budget_snapshot` and `test_goal_recovery_account`
 across semantic authorities; snapshot growth/capture measurements live in
 `docs/contracts/TOOL_EFFECT_RECOVERY.md`. The run-tree agent-start budget counts only
 genuine dispatches — a replayed receipt reaches the claim site before the
 journal returns its record, so the engine wires
 `OrchestrationAgentBudget.release` as the journal's replay hook and the
-phantom reservation is refunded (`engine.py` →
+phantom reservation is refunded (`engine` →
 `ExecutionJournal.runner(on_replay=...)`). Reservation stays live-only:
 crash-persistent budget reservation remains rejected, and in-flight
 over-admission at crash is absorbed by the recorded-usage lower bound, not
@@ -1493,7 +1493,7 @@ entered before being killed starts again after boot and completes).
 ## A background handle outlives its process only through its durable receipt
 
 *(running contract; owners `packages/tofu-tasks/`,
-`packages/tofu-tasks/`, lib/message_queue.py)*
+`packages/tofu-tasks/`, packages/tofu-server/src/execution_host)*
 
 **Problem (2026-11-12):** Worker `worker-00faef47` launched `bg_384ba49b4ce8`
 at 06:10:29 in attempt `2bb7cd70`; it finished at 06:13 with exit 0. Storage
@@ -1508,25 +1508,25 @@ command in the foreground; the receipt stayed queued a day later. Three
 mechanisms combined:
 
 1. `poll` consulted only the process-local registry
-   (`background_commands.py:55`; `poll.py` `_route`). A queued delivery settles
-   the command (`_SETTLED_DELIVERY`, `background_commands.py:61`) and removes
+   (`background_commands:55`; `poll` `_route`). A queued delivery settles
+   the command (`_SETTLED_DELIVERY`, `background_commands:61`) and removes
    its record directory (`:376-377`), so after a restart the conversation's
    receipt is the only evidence, and `poll` never read it.
 2. A closed-Worker settlement fences the receipt out of a later attempt.
-   `dispatch_completed_background_batch` (`message_queue.py:887`, call at `:947`)
+   `dispatch_completed_background_batch` (`message_queue:887`, call at `:947`)
    hands receipts to `settle_closed_dispatch_completion`
-   (`background_command_delivery.py:168`). For an execution whose settled Turn
+   (`background_command_delivery:168`). For an execution whose settled Turn
    offers no `continue` option (`_settled_without_continue`, `:156`; cause
    `execution_not_continuable`, `:233`), it attaches the receipt as round-0 late
    evidence (`:281`; the Turn holds one such block for `2bb7cd70` and one for
    `55c82f63`). It then fences the conversation inbox with
    `agent_inbox.consume_peer` (`:298`) and deliberately leaves the durable row
    unacknowledged (`:301`). Yet that Turn could still be continued
-   (`checkpoint_resume`, `restart_resume.py:77`). The continuation's prelude
-   rebuilds inbox twins from the durable receipts (`_turn_prelude.py:88-90`,
-   `pending_background_command_injections` at `message_queue.py:851`), and
+   (`checkpoint_resume`, `restart_resume:77`). The continuation's prelude
+   rebuilds inbox twins from the durable receipts (`_turn_prelude:88-90`,
+   `pending_background_command_injections` at `message_queue:851`), and
    `agent_inbox.enqueue` silently drops any `queueId` in the process-local
-   consumed fence (`agent_inbox/_queue.py:95`; the fence lives until process
+   consumed fence (`agent_inbox/_queue:95`; the fence lives until process
    exit, `:270`). `55c82f63` logged no prelude failure, but its Turn holds no
    injection block for the receipt, so the drop must have happened. The INFO
    lines that would show which process recorded `2bb7cd70`'s evidence have
@@ -1534,7 +1534,7 @@ mechanisms combined:
    inferred, not observed.
 3. Nothing acknowledges the row afterwards. The only acknowledgement is
    provider consumption (`acknowledge_background_command_receipt`,
-   `storage_authority_sql/operations_pkg/_queue.py:425`). A closed execution
+   `storage_authority_sql/operations_pkg/_queue:425`). A closed execution
    never consumes it, and every later drain re-classifies the execution as
    closed. The row therefore stays queued and is listed again for every later
    Turn of the conversation: in a fresh process a follow-up Turn receives a
@@ -1554,7 +1554,7 @@ again. Reading claims no consumption, wait, reattachment or kill authority; a
 leaf worker's scope keeps its foreign-handle refusal.
 
 **Decision (mechanisms 2-3):** (a) `settle_closed_dispatch_completion`
-(lib/background_command_delivery.py) treats a settled execution as closed
+(packages/tofu-core-rs/src/engine/tools/command_background_wake.rs) treats a settled execution as closed
 only when its Turn offers no operation in `restart_resume.RESUME_OPERATIONS`.
 A Turn offering only `checkpoint_resume` keeps its receipts pending, and the
 batch issues no Continue; restart or stall recovery, or its owner, resumes it,

@@ -1704,7 +1704,7 @@ fn recovery_replay_prefix(rounds: &[Value]) -> RecoveryReplayPrefix {
 /// Every option rewinds an unfinished prose tail and resends from the last
 /// complete message: no provider continues a bare trailing assistant turn
 /// (Claude 4.6+ and Gemini 3.6+ reject it; OpenAI-style APIs answer it as a
-/// new message). Mirrors `lib/turn_lifecycle.py::_settlement`.
+/// new message). Mirrors `packages/tofu-turn-lifecycle/src`.
 pub(super) fn restart_settlement(projection: &Map<String, Value>) -> Value {
     restart_settlement_with(projection, true)
 }

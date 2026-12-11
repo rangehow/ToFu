@@ -1,6 +1,6 @@
-//! Project Brain (`project_brain.py`), Project Messages (`project_messages.py`),
-//! Project Coordination (`project_coordination.py`), and Coordinator Reports
-//! (`coordinator_reports.py`) pure-domain logic.
+//! Project Brain (`project_brain`), Project Messages (`project_messages`),
+//! Project Coordination (`project_coordination`), and Coordinator Reports
+//! (`coordinator_reports`) pure-domain logic.
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,7 +13,7 @@ use crate::text::{
     split_lines, strict_i64,
 };
 
-// ── project_brain.py ───────────────────────────────────────────────────────
+// ── project_brain ───────────────────────────────────────────────────────
 
 const WORK_TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "interrupted"];
 const TITLE_PATH: i64 = 100;
@@ -619,7 +619,7 @@ pub fn select_enabled_checkers(items: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-// ── project_messages.py ────────────────────────────────────────────────────
+// ── project_messages ────────────────────────────────────────────────────
 
 const MESSAGE_KINDS: &[&str] = &[
     "reference",
@@ -1002,7 +1002,7 @@ pub fn prepare_submit_message(
     }))
 }
 
-// ── coordinator_reports.py & project_coordination.py ──────────────────────
+// ── coordinator_reports & project_coordination ──────────────────────
 
 pub fn report_digest(value: &Value) -> String {
     let raw = py_json_dumps(value, true, true, false);

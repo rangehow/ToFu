@@ -1,5 +1,5 @@
 //! Native Rust handlers for remaining provider & model-routing endpoints
-//! (mirrors `routes/api_v1/providers.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/providers/templates` (56 static onboarding templates)
 //! - `POST` `/api/v4/providers/templates/compile`
 //! - `PUT` `/api/v4/model-routing`

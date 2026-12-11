@@ -109,7 +109,7 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
     costBatch: (items: unknown[]) =>
       post('/api/v4/messages/cost/batch', { items }, { onError: 'null' }),
     // Server-authoritative config/settings resolution. JS ships only the
-    // inputs; the server merges (lib/conv_config.py) and returns the canonical
+    // inputs; the server merges (packages/tofu-front-rs/host/src/routes/conversations.rs) and returns the canonical
     // dict. Both throw ApiError on non-OK so the caller keeps its error text.
     /* Bounded: the composer send pipeline awaits config/settings resolution
      * before submitting a turn; the transport only enforces a declared

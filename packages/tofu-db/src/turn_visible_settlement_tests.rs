@@ -50,7 +50,7 @@ struct Flow {
 
 #[test]
 fn visible_origin_never_launders_a_channel_message_into_human() {
-    // Mirrors lib/turn_initiation.py VALID_INITIATORS: an unknown initiator
+    // Mirrors packages/tofu-front-rs/host/src/routes/conversations_ext VALID_INITIATORS: an unknown initiator
     // fell back to legacy flags and became human authority.
     let message = json!({"role": "user", "content": "from a colleague", "_initiator": "channel"});
     let origin = normalize_visible_origin(message.as_object().unwrap()).unwrap();

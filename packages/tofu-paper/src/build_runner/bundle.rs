@@ -1,5 +1,5 @@
 //! The bounded build transfer the Home's `BundleReceiver` accepts
-//! (`lib/paper/builds/bundle.py::iter_bundle`): one `paper-manifest` frame
+//! (`packages/tofu-paper/src`): one `paper-manifest` frame
 //! (`PaperBuildBundleV1` as compact Python JSON), then
 //! `paper-artifact/<name>` frames of base64 chunks in receipt order.
 

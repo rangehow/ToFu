@@ -1,6 +1,6 @@
 //! Pure FlowExecutor-event projections for the chat-flow wire
-//! (`chat_flow_projection.py`), chat launch message extractors (`chat_launch.py`),
-//! and chat flow entry selection (`chat_flow_selection.py`, `chat_failure.py`).
+//! (`chat_flow_projection`), chat launch message extractors (`chat_launch`),
+//! and chat flow entry selection (`chat_flow_selection`, `chat_failure`).
 
 use serde_json::{json, Map, Value};
 
@@ -574,7 +574,7 @@ pub fn unavailable_selected_flow_reference(config: &Value) -> String {
     "inline".to_string()
 }
 
-// ── Stateful FlowEventAdapter translator (chat_flow_adapter.py) ─────────
+// ── Stateful FlowEventAdapter translator (chat_flow_adapter) ─────────
 
 fn is_planner_role(role: &str) -> bool {
     role == "planner"

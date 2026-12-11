@@ -1,5 +1,5 @@
-//! `lib/paper/builds/contract.py` (`limit`, `validate`) and
-//! `document_identity.py::source_binding_key`, plus the CPython codecs the
+//! `packages/tofu-paper/src` (`limit`, `validate`) and
+//! `document_identity::source_binding_key`, plus the CPython codecs the
 //! paper build operations rely on (`json.dumps`, strict `b64decode`).
 //!
 //! `validate` interprets the subset of JSON Schema draft 2020-12 used by

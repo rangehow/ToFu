@@ -1,4 +1,4 @@
-//! Exactly-once command receipts (`receipt_codec.py`).
+//! Exactly-once command receipts (`receipt_codec`).
 
 use std::io::Read;
 

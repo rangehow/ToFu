@@ -208,7 +208,7 @@ mod write_amplification_tests;
 pub const FORMAT_VERSION: u32 = 1;
 
 /// The engine identity `tofu-db --build-info` prints, in the `tofu-db-build.v1`
-/// framing `serverctl_pkg/native_engine.py` admits: the embedded source digest,
+/// framing `packages/tofu-manager/src` admits: the embedded source digest,
 /// the package version, the embedded library allocator, and the block-store
 /// features this engine reads (`store_features`, `contracts/storage_v2.json`
 /// `nativeStoreFeatures`), so a deploy preflight can refuse an engine that

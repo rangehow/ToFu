@@ -3,13 +3,13 @@
 //! source-record path validation.
 //!
 //! Replaces pure-domain logic from:
-//! - `lib/paper/builds/badboxes.py`
-//! - `lib/paper/builds/compiler.py` (`_diagnostic_code`, `_diagnostics`, `overfull_diagnostics`)
-//! - `lib/paper/checks.py` (all pure TeX source rules, poppler parsers, report formatter)
-//! - `lib/paper/latex_layout.py` (fonts.conf XML, log/geometry/MediaBox/SyncTeX/section map)
-//! - `lib/paper/builds/synctex.py` (forward/inverse location)
-//! - `lib/paper/builds/layout.py` (section rows + end fullness)
-//! - `lib/paper/builds/records.py` (source path validation + manifest digest)
+//! - `packages/tofu-paper/src`
+//! - `packages/tofu-paper/src` (`_diagnostic_code`, `_diagnostics`, `overfull_diagnostics`)
+//! - `packages/tofu-paper/src` (all pure TeX source rules, poppler parsers, report formatter)
+//! - `packages/tofu-paper/src` (fonts.conf XML, log/geometry/MediaBox/SyncTeX/section map)
+//! - `packages/tofu-paper/src` (forward/inverse location)
+//! - `packages/tofu-paper/src` (section rows + end fullness)
+//! - `packages/tofu-paper/src` (source path validation + manifest digest)
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -78,7 +78,7 @@ fn diagnostic_file(raw: &str, source_root: Option<&str>, base_dir: Option<&str>)
     stripped.chars().take(512).collect()
 }
 
-// ── Badboxes (lib/paper/builds/badboxes.py) ───────────────────────────────
+// ── Badboxes (packages/tofu-paper/src) ───────────────────────────────
 
 fn overfull_record_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -162,7 +162,7 @@ pub fn overfull_boxes(log_text: &str) -> Vec<Value> {
     boxes
 }
 
-// ── Compiler log diagnostics (lib/paper/builds/compiler.py) ───────────────
+// ── Compiler log diagnostics (packages/tofu-paper/src) ───────────────
 
 fn file_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -374,7 +374,7 @@ pub fn overfull_diagnostics(
         .collect()
 }
 
-// ── Academic source & PDF quality checks (lib/paper/checks.py) ────────────
+// ── Academic source & PDF quality checks (packages/tofu-paper/src) ────────────
 
 const MAX_ROWS: usize = 64;
 const MAX_ROWS_PER_RULE: usize = 16;
@@ -1368,7 +1368,7 @@ pub fn format_quality_report(source_rows: &[Value], pdf_rows: &[Value]) -> Strin
     lines.join("\n")
 }
 
-// ── LaTeX layout & SyncTeX (lib/paper/latex_layout.py + builds/synctex.py + builds/layout.py) ──
+// ── LaTeX layout & SyncTeX (packages/tofu-paper/src + builds/synctex + builds/layout) ──
 
 const FONT_FALLBACKS: &[(&str, &str)] = &[
     ("Times New Roman", "TeX Gyre Termes"),
@@ -1887,7 +1887,7 @@ pub fn synctex_inverse(raw: &str, build_id: &str, page: i64, h: f64, v: f64) -> 
     }
 }
 
-// Section scanning (latex_layout.py)
+// Section scanning (latex_layout)
 fn layout_section_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -2067,7 +2067,7 @@ pub fn format_section_page_map(result: &Value) -> String {
     lines.join("\n")
 }
 
-// builds/layout.py section rows + end calculation
+// builds/layout section rows + end calculation
 fn build_layout_section_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -2153,7 +2153,7 @@ pub fn build_layout_compute(
     })
 }
 
-// ── SourceRecords validation (lib/paper/builds/records.py) ────────────────
+// ── SourceRecords validation (packages/tofu-paper/src) ────────────────
 
 fn is_windows_reserved_part(part: &str) -> bool {
     // Matches Python 3.12 `PureWindowsPath(part).is_reserved()`

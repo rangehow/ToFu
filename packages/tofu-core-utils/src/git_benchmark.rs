@@ -1,8 +1,8 @@
 //! Pure-Rust domain engine for Cluster D:
-//!   - `lib/benchmark_contract.py` (v1/v2 contract validation, Wilson score intervals, acceptance decisions, pricing)
-//!   - `lib/git_checkpoint_policy.py` (checkpoint path policy, semantic gates, publication ref parsing)
-//!   - `lib/integration_control.py` (Git output parsers, diffstat, porcelain, worktree inventory, status payload)
-//!   - `lib/linear_git_checkpoint.py` (source-ref validation, diff-tree/index parsers, publication planner)
+//!   - `packages/tofu-core-utils/src` (v1/v2 contract validation, Wilson score intervals, acceptance decisions, pricing)
+//!   - `packages/tofu-core-utils/src` (checkpoint path policy, semantic gates, publication ref parsing)
+//!   - `packages/tofu-project/src/git_landing_engine.rs` (Git output parsers, diffstat, porcelain, worktree inventory, status payload)
+//!   - `packages/tofu-project/src/git_landing_engine.rs` (source-ref validation, diff-tree/index parsers, publication planner)
 
 #![forbid(unsafe_code)]
 
@@ -22,7 +22,7 @@ use crate::pycompat::{py_str, py_strip, py_truthy, strict_int};
 use crate::telemetry_traj::prompt_profile_evidence_matches;
 
 // ============================================================================
-// 1. lib/benchmark_contract.py
+// 1. packages/tofu-core-utils/src
 // ============================================================================
 
 pub const BENCH_CONTRACT_V1: &str = "tofu-benchmark/v1";
@@ -1307,7 +1307,7 @@ pub fn bench_budget_status(
 }
 
 // ============================================================================
-// 2. lib/git_checkpoint_policy.py
+// 2. packages/tofu-core-utils/src
 // ============================================================================
 
 const FORBIDDEN_CHECKPOINT_PARTS: &[&str] = &[
@@ -1448,7 +1448,7 @@ pub fn gcp_parse_publication_refs(stdout: &str) -> CoreResult<Map<String, Value>
 }
 
 // ============================================================================
-// 3. lib/integration_control.py
+// 3. packages/tofu-project/src/git_landing_engine.rs
 // ============================================================================
 
 fn ic_slug_re() -> &'static Regex {
@@ -1790,7 +1790,7 @@ pub fn ic_restore_vite_graph_plan(
 }
 
 // ============================================================================
-// 4. lib/linear_git_checkpoint.py
+// 4. packages/tofu-project/src/git_landing_engine.rs
 // ============================================================================
 
 fn lgc_safe_ref_re() -> &'static Regex {

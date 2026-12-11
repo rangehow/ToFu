@@ -1,8 +1,8 @@
 //! Native Rust handlers for log aggregates, differential log digest,
 //! log noise cleaning, storage-independent diagnostics,
 //! file-change extraction, and language detection
-//! (mirrors `routes/api_v1/logs.py` + `lib/logging_pkg/{log_aggregates,log_signals,log_diagnostics}.py`
-//! + `lib/log_clean/` + `lib/tool_results/tool_changes.py` + `lib/text_lang/`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/logging_pkg/{log_aggregates,log_signals,log_diagnostics}.py`
+//! + `lib/log_clean/` + `packages/tofu-core-rs/src/tools_catalog` + `lib/text_lang/`):
 //! - `GET` / `HEAD` `/api/v4/logs/aggregates` (`log_aggregate.query`, fail-open)
 //! - `GET` / `HEAD` `/api/v4/logs/digest` (`log_aggregate.query` + `data/config/log_digest_baseline.json`;
 //!   storage outages use the native incident-journal reader)

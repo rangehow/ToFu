@@ -356,8 +356,8 @@ dropping the guard; its log is retained with the corrected passing run.
 
 Evidence lives in `data/benchmarks/`:
 the frozen binary, source manifest/patch, build/focused logs, work counts,
-`matrix.json`, `summary.json` and all 48 raw timing logs. `run_matrix.py` contains
-the complete orchestration and `summarize.py` the aggregation. The earlier
+`matrix.json`, `summary.json` and all 48 raw timing logs. `run_matrix` contains
+the complete orchestration and `summarize` the aggregation. The earlier
 frame-only build is separately labeled and is not the measured combined source.
 
 ## Batched structural events (2026-11-01)
@@ -767,5 +767,5 @@ all 24 raw leg outputs, per-sample CPU/wall/WAL values and summaries. The binary
 SHA-256 is `a7519beb7ff127053bd7f9b5ea555ab4bd58b9b13c6246e115a96d9c2f5907a8`;
 the exact case is
 `turn::execution_frame::tests::execution_frame_timing_leg`. Reproduction uses
-`run-abba.py --binary execution-frame-test --output <new-directory>` from that
+`run-abba --binary execution-frame-test --output <new-directory>` from that
 archive, in a coordinated quiet window. The implementation remains `cfg(test)`.

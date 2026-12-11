@@ -1,4 +1,4 @@
-//! Durable lead-audit telemetry (`lib/logging_pkg/lead_audit.py`).
+//! Durable lead-audit telemetry (`packages/tofu-front-rs/host/src/routes/logs`).
 //!
 //! Responsibility: append compact UTF-8 JSONL records (`{"ts", "kind", **fields}`)
 //! to `<logs_dir>/lead-audit/lead-audit-YYYY-MM-DD.jsonl` under an exclusive file

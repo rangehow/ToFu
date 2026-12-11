@@ -1,5 +1,5 @@
 //! Deterministic consistency checks over reported scientific observations
-//! (ports `lib/research/observation_audit.py` and `lib/research/measurements.py`).
+//! (ports `packages/tofu-research/src/research` and `packages/tofu-research/src/research`).
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -960,7 +960,7 @@ fn validate_observation_schema(obs: &Value, protocol: &Value) -> bool {
     sample_keys == expected_samples
 }
 
-/// Ports `lib/research/measurements.py::build_paired_observation`.
+/// Ports `packages/tofu-research/src/research`.
 pub fn build_paired_observation(
     protocol: &Value,
     comparison: &Value,

@@ -1,5 +1,5 @@
 {
-  "responsibility": "Shared UI terminology for derived locales. Authors add a term with a disambiguating note; scripts/translate_i18n_locales.py fills and reviews missing translations, and every translation request follows them.",
+  "responsibility": "Shared UI terminology for derived locales. Authors add a term with a disambiguating note; scripts/gen_i18n_contract.mjs fills and reviews missing translations, and every translation request follows them.",
   "terms": [
     {
       "term": "Tofu",

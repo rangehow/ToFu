@@ -1,5 +1,5 @@
 {
- "generator": "scripts/gen_world_art.py",
+ "generator": "frontend/src/features/world/assets",
  "bars": {
   "text_and_glyphs": 4.5,
   "non_text_boundaries": 3.0

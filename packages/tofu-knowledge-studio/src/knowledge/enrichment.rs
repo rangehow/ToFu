@@ -1,5 +1,5 @@
 //! Pure-Rust vision prompt builder, stream response extractor, asset update
-//! payload builder (shared by `enrichment.py` and `image_ocr_jobs.py`),
+//! payload builder (shared by `enrichment` and `image_ocr_jobs`),
 //! owner-inventory cursor check, and enrichment lane snapshot formatting.
 
 use crate::error::{StudioError, StudioResult};
@@ -93,8 +93,8 @@ fn val_str(v: Option<&Value>) -> String {
 }
 
 /// RPC: `knowledge_enrichment_build_asset_update`
-/// Shared payload builder for `enrichment.py` (`ready`, `missing`, `failed`)
-/// and `image_ocr_jobs.py` (`ocr`).
+/// Shared payload builder for `enrichment` (`ready`, `missing`, `failed`)
+/// and `image_ocr_jobs` (`ocr`).
 pub fn op_build_asset_update(payload: &Value) -> StudioResult<Value> {
     let mode = payload
         .get("mode")

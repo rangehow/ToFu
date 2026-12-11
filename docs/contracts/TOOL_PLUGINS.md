@@ -174,7 +174,7 @@ value meaning "allow everything".
 ## 4. Data flow
 
 ```
-POST /api/v1/agent/run                 lib/tasks_pkg/model_config.py
+POST /api/v1/agent/run                 packages/tofu-tasks/src
   body.config.plugins ──► _build_cfg ──► cfg['plugins']
                                               │
                                               ▼
@@ -264,7 +264,7 @@ valid in `config.plugins`.
   targeted. Bump the host constant only for a deliberate breaking change to
   the `ToolSpec`/`register` surface.
 * Plugin code consumes host capabilities through the ports in
-  lib/protocols.py — `resolve_llm_service()` (LLM chat/stream),
+  packages/tofu-core-utils/src — `resolve_llm_service()` (LLM chat/stream),
   `resolve_body_builder()` (request bodies), `resolve_fetch_service()` (web
   fetch) — and through its declarative storage manifest. Do NOT import
   execution internals (`lib.llm_dispatch`, `lib.llm`, `lib.agent_core`,

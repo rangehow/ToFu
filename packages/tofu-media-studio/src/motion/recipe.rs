@@ -1,4 +1,4 @@
-//! Topic -> scenes.json pure-domain helpers (port of `lib/motion_video/_recipe.py`).
+//! Topic -> scenes.json pure-domain helpers (port of `packages/tofu-media-studio/src`).
 
 use std::collections::HashSet;
 use std::sync::LazyLock;

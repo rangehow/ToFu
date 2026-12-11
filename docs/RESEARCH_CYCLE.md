@@ -33,7 +33,7 @@ relinking is not guessed.
 ## Corpus and context budgets
 
 Default target is 60 papers, with a 200-record ceiling including revision
-admission. `discovery.py` and `literature.py` combine arXiv, Semantic Scholar and
+admission. `discovery` and `literature` combine arXiv, Semantic Scholar and
 CrossRef metadata, canonical DOI/arXiv identities and real directed citation
 edges. Limits: six keyword rounds, 40 rows/call, eight graph calls, two hops,
 18 academic HTTP requests, 1 MiB/response and 64 status receipts. Cancellation,
@@ -50,7 +50,7 @@ papers; partial maps cannot report complete coverage. Prompts remain bounded by
 a stage-level token/dispatch envelope. Task-local source/model/
 owner/version-keyed caches are reconstructible, not a new library authority.
 
-Each hierarchical survey call admits one initial hard-error attempt through the shared dispatcher (`max_retries` counts total attempts, not extra retries), with explicit owner identity, cancellation and the finite production 429 allowance. Batch planning (25 papers / 32,000 JSON characters), evidence-card identity, reduction grouping (4-wide / 30,000 characters), model-reply normalization, final gap-map assembly and prompt/cache identity are owned by the pure-Rust `tofu-research` planner (`packages/tofu-research/src/research/survey.rs`, `research_survey_*`); Python `packages/tofu-research/` keeps only model dispatch, the derived checkpoint files and the usage-meter port. Survey maps have no stage-level token or dispatch envelope: every call is accounted in the shared usage snapshot and the run ends on the no-progress breaker, cancellation, or an exhausted caller-declared `logical_budget`. Withdrawing tools at a stage envelope was rejected because the resulting tool-less round let the model print a tool call as prose, which then reads as a finished survey. All-map failure retains bounded per-batch causes and paper identities instead of replacing them with an opaque empty-survey error. Total map failure cannot publish a survey; its structured batch causes and paper IDs persist before the stage error. Partial maps may produce explicitly incomplete excerpt coverage with uncertain gaps, never complete coverage or proof that an unvisited paper leaves a gap open. Evidence cards retain exact character offsets, quotes, source version/hash and snapshot SHA-256. `entailment.py` checks quote identity deterministically, then independently assesses each scoped gap against bounded evidence batches. Supported competing evidence can close a gap. Semantic verdicts remain explicitly `model_assessed`; invalid or unvisited evidence leaves uncertainty. Neither citation existence nor retrieval absence proves support or novelty.
+Each hierarchical survey call admits one initial hard-error attempt through the shared dispatcher (`max_retries` counts total attempts, not extra retries), with explicit owner identity, cancellation and the finite production 429 allowance. Batch planning (25 papers / 32,000 JSON characters), evidence-card identity, reduction grouping (4-wide / 30,000 characters), model-reply normalization, final gap-map assembly and prompt/cache identity are owned by the pure-Rust `tofu-research` planner (`packages/tofu-research/src/research/survey.rs`, `research_survey_*`); Python `packages/tofu-research/` keeps only model dispatch, the derived checkpoint files and the usage-meter port. Survey maps have no stage-level token or dispatch envelope: every call is accounted in the shared usage snapshot and the run ends on the no-progress breaker, cancellation, or an exhausted caller-declared `logical_budget`. Withdrawing tools at a stage envelope was rejected because the resulting tool-less round let the model print a tool call as prose, which then reads as a finished survey. All-map failure retains bounded per-batch causes and paper identities instead of replacing them with an opaque empty-survey error. Total map failure cannot publish a survey; its structured batch causes and paper IDs persist before the stage error. Partial maps may produce explicitly incomplete excerpt coverage with uncertain gaps, never complete coverage or proof that an unvisited paper leaves a gap open. Evidence cards retain exact character offsets, quotes, source version/hash and snapshot SHA-256. `entailment` checks quote identity deterministically, then independently assesses each scoped gap against bounded evidence batches. Supported competing evidence can close a gap. Semantic verdicts remain explicitly `model_assessed`; invalid or unvisited evidence leaves uncertainty. Neither citation existence nor retrieval absence proves support or novelty.
 
 ## Experiment and manuscript validity
 
@@ -149,7 +149,7 @@ Completed observations bind the executing task, frozen dependencies and canonica
 ### Long-horizon observation history
 
 Problem: the 32-run/640-KiB working document eventually stopped valid experiments.
-Decision: `history.py` prepares immutable, content-addressed pages in the selected
+Decision: `history` prepares immutable, content-addressed pages in the selected
 record authority (`research.observations.v1`), with owner/direction/language keys.
 Only the workspace revision CAS publishes a head. Ambiguous page acknowledgements
 need exact immutable readback; an ambiguous workspace acknowledgement needs the
@@ -292,8 +292,7 @@ Reopening a record checks the live registry. An absent pending/running task is `
 
 ## Verification
 
-`tests/*.py`, `tests/*.py`,
-`tests/*.py`, and the owning crate's test suite specify offline
+`packages/tofu-research/src/`, `packages/tofu-paper/src/`, and the owning crate's test suite specify offline
 execution, resume/cancellation, storage/usage, evidence bounds and stale science.
 `quality_comparison.compare_quality` accepts at most 100 independently audited
 matched run pairs with frozen task/corpus/model/budget identities. It excludes
@@ -871,7 +870,7 @@ The winner checks its claim before provider dispatch, tools and round checkpoint
 publication. Unsupported process evidence permits an initial unique claim but
 never certifies process loss. Forked handles with a different process stamp fail.
 
-lib/process_owner.py is the shared local evidence authority. Host, OS boot, PID namespace, kernel start time and terminal process state distinguish a live incarnation from PID reuse or an exited, unreaped process. Kernel `Z`/`X`/`x` states establish exit only with one remaining thread; an exited leader with other threads retains authority. Stopped, sleeping and I/O-waiting remain alive. Problem: PID/start-time equality misclassified zombies as live executors. Decision: inspect state and `num_threads` in the same [kernel stat read](https://www.kernel.org/doc/html/latest/filesystems/proc.html); rejected: waiting for PID removal after whole-process exit, declaring a threaded process dead from its leader alone, or inferring death from inactivity. Malformed, inaccessible or foreign evidence remains unknown. Executor exit does not settle billing or external jobs. Verify the owning crate's test suite, including a real unreaped child and cold Research task query. No extra probe read, worker, scan or retained state is added. Claims have no expiry and are not released merely because agent-loop context returned: workspace/task settlement has its separate durability boundary. Initial claims cannot be replayed even when their recorded process is dead. Timeout stealing and assuming an absent registry proves quiescence were rejected because they allow duplicate effects. This change supplies execution identity and fencing, not automatic takeover, external-job quiescence proof, or resumed workspace publication authority.
+packages/tofu-process-identity/src is the shared local evidence authority. Host, OS boot, PID namespace, kernel start time and terminal process state distinguish a live incarnation from PID reuse or an exited, unreaped process. Kernel `Z`/`X`/`x` states establish exit only with one remaining thread; an exited leader with other threads retains authority. Stopped, sleeping and I/O-waiting remain alive. Problem: PID/start-time equality misclassified zombies as live executors. Decision: inspect state and `num_threads` in the same [kernel stat read](https://www.kernel.org/doc/html/latest/filesystems/proc.html); rejected: waiting for PID removal after whole-process exit, declaring a threaded process dead from its leader alone, or inferring death from inactivity. Malformed, inaccessible or foreign evidence remains unknown. Executor exit does not settle billing or external jobs. Verify the owning crate's test suite, including a real unreaped child and cold Research task query. No extra probe read, worker, scan or retained state is added. Claims have no expiry and are not released merely because agent-loop context returned: workspace/task settlement has its separate durability boundary. Initial claims cannot be replayed even when their recorded process is dead. Timeout stealing and assuming an absent registry proves quiescence were rejected because they allow duplicate effects. This change supplies execution identity and fencing, not automatic takeover, external-job quiescence proof, or resumed workspace publication authority.
 
 Malformed non-decimal process start ticks remain unknown, never proof of loss.
 Measurement: one native owner record occupied 496 encoded JSON bytes; initial
@@ -959,7 +958,7 @@ bytes, versus 3,957 nodes / 2,483,077 bytes for sequential path persistence.
 Writes fall from 4,979 to 1,390; exact reads from 6,242 to 1,390. This counts
 logical node values, excluding record envelopes, receipts and physical blocks.
 Earlier nodes and failed-preparation fragments are not reclaimed automatically;
-no durable observation is deleted. See `test_research_index_preparation.py` and
+no durable observation is deleted. See `test_research_index_preparation` and
 [measurement qualification](RESEARCH_EVALUATION.md#long-history-preparation-qualification).
 
 Alternatives considered: a cache-only ACK weakens durability; unchecked bulk
@@ -1291,8 +1290,8 @@ recovered owner 442 bytes, excluding database overhead/RSS. Durable evidence is
 retained; no additional worker, timer or history-sized cache is introduced.
 
 Verify budget binding, physical journal and summary suites,
-`test_research_worker_budget.py`, `test_research_recipe_budget_entry.py`,
-`test_discovery_account_recovery.py`, `test_discovery_manual_recovery.py` and
+`test_research_worker_budget`, `test_research_recipe_budget_entry`,
+`test_discovery_account_recovery`, `test_discovery_manual_recovery` and
 startup checkpoint tests. Recovery tests use actual subprocess death and both
 SQLite/TofuDB authorities with controlled provider dispatch. Native artifacts
 are verified against retained Rust source before the gate. Discovery goal
@@ -1501,8 +1500,8 @@ The workspace merges this projection with live tasks and retains unsaved drafts.
 The existing Resume control targets the original identity. Discovery creates no
 worker, timer or durable record; original reconciliation remains linear in owned
 history, with one page and at most two candidate projections held at once. Verify
-`test_research_action_discovery.py`, the authenticated resume API suite and cold
-cases in `test_research_action_resume_browser.py` on the shipped browser page.
+`test_research_action_discovery`, the authenticated resume API suite and cold
+cases in `test_research_action_resume_browser` on the shipped browser page.
 
 Cold discovery settled-history reads
 

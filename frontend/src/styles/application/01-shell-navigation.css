@@ -410,7 +410,7 @@ html[data-rail] .folder-quickadd{display:none}
  * disagree in 32 of them, by exactly the drawer width. A container query on
  * the wrapper is therefore blind in half the matrix — the same class of bug
  * as the `@media (max-width:1280px)` rule it replaces, one level down.
- * Guarded by tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+ * Guarded by frontend/src/conversation/. */
 .chat-container{flex:1;overflow-y:auto;overflow-x:hidden;min-height:0;will-change:scroll-position;container-type:inline-size;container-name:chatpane}
 /* Tracks: [reading column] [right rail]. The rail OWNS its width instead of
  * being floated into hoped-for margin, so it cannot be clipped by
@@ -459,7 +459,7 @@ html[data-rail] .folder-quickadd{display:none}
  * DERIVED, not tuned: 700 text + 52 row furniture + 24 text→rail gap + 232
  * rail + 48 padding = 1052, granted at 1056px (floor + rounding slack) —
  * matching the geometry guard's _MIN_MEASURE_PX
- * (tests/turn_lifecycle/test_turn_ctx_rail_geometry.py).
+ * (frontend/src/conversation/).
  *
  * The adaptive WIDTH (2026-09-24 owner report: a fixed 232px rail truncated
  * its checklist while ~300px of dead margin framed the grid at a ~1500px
@@ -528,7 +528,7 @@ html[data-rail] .folder-quickadd{display:none}
    看上去两边却都写了 700/0.08em——这正是漂移能长期隐形的机制。故本规则刻意带上下文
    (`.sidebar-header h1 .sidebar-brand` = 0,2,2 / `.welcome h2.tofu-brand` = 0,2,1),
    两者都严格压过 `.welcome h2`(0,1,1),让「写下的就是生效的」。
-   守卫 tests/frontend/test_brand_wordmark_parity.py 按 tofu/dark/light 三主题参数化钉死。
+   守卫 frontend/src/ 按 tofu/dark/light 三主题参数化钉死。
 
    字重 700 不是随手取的:Pixelify Sans 只随包提供 Bold 一个字面(见
    static/vendor/google-fonts-local.css 仅 PixelifySans-Bold.woff2),700 是它唯一真实
@@ -574,7 +574,7 @@ html[data-rail] .folder-quickadd{display:none}
    transition(它借的是 tofu 层那份)。
 
    主题只准覆盖颜色/滤镜,不准覆盖上面任何一项形态。
-   守卫 tests/frontend/test_brand_wordmark_parity.py 第 7 节按三主题参数化钉死。 ── */
+   守卫 frontend/src/ 第 7 节按三主题参数化钉死。 ── */
 .sidebar-tofu-icon,
 .welcome-icon img{
   opacity:1;
@@ -649,7 +649,7 @@ html[data-rail] .folder-quickadd{display:none}
    几何、落影椭圆比例、字距补偿)全部围绕它求解的比例;反过来迁就旧通用值会让前三轮
    的实测结论全部失效。
 
-   守卫 tests/frontend/test_brand_wordmark_parity.py 按 _THEMES 参数化钉死三主题尺度相等,
+   守卫 frontend/src/ 按 _THEMES 参数化钉死三主题尺度相等,
    桌面与移动断点各测一次。 */
 .welcome-icon{
   width:100px;height:100px;

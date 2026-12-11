@@ -1,5 +1,5 @@
 //! Native Rust `tofu ctl support-bundle` implementation replacing
-//! `serverctl.py support-bundle` + `serverctl_pkg/support_bundle.py`.
+//! `tofu ctl support-bundle` + `packages/tofu-manager/src`.
 //!
 //! Builds a bounded, credential-redacted diagnostic JSON artifact without
 //! opening the application database or contacting external hosts.

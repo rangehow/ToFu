@@ -1,5 +1,5 @@
 //! Bounded log retention and private-mode enforcement for manager streams
-//! (`lib/logging_pkg/log_policy.py` and `lib/logging_pkg/log_retention.py`).
+//! (`packages/tofu-front-rs/host/src/routes/logs` and `packages/tofu-front-rs/host/src/routes/logs`).
 //!
 //! Responsibility: enforce 0700 log directories, 0600 direct regular log files
 //! (never following symlinks), locked append (`append_bytes_locked`), and

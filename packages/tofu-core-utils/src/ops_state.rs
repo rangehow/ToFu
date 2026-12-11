@@ -1,10 +1,10 @@
 //! Pure-Rust domain engine for Cluster E:
-//!   - `lib/lifecycle_approval.py` (human approval gate, delegations, blackouts, restart notices)
-//!   - `lib/observability.py` (label bounding, route templates, phase admission, Prometheus exposition)
-//!   - `lib/write_freshness.py` (turn observation stamping, turn fingerprint extraction, snapshot validation)
-//!   - `lib/background_command_delivery.py` (completion delivery config canonicalization & delivery records)
-//!   - `lib/message_queue.py` (dispatchable row ordering & queued user message assembly)
-//!   - `lib/raw_archive.py` (bounded zlib compression, prefix truncation, SHA-256 digests & integrity)
+//!   - `packages/tofu-front-rs/host/src/routes/router.rs` (human approval gate, delegations, blackouts, restart notices)
+//!   - `packages/tofu-core-utils/src/key_stats` (label bounding, route templates, phase admission, Prometheus exposition)
+//!   - `packages/tofu-core-utils/src` (turn observation stamping, turn fingerprint extraction, snapshot validation)
+//!   - `packages/tofu-core-rs/src/engine/tools/command_background_wake.rs` (completion delivery config canonicalization & delivery records)
+//!   - `packages/tofu-server/src/execution_host` (dispatchable row ordering & queued user message assembly)
+//!   - `packages/tofu-db/src/history_payload.rs` (bounded zlib compression, prefix truncation, SHA-256 digests & integrity)
 
 #![forbid(unsafe_code)]
 
@@ -26,7 +26,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::pycompat::{py_json_dumps, py_str, py_strip, py_truthy, strict_int};
 
 // ============================================================================
-// 1. lib/lifecycle_approval.py
+// 1. packages/tofu-front-rs/host/src/routes/router.rs
 // ============================================================================
 
 const LA_ACTIONS: &[&str] = &["restart", "shutdown"];
@@ -2364,7 +2364,7 @@ pub fn la_detect_lifecycle_calls(toolrounds: &Value) -> Vec<String> {
 }
 
 // ============================================================================
-// 2. lib/observability.py
+// 2. packages/tofu-core-utils/src/key_stats
 // ============================================================================
 
 const OBS_TASK_STARTUP_DETAILS: &[&str] = &[
@@ -2743,7 +2743,7 @@ pub fn obs_render_prometheus_lines(
 }
 
 // ============================================================================
-// 3. lib/write_freshness.py
+// 3. packages/tofu-core-utils/src
 // ============================================================================
 
 pub fn wf_turn_fingerprints(task: &Value) -> Map<String, Value> {
@@ -2842,7 +2842,7 @@ pub fn wf_parse_snapshot(data: &Value, expected_version: i64, max_entries: usize
 }
 
 // ============================================================================
-// 4. lib/background_command_delivery.py
+// 4. packages/tofu-core-rs/src/engine/tools/command_background_wake.rs
 // ============================================================================
 
 const COMPLETION_ATTEMPT_FIELDS: &[&str] = &[
@@ -2985,7 +2985,7 @@ pub fn bg_deliv_extract_deliveries(receipts: &Value) -> Value {
 }
 
 // ============================================================================
-// 5. lib/message_queue.py
+// 5. packages/tofu-server/src/execution_host
 // ============================================================================
 
 pub fn mq_dispatchable_rows(rows: &Value) -> Vec<Value> {
@@ -3073,7 +3073,7 @@ pub fn mq_build_user_msg(
 }
 
 // ============================================================================
-// 6. lib/raw_archive.py
+// 6. packages/tofu-db/src/history_payload.rs
 // ============================================================================
 
 fn zlib_compress_level1(raw: &[u8]) -> CoreResult<Vec<u8>> {

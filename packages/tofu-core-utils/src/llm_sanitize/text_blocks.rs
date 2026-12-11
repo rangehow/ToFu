@@ -1,4 +1,4 @@
-//! Provider-neutral text-block normalization (`lib/llm_sanitize/text_blocks.py`).
+//! Provider-neutral text-block normalization (`packages/tofu-core-utils/src/llm_sanitize`).
 
 #[cfg(test)]
 use serde_json::json;

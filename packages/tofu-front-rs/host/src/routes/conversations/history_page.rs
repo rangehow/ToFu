@@ -2,8 +2,8 @@
 
 use super::*;
 
-// ── Turn read adapters (mirrors lib/conversation_sync/service.py +
-//    lib/turn_projection_segments.py for modern normalized & simple turns) ──
+// ── Turn read adapters (mirrors packages/tofu-conversation-sync/src +
+//    packages/tofu-core-utils/src/turn_projection.rs for modern normalized & simple turns) ──
 
 pub(super) fn adapt_turn_read(turn: &mut Value) {
     let Some(turn_obj) = turn.as_object_mut() else {
@@ -46,7 +46,7 @@ pub(super) fn adapt_turn_read(turn: &mut Value) {
 /// Normalize one Turn for public read (`public_turn_with_stable_segments`).
 ///
 /// Returns `true` when normalized cleanly in Rust with exact parity to
-/// `lib/turn_projection_segments.py`, or `false` when a legacy archived Turn
+/// `packages/tofu-core-utils/src/turn_projection.rs`, or `false` when a legacy archived Turn
 /// requires the historical backfill/re-assembly owned by
 /// [`snapshot_projection::normalize_legacy`].
 pub(super) fn normalize_public_turn(turn: &mut Value) -> bool {

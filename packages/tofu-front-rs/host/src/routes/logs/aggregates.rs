@@ -710,7 +710,7 @@ fn match_level_5(s: &str, pos: usize) -> Option<usize> {
     None
 }
 
-/// Match one of the 10 prefix regexes from `lib/log_clean/_patterns.py`.
+/// Match one of the 10 prefix regexes from `packages/tofu-core-utils/src`.
 fn match_log_prefix(pattern_idx: usize, line: &str) -> Option<usize> {
     let b = line.as_bytes();
     match pattern_idx {

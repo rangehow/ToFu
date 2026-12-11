@@ -242,7 +242,7 @@ retaining completed invocation/context owners until cyclic garbage collection.
 Decision: preserve the same constructor-time identity and all terminal checks
 without that back-reference. Alternatives rejected: disabling or freezing GC
 hides retained state; clearing projection callbacks before joined completion
-would compromise terminal retries. `test_native_completion.py` verifies prompt
+would compromise terminal retries. `test_native_completion` verifies prompt
 release without GC together with retry, post-commit and cancellation behavior.
 This lifecycle correction alone grants no latency or default-selection verdict.
 

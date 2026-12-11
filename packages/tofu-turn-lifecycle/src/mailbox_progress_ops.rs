@@ -1,7 +1,7 @@
-//! Pure-Rust domain operations for Project Mailbox (`project_messages.py`) and
-//! Coordinator Progress / Evidence / Witness (`coordinator_progress.py`,
-//! `coordinator_progress_evidence.py`, `coordinator_evidence_witness.py`,
-//! `coordinator_parallel_evidence.py`, `coordinator_work_evidence.py`).
+//! Pure-Rust domain operations for Project Mailbox (`project_messages`) and
+//! Coordinator Progress / Evidence / Witness (`coordinator_progress`,
+//! `coordinator_progress_evidence`, `coordinator_evidence_witness`,
+//! `coordinator_parallel_evidence`, `coordinator_work_evidence`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -47,7 +47,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-// ── Project Mailbox (`project_messages.py`) ───────────────────────────────
+// ── Project Mailbox (`project_messages`) ───────────────────────────────
 
 pub fn validate_mailbox_scope_settings(p: &Value) -> Result<String, RpcError> {
     let conv_id = p.get("conversation_id");

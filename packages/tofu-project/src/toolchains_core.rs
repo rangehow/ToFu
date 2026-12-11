@@ -1,5 +1,5 @@
 //! Pure-Rust persistent toolchain registry validation, loading, PATH application,
-//! and status probing (`lib/project_mod/toolchains.py`).
+//! and status probing (`packages/tofu-project/src`).
 
 use regex::Regex;
 use serde_json::{json, Map, Value};

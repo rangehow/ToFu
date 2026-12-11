@@ -1,4 +1,4 @@
-//! Usage normalisation: `lib/cost.py` (`normalize_usage`,
+//! Usage normalisation: `packages/tofu-core-utils/src/cost_engine.rs` (`normalize_usage`,
 //! `canonicalize_usage_cache_keys`, `usage_cache_convention`,
 //! `split_input_tokens`) and the provider usage converters of the Anthropic
 //! (`_convert_usage`) and Responses (`_usage_to_openai`) translators.

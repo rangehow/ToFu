@@ -1,5 +1,5 @@
 //! Durable classification and lineage receipt validation for accepted-attempt
-//! recovery, ported from `lib/conversation_sync/dispatch_contract.py`.
+//! recovery, ported from `packages/tofu-conversation-sync/src`.
 
 use serde_json::{json, Map, Value};
 

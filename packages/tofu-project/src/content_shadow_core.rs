@@ -1,5 +1,5 @@
 //! Pure-Rust filesystem, manifest, integrity, copy, and retention engine for
-//! `lib/project_mod/content_shadow.py`.
+//! `packages/tofu-project/src`.
 //!
 //! Zero `unsafe`, zero new crates. Uses `O_NOFOLLOW | O_NONBLOCK` via
 //! `OpenOptionsExt::custom_flags` to match FIFO/symlink fail-closed safety.

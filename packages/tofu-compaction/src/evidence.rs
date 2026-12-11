@@ -1,4 +1,4 @@
-//! Source-derived evidence ledger & compacted observation provenance (`_evidence.py`).
+//! Source-derived evidence ledger & compacted observation provenance (`_evidence`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;

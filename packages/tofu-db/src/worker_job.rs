@@ -1249,7 +1249,7 @@ pub(crate) fn require_conversation_publication_claim(
     terminal: bool,
     drain_entered: bool,
 ) -> io::Result<()> {
-    // The SQL authority sends the same literal reasons (_worker_jobs.py).
+    // The SQL authority sends the same literal reasons (_worker_jobs).
     use crate::semantic_executor::conflict_fence;
     if task_id != format!("conversation-attempt:{attempt_id}") {
         return if proof.is_none() {

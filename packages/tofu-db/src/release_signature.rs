@@ -4,7 +4,7 @@
 //!
 //! The release flow is:
 //!
-//! 1. `scripts/release_package.py` builds the deterministic tarball and the
+//! 1. `packages/tofu-xtask/src` builds the deterministic tarball and the
 //!    SHA-256 checksum manifest, then signs the manifest with the operator's
 //!    secret key, producing `<base>.SHA256SUMS.sig` (the public key id and
 //!    the 64-byte Ed25519 signature, hex encoded).
@@ -25,7 +25,7 @@
 //! produced by the holder of the matching secret key. Tampering with the
 //! manifest, swapping the binary, or resigning with a different key all fail
 //! closed. Key custody is an operator concern: the secret key never enters
-//! the repository, and `release_package.py` zeroizes it after signing.
+//! the repository, and `release_package` zeroizes it after signing.
 //!
 //! Every input is bounded before allocation: key files ≤ 4 KiB, signature
 //! files ≤ 1 KiB, manifest files ≤ 64 KiB, and the binary is hashed

@@ -1,6 +1,6 @@
 //! Pure-Rust Git landing, checkout publication, and generated-integration engine
-//! for Wave 14E (Phase 5 Deep Second-Pass Retirement of `branch_landing.py`,
-//! `checkout_landing.py`, `generated_integration.py`, and `lane_cli.py`).
+//! for Wave 14E (Phase 5 Deep Second-Pass Retirement of `branch_landing`,
+//! `checkout_landing`, `generated_integration`, and `lane_cli`).
 //!
 //! Zero `unsafe`, zero new crates, strictly reusing existing `tofu-project`
 //! pure parsers/classifiers (`landing_core`, `landing_ops_core`,

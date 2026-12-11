@@ -1,6 +1,6 @@
 //! This host's identity key, binding the node ID to one machine.
 //!
-//! Port of `lib/desktop_agent/host_identity.py`, digest-identical so a Python
+//! Port of `packages/tofu-node/src`, digest-identical so a Python
 //! and a Rust node on one host (or one shared config file) agree on every slot.
 //!
 //! Problem: the node ID lives in the node config (`~/.tofu/desktop_agent.json`
@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 /// The raw facts a key is derived from. `simulate` replaces them for the
 /// fault-injection suite, which runs several "hosts" on one machine
-/// (tests/chaos/node_main.py does the same for the Python node).
+/// (packages/tofu-server/tests does the same for the Python node).
 #[derive(Clone, Debug)]
 pub struct HostFacts {
     pub machine: String,
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn digests_match_the_python_node() {
-        // Values computed with lib/desktop_agent/host_identity.py helpers.
+        // Values computed with packages/tofu-node/src helpers.
         assert_eq!(digest(&["m", "h"]), &sha256_hex(b"m\0h")[..32]);
         assert_eq!(key_of(&host("mid", "h", "")), digest(&["mid", "h"]));
     }

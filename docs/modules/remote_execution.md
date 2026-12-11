@@ -16,7 +16,7 @@ the same thing; the tool field keeps the name `device`.
 |---|---|
 | Wire admission/lifetime policy | `packages/tofu-runtime-ops/`, `contracts/desktop_bridge_v3.schema.json` |
 | Node protocol: pairing links, permission tiers, node listing, attachment migration | `packages/tofu-runtime-ops/`, `contracts/desktop_node_v1.schema.json` |
-| Bridge credential resolution | lib/bridge_auth.py, `packages/tofu-front-rs/host/src/routes/` |
+| Bridge credential resolution | packages/tofu-front-rs/host/src/auth.rs, `packages/tofu-front-rs/host/src/routes/` |
 | Poll HTTP adapter | `packages/tofu-front-rs/host/src/routes/devices/poll.rs` and the `/api/desktop/poll` handler in `packages/tofu-front-rs/host/src/routes/` |
 | Live command queue, claims, streams and TTLs | `packages/tofu-front-rs/host/src/desktop_domain/` (`DesktopEngine`, instantiated by the Rust HTTP host) |
 | Bridge owner across the API/execution split | `packages/tofu-runtime-ops/` over `packages/tofu-server/` |
@@ -64,7 +64,7 @@ cursors stay in that owner's registry partition. The HTTP device list projects
 bridge credential metadata from the selected storage authority.
 
 Remote nodes authenticate with an owner-scoped credential carrying `agents:bridge`, obtained by pairing. The packaged desktop app may
-use the non-persisted process capability from lib/bridge_auth.py; it is accepted only by the desktop poll boundary. IP
+use the non-persisted process capability from packages/tofu-front-rs/host/src/auth.rs; it is accepted only by the desktop poll boundary. IP
 address, loopback appearance, and a global shared secret grant no authority. Every poll must include a stable `agent_id`
 frame; anonymous/ version-one pollers are rejected. Registration records owner, credential ID, platform, version,
 declared capabilities, share roots and the optional `system` facts (below); status and device lists filter by
@@ -140,7 +140,7 @@ digests are stored.
 Platform coverage: the owning crate's test suite exercises
 Windows registry and macOS `ioreg` readers with injected fixtures, rename/restart
 identity retention, missing-machine hostname fallback and distinct-machine
-credential isolation. `test_desktop_node_registry.py` exercises the same
+credential isolation. `test_desktop_node_registry` exercises the same
 pair/confirm/poll/new-boot reconnect contract with `linux`, `darwin` and `win32`
 frame fixtures. These run on Linux; they do not verify a native Windows/macOS
 installation, OS permissions, GUI, or real remote-device reconnect.
@@ -313,7 +313,7 @@ acceptance. The gate records exact facility-owner blockers and later requirement
 for two actual isolated process generations, two synthetic services, no pairing,
 independent detach and continued B recovery; that sequence has not been run.
 
-The agent executes ordinary commands, paper builds and egress streams outside of the poll thread, on demand without a local worker ceiling. Legacy IDs stay known until shutdown. Negotiated bridge v3 retires expired finite IDs only after completion and output ACK and refuses stale redelivery; server delivery credits derive from CPU/memory headroom. This is process-local deduplication, not durable exactly-once execution. See [client lifecycle](../DESKTOP_CLIENTS.md). `TOFU_DESKTOP_EXECUTION_WORKERS` is retired and ignored. Pending results/stream frames use launch-probed memory reuse (1/128 of the smaller capacity/headroom, 1 MiB lean fallback), split 7/8 for results and 1/8 for streams; overflow spools to private local temporary files instead of blocking producers. One result poll still sends up to 512 frames/16 MiB and one stream poll up to 256 frames/2 MiB. Full response validation precedes prefix acknowledgement; acknowledgement immediately deletes spooled frames. Teardown waits for owned execution to settle before reclaiming the outboxes. Project stream cancellation kills/reaps its process tree and joins pipe readers; `cancelled`, `timed_out`, and exit status remain independent outcomes. Only Popen reaps its direct child so a killed process cannot acquire a false zero exit status. The browser relay owns an uncapped live-job FIFO and removes each job on timeout, completion or close; close wakes pending request/take waiters. Server egress readers release consumed body chunks instead of retaining full replay; diagnostics retain the 256 KiB provider-error prefix budget (`test_egress_stream_memory.py`). Retry waits are jittered, capped 60s, interruptible by stop. Direct probes/polls honor Requests proxy/NO_PROXY and CA settings, suppress ambient netrc, and do not follow redirects; auth errors carry the flat `bridge_auth_required` envelope. Credentials fail over only to explicitly configured attach candidates — LAN health, public boot IDs, and discovered SSH hosts never authorize bearer reuse; unattended service needs a gateway-supported device route.
+The agent executes ordinary commands, paper builds and egress streams outside of the poll thread, on demand without a local worker ceiling. Legacy IDs stay known until shutdown. Negotiated bridge v3 retires expired finite IDs only after completion and output ACK and refuses stale redelivery; server delivery credits derive from CPU/memory headroom. This is process-local deduplication, not durable exactly-once execution. See [client lifecycle](../DESKTOP_CLIENTS.md). `TOFU_DESKTOP_EXECUTION_WORKERS` is retired and ignored. Pending results/stream frames use launch-probed memory reuse (1/128 of the smaller capacity/headroom, 1 MiB lean fallback), split 7/8 for results and 1/8 for streams; overflow spools to private local temporary files instead of blocking producers. One result poll still sends up to 512 frames/16 MiB and one stream poll up to 256 frames/2 MiB. Full response validation precedes prefix acknowledgement; acknowledgement immediately deletes spooled frames. Teardown waits for owned execution to settle before reclaiming the outboxes. Project stream cancellation kills/reaps its process tree and joins pipe readers; `cancelled`, `timed_out`, and exit status remain independent outcomes. Only Popen reaps its direct child so a killed process cannot acquire a false zero exit status. The browser relay owns an uncapped live-job FIFO and removes each job on timeout, completion or close; close wakes pending request/take waiters. Server egress readers release consumed body chunks instead of retaining full replay; diagnostics retain the 256 KiB provider-error prefix budget (`test_egress_stream_memory`). Retry waits are jittered, capped 60s, interruptible by stop. Direct probes/polls honor Requests proxy/NO_PROXY and CA settings, suppress ambient netrc, and do not follow redirects; auth errors carry the flat `bridge_auth_required` envelope. Credentials fail over only to explicitly configured attach candidates — LAN health, public boot IDs, and discovered SSH hosts never authorize bearer reuse; unattended service needs a gateway-supported device route.
 
 ## Permissions
 
@@ -650,13 +650,13 @@ selection.
 
 | Change | Start here | Verify |
 |---|---|---|
-| Poll/auth/identity | lib/bridge_auth.py, `packages/tofu-front-rs/host/src/routes/` | credential and missing-frame tests |
+| Poll/auth/identity | packages/tofu-front-rs/host/src/auth.rs, `packages/tofu-front-rs/host/src/routes/` | credential and missing-frame tests |
 | Routing/stream settlement | `packages/tofu-front-rs/host/src/desktop_domain/` state authority; `packages/tofu-runtime-ops/` RPC facade | crate unit tests, cross-owner/device, TTL, async wake |
-| Device command | agent `_dispatch.py` + focused implementation | permission and wire parity |
-| Remote project operation | server project handler + agent `_project.py` | root, freshness, streaming |
+| Device command | agent `_dispatch` + focused implementation | permission and wire parity |
+| Remote project operation | server project handler + agent `_project` | root, freshness, streaming |
 | Egress host/route | both server and agent egress owners | allow-list, failover, redaction |
 | Adapter lifecycle | both adapter owners | loopback policy, account/catalog sync |
-| Pairing/node protocol | `packages/tofu-runtime-ops/`, pairing service, attachments | expiry, one-use, owner binding, link parsing, migration (the owning crate's test suite, `test_desktop_pairing.py`) |
+| Pairing/node protocol | `packages/tofu-runtime-ops/`, pairing service, attachments | expiry, one-use, owner binding, link parsing, migration (the owning crate's test suite, `test_desktop_pairing`) |
 | Device placement / Home ceiling / defaults | `packages/tofu-runtime-ops/`, `packages/tofu-runtime-ops/`, `contracts/device_routing_v1.schema.json`, `packages/tofu-front-rs/host/src/routes/` | the owning crate's test suite (real processes, `-m slow`) |
 | Device-online wake | `packages/tofu-runtime-ops/`, `register_agent` epochs | exactly-once wake, owner isolation, restart |
 | Installer download | `packages/tofu-front-rs/host/src/routes/devices/` | `desktop_status_offers_the_latest_downloadable_windows_installer` in `native_routes_wave6.rs` |
@@ -931,7 +931,7 @@ Decision:
   retire after `x-idempotency-journal-retention-seconds` (7 days).
 - Computer-control tools return only through this routing: the owner's own
   attended Turn resolves `desktopEnabled` true server-side (the composer toggle
-  is removed until the Devices page lands, lib/conv_config/_resolve.py) and
+  is removed until the Devices page lands, packages/tofu-front-rs/host/src/routes/conversations.rs) and
   the family is offered only while one of the owner's devices is online
   (`packages/tofu-core-rs/src/tools_catalog/`). Scheduled, delegated and
   Worker turns keep their explicit `desktopEnabled=false`.

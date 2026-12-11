@@ -26,9 +26,9 @@ and recovery obligations.
 
 | Concern | Owner |
 |---|---|
-| Public snapshot, history, diff, undo, redo API | lib/file_history/api.py |
-| Backup blobs, indexes, JSONL durability, compaction | lib/file_history/store.py |
-| Pure full-anchor/delta representation | lib/file_history/snapshot_codec.py |
+| Public snapshot, history, diff, undo, redo API | packages/tofu-project/src/file_undo_journal.rs |
+| Backup blobs, indexes, JSONL durability, compaction | packages/tofu-project/src/file_undo_journal.rs |
+| Pure full-anchor/delta representation | packages/tofu-project/src/file_undo_journal.rs |
 | Authorized project paths and undo/redo routing | `packages/tofu-project/` |
 | Descriptor-anchored restoration, deletion, editor notification and metadata | `packages/tofu-project/` |
 | Atomic task-end snapshot and attribution window | `packages/tofu-tasks/` |

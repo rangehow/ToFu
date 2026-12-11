@@ -1,4 +1,4 @@
-//! Call failure categories (`lib/mcp/client/_errors.py` and the relay's
+//! Call failure categories (`packages/tofu-mcp/src` and the relay's
 //! `_error_kind`, the Python oracles).
 //!
 //! Classification is by structured code first: `-32000` (connection closed)

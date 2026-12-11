@@ -1,5 +1,5 @@
 //! User-confirmed forward recovery policy, ported from
-//! `lib/conversation_sync/usage_recovery.py`.
+//! `packages/tofu-conversation-sync/src`.
 
 use serde_json::{json, Map, Value};
 

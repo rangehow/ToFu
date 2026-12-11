@@ -33,7 +33,7 @@
   function _compactThreshold(limit) {
     const p = _policy();
     if (!p || !limit) return 0.82;
-    /* Mirror lib/tasks_pkg/compaction/_tokens.py::_usable_context — a fixed
+    /* Mirror packages/tofu-compaction/src — a fixed
      * output_reserve can exceed a small window, so usable is floored at
      * min_usable_ratio of the limit.  Keep this in lock-step with the server
      * or the "hot" zone won't line up with the real auto-compact trigger. */
@@ -104,14 +104,14 @@
    * Source priority (most → least live):
    *
    *   1. `projection._liveLastRoundUsage.tokensIn` — populated by the
-   *      `round_usage` SSE event (lib/tasks_pkg/llm_fallback.py
+   *      `round_usage` SSE event (packages/tofu-tasks/src
    *      :_emit_round_usage) the moment each LLM round lands.  This is
    *      what makes the gauge move between tool rounds, BEFORE the
    *      `done` event arrives.  Server-side already normalized
    *      Anthropic-vs-OpenAI cache convention into a single number.
    *   1b. `projection.lastRoundUsage.tokensIn` — the durable equivalent of
    *      (1): the round_usage frame's reading folded into the durable turn
-   *      projection (lib/turn_lifecycle.py::_task_projection). This is the
+   *      projection (packages/tofu-turn-lifecycle/src). This is the
    *      ONLY live source under turn-native protocol, where the v1 SSE lane
    *      (and its round_usage handler) never runs.
    *   2. `projection.apiRounds[-1].usage` — populated at settlement.
@@ -122,7 +122,7 @@
    *      from a non-empty `apiRounds` (e.g. every round's usage read
    *      zero on stream-anomaly rounds).  `msg.usage` is the
    *      per-message ACCUMULATED sum across all rounds (see
-   *      lib/tasks_pkg/llm_fallback.py:144) — tokens BILLED, not
+   *      packages/tofu-tasks/src) — tokens BILLED, not
    *      tokens currently in the prompt — so with N unknown it must
    *      not be presented as a prompt size. Projections with no apiRounds
    *      show no reading rather
@@ -174,7 +174,7 @@
         return liveUsage.tokensIn;
       }
       // 1b. turn-native turn lane: the same per-round reading, folded into the
-      //     durable turn projection by lib/turn_lifecycle.py::_task_projection
+      //     durable turn projection by packages/tofu-turn-lifecycle/src
       //     (stashed as task._lastRoundUsage by llm_fallback._emit_round_usage
       //     on every response-authoring round, so it is fresh BETWEEN tool
       //     rounds — apiRounds only lands at finalize). Riding the projection means it survives

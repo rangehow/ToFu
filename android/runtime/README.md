@@ -9,7 +9,7 @@ recommendation pending the owner's confirmation and the S1 device spike.
 | Concern | Owner |
 |---|---|
 | Archives, manifests, `index.json`, guest entry `bin/tofu-local-kernel` | this directory (`android/runtime/`) |
-| Server launch contract (stdin secret, port line, readiness, SIGTERM, exit codes, restart budget) | `docs/ANDROID_LOCAL_KERNEL.md`, `local_kernel.py` |
+| Server launch contract (stdin secret, port line, readiness, SIGTERM, exit codes, restart budget) | `docs/ANDROID_LOCAL_KERNEL.md`, `Android local kernel` |
 | Extraction, verification, proot process, foreground service | the app's local-kernel service (`runtime/` package, lane L5) |
 | `libproot.so`, `libproot-loader.so` (`jniLibs/arm64-v8a`) | proot native packaging (lane L3) |
 
@@ -194,11 +194,11 @@ A POSIX `sh` script (source: `payload/bin/tofu-local-kernel`). It:
    `tofu-db`, then the userland's `git`), and `HOME=/root` when `HOME` is
    unset;
 3. changes into `<payload>/tofu` and `exec`s
-   `<payload>/python/bin/python3 local_kernel.py --data-dir /var/lib/tofu "$@"`.
+   `<payload>/python/bin/tofu-server (Android local kernel) --data-dir /var/lib/tofu "$@"`.
 
 It reads nothing from stdin and prints nothing. Because it `exec`s, stdin
 (the secret), stdout (the one listening line), stderr, signals and the exit
-status all belong to `local_kernel.py` directly. The listening line's `pid`
+status all belong to `Android local kernel` directly. The listening line's `pid`
 is therefore the pid the guest entry was started as: SIGTERM to that pid
 reaches the server, which drains and exits 0. Arguments are appended, so
 `--port N` passes through; a later `--data-dir` overrides the default (used
@@ -223,7 +223,7 @@ only by the host boot test).
   only the paths the base's filters exclude.
 - Maintainer scripts cannot run on the x86_64 build host. Every script of
   the added packages was reviewed (`MAINTAINER_SCRIPT_REVIEW` in
-  `runtime_builder/rootfs.py`). Only ca-certificates' configure step has an
+  `runtime_builder/rootfs`). Only ca-certificates' configure step has an
   effect, and the builder reproduces it: `/etc/ca-certificates.conf` (every
   certificate trusted, the debconf default), `/usr/local/share/ca-certificates`,
   the `/etc/ssl/certs/*.pem` links, the bundle `ca-certificates.crt`, and the
@@ -287,12 +287,12 @@ tofu/                     Tofu source tree at the built commit, with static/vite
 - **Frontend:** `tofu/static/vite/` comes from a prebuilt directory, checked
   with the commit's own `lib.vite_assets.validate_source_vite_artifact`.
   - *Problem.* Fresh trees lack `static/vite`; the server serves only a
-    published graph (`lib/server/server_assembly.py`
+    published graph (`packages/tofu-server/src`
     `validate_published_vite_artifact`).
   - *Decision.* Take the output of `npm run build:frontend` for the same
     commit (`--frontend-dist`). The builder refuses it unless its authoring
     and i18n digests match the commit's sources, the same check
-    `scripts/install_frontend_dist.py` applies to release frontends. Build
+    `scripts/build_frontend.mjs` applies to release frontends. Build
     it from a clean export: a long-lived checkout's `static/vite` also
     retains the previous generation's assets (about 70 MB instead of 19 MB).
   - *Alternatives considered.* Running npm inside the builder: it duplicates
@@ -342,12 +342,12 @@ standard environment variables). `xz` and `zstd` only feed the size report.
 # Frontend for the commit, from a clean export (Node 22+, see package.json):
 git archive <commit> | tar -x -C /tmp/fe && (cd /tmp/fe && npm ci && npm run build:frontend)
 
-python3 android/runtime/build_runtime.py build --rev <commit> \
+python3 android/runtime/build_runtime build --rev <commit> \
     --frontend-dist /tmp/fe/static/vite [--tofudb <aarch64 tofu-db>] \
     [--out DIR] [--cache DIR]                    # arm64-v8a: rootfs + payload + index
-python3 android/runtime/build_runtime.py build --abi x86_64 --rev <commit> \
+python3 android/runtime/build_runtime build --abi x86_64 --rev <commit> \
     --frontend-dist /tmp/fe/static/vite --out DIR   # host boot test payload only
-python3 android/runtime/build_runtime.py resolve  # refresh pins.json (network)
+python3 android/runtime/build_runtime resolve  # refresh pins.json (network)
 ```
 
 Outputs go to `<out>/<abi>/assets/kernel/` (default `android/runtime/out/`,
@@ -362,8 +362,8 @@ machine.
 Tests (`android/runtime/tests/`):
 
 ```sh
-python -m pytest android/runtime/tests                  # unit tests, no build needed
-python -m pytest android/runtime/tests \
+cargo test --locked --offline
+cargo test --locked --offline
     --runtime-out <out>/arm64-v8a --runtime-out-repeat <out2>/arm64-v8a \
     --runtime-host-payload <out3>/x86_64                 # contract, determinism, host boot
 ```
@@ -394,12 +394,12 @@ python -m pytest android/runtime/tests \
 - **TofuDB** is an optional input (`--tofudb`, an aarch64 `tofu-db`; a
   `libtofu_db.so` beside it ships too, for the embedded transport). The
   local kernel does not need it: personal mode's storage default is the SQL
-  authority sidecar on SQLite (`runtime_guards.py`
+  authority sidecar on SQLite (`runtime_guards`
   `load_deployment_configuration`), selected without any setting; the
   engine serves only a kernel that selects the `tofudb` backend.
   - The cross-build works with the repository's own producer, unchanged:
     `rustup target add aarch64-unknown-linux-gnu`, then
-    `scripts/build_tofudb_prebuilt.py --target aarch64-unknown-linux-gnu
+    `packages/tofu-db --target aarch64-unknown-linux-gnu
     --no-smoke` in a `git archive` of the commit (`packages/`, `contracts/`,
     `VERSION`, the script), with
     `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`,

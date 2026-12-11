@@ -16,7 +16,7 @@ TypeScript (`resolveJsonModule` is enabled) and loaded by Python's MCP display.
 No generated constants or generator are necessary.
 
 The emitted path route is verified in registered llm-mcp
-`src/llm_mcp/experiment_results.py::canvas_metadata`. No unverified alternate
+`packages/tofu-mcp/src`. No unverified alternate
 route is reconstructed or accepted; backend emission semantics remain unchanged. All recovered hrefs target the policy's HTTPS canvas route, never a
 run/eval/task-detail URL.
 
@@ -79,4 +79,4 @@ which item belongs to the successful call or whether the outer result failed.
 
 - `npx vitest run frontend/src/conversation/presentation/llm-canvas-links.test.ts`
 - `npm run typecheck:modules`
-- application Python: `-m pytest -q tests/mcp_protocol/test_llm_canvas_link_policy.py tests/mcp_protocol/test_llm_canvas_links.py tests/mcp_protocol/test_mcp_tool_links.py`
+- application Python: `-m pytest -q packages/tofu-mcp/tests packages/tofu-mcp/tests packages/tofu-mcp/tests`

@@ -82,7 +82,7 @@ fn is_lower_hex_len(s: &str, lo: usize, hi: usize) -> bool {
     s.len() >= lo && s.len() <= hi && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Mirror `lib/logging_pkg/log_signals.py:_sample_rid`.
+/// Mirror `packages/tofu-front-rs/host/src/routes/logs`.
 pub(super) fn sample_rid(sample: &str) -> String {
     // Pattern 1: `[rid:([0-9A-Za-z._-]{1,64})]`
     let mut rest = sample;

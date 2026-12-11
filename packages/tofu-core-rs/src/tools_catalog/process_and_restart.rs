@@ -2,9 +2,9 @@
 //! restart-cut effect classification helpers, custom-tool validation, and
 //! plugin allow-list parsing.
 //!
-//! Mirrors pure logic from `lib/tools/process_environment.py`,
-//! `lib/tools/tool_cache_retention.py`, `lib/tools/restart_effect_class.py`,
-//! `lib/tools/tool_env.py`, and `lib/tools/registry/_plugins.py`.
+//! Mirrors pure logic from `packages/tofu-core-rs/src/tools_catalog`,
+//! `packages/tofu-core-rs/src/tools_catalog`, `packages/tofu-core-rs/src/tools_catalog`,
+//! `packages/tofu-core-rs/src/tools_catalog`, and `packages/tofu-core-rs/src/tools_catalog`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::tools_catalog::error::{ToolsError, ToolsResult};
 
-// ── Process Environment (`process_environment.py`) ───────────────────────
+// ── Process Environment (`process_environment`) ───────────────────────
 
 const SENSITIVE_ENV_EXACT: &[&str] = &[
     "AWS_ACCESS_KEY_ID",
@@ -98,7 +98,7 @@ pub fn merge_tool_path(bins: &[String], existing: &str, path_sep: &str) -> Strin
     ordered.join(path_sep)
 }
 
-// ── Package Installer Detection (`tool_cache_retention.py`) ──────────────
+// ── Package Installer Detection (`tool_cache_retention`) ──────────────
 
 fn installer_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -112,7 +112,7 @@ pub fn invokes_package_installer(command: &str) -> bool {
     !command.is_empty() && installer_re().is_match(command)
 }
 
-// ── Restart Effect Classification (`restart_effect_class.py`) ────────────
+// ── Restart Effect Classification (`restart_effect_class`) ────────────
 
 const GIT_LOCAL_WRITES: &[&str] = &[
     "add",
@@ -347,7 +347,7 @@ pub fn aggregate_segment_classes(classes: &[String]) -> &'static str {
     }
 }
 
-// ── Custom Tool Validation (`tool_env.py`) ───────────────────────────────
+// ── Custom Tool Validation (`tool_env`) ───────────────────────────────
 
 pub const CUSTOM_TOOL_PREFIX: &str = "custom__";
 pub const MAX_CLIENT_TOOL_TIMEOUT_S: f64 = 3600.0;
@@ -564,7 +564,7 @@ pub fn validate_custom_tool_specs(
     Ok(json!({"tools": parsed}))
 }
 
-// ── Plugin Allow-list Parser (`registry/_plugins.py`) ────────────────────
+// ── Plugin Allow-list Parser (`registry/_plugins`) ────────────────────
 
 fn plugin_sep_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();

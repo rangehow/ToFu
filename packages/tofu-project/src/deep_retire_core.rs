@@ -145,7 +145,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  1. python_unavailable.py
+//  1. python_unavailable
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn py_pip_name_re() -> &'static Regex {
@@ -224,7 +224,7 @@ pub fn pu_block_unavailable_python(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  2. proxy_connect.py
+//  2. proxy_connect
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn host_re() -> &'static Regex {
@@ -404,7 +404,7 @@ pub fn pc_parse_connect_status(first_line: &str) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  3. effect_reconciliation.py
+//  3. effect_reconciliation
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn er_reference_for(record: &Value) -> ProjectResult<Value> {
@@ -467,7 +467,7 @@ pub fn er_classify_verdict(status: &str) -> (&'static str, &'static str) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  4. workspace_runtime.py
+//  4. workspace_runtime
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn wr_includes_system_site_packages(env_path: &str) -> ProjectResult<bool> {
@@ -562,7 +562,7 @@ pub fn wr_link_node_modules(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  5. activity_supervised_process.py
+//  5. activity_supervised_process
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn asp_procfs_activity(pids: &[i64]) -> Vec<Value> {
@@ -616,7 +616,7 @@ pub fn asp_procfs_activity(pids: &[i64]) -> Vec<Value> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  6. verification_dependencies.py
+//  6. verification_dependencies
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn vd_fixture_scopes(path: &str) -> Vec<String> {
@@ -692,7 +692,7 @@ pub fn vd_expand_importers(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  7. green_spine.py & frontend_refresh.py
+//  7. green_spine & frontend_refresh
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn gs_revert_repair_text(
@@ -865,7 +865,7 @@ pub fn fr_changed_authoring_inputs(checkout: &str, paths: &[String]) -> Vec<Stri
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  8. tools.py (browse_directory, scoped files, invalidation, changes)
+//  8. tools (browse_directory, scoped files, invalidation, changes)
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[allow(clippy::too_many_arguments)]
@@ -1239,7 +1239,7 @@ pub fn tl_matching_invalidate_roots(cwd: &str, candidates: &[String]) -> Vec<Str
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  9. run_command.py (timeout, guard refusal messages)
+//  9. run_command (timeout, guard refusal messages)
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn rc_resolve_timeout(timeout: &Value, max_command_timeout: Option<i64>) -> Option<i64> {
@@ -1304,7 +1304,7 @@ pub fn rc_format_grep_guard_refusal(gseg: &str, refusal_reason: Option<&str>) ->
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  10. write_tools/_ops.py (apply_diffs / edit_file / write_file / locks)
+//  10. write_tools/_ops (apply_diffs / edit_file / write_file / locks)
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn invalid_edit_msg(i: usize, type_name: &str, shape: &str) -> String {
@@ -1545,7 +1545,7 @@ pub fn wt_order_admission_locks(sessions: &Value) -> Vec<Value> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  11. read_tools.py (abs-within-roots, batch formatting, video/grep norm)
+//  11. read_tools (abs-within-roots, batch formatting, video/grep norm)
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn rt_resolve_abs_within_roots(absolute: &str, roots: &[String]) -> Option<Value> {
@@ -1645,7 +1645,7 @@ pub fn rt_normalize_grep_params(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  12. config.py & scanner.py
+//  12. config & scanner
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn cfg_normalise_readonly_set(paths: &[Value]) -> Vec<String> {
@@ -1869,7 +1869,7 @@ pub fn scan_reconcile_paths(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  13. managed_repository.py, branch_landing.py, lanes.py
+//  13. managed_repository, branch_landing, lanes
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn mr_recorded_decision(
@@ -2042,7 +2042,7 @@ pub fn ln_cleanup_wip_ref_entry(branch: &str, wip: &str, contained: bool, dry_ru
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  14. project_dispatch/continuation.py
+//  14. project_dispatch/continuation
 // ═══════════════════════════════════════════════════════════════════════════
 
 const TERMINAL_STATUSES: &[&str] = &[
@@ -2459,7 +2459,7 @@ pub fn pd_cont_finish_completion_summary(settled: &Value, rows: &[Value]) -> Val
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  15. project_dispatch/delegation.py
+//  15. project_dispatch/delegation
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn pd_del_validate_source_structural(
@@ -2735,7 +2735,7 @@ pub fn pd_del_review_worker_decide(payload: &Value) -> ProjectResult<Value> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  16. project_dispatch/publication.py
+//  16. project_dispatch/publication
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn pd_pub_identity_changed(row: &Value, binding: &Value) -> bool {
@@ -2902,7 +2902,7 @@ pub fn pd_pub_associated_receipt_match(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  17. project_dispatch/scope.py
+//  17. project_dispatch/scope
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn pd_scope_admit_profile_check(payload: &Value) -> Value {
@@ -2986,7 +2986,7 @@ pub fn pd_scope_admit_profile_check(payload: &Value) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  18. project_dispatch/service.py & shared_files.py
+//  18. project_dispatch/service & shared_files
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn pd_svc_validate_publish_precheck(
@@ -3110,7 +3110,7 @@ pub fn pd_sf_validate_delivered(payload: &Value) -> ProjectResult<bool> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  19. project_dispatch/repository.py, segmented.py, history.py, admission.py
+//  19. project_dispatch/repository, segmented, history, admission
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn pd_repo_check_rework_predecessor(

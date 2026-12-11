@@ -1,4 +1,4 @@
-//! Source-derived compaction continuity state (`_continuity.py`).
+//! Source-derived compaction continuity state (`_continuity`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;

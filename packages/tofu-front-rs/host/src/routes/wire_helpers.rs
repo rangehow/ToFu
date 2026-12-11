@@ -58,7 +58,7 @@ pub(crate) fn sha256_hex(value: &[u8]) -> String {
 
 /// Pure safe-Rust FIPS 180-4 SHA-1 hex digest (lowercase 40 hex chars).
 /// Used for `project_channel_key` (`sha1(normalized_path)[:16]`), matching
-/// `lib/conversations/project_identity.py` with zero extra Cargo crates.
+/// `packages/tofu-front-rs/host/src/routes/conversations.rs` with zero extra Cargo crates.
 pub(crate) fn sha1_hex(data: &[u8]) -> String {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xefcd_ab89;
@@ -114,7 +114,7 @@ pub(crate) fn sha1_hex(data: &[u8]) -> String {
     format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
 }
 
-/// Mirror `lib/conversations/project_identity.py:project_channel_key`.
+/// Mirror `packages/tofu-front-rs/host/src/routes/conversations.rs`.
 pub(crate) fn project_channel_key(project_path: &str) -> String {
     let normalized = normalize_project_path(project_path);
     if normalized.is_empty() {
@@ -272,7 +272,7 @@ pub(crate) fn is_strict_int(value: &Value) -> Option<i64> {
     }
 }
 
-/// Mirror `lib/conversations/project_identity.py:normalize_project_path`:
+/// Mirror `packages/tofu-front-rs/host/src/routes/conversations.rs`:
 /// strip trailing `/` and `\`.
 pub(crate) fn normalize_project_path(path: &str) -> String {
     path.trim_end_matches(['/', '\\']).to_owned()
@@ -392,7 +392,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 /// Derive a deterministic per-request command id matching
-/// `routes/conversations.py:_idempotency_key`.
+/// `packages/tofu-front-rs/host/src/routes/conversations.rs`.
 pub(crate) fn http_idempotency_command_id(
     operation: &str,
     owner_user_id: i64,
@@ -434,7 +434,7 @@ pub(crate) enum JsonFileError<E> {
 
 /// Atomically read-modify-write a JSON file serialized per canonical path,
 /// writing via a unique sibling temp file (`0o600` on Unix) + `sync_all` +
-/// atomic `rename`. Mirrors `lib/json_store.py:update_json_atomic`.
+/// atomic `rename`. Mirrors `packages/tofu-core-utils/src/json_store.rs`.
 pub(crate) fn update_json_file_atomic<F, T, E>(
     path: &Path,
     default: Value,
@@ -667,7 +667,7 @@ mod tests {
         assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
         // `project_channel_key('/tmp/demo/')` normalizes trailing slash and
-        // returns the first 16 hex chars of SHA-1 (matching `lib/conversations/project_identity.py`).
+        // returns the first 16 hex chars of SHA-1 (matching `packages/tofu-front-rs/host/src/routes/conversations.rs`).
         let key_a = project_channel_key("/tmp/demo");
         let key_b = project_channel_key("/tmp/demo/");
         assert_eq!(key_a, key_b);

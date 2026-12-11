@@ -1,4 +1,4 @@
-//! `operations_pkg/_swarm_teardown.py`: SQL exact-run teardown, lifecycle
+//! `operations_pkg/_swarm_teardown`: SQL exact-run teardown, lifecycle
 //! receipts, and shared mailbox/archive fences.
 
 use serde_json::{json, Map, Value};
@@ -53,12 +53,12 @@ pub(super) fn disposition_priority(disposition: &str) -> Option<i64> {
     }
 }
 
-/// `lib/conversations/project_identity.py::normalize_project_path`.
+/// `packages/tofu-front-rs/host/src/routes/conversations.rs`.
 pub(super) fn normalize_project_path(project_path: &str) -> &str {
     project_path.trim_end_matches(['/', '\\'])
 }
 
-/// Parse `lib/identity.py::require_user_id` into `Ok(Some(i64))` if positive and
+/// Parse `packages/tofu-front-rs/host/src/auth.rs` into `Ok(Some(i64))` if positive and
 /// fits i64, `Ok(None)` if positive integer string/u64 exceeds i64::MAX, or
 /// `Err(())` if invalid.
 pub(super) fn parse_require_user_id(value: Option<&Value>) -> Result<Option<i64>, ()> {
@@ -134,7 +134,7 @@ fn py_json_escape_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// `lib/swarm/persistence_contract.py::swarm_mailbox_key`.
+/// `packages/tofu-orchestration/src`.
 pub(super) fn swarm_mailbox_key(owner: i64, tenant: &str, conversation: &str, run: &str, agent: &str) -> String {
     let mut encoded = String::new();
     encoded.push('[');
@@ -147,14 +147,14 @@ pub(super) fn swarm_mailbox_key(owner: i64, tenant: &str, conversation: &str, ru
     hex::encode(Sha256::digest(encoded.as_bytes()))
 }
 
-/// `lib/swarm/persistence_contract.py::swarm_run_result_key`.
+/// `packages/tofu-orchestration/src`.
 pub(super) fn swarm_run_result_key(owner: i64, run: &str, agent: &str) -> String {
     let run_hex = hex::encode(Sha256::digest(run.as_bytes()));
     let agent_hex = hex::encode(Sha256::digest(agent.as_bytes()));
     format!("{owner}:{run_hex}:{agent_hex}")
 }
 
-/// `lib/swarm/persistence_contract.py::swarm_archive_result`.
+/// `packages/tofu-orchestration/src`.
 fn swarm_archive_result(result: &Map<String, Value>, rounds_used: Option<i64>) -> Value {
     let mut value = Map::new();
     for name in SWARM_RUN_RESULT_FIELDS {
@@ -345,7 +345,7 @@ pub(super) fn lifecycle_row(
     }
 }
 
-/// `swarm.session.lifecycle.get` (`_swarm_teardown.py::read_lifecycle`).
+/// `swarm.session.lifecycle.get` (`_swarm_teardown::read_lifecycle`).
 pub(super) fn read_lifecycle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if payload.len() == 2 && payload.contains_key("owner_id") && payload.contains_key("run_id") {
         let (owner, run) = run_address(payload)?;
@@ -465,7 +465,7 @@ fn mailbox_address(binding: &Map<String, Value>, identity: &SwarmIdentity) -> Op
     Ok(swarm_mailbox_key(identity.owner_id, &identity.tenant_id, &identity.conversation_id, &identity.run_id, &agent))
 }
 
-/// `_swarm_teardown.py::put_mailbox`.
+/// `_swarm_teardown::put_mailbox`.
 pub(crate) fn put_mailbox(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let value = payload.get("value").and_then(Value::as_object);
     let binding = value.and_then(|v| v.get("binding")).and_then(Value::as_object);
@@ -531,7 +531,7 @@ fn archive_address_matches(key: &str, value: Option<&Value>) -> bool {
     key == swarm_run_result_key(owner, run, agent)
 }
 
-/// `_swarm_teardown.py::put_archive`.
+/// `_swarm_teardown::put_archive`.
 pub(crate) fn put_archive(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if payload
         .get("value")
@@ -691,7 +691,7 @@ fn put_archive_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     record_put_owned(session, payload)
 }
 
-/// `_swarm_teardown.py::get_archive`.
+/// `_swarm_teardown::get_archive`.
 pub(crate) fn get_archive(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let parts: Vec<&str> = key.split(':').collect();
@@ -806,7 +806,7 @@ fn verify_archives(session: &Session<'_>, identity: &SwarmIdentity) -> OpResult<
     Ok(())
 }
 
-/// `swarm.session.delete_exact` (`_swarm_teardown.py::delete_exact`).
+/// `swarm.session.delete_exact` (`_swarm_teardown::delete_exact`).
 pub(super) fn delete_exact(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let identity = parse_identity(payload)?;
     let Some(disposition) = payload.get("disposition").and_then(Value::as_str) else {
@@ -925,7 +925,7 @@ pub(super) fn delete_exact(session: &Session<'_>, payload: &Payload) -> OpResult
     Ok(json!({"deleted": exact, "mailboxes_changed": changed}))
 }
 
-/// `_swarm_teardown.py::guard_legacy_delete`.
+/// `_swarm_teardown::guard_legacy_delete`.
 pub(super) fn guard_legacy_delete(session: &Session<'_>, swarm_key: &str) -> OpResult<()> {
     if key_has_lifecycle(session, swarm_key)? {
         return fail("database_conflict", "Swarm key requires exact-run teardown");

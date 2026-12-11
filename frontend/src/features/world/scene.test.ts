@@ -2,7 +2,7 @@
 /** The office scene against the projection it is fed, through the pattern measured on production (2026-11-16):
  * Workers' attempts end and restart every few seconds. The floor plan must not change, nobody may pop in or out,
  * and a floor plan that does change (a new pod) blends instead of jumping. Canvas painting is not exercised here
- * (tests/frontend/test_world_office_motion_browser.py drives the real canvas). */
+ * (frontend/src drives the real canvas). */
 import { describe, expect, it } from 'vitest';
 import { createCamera } from '../office-game/engine/camera';
 import type { WorldArt } from './art';

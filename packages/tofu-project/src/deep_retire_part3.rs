@@ -57,7 +57,7 @@ fn lexical_abspath(p: &str) -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  1. config.py & scanner.py
+//  1. config & scanner
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn cfg_project_global_state(
@@ -258,7 +258,7 @@ pub fn scan_format_roots_info(roots: &Map<String, Value>, primary_path: Option<&
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  2. tools.py
+//  2. tools
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn tl_search_scope_label(spec: &Value) -> String {
@@ -382,7 +382,7 @@ pub fn tl_group_batch_specs(specs: &[Value], default_base: &str) -> Vec<Value> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  3. write_tools/_ops.py & read_tools.py
+//  3. write_tools/_ops & read_tools
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn wt_write_file_error(
@@ -499,7 +499,7 @@ pub fn rt_format_binary_notice(rel_path: &str, size_str: &str, video_hint: &str)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  4. modifications.py
+//  4. modifications
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[allow(clippy::too_many_arguments)]
@@ -648,7 +648,7 @@ pub fn mod_build_live_entry(mod_row: &Value, action: Option<&str>) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  5. lanes.py, lane_cli.py, merge_queue.py, integration_radar.py, branch_landing.py
+//  5. lanes, lane_cli, merge_queue, integration_radar, branch_landing
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn ln_format_lane_row(
@@ -909,7 +909,7 @@ pub fn bl_merge_conflict_advice(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  6. delivery.py & task_delta_delivery.py
+//  6. delivery & task_delta_delivery
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn del_merge_task_metadata(task: &Value) -> Value {
@@ -1071,7 +1071,7 @@ pub fn tdd_check_admitted(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  7. project_dispatch/responsibilities.py
+//  7. project_dispatch/responsibilities
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn pd_resp_control_apply(
@@ -1200,7 +1200,7 @@ pub fn pd_resp_parse_run_id(occurrence_id: &str) -> Option<String> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  8. project_dispatch/scope_changes.py
+//  8. project_dispatch/scope_changes
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn pd_sc_validate_attempt(
@@ -1350,7 +1350,7 @@ pub fn pd_sc_notification_body(change: &Value) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  9. project_dispatch/pending_wakes.py
+//  9. project_dispatch/pending_wakes
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn pd_wake_retain_entry(
@@ -1468,7 +1468,7 @@ pub fn pd_wake_validate_page(page: &Value, cursor: &str, limit: usize) -> Projec
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  10. project_dispatch/request_budget.py & recovery.py
+//  10. project_dispatch/request_budget & recovery
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn pd_budget_register_account(
@@ -1614,7 +1614,7 @@ pub fn pd_rec_latest_worker_assignment_id(rows: &[Value], conversation_id: &str)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  11. project_dispatch/repository.py & segmented.py
+//  11. project_dispatch/repository & segmented
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[allow(clippy::too_many_arguments)]

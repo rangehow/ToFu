@@ -46,7 +46,7 @@ export function prepareMarkdownSource(text: string, escapeRawHtml: boolean) {
    * corrupted ordinary code/regex (e.g. `r'\d+ : \d+'`, `_RG_MATCH_LINE`)
    * into garbled subscripts and was removed.  Models that want typeset math
    * must emit $…$ / \(…\), not backticks.
-   * See tests/frontend/test_frontend_markdown_backtick_code.py. */
+   * See frontend/src. */
   p = p.replace(/(`[^`\n]+`)/g, (m) => {
     codeStore.push(m);
     return "\x02CODE" + (codeStore.length - 1) + "\x03";

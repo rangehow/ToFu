@@ -1,7 +1,7 @@
 //! Provider templates, capability inference, SSRF-safe model catalogue
 //! discovery, and atomic secret-free provider staging.
 //!
-//! Replaces `bootstrap_pkg/providers.py` natively inside `tofu`.
+//! Replaces `bootstrap_pkg/providers` natively inside `tofu`.
 
 use rustls::pki_types::ServerName;
 use serde_json::{json, Map, Value};

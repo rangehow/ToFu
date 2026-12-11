@@ -15,7 +15,7 @@ registry; it does not import routes, task managers, or a database backend.
 
 The machine-readable durable definition is
 [`contracts/experiments_v1.schema.json`](../../contracts/experiments_v1.schema.json).
-lib/cost_experiments/cost_experiments.py is the product adapter for the maintained context-cost
+packages/tofu-core-utils/src/cost_experiments is the product adapter for the maintained context-cost
 experiment. It owns compatibility fields and diagnostic rollups, but delegates
 strategy resolution, assignment, metric extraction, and the final decision to
 the generic capability layer.
@@ -44,12 +44,12 @@ benchmark also rejects retired working-set arms and cannot promote their knobs.
 
 | Owner | Owns | Must not own |
 |---|---|---|
-| `contracts.py` | structural validation, canonical JSON, immutable spec digest | product request fields or statistics |
-| `registry.py` | atomic, version-aware plugin mount/unmount, entry-point discovery, callback-free catalog | experiment activation or fallback policy |
-| `service.py` | owner-aware bucketing, provider identity checks, strategy application, compiled metric plans, analyzer dispatch | HTTP, storage, or product-specific metrics |
+| `contracts` | structural validation, canonical JSON, immutable spec digest | product request fields or statistics |
+| `registry` | atomic, version-aware plugin mount/unmount, entry-point discovery, callback-free catalog | experiment activation or fallback policy |
+| `service` | owner-aware bucketing, provider identity checks, strategy application, compiled metric plans, analyzer dispatch | HTTP, storage, or product-specific metrics |
 | a plugin | strategies, conflict policy, metric extractors, analyzer | user identity, persistence, or route behavior |
-| `cost_experiments.py` | context-cost adapter, outcome diagnostics, legacy settings/report shape | provider discovery or generic assignment algorithms |
-| `cost_experiment_repository.py` | owner-scoped cursor resumption, source-scan and result bounds | SQL, backend paths, or statistical decisions |
+| `cost_experiments` | context-cost adapter, outcome diagnostics, legacy settings/report shape | provider discovery or generic assignment algorithms |
+| `cost_experiment_repository` | owner-scoped cursor resumption, source-scan and result bounds | SQL, backend paths, or statistical decisions |
 | storage semantic operation | bounded legacy-record walk, owner/exact-window filtering, compact outcome projection | statistical decisions |
 | `packages/tofu-front-rs/host/src/routes/` | HTTP parsing, off-loop storage call, response envelope | SQL, bucketing, or inference |
 

@@ -1,4 +1,4 @@
-//! The MCP bridge call path (`lib/mcp/client/_bridge.py` `MCPBridge`, the
+//! The MCP bridge call path (`packages/tofu-mcp/src` `MCPBridge`, the
 //! Python oracle): catalog indexing, and `call_tool` with every gate the
 //! oracle runs before and after the SDK request.
 //!
@@ -40,7 +40,7 @@ mod automation_read;
 
 /// `MCP_DEGRADED_TIMEOUT_STREAK` default (the oracle's contract value).
 pub const MCP_DEGRADED_TIMEOUT_STREAK: u32 = 3;
-/// `TOOL_WAIT_COMPLETION_ALLOWANCE_MS` (lib/tools/execution_deadlines.py).
+/// `TOOL_WAIT_COMPLETION_ALLOWANCE_MS` (packages/tofu-core-rs/src/tools_catalog).
 pub const TOOL_WAIT_COMPLETION_ALLOWANCE_MS: f64 = 60_000.0;
 const WAIT_PARAMETERS: [&str; 3] = ["timeout_seconds", "wait_s", "timeout_sec"];
 

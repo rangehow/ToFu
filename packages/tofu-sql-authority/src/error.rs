@@ -1,4 +1,4 @@
-//! The stable storage failure taxonomy (`lib/agent_core/storage_errors.py`).
+//! The stable storage failure taxonomy (`packages/tofu-core-rs/src`).
 //!
 //! `StorageError::to_payload` is the exact wire shape of the Python
 //! dataclass; a code outside the taxonomy folds to `database_internal`.
@@ -7,7 +7,7 @@ use std::fmt;
 
 use serde_json::{json, Value};
 
-/// `lib/agent_core/storage_errors.py::ERROR_CODES`.
+/// `packages/tofu-core-rs/src`.
 pub const ERROR_CODES: &[&str] = &[
     "database_not_found",
     "database_invalid_payload",
@@ -155,7 +155,7 @@ const SQLITE_BUSY_CODES: &[i32] = &[5, 6]; // BUSY, LOCKED
 const SQLITE_UNAVAILABLE_CODES: &[i32] = &[10, 14]; // IOERR, CANTOPEN
 const SQLITE_INTEGRITY_CODES: &[i32] = &[11, 19, 26]; // CORRUPT, CONSTRAINT, NOTADB
 
-/// `adapters/sqlite.py::_map_sqlite_error`.
+/// `adapters/sqlite::_map_sqlite_error`.
 pub fn map_failure(failure: Failure, deadline_elapsed: bool) -> StorageError {
     match failure {
         Failure::Storage(error) => error,

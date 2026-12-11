@@ -255,7 +255,7 @@ export function createOnboardingController(ports: OnboardingPorts) {
     state = initialState();
     overlay = doc.createElement('div');
     overlay.id = 'onboardingModal';
-    // E2E contract: tests/conftest.py::_dismiss_onboarding_modals strips `.open`
+    // E2E contract: packages/tofu-server/tests strips `.open`
     // from `.modal-overlay.open` on keyless test servers.
     overlay.className = 'modal-overlay open';
     doc.body.appendChild(overlay);

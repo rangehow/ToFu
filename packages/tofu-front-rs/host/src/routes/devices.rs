@@ -1,7 +1,7 @@
 //! Native Rust handlers for paired desktop/mobile device directory, device
 //! policy, device waits, desktop distribution downloads, and client
 //! diagnostics routes
-//! (mirrors `routes/api_v1/devices.py` + `routes/api_v1/desktop.py` +
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes` +
 //! `lib/desktop/{device_policy,device_waits,node_registry}.py` +
 //! `lib/desktop_dist/{store,builder,winbuilder}.py`):
 //! - `GET` / `HEAD` `/api/v4/devices/defaults`
@@ -1013,7 +1013,7 @@ async fn handle_device_waits(
         return v4_unauthorized(method, path, request_id);
     };
 
-    // Strict validation matching `routes/api_v1/desktop.py:desktop_device_waits`
+    // Strict validation matching `packages/tofu-front-rs/host/src/routes`
     // + `waitListQuery` in `contracts/device_waits_v1.schema.json`.
     let mut parsed_query: HashMap<String, String> = HashMap::new();
     if let Some(q) = query {

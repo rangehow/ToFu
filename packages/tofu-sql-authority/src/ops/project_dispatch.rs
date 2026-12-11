@@ -1,9 +1,9 @@
-//! `operation_domains/project_dispatch.py`: owner-scoped segmented dispatch
-//! persistence (`operations_pkg/_project_dispatch.py`), contract
+//! `operation_domains/project_dispatch`: owner-scoped segmented dispatch
+//! persistence (`operations_pkg/_project_dispatch`), contract
 //! `contracts/project_dispatch_storage_v2.json`.
 //!
 //! The versioned record CAS/codec helpers are private ports of
-//! `operations_pkg/_records.py` restricted to the two private dispatch
+//! `operations_pkg/_records` restricted to the two private dispatch
 //! namespaces (no task-result, automation or reserved-namespace branches can
 //! apply to them).
 
@@ -20,7 +20,7 @@ use crate::params;
 use crate::payload::{char_len, get, integer, required_text, Payload};
 use crate::session::Session;
 
-// `lib/storage/generated_project_dispatch_contract.py::SPEC`.
+// `packages/tofu-storage-client/src`.
 const FORMAT: &str = "tofu.project-dispatch-storage/v2";
 pub(super) const HEADS: &str = "project.dispatch.heads.v2";
 pub(super) const DOCUMENTS: &str = "project.dispatch.documents.v2";
@@ -128,7 +128,7 @@ fn document_size(value: &Value, maximum: usize) -> OpResult<usize> {
     Ok(size)
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_get_owned; shared owner: core
+// private port of packages/tofu-sql-authority/src; shared owner: core
 pub(super) fn record_get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     check_record_key(key)?;
     let row = session.fetch_one(
@@ -151,7 +151,7 @@ fn check_record_key(key: &str) -> OpResult<()> {
     Ok(())
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_put_owned; shared owner: core
+// private port of packages/tofu-sql-authority/src; shared owner: core
 pub(super) fn record_put(
     session: &Session<'_>,
     namespace: &str,
@@ -185,7 +185,7 @@ pub(super) fn record_put(
     Ok(json!({"key": key, "version": version, "updated_at_ms": now}))
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_delete_owned; shared owner: core
+// private port of packages/tofu-sql-authority/src; shared owner: core
 fn record_delete(session: &Session<'_>, namespace: &str, key: &str, expected: i64) -> OpResult<()> {
     check_record_key(key)?;
     let count = session.execute(
@@ -204,7 +204,7 @@ fn record_delete(session: &Session<'_>, namespace: &str, key: &str, expected: i6
     Ok(())
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_list_owned
+// private port of packages/tofu-sql-authority/src
 // (binary_order=True over a dispatch namespace); shared owner: core
 pub(super) fn record_list(
     session: &Session<'_>,

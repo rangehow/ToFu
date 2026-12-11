@@ -1,7 +1,7 @@
 //! Canonical pure-Rust tool registry, parameter schemas, effect classes, and
 //! domain dispatch routing for `tofu-engine serve`.
 //!
-//! Covers every ToFu tool category without Python `execution_host.py`:
+//! Covers every ToFu tool category without Python `execution_host`:
 //! - Filesystem & patch: `read_file`, `read_files`, `write_file`, `edit_file`,
 //!   `multi_edit`, `delete_file`, `move_file`, `apply_patch`, `list_dir`,
 //!   `list_files`, `glob`, `grep_search`, `search_files`

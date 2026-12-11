@@ -90,25 +90,25 @@ let autoApplyWrites = true;
 // NOTE: the old client-side `pricingData` + `loadPricing()` pair was removed
 // (2026-06) — it fetched /api/v4/pricing into a write-only variable and called
 // a `_updatePricingDisplay()` that no longer exists. Cost math is now
-// server-authoritative (lib/cost.py + lib/pricing.py via calcCostCny), and the
+// server-authoritative (packages/tofu-core-utils/src/cost_engine.rs + packages/tofu-core-utils/src/pricing via calcCostCny), and the
 // settings model-picker reads `_modelPricingCache` (from /api/server-config),
 // not this. Nothing consumed `pricingData`.
 
 /* ── Pricing tables (server-side authoritative) ───────────────────────
- * Cost-from-usage math now lives in lib/cost.py (port of the old
+ * Cost-from-usage math now lives in packages/tofu-core-utils/src/cost_engine.rs (port of the old
  * calcCostCny). The ONLY pricing data we still keep client-side is the
  * { model_id → {input, output} } map used by settings.js to render the
  * pricing column in the model picker — settings UI is display-only.
  *
  * The per-provider override map (`_providerPricingCache`) and the
  * per-tier Qwen / Gemini / MiniMax / Doubao tables that previously
- * lived here have all moved server-side (lib/pricing.py).  Removing
+ * lived here have all moved server-side (packages/tofu-core-utils/src/pricing).  Removing
  * them dropped ~70 lines of duplicate state out of the bundle.
  */
 let _modelPricingCache = null;  // populated from /api/server-config (settings.js display)
 // ── Cost calculation (server-authoritative) ──
 //
-// Pricing policy lives in lib/cost.py + lib/pricing.py. The browser uses only:
+// Pricing policy lives in packages/tofu-core-utils/src/cost_engine.rs + packages/tofu-core-utils/src/pricing. The browser uses only:
 //   POST /api/v4/messages/cost/batch  → one batch for synchronous render misses
 //
 // Render paths call calcCostCny(usage, model, provider) synchronously.

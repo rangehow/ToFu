@@ -1,7 +1,7 @@
-//! `operation_domains/conversations.py`: conversation headers, transcript
+//! `operation_domains/conversations`: conversation headers, transcript
 //! projections, trash lifecycle and diagnostics
-//! (`operations_pkg/_conversations.py`, `_conversation_clone.py`,
-//! `_conversation_diagnostic.py`, `_conversation_usage.py`).
+//! (`operations_pkg/_conversations`, `_conversation_clone`,
+//! `_conversation_diagnostic`, `_conversation_usage`).
 //!
 //! `conversation.search` is served by the turn-search projection runtime
 //! (`crate::search`, a separate SQLite store with its own worker).
@@ -1270,13 +1270,13 @@ fn conversation_metadata_update(session: &Session<'_>, payload: &Payload) -> OpR
 
 // ── Trash lifecycle ───────────────────────────────────────────────────────
 
-/// Private port of `operations_pkg/_model_continuation.py::_prefix`; shared owner: archives.
+/// Private port of `operations_pkg/_model_continuation::_prefix`; shared owner: archives.
 pub fn continuation_prefix(user_id: i64, conversation_id: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{user_id}:{}:", hex::encode(Sha256::digest(conversation_id.as_bytes())))
 }
 
-/// `delete_conversation_continuations` (`_model_continuation.py`).
+/// `delete_conversation_continuations` (`_model_continuation`).
 fn delete_conversation_continuations(session: &Session<'_>, conversation_id: &str, user_id: i64) -> OpResult<()> {
     session.execute(
         "DELETE FROM storage_records WHERE namespace=? AND record_key LIKE ?",

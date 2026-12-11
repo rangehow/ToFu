@@ -1,4 +1,4 @@
-//! Coordinator task-board commitments (`lib/conversations/coordinator_commitments.py`).
+//! Coordinator task-board commitments (`packages/tofu-front-rs/host/src/routes/conversations.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;

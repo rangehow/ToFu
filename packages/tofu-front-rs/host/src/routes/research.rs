@@ -1,5 +1,5 @@
 //! Native Rust handlers for durable Research Foundry & auto-research read routes
-//! (mirrors `routes/api_v1/research.py` + `lib/research/{persistence,records,
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/research/{persistence,records,
 //! workspace,action_terminal,action_observations,model_accounting,action_discovery}.py`):
 //! - `GET` / `HEAD` `/api/v4/research/lookup`
 //! - `GET` / `HEAD` `/api/v4/research/list`

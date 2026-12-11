@@ -1,5 +1,5 @@
 //! Native Rust handlers for admin subscription account directory, inventory,
-//! usage, flow status, and plan quota reads (mirrors `routes/api_v1/oauth_accounts.py` +
+//! usage, flow status, and plan quota reads (mirrors `packages/tofu-front-rs/host/src/routes` +
 //! `packages/tofu-oauth/src/{accounts,subscriptions,account_usage}.rs`):
 //! - `GET` / `HEAD` `/api/v4/oauth/subscriptions` (scope `admin`, owner-scoped)
 //! - `GET` / `HEAD` `/api/v4/oauth/accounts?provider=...` (scope `admin`, owner-scoped)

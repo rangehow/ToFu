@@ -1,4 +1,4 @@
-//! `operations_pkg/_turns_events.py::_turn_event_record` plus the private
+//! `operations_pkg/_turns_events::_turn_event_record` plus the private
 //! model-continuation settlement it performs in the terminal transaction.
 
 use serde_json::{json, Value};
@@ -876,7 +876,7 @@ fn record_with_scope(
     Ok(response)
 }
 
-// ── private ports of `_model_continuation.py` / `storage/model_continuation.py`;
+// ── private ports of `_model_continuation` / `storage/model_continuation`;
 //    shared owner: model continuation operations ─────────────────────────────
 
 const CONTINUATION_NAMESPACE: &str = "model.continuation.v1";

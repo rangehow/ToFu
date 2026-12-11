@@ -24,7 +24,7 @@ which is how an evaluation arm retrieved hidden tests from a public
 repository mirror while the answer hosts themselves were refused.
 
 **Decision.** One matching rule, owned by `packages/tofu-search/rust/` and exported
-to the standalone package as `tofu_search/generated_url_blocklist.py` by
+to the standalone package as `tofu_search/generated_url_blocklist` by
 `scripts/`:
 
 * ``example.com`` — host rule: exact host and subdomains, any port.
@@ -165,12 +165,12 @@ retry, proxy or configuration policy. **Problem:** checking only the requested
 URL allowed an apparently permitted redirector to deliver a banned source.
 **Alternative rejected:** checking only the final response prevents publication
 but still contacts the forbidden target. Loopback and host tests:
-packages/tofu-search/tests/test_fetch_redirect_bans.py and
+packages/tofu-search/packages/tofu-server/tests and
 the owning crate's test suite. Reader and search-vertical
 API requests through `tofu_search.http_client` apply the same matcher before
 creating the request and on every redirect hop; the browser scrape provider
 checks its requested URL before opening a tab and the final tab URL before
-extraction (packages/tofu-search/tests/test_http_client_ban.py,
+extraction (packages/tofu-search/packages/tofu-server/tests,
 the owning crate's test suite).
 
 ### Browser bridge containment for operator bans
@@ -256,7 +256,7 @@ relying on `page.route` or final-content filtering without proof that all
 browser traffic and state are covered. This rule concerns the pool's built-in
 fetch/search operations, not arbitrary registered host handlers, whose own
 browser owners must enforce their policy. Executable loopback Chromium and
-cleanup specifications: packages/tofu-search/tests/test_playwright_blocklist_boundary.py
+cleanup specifications: packages/tofu-search/packages/tofu-server/tests
 and the owning crate's test suite.
 
 Enforcement and current limits by surface:
@@ -294,9 +294,9 @@ and require every consumer to learn both; blocking whole hosts would break
 legitimate cloning/downloads on shared hosts; a content filter on fetched
 pages would leak the URL and snippet before filtering and cost a page read.
 
-**Verification.** Package tests packages/tofu-search/tests/test_url_blocklist.py
+**Verification.** Package tests packages/tofu-search/packages/tofu-server/tests
 (grammar, boundary and precedence, run against the generated copy) and
-`test_url_blocklist_surfaces.py` and `test_reader_handlers.py` (bans versus
+`test_url_blocklist_surfaces` and `test_reader_handlers` (bans versus
 fetch-quality skips), the owning crate's test suite (shell and
 browser refusals), the owning crate's test suite
 (fault injection into the live matcher and a registered fail-closed entry;
@@ -308,10 +308,10 @@ import-time lists and the shell hook), the owning crate's test suite
 (entry normalisation), the owning crate's test suite (the fetch-quality
 skip list stays out of operator bans), the owning crate's test suite
 (the evaluation projection refuses exactly the URLs the other arms refuse),
-packages/tofu-search/tests/test_url_blocklist_canonical.py (original,
+packages/tofu-search/packages/tofu-server/tests (original,
 Requests-prepared and WHATWG URL forms, ambiguous-path refusals, scoped
 configurations and a controlled transport),
-packages/tofu-search/tests/test_url_blocklist_trailing_slash.py and
+packages/tofu-search/packages/tofu-server/tests and
 the owning crate's test suite (explicit separator scope,
 redirects, actual scratch settings persistence and socket-prohibited fetch),
 the owning crate's test suite (scratch Settings API and tool
@@ -381,10 +381,10 @@ call policy and the deployment policy currently visible in this process.
 As with pooled browser policy above, a settings update in a different process
 is not visible until this process reloads; in-flight sends cannot be undone.
 Verification includes real guarded fake transports in
-packages/tofu-search/tests/test_fetch_cache_provenance.py,
-packages/tofu-search/tests/test_fetch_cache_transport_integrity.py and synthetic
+packages/tofu-search/packages/tofu-server/tests,
+packages/tofu-search/packages/tofu-server/tests and synthetic
 owner/device/credential cases at the MCP and search entrypoints in
-`tests/search/*.py`.
+`packages/tofu-search/rust/tests/`.
 
 Content-filter output is a different, non-HTTP cache boundary: its old key
 hashed the input but did not establish the current principal, model authority,
@@ -414,7 +414,7 @@ sum of their durations, and one pending human answer or approval held back
 every unrelated call of the round.
 
 **Decision:** `execute_tool_pipeline` admits a round without blocking (parse,
-authority and reusable-result checks), then `tool_dispatch/_execution.py`
+authority and reusable-result checks), then `tool_dispatch/_execution`
 starts every admitted call at once on the shared demand executor; its
 idle-reuse hint never caps concurrency. Approval, the post-approval Stop check,
 human-wait argument injection and pre-hooks run on the call's own worker, so a
@@ -423,7 +423,7 @@ checked there too, after those decisions, so a completed read never bypasses
 the current occurrence's admission. One invocation-local lock keeps settlement
 exactly-once while refusals settle from workers. Order survives
 only where concurrent starts would silently change what sequential calls meant
-and keeping it is cheap (`tool_dispatch/_ordering.py`):
+and keeping it is cheap (`tool_dispatch/_ordering`):
 
 - mutations of the same resolved file (`write_file`, `edit_file`,
   `apply_diff(s)`, compared after canonical rebinding and
@@ -552,7 +552,7 @@ from the end of that wait (`liveness.silence_origin`).
 command's own pid (a live sibling still disappears when the newest command
 exits first); keeping the task-level silence gate for the interrupt (a chatty
 sibling hides a stalled command until it exits, and the newest command is
-interrupted instead); a second registry inside `run_command.py` beside the
+interrupted instead); a second registry inside `run_command` beside the
 proxy's (two owners of one mirror); wrapping only `run_with_steer_handoff`'s
 unattended branch (misses the other direct runner callers).
 Specs: section 7 of the owning crate's test suite (real
@@ -570,8 +570,8 @@ install budget admitted a fourth install, two identical `search_tools` calls
 both counted as the first, two searches dropped each other's disclosed
 schemas, and MCP search telemetry under-counted. **Decision:** each owner
 makes its update one step under a module-level leaf lock
-(`handlers/skills.py`, `handlers/tool_gateway.py` `_note_search_query`,
-`tools/disclosure_state.py`, `context_telemetry.record_mcp_search`), matching
+(`handlers/skills`, `handlers/tool_gateway` `_note_search_query`,
+`tools/disclosure_state`, `context_telemetry.record_mcp_search`), matching
 the existing task-local locks for execution budgets, receipts and media bytes.
 **Alternatives rejected:** serializing those tools in `_ordering` (loses their
 overlap for a microsecond update); a per-task lock dictionary on the task (state
@@ -595,7 +595,7 @@ is never held across normalization, execution or settlement. Child row
 allocation also announces those rows, so the lock is taken before the task's
 event-lane locks and never while holding one; that keeps one sibling's rows
 and events adjacent in both streams. Program parent rows and their adoption
-evidence use a per-task leaf lock in `orchestrator/_programmatic.py`. Call
+evidence use a per-task leaf lock in `orchestrator/_programmatic`. Call
 order survives through `_ordering`: the top-level pipeline (and native
 `prepare_response`, through `publish_prepared_response_siblings`) publishes
 the response's gateway occurrences in provider order (`GatewaySiblingOrder`)
@@ -813,7 +813,7 @@ already-authorized child invocation tools retain their separate assembly path.
 
 Problem: reading compatibility `tools` schema arrays as settings failed before provider entry.
 Decision: use the shared flag normalizer, preserving declarations and dotted policy. Rejected alternative: dropping valid caller tools.
-Verify `test_tool_gateway_contract_assembly.py`: protocol translation, exact contracts and programmatic on/auto/off.
+Verify `test_tool_gateway_contract_assembly`: protocol translation, exact contracts and programmatic on/auto/off.
 
 **Problem:** silent filtering can remove tools required by a long experiment,
 or ignore a misspelled denial while the model continues spending. **Decision:**
@@ -846,7 +846,7 @@ late exceptions, unknown writes, timeout attribution and successful read retry.
 **Exact failure text.** Problem: the common error projection re-escaped multiline
 diagnostics and already-formatted partial results inside JSON, consuming context
 again. Its observation reconstruction also omitted retained error items.
-Decision: `result_projection_text.py` owns the existing gateway's Unicode-length
+Decision: `result_projection_text` owns the existing gateway's Unicode-length
 text framing. The declared error policy may place `summary` after a compact JSON
 metadata line when the complete representation is smaller in UTF-8. Error codes,
 retryability, next actions, items, retention references and cursors remain in
@@ -861,7 +861,7 @@ dropping the error wrapper loses the admitted execution verdict. Verify
 **Completed speculative occurrences.** Problem: excluding a failed fetch from
 reusable cache discarded an already completed read, so formal dispatch issued
 the same request again, including after a server wait hint. Decision:
-`tool_dispatch/_prefetch.py` carries the domain source result in the existing
+`tool_dispatch/_prefetch` carries the domain source result in the existing
 bounded task cache under a separate occurrence key. It binds the physical task
 and announced row, principal, conversation/Turn/attempt/world, call ID, arguments,
 caller, user question, execution configuration and tool contract before IO.
@@ -911,7 +911,7 @@ Alternatives rejected: admitting failures to argument-addressed cache masks
 later recovery and conflates distinct calls; formatting a final failure before
 executor entry loses its admitted operation evidence; a second unbounded result
 registry would add retention and synchronization owners. Verify
-`test_prefetch_occurrence_handoff.py`, streaming/source-binding, call-ID repair,
+`test_prefetch_occurrence_handoff`, streaming/source-binding, call-ID repair,
 cache-generation, outcome/cancellation and installed native execution neighbors.
 The controlled root-loop fixture delivers a failed read to the next model round
 before a distinct successful retry. A local 503 with `Retry-After: 3600` now uses
@@ -933,7 +933,7 @@ partial failures. The executor's existing resource
 policy owns worker reuse and demand; the handler adds no independent count gate.
 Alternatives rejected: clipping prefetched records discards already obtained
 source evidence; adding a schema limit would restrict the advertised capability.
-Verify `test_fetch_batch_completeness.py`. The
+Verify `test_fetch_batch_completeness`. The
 controlled 13-URL fixture now makes 13 requests and retains 13 source records,
 instead of silently issuing ten. Both legacy and V2 runs reached 13 active source
 entries on the fixture host through the existing executor. This measures admitted
@@ -1075,7 +1075,7 @@ Ordered child codes live in `items[0].failureCodes` and participate in that
 fingerprint, so a newly observed failure cause starts a new recovery attempt.
 Missing, malformed or incomplete cause identity fails open instead of proving
 an unchanged failure; the outer error and child recovery advice still apply.
-Verify `test_gateway_failure_recovery.py` with root/native progress,
+Verify `test_gateway_failure_recovery` with root/native progress,
 delivery-budget and mixed-result neighbors.
 
 Call IDs are correlation tokens, never conversation- or process-global
@@ -1110,7 +1110,7 @@ ambiguity fails closed.
 
 **Provider occurrence preservation (2026-10-21).** Problem: the response-signature guard collapsed equal tool inputs at different positions, so two append writes became one action, native prepared siblings lost their recovery identity, and client-side stream termination discarded terminal usage. Decision: every response position remains an independent occurrence through Python/native stream assembly, final parsing, execution and durable receipts. Equal names, arguments, caller metadata or provider IDs cannot establish retransmission. Only a repeat recognized within the same stable stream slot may suppress repeated transport bytes; ambiguous IDs are reminted by the common dispatch owner. Python, native providers and gateway children share this rule. Existing argument/authority checks, declared response byte/position limits, task execution budgets, cancellation and stream-completion classification continue to apply. An interrupted response cannot become complete merely because its arguments parse. Alternatives rejected: bypassing collapse only in the native gateway leaves other paths lossy; increasing the signature threshold still changes valid actions; synthesizing duplicate results invents effects and recovery evidence.
 
-Migration: `TOFU_TOOL_CALL_FLOOD_HARD_CAP` is retired and ignored; remove it from deployment configuration. The native v1 `identical_tool_limit` field and constructor argument remain accepted with their historical validation range (2..4096, default 32), but no longer admit or reject response occurrences. Generated compatibility constants and the explicit legacy `FloodGuard` library helper remain for source compatibility; live provider parsers never invoke it. Historical `ProviderToolCallFloodError`/`ToolFlood` envelopes retain their request-scoped classification and automation fence. New responses emit neither `_flood_collapsed` nor `_flood_salvage`. Verify `test_tool_call_flood_admission.py`, `test_streaming_and_prefetch.py`, Responses translation, native `tool_policy`/`tool_assembly`/HTTP tests, and actual native file-recovery tests against both stores.
+Migration: `TOFU_TOOL_CALL_FLOOD_HARD_CAP` is retired and ignored; remove it from deployment configuration. The native v1 `identical_tool_limit` field and constructor argument remain accepted with their historical validation range (2..4096, default 32), but no longer admit or reject response occurrences. Generated compatibility constants and the explicit legacy `FloodGuard` library helper remain for source compatibility; live provider parsers never invoke it. Historical `ProviderToolCallFloodError`/`ToolFlood` envelopes retain their request-scoped classification and automation fence. New responses emit neither `_flood_collapsed` nor `_flood_salvage`. Verify `test_tool_call_flood_admission`, `test_streaming_and_prefetch`, Responses translation, native `tool_policy`/`tool_assembly`/HTTP tests, and actual native file-recovery tests against both stores.
 
 Native program parents receive a task-unique canonical ID while retaining the
 provider token as diagnostics; outputs and children bind only to one active
@@ -1156,7 +1156,7 @@ typed V2 code, message, and next action. The wrapper is not rendered twice.
 
 `project_dispatch.scope.admit_tool` is the single admission of a dispatch task in
 every executor: pipeline batch admission, the serial executor
-(`executor/_execute.py`) and streaming prefetch
+(`executor/_execute`) and streaming prefetch
 (`StreamingToolAccumulator._execute_one`). The batch validates the grant once and
 hands that `DispatchAdmission` to its calls' executors, whose gates decide from
 it; each call's tool intent then validates live before the handler
@@ -1286,7 +1286,7 @@ Verification: the owning crate's test suite.
 
 **Known credentials are redacted at write time.**
 
-lib/tool_results/credential_redaction.py replaces every *known* credential value with
+packages/tofu-core-rs/src/tools_catalog replaces every *known* credential value with
 `[redacted credential: <label>]` before Tofu persists or re-shows it. The known
 set is exact: every credential-vault entry value (label: its environment
 variable, e.g. `GITHUB_TOKEN`) and every provider key in `server_config.json`
@@ -1484,7 +1484,7 @@ Alternatives rejected:
 - an allowlisted environment: it drops ordinary configuration children rely on
   (proxies, locale, toolchain and cache paths);
 - removing the handles from the servers' own environment: they read them to
-  attach (lib/server/server_assembly.py), and the storage authority child needs
+  attach (packages/tofu-server/src), and the storage authority child needs
   them (`packages/tofu-sql-authority/`);
 - per-script `env -u` unsets: they depend on every caller remembering them;
 - dropping every `TOFU_STORAGE_*`/`TOFUDB_*` name: it breaks backend-following
@@ -2193,7 +2193,7 @@ textual admission policy, not a filesystem boundary. Parameter expansions
 (`$VAR`, `$?`, `${VAR}`) and inert arithmetic only produce words and stay
 read-only; a command substitution, backtick or process substitution executes a
 program and keeps the command write-classified. `readonly_command_verdict`
-in `command_analysis.py` owns the admission. Human approval uses
+in `command_analysis` owns the admission. Human approval uses
 `run_command_requires_approval`, which demotes read-only commands and every
 verification run in any cache form. The snapshot/index heuristic
 (`_is_destructive_command`) still treats a test run as destructive, so the project

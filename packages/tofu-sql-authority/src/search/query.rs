@@ -1,6 +1,6 @@
-//! `turn_search_query.py`: owner-scoped search over the disposable chunk
+//! `turn_search_query`: owner-scoped search over the disposable chunk
 //! projection, never transcripts (`contracts/conversation_search_v2.json`),
-//! plus `adapters/search_support.py`'s accelerator budget.
+//! plus `adapters/search_support`'s accelerator budget.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;

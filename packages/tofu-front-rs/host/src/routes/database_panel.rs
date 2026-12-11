@@ -1,6 +1,6 @@
 //! Native Rust handlers for database-panel admin endpoints and lifecycle
-//! restart/shutdown approval gates (mirrors `routes/api_v1/database_panel.py`
-//! and `routes/api_v1/update.py:{update_restart,update_shutdown}`):
+//! restart/shutdown approval gates (mirrors `packages/tofu-front-rs/host/src/routes`
+//! and `packages/tofu-front-rs/host/src/routes:{update_restart,update_shutdown}`):
 //! - `GET` / `HEAD` `/api/v4/database/status`
 //! - `GET` / `HEAD` `/api/v4/database/paths`
 //! - `POST` `/api/v4/database/paths`

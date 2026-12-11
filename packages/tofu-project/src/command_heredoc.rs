@@ -1,7 +1,7 @@
 //! Pure source views of literal runtime stdin and shell-script heredoc detection.
 //!
-//! Pure-Rust port of `lib/project_mod/command_heredoc.py` plus
-//! `_literal_heredoc_body_view` and `command_rewrite_text` from `command_analysis.py`.
+//! Pure-Rust port of `packages/tofu-project/src` plus
+//! `_literal_heredoc_body_view` and `command_rewrite_text` from `command_analysis`.
 
 use regex::Regex;
 use std::sync::OnceLock;

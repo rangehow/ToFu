@@ -344,7 +344,7 @@ pub fn resolve_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> 
 fn match_regex_pattern(pattern: &str, text: &str) -> Result<bool, String> {
     // JSON Schema regexes are ECMA-262 / Python `re.search` semantics; note Python
     // `$` without `(?m)` can match before a trailing `\n`, whereas Rust `regex` `$`
-    // matches end-of-text only (matching our stricter contract tests like `test_definition_contract.py`!).
+    // matches end-of-text only (matching our stricter contract tests like `test_definition_contract`!).
     if let Ok(re) = regex::Regex::new(pattern) {
         return Ok(re.is_match(text));
     }

@@ -1,9 +1,9 @@
 //! Discovery vocabulary, request-local native routing, sticky exposure state,
 //! search tokenization/concept expansion, and bounded Tool Search disclosure state.
 //!
-//! Mirrors `lib/tools/discovery_vocabulary.py`, `lib/tools/routing.py`,
-//! `lib/tools/disclosure_state.py`, and the search-concept tokenizer of
-//! `lib/tools/gateway.py`.
+//! Mirrors `packages/tofu-core-rs/src/tools_catalog`, `packages/tofu-core-rs/src/tools_catalog`,
+//! `packages/tofu-core-rs/src/tools_catalog`, and the search-concept tokenizer of
+//! `packages/tofu-core-rs/src/tools_catalog`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;

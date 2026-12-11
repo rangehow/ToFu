@@ -1,4 +1,4 @@
-//! Subscription routing: port of `PushHub` (`lib/agent_core/push.py`).
+//! Subscription routing: port of `PushHub` (`packages/tofu-core-rs/src`).
 //!
 //! `(channel, taskId)` subscriptions select local sockets, `taskId = "*"`
 //! subscribes to every task of a channel, and the frame owner narrows

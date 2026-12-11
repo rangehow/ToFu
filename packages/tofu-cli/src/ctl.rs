@@ -1,4 +1,4 @@
-//! Native Rust `tofu ctl` lifecycle controller replacing `serverctl.py`.
+//! Native Rust `tofu ctl` lifecycle controller replacing `tofu ctl`.
 //!
 //! Talks HTTP directly over loopback TCP to `tofu-manager` (`GET /health`,
 //! `GET /status`, `POST /start`, `POST /stop`, `POST /restart`,

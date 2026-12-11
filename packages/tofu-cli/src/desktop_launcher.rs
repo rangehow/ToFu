@@ -8,7 +8,7 @@
 //! agree without a stored credential. Quitting the tray, or the manager
 //! exiting, ends the whole process tree.
 //!
-//! This replaces `desktop/launcher.py`; storage preparation, restart policy
+//! This replaces `desktop/launcher`; storage preparation, restart policy
 //! and resident services stay in `tofu-manager`, and the tray, pairing and
 //! permission owners stay in `packages/tofu-node/`.
 

@@ -1,7 +1,7 @@
 # PDF translation rendering (artifact layer)
 
-Current-state authority for lib/pdf_parser/render.py (painting a solved
-`PagePlan`) and lib/pdf_parser/layout.py (the extraction→layout bridge).
+Current-state authority for packages/tofu-knowledge-studio/src (painting a solved
+`PagePlan`) and packages/tofu-knowledge-studio/src (the extraction→layout bridge).
 It consumes the geometry contract in [`PDF_RELAYOUT.md`](PDF_RELAYOUT.md).
 
 ## Problem and decision
@@ -34,8 +34,8 @@ or line outside its column raises `RenderInvariantError` instead of painting.
 extract_pdf_structure(bytes)                    # lib.pdf_parser.structure
   → page_layout_from_structure(page)            # lib.pdf_parser.layout
   → solve_page(layout, translations)            # lib.pdf_relayout.solver
-  → render_page_plan(bytes, plan, path)         # lib/pdf_parser/render.py
-  → run_gate(source, rendered, mode='translation')  # pdf_fidelity.py
+  → render_page_plan(bytes, plan, path)         # packages/tofu-knowledge-studio/src
+  → run_gate(source, rendered, mode='translation')  # pdf_fidelity
 ```
 
 `page_layout_from_structure` is pure mapping: it builds `Rect`/`Column`/
@@ -92,7 +92,7 @@ source line boxes and text exactly.
 ### Column-band ink allowance
 
 A source line's bbox is its ink extent; a pen advance includes the final
-glyph's right side bearing. `layout.py` widens a band and block right edge by
+glyph's right side bearing. `layout` widens a band and block right edge by
 `0.05 em` (bounded by the page) so an exactly full source line does not reflow
 at the same font. Without it, an identity translation could never preserve the
 source line breaks.
@@ -154,7 +154,7 @@ names the page and check), and 2 for unusable input.
   unusable source or a document that failed the translation-mode gate (the
   gate and solver are unchanged).
 
-`pdf_translation_transport.py` resolves the injected callable from the shared
+`pdf_translation_transport` resolves the injected callable from the shared
 model dispatch (`smart_chat`, one prompt per block) and returns `None` when no
 route exists. There is no second provider transport; the route adds no model
 call of its own. When the transport is absent, the panel states that the

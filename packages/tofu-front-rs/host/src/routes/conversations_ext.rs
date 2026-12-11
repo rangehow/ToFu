@@ -1,6 +1,6 @@
 //! Native Rust handlers for remaining conversation & turn-command endpoints
-//! (mirrors `routes/conversations.py`, `routes/conversation_sync_v3.py`, and
-//! `routes/chat_poll_abort.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes/conversations.rs`, `packages/tofu-front-rs/host/src/routes/conversations.rs`, and
+//! `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/conversations/pending-resume`
 //! - `POST` `/api/v4/conversations/pending-resume/dismiss`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/debug-messages`

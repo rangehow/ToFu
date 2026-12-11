@@ -1,4 +1,4 @@
-//! Pure-Rust domain projections, validation, and normalization for `lib/knowledge/store.py`.
+//! Pure-Rust domain projections, validation, and normalization for `packages/tofu-knowledge-studio/src`.
 
 use crate::error::{StudioError, StudioResult};
 use crate::knowledge::chunking::py_trim;

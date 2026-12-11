@@ -1,5 +1,5 @@
-//! Process entry point (`lib/storage_authority_sql/__main__.py` and
-//! `lib/storage_authority_sql/cli.py`): the same environment, project lease,
+//! Process entry point (`packages/tofu-sql-authority/src` and
+//! `packages/tofu-sql-authority/src`): the same environment, project lease,
 //! stdout startup envelope, stdin/PPID ownership channel, and offline SQLite
 //! maintenance commands as the Python Sidecar.
 //!

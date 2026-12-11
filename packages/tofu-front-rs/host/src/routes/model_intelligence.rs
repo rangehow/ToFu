@@ -1,5 +1,5 @@
 //! Native Rust handlers for owner-scoped model intelligence endpoints
-//! (mirrors `routes/api_v1/model_intelligence.py` + `lib/model_catalog/{aa,aa_key,openrouter}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/model_catalog/{aa,aa_key,openrouter}.py`):
 //! - `GET` / `HEAD` `/api/v4/model-intelligence/aa`
 //! - `POST` `/api/v4/model-intelligence/aa/refresh`
 //! - `PUT` `/api/v4/model-intelligence/aa/key`
@@ -184,7 +184,7 @@ fn resolve_env_aa_key() -> String {
         .unwrap_or_default()
 }
 
-// ── OpenRouter pricing projection (exact mirror of lib/model_catalog/openrouter.py) ──
+// ── OpenRouter pricing projection (exact mirror of packages/tofu-model-routing/src) ──
 
 fn per_million(val: Option<&Value>) -> f64 {
     let amount = match val {

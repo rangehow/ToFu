@@ -12,7 +12,7 @@ click, so authority, idempotency, and blast-radius controls are contractual.
 
 | Concern | Owner |
 |---|---|
-| Automation admission, occurrence/step records and worker composition | `packages/tofu-business-domains/`, `runtime.py`, [automation contract](../AUTOMATIONS.md) |
+| Automation admission, occurrence/step records and worker composition | `packages/tofu-business-domains/`, `runtime`, [automation contract](../AUTOMATIONS.md) |
 | Timer persistence and HTTP cancellation | [TofuDB timer authority](../../packages/tofu-db/src/timer.rs), [SQL sidecar timer authority](../../packages/tofu-sql-authority/src/ops/timers.rs), [Rust HTTP routes](../../packages/tofu-front-rs/host/src/routes/scheduler.rs) |
 | Timer polling/notification | `packages/tofu-scheduler/` |
 | Scheduled task execution | `packages/tofu-scheduler/` |
@@ -22,7 +22,7 @@ click, so authority, idempotency, and blast-radius controls are contractual.
 | Daily report (archived day recap) | `packages/tofu-knowledge-studio/` |
 | My Day goals, items, progress, request evidence | `packages/tofu-business-domains/`, [contract](../../contracts/myday_goals_v1.schema.json) |
 | Durable state | owner-scoped Sidecar scheduler operations |
-| HTTP adapters | `packages/tofu-front-rs/host/src/routes/`, `scheduler.py`, `daily_report.py`, `myday.py` |
+| HTTP adapters | `packages/tofu-front-rs/host/src/routes/`, `scheduler`, `daily_report`, `myday` |
 | Browser My Day goal board and day recap | `frontend/src/features/myday/goal-board.ts`, `goal-model.ts` |
 | Browser My Day owner-scoped read cache | `frontend/src/features/myday/report-cache.ts` |
 | Browser My Day digest/reminder lifecycle | `frontend/src/features/myday/background-controller.ts`, composed by `features/background.ts` |
@@ -107,14 +107,14 @@ loopback, with no grant, reason or record of who acted. Other timing
 mechanisms grew beside the scheduler with different persistence and restart
 behaviour (inventory below). The owner: 「这种定时器、这种机制，怎么正常到我们这个系统里面来？其实我觉得可以给。」
 
-**Decision.** The scheduler (`manager.py` over `scheduler.task.*`) is the one
+**Decision.** The scheduler (`manager` over `scheduler.task.*`) is the one
 timer primitive; every role reaches it through the existing tool family under
 its own grant.
 
 - *Common owner.* A row is durable and owner-scoped; `scheduler.task.claim_due`
   takes the row lock, refuses a disabled row and claims at most once per
-  `DUE_CLAIM_INTERVAL_SECONDS` (55 s, `contract.py`) on both authorities (SQL
-  `_timers.py:704-748`, native `scheduler.rs` `Request::ClaimDue`), so two
+  `DUE_CLAIM_INTERVAL_SECONDS` (55 s, `contract`) on both authorities (SQL
+  `_timers:704-748`, native `scheduler.rs` `Request::ClaimDue`), so two
   replicas or a restarted process never claim one occurrence twice. Claims are
   not leased: a crash after a claim loses that occurrence (at most once); cron
   minutes missed while the server is down are not replayed; a `once:` row past
@@ -128,7 +128,7 @@ its own grant.
   Leased, heartbeated execution with fencing is lib/durable_worker
   (`worker_job.*`), which the DB-4 durable-timer step may put under these rows;
   the tool and grant contract below does not depend on that substrate.
-- *Scope is derived from the row, never from an argument* (`authority.py`):
+- *Scope is derived from the row, never from an argument* (`authority`):
   `system` (server built-ins: a built-in `task_type` or a process `system_key`),
   `service` (rows a feature owns for the owner: `router_watchdog_review`,
   `coordinator_commitment_due`), `owner` (the schedulable types an owner
@@ -220,17 +220,17 @@ Worker wakes are one-shot and each needs an explicit call inside a live grant.
 
 | Mechanism | Fires from | Persistence and restart | Duplicate/loss | Control |
 |---|---|---|---|---|
-| Scheduler rows (cron/`once:`) | 30 s tick, `manager.py:1041`, `:1619` | rows; `once:` past due fires on first tick; missed cron minutes are not replayed | claim CAS per 55 s window; crash after claim loses the occurrence | per scope above |
-| Built-ins: backup 02:00, provider probe 08:00, model intelligence 08:30, report backfill every 6 h, reserve reclaim every 5 min, digest 21:00, quiet release 08:00 | the tick | keyed `scheduler.task.ensure` at boot (`manager.py:233`); a pause survives restarts unless `reconcile_enabled` | as rows | owner panel/admin routes; Router under R9 |
-| Watchdog review and re-checks | `router_watchdog_review` rows, `router/watchdog/review.py` | rows | command id per row and scheduler occurrence (retries of one occurrence replay the first Turn) | Watchdog service; owner via `watchdog_configure_review` |
-| Coordinator commitment wakes | `coordinator_commitment_due` `once:` rows, `coordinator_commitments.py:214`, `:251` | rows, deterministic ids | delivery keyed by commitment identity | commitment service |
-| Coordinator timed wake | process-local `threading.Timer`, `project_dispatch/continuation.py:378` | none; boot and settlement recovery re-derive it | lost on restart, recovered | none |
-| Worker-settlement drain | one-shot thread, `turn_lifecycle.py:2075` | none | dropped wakes after restart (WAKE-DRAIN-DURABLE) | none |
-| Boot recovery, restart resume | boot passes, `project_dispatch/recovery.py:340`, `restart_resume.py:363` | dispatch and Turn records | per pass | none |
-| Tick riders: channel bridges, GitHub, bots, restart notices, timer adoption | `manager.py:1571-1615` | their own records | per owner record | their owners |
-| Timer watchers | `timer.*` rows with watcher leases, `timer/_lease.py:30`, `_loop.py:583` | rows, resumed at boot | continuation command identity | creating conversation |
-| Device, background-batch and fault-signal wakes | `desktop/device_waits.py:543`, `message_queue.py:887`, `router/watchdog/signals.py:241` | their own records | command identities | their owners |
-| Durable worker jobs | `worker_job.*` leases, `durable_worker/__init__.py:427` | leased, fenced, defer to a wake time | lease expiry reclaims | domain registrations |
+| Scheduler rows (cron/`once:`) | 30 s tick, `manager:1041`, `:1619` | rows; `once:` past due fires on first tick; missed cron minutes are not replayed | claim CAS per 55 s window; crash after claim loses the occurrence | per scope above |
+| Built-ins: backup 02:00, provider probe 08:00, model intelligence 08:30, report backfill every 6 h, reserve reclaim every 5 min, digest 21:00, quiet release 08:00 | the tick | keyed `scheduler.task.ensure` at boot (`manager:233`); a pause survives restarts unless `reconcile_enabled` | as rows | owner panel/admin routes; Router under R9 |
+| Watchdog review and re-checks | `router_watchdog_review` rows, `router/watchdog/review` | rows | command id per row and scheduler occurrence (retries of one occurrence replay the first Turn) | Watchdog service; owner via `watchdog_configure_review` |
+| Coordinator commitment wakes | `coordinator_commitment_due` `once:` rows, `coordinator_commitments:214`, `:251` | rows, deterministic ids | delivery keyed by commitment identity | commitment service |
+| Coordinator timed wake | process-local `threading.Timer`, `project_dispatch/continuation:378` | none; boot and settlement recovery re-derive it | lost on restart, recovered | none |
+| Worker-settlement drain | one-shot thread, `turn_lifecycle:2075` | none | dropped wakes after restart (WAKE-DRAIN-DURABLE) | none |
+| Boot recovery, restart resume | boot passes, `project_dispatch/recovery:340`, `restart_resume:363` | dispatch and Turn records | per pass | none |
+| Tick riders: channel bridges, GitHub, bots, restart notices, timer adoption | `manager:1571-1615` | their own records | per owner record | their owners |
+| Timer watchers | `timer.*` rows with watcher leases, `timer/_lease:30`, `_loop:583` | rows, resumed at boot | continuation command identity | creating conversation |
+| Device, background-batch and fault-signal wakes | `desktop/device_waits:543`, `message_queue:887`, `router/watchdog/signals:241` | their own records | command identities | their owners |
+| Durable worker jobs | `worker_job.*` leases, `durable_worker/__init__:427` | leased, fenced, defer to a wake time | lease expiry reclaims | domain registrations |
 
 Remaining instances, by value and risk: the settlement drain's durable
 pending wakes (WAKE-DRAIN-DURABLE) are delivered from the existing tick, as
@@ -278,10 +278,10 @@ same manager, storage operations, tick and claims; no second scheduler.
   (`tool_defs.project_role_scheduler_surface`) offers each role exactly what it
   may create: `project_wake`, `prompt` (one model call without tools) and, only
   when the role's admitted catalog holds `run_command`, `command` and `python`.
-  `schedulerEnabled` gates nothing (`registry/_build.py` `_build_scheduler`
+  `schedulerEnabled` gates nothing (`registry/_build` `_build_scheduler`
   attaches the family whenever durable state and a base tool exist); it only
   puts the family on the wire directly instead of behind Tool Search, and a
-  brief that mentions scheduling selects it either way (`tools/routing.py`).
+  brief that mentions scheduling selects it either way (`tools/routing`).
   The Worker policy keeps it `false` because that config is also its
   Coordinator's continuation config, which must match the Coordinator's owner
   Turns (`pin_coordinator_request_policy`) to keep their prompt-cache prefix.
@@ -330,7 +330,7 @@ same manager, storage operations, tick and claims; no second scheduler.
   `scheduled_task_refused` for each refusal.
 - *No knob.* No per-role quota, cap, minimum interval or switch. The limits
   that apply are the scheduler's own: one-minute cron resolution on a 30 s
-  tick with one claim per `DUE_CLAIM_INTERVAL_SECONDS` (55 s, `contract.py`);
+  tick with one claim per `DUE_CLAIM_INTERVAL_SECONDS` (55 s, `contract`);
   a code run's `max_runtime` (default 300 s) and the process runner's output
   retention (50,000 stdout and 10,000 stderr characters); the deployment
   switch `SCHEDULER_ALLOW_CODE_EXEC`, which disables code rows for everyone;
@@ -485,12 +485,12 @@ Committed `ready` is a dispatch obligation: busy/unavailable lanes retry without
 
 A steer reaches the model only at its attempt's next round boundary. When the attempt ends first, the task finalizer re-queues the undelivered steer as the conversation's next turn (`_salvage_undelivered_steer`) and `record_requeued_continuation` moves the watcher's receipt from `steered` to `queued` (CAS on `triggered`, best-effort; the queued turn is the delivery authority). An already rendered final answer is never reopened to consume a late steer: it would stop being the answer it was rendered as.
 
-**Problem:** a poll still in flight when its watcher settled (operator delivery, check-now delivery, cancel, dispatch failure) committed its verdict afterwards, overwriting the delivery receipt, spending budget and appending a ledger row on a settled row. **Decision:** `timer.poll.commit` advances only an active watcher in both authorities; a settled one returns `{inserted: false, id: null, advanced: false, status}` with no ledger row, poll-ID claim or progress change, while a replayed poll ID still returns its original row. Predicate reconcile writes carry `expected_status: active`. **Alternatives rejected:** a caller-side status re-read narrows but cannot close the window; gating only the progress update would still leave a ledger row and claim on the settled watcher. Contracts: the owning crate's test suite, the native `timer_poll_commit_*` tests, the timer script in the owning crate's test suite and `test_timer_continuation_integration.py`.
+**Problem:** a poll still in flight when its watcher settled (operator delivery, check-now delivery, cancel, dispatch failure) committed its verdict afterwards, overwriting the delivery receipt, spending budget and appending a ledger row on a settled row. **Decision:** `timer.poll.commit` advances only an active watcher in both authorities; a settled one returns `{inserted: false, id: null, advanced: false, status}` with no ledger row, poll-ID claim or progress change, while a replayed poll ID still returns its original row. Predicate reconcile writes carry `expected_status: active`. **Alternatives rejected:** a caller-side status re-read narrows but cannot close the window; gating only the progress update would still leave a ledger row and claim on the settled watcher. Contracts: the owning crate's test suite, the native `timer_poll_commit_*` tests, the timer script in the owning crate's test suite and `test_timer_continuation_integration`.
 
-**Problem:** the panel's only action, 触发, was labelled in most locales as running one check but delivered the continuation unchecked, so a continuation could assert a condition that did not hold. **Decision:** `POST /api/v1/timer/<id>/check` (`check_timer_now`) runs one poll with a background poll's semantics — it spends one poll of `max_polls` (a spent budget retires the watcher as exhausted), writes the same ledger row, and a committed `ready` is delivered without re-checking — and delivers only on `ready`. The committed row, not the call's own verdict, decides: a poll number is one command identity, so a check that loses it to a background poll gets a command conflict and reports the row that poll committed. The response carries `ready`, `decision`, `reason` and, when delivered, `delivery`; delivery refusals reuse the trigger route's 409 codes. The panel makes checking the default action and names an unmet condition with its reason; `/trigger` remains forced delivery, labelled as skipping the check. **Alternatives rejected:** changing `/trigger` in place would silently alter a documented API; waking the watcher loop early yields no verdict for the operator and needs a cross-replica signal. Specifications: `test_timer_check_now.py`, the timer routes in the owning crate's test suite and the owning crate's test suite.
+**Problem:** the panel's only action, 触发, was labelled in most locales as running one check but delivered the continuation unchecked, so a continuation could assert a condition that did not hold. **Decision:** `POST /api/v1/timer/<id>/check` (`check_timer_now`) runs one poll with a background poll's semantics — it spends one poll of `max_polls` (a spent budget retires the watcher as exhausted), writes the same ledger row, and a committed `ready` is delivered without re-checking — and delivers only on `ready`. The committed row, not the call's own verdict, decides: a poll number is one command identity, so a check that loses it to a background poll gets a command conflict and reports the row that poll committed. The response carries `ready`, `decision`, `reason` and, when delivered, `delivery`; delivery refusals reuse the trigger route's 409 codes. The panel makes checking the default action and names an unmet condition with its reason; `/trigger` remains forced delivery, labelled as skipping the check. **Alternatives rejected:** changing `/trigger` in place would silently alter a documented API; waking the watcher loop early yields no verdict for the operator and needs a cross-replica signal. Specifications: `test_timer_check_now`, the timer routes in the owning crate's test suite and the owning crate's test suite.
 
 These changes add no worker, cache or periodic read.
- Fault and real-storage specifications live in `test_timer_dispatch_outcomes.py` and `test_timer_continuation_integration.py`; `test_timer_mutation_reconciliation.py` and the visual timer-panel test cover stale responses and failure recovery.
+ Fault and real-storage specifications live in `test_timer_dispatch_outcomes` and `test_timer_continuation_integration`; `test_timer_mutation_reconciliation` and the visual timer-panel test cover stale responses and failure recovery.
 
 Timer/proactive conversation-dispatched runs retain `build_task_config` in
 `packages/tofu-scheduler/`: the timer's `tools_config` wins on conflict for tool
@@ -624,7 +624,7 @@ Daily provider detection: see [model registration](../MODEL_REGISTRATION.md#dail
 
 Daily-report readers gather owner-scoped state. Historical extraction bounds candidates before hydration, then derives statistics and its 800-character transcript once with a 128-turn retained prefix; lazy failure drops the day. The Rust calendar and day-count endpoints send explicit local intervals to the selected TofuDB or SQLite authority. Storage projects Turn timestamps, bounds frozen decoding, and counts each active conversation once per day for the requesting owner. The calendar month overview (`packages/tofu-knowledge-studio/`) runs one shielded computation per owner month: concurrent requests await it, a departed request cancels nothing, and report or cost invalidation detaches it so its result is never cached. Its costs come from the per-Turn usage projection `conversation.turn_usage` ([STORAGE.md](../STORAGE.md#per-turn-usage-projection)), never from transcripts; settled past days persist in `daily_cost`. Reports commit idempotently; the durable owner reconstructs `reports:maintain`. Its reconstructible LLM analysis uses the same strict billing-stop admission; the same finite actual-429 allowance applies. Explicit scheduler prompts, timer/proactive polls, and attended Agent calls do not inherit either narrower policy.
 
-**Problem:** the LLM analysis copies whatever it saw in transcripts, and a stored report carried a full `sk-` provider key in a `tomorrow[].quick_action.prefill`; reports were also created 0644. **Decision:** every report write in `packages/tofu-knowledge-studio/` (manual save, generated save, mutation) passes the payload through the owner's known-credential redactor (lib/tool_results/credential_redaction.py: vault, `server_config.json` and the owner's model-routing keys become `[redacted credential: <label>]`), then replaces each remaining bare `sk-` key shape with `[redacted credential: sk-key sha256:<12 hex>]`, and writes `mode=0o600`. **Alternatives rejected:** redacting only the LLM prompt (manual edits and model paraphrase still reach disk); a generic long-token rule (reports legitimately quote commit SHAs and ids, and unknown hex keys such as R2's are caught by the known set instead). Specs: the owning crate's test suite.
+**Problem:** the LLM analysis copies whatever it saw in transcripts, and a stored report carried a full `sk-` provider key in a `tomorrow[].quick_action.prefill`; reports were also created 0644. **Decision:** every report write in `packages/tofu-knowledge-studio/` (manual save, generated save, mutation) passes the payload through the owner's known-credential redactor (packages/tofu-core-rs/src/tools_catalog: vault, `server_config.json` and the owner's model-routing keys become `[redacted credential: <label>]`), then replaces each remaining bare `sk-` key shape with `[redacted credential: sk-key sha256:<12 hex>]`, and writes `mode=0o600`. **Alternatives rejected:** redacting only the LLM prompt (manual edits and model paraphrase still reach disk); a generic long-token rule (reports legitimately quote commit SHAs and ids, and unknown hex keys such as R2's are caught by the known set instead). Specs: the owning crate's test suite.
 
 Daily-report route discovery likewise keeps storage readers, cost aggregation,
 conversation/todo collectors, LLM generation, and scheduler integration

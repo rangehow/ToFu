@@ -1,6 +1,6 @@
 //! Pure-Rust `/proc` inspection, foreground command records, and Python
-//! bytecode cache filesystem helpers for `process_group.py`,
-//! `foreground_command_records.py`, and `python_bytecode_cache.py`.
+//! bytecode cache filesystem helpers for `process_group`,
+//! `foreground_command_records`, and `python_bytecode_cache`.
 //!
 //! Zero `unsafe`, zero new crates.
 

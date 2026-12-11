@@ -1,6 +1,6 @@
 //! Pure-Rust checkout binding discovery, multi-target physical claim planning,
 //! lease ordering, admission decision, and diagnostic formatting for
-//! `lib/project_mod/workspace_lease.py`.
+//! `packages/tofu-project/src`.
 //!
 //! Zero `unsafe`, zero new crates.
 

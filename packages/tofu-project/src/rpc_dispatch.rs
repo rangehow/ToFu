@@ -83,7 +83,7 @@ pub fn dispatch_op_dispatch(
     payload: &Value,
 ) -> Option<ProjectResult<Value>> {
     match op {
-        // ── acceptance.py ───────────────────────────────────────────────
+        // ── acceptance ───────────────────────────────────────────────
         "pd_acc_own_checks" => Some((|| {
             let args = payload.get("arguments").unwrap_or(&Value::Null);
             Ok(json!(dc::acc_own_checks(args)?))
@@ -104,7 +104,7 @@ pub fn dispatch_op_dispatch(
             Ok(dc::acc_counts(checks_len, &results))
         })()),
 
-        // ── accounting.py ───────────────────────────────────────────────
+        // ── accounting ───────────────────────────────────────────────
         "pd_acct_record_model_event" => Some((|| {
             let attempts = vec_values(payload, "attempts");
             let event = payload.get("event").unwrap_or(&Value::Null);
@@ -153,7 +153,7 @@ pub fn dispatch_op_dispatch(
             Ok(json!([toks, reqs, comp]))
         })()),
 
-        // ── scope.py ────────────────────────────────────────────────────
+        // ── scope ────────────────────────────────────────────────────
         "pd_scope_relative" => Some((|| {
             let path = payload.get("path").unwrap_or(&Value::Null);
             let pg = opt_bool(payload, "project_grant", false);
@@ -213,7 +213,7 @@ pub fn dispatch_op_dispatch(
             ))
         })()),
 
-        // ── dependencies.py ─────────────────────────────────────────────
+        // ── dependencies ─────────────────────────────────────────────
         "pd_dep_check_graph" => Some((|| {
             let assignments = vec_values(payload, "assignments");
             let limit = opt_usize(payload, "limit", 0);
@@ -242,7 +242,7 @@ pub fn dispatch_op_dispatch(
             Ok(json!(dc::dep_reachable(&assignments, &starts, limit)?))
         })()),
 
-        // ── history.py & pending_wakes.py ───────────────────────────────
+        // ── history & pending_wakes ───────────────────────────────
         "pd_hist_parse_cursor" => Some((|| {
             let cursor = payload.get("cursor").unwrap_or(&Value::Null);
             let prefix = req_str(payload, "prefix")?;
@@ -272,7 +272,7 @@ pub fn dispatch_op_dispatch(
             Ok(Value::String(dc::wake_key(owner, project)))
         })()),
 
-        // ── continuity_contract.py ──────────────────────────────────────
+        // ── continuity_contract ──────────────────────────────────────
         "pd_contract_expand_schema" => Some((|| {
             let authorities = map_strings(payload, "authorities");
             let docs = map_values(payload, "docs");
@@ -281,7 +281,7 @@ pub fn dispatch_op_dispatch(
             dcb::contract_expand_schema(&authorities, &docs, domain, name)
         })()),
 
-        // ── scope_changes.py ────────────────────────────────────────────
+        // ── scope_changes ────────────────────────────────────────────
         "pd_sc_inline_schema" => Some((|| {
             let contract = payload.get("contract").unwrap_or(&Value::Null);
             let name = req_str(payload, "name")?;
@@ -348,7 +348,7 @@ pub fn dispatch_op_dispatch(
             )
         })()),
 
-        // ── request_budget.py ───────────────────────────────────────────
+        // ── request_budget ───────────────────────────────────────────
         "pd_budget_row" => Some((|| {
             let value = payload.get("value").unwrap_or(&Value::Null);
             let identity = req_str(payload, "identity")?;
@@ -377,7 +377,7 @@ pub fn dispatch_op_dispatch(
             Ok(dcb::budget_request_view(source, usage))
         })()),
 
-        // ── publication.py ──────────────────────────────────────────────
+        // ── publication ──────────────────────────────────────────────
         "pd_pub_fingerprint" => Some((|| {
             let row = payload.get("row").unwrap_or(&Value::Null);
             Ok(Value::String(dcb::pub_fingerprint(row)))
@@ -416,7 +416,7 @@ pub fn dispatch_op_dispatch(
             ))
         })()),
 
-        // ── delegation.py ───────────────────────────────────────────────
+        // ── delegation ───────────────────────────────────────────────
         "pd_del_check_active_scope" => Some((|| {
             Ok(dcd::del_check_active_scope(
                 payload.get("scope").unwrap_or(&Value::Null),
@@ -570,7 +570,7 @@ pub fn dispatch_op_dispatch(
             Ok(Value::Bool(true))
         })()),
 
-        // ── continuation.py ─────────────────────────────────────────────
+        // ── continuation ─────────────────────────────────────────────
         "pd_cont_brief_subject" => Some((|| {
             let text = opt_str(payload, "text").unwrap_or("");
             Ok(dcd::cont_brief_subject(text)

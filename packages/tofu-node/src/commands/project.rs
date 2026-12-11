@@ -1,4 +1,4 @@
-//! Project (share-root) commands: the port of `lib/desktop_agent/_project.py`.
+//! Project (share-root) commands: the port of `packages/tofu-node/src`.
 //!
 //! Remote-project contract (docs/modules/remote_execution.md):
 //!
@@ -514,7 +514,7 @@ fn io_error(error: std::io::Error) -> String {
     error.to_string()
 }
 
-// ── Optional write receipts (`lib/project_mod/receipts.py`) ─────────
+// ── Optional write receipts (`packages/tofu-project/src`) ─────────
 
 fn wants_receipts(params: &Value) -> bool {
     params
@@ -1916,7 +1916,7 @@ pub fn start_project_run(
 }
 
 /// Shell-command guards of the project run: a port of the judgements the
-/// Python node takes from `lib/project_mod/command_analysis.py`
+/// Python node takes from `packages/tofu-project/src`
 /// (`_is_dangerous_command`, `_is_catastrophic_delete`,
 /// `resolve_delete_targets`) over a bounded POSIX shell parse. A command the
 /// parser cannot delimit is judged fail-closed on its raw text.

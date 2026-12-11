@@ -124,7 +124,7 @@ pub(crate) struct ErrorContext<'a> {
     pub produced_output: bool,
 }
 
-/// `lib/model_info/_limits.py` `_MAX_LEARNED_MODEL_LIMIT`.
+/// `packages/tofu-core-utils/src/pricing` `_MAX_LEARNED_MODEL_LIMIT`.
 const MAX_LEARNED_MODEL_LIMIT: i64 = 1_000_000;
 const SUBSCRIPTION_COOLDOWN_CAP_S: f64 = 86400.0;
 

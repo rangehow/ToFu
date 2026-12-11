@@ -190,7 +190,7 @@ fn str_or_empty(value: Option<&Value>) -> String {
     }
 }
 
-/// `lib/automations/conditions.py::check_json_bounds`.
+/// `packages/tofu-business-domains/src/automations`.
 pub fn check_json_bounds(value: &Value, max_depth: usize, max_nodes: usize) -> Py<()> {
     const SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
     let mut pending = vec![(value, 0usize)];
@@ -219,7 +219,7 @@ pub fn check_json_bounds(value: &Value, max_depth: usize, max_nodes: usize) -> P
     Ok(())
 }
 
-/// `lib/identity.py::PrincipalContext` (private port; shared owner: identity).
+/// `packages/tofu-front-rs/host/src/auth.rs` (private port; shared owner: identity).
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub kind: String,
@@ -247,7 +247,7 @@ fn parse_python_int(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-/// `lib/identity.py::require_user_id`.
+/// `packages/tofu-front-rs/host/src/auth.rs`.
 fn require_user_id(value: &Value, context: &str) -> Py<i64> {
     let numeric = || PyExc::Value(format!("{context} requires a numeric user_id"));
     let user_id = match value {
@@ -361,7 +361,7 @@ pub fn iterate(value: &Value) -> Py<Vec<Value>> {
     }
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_records.py::_record_delete_owned; shared owner: core
+// private port of packages/tofu-sql-authority/src; shared owner: core
 pub fn record_delete_owned(session: &Session<'_>, namespace: &str, key: &str, expected: i64) -> OpResult<bool> {
     let count = session.execute(
         "DELETE FROM storage_records WHERE namespace = ? AND record_key = ? AND version = ?",
@@ -461,7 +461,7 @@ fn col_str(row: &Row, column: &str) -> OpResult<String> {
     Ok(column_str(row.require(column)?))
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_worker_jobs.py::_job_document; shared owner: worker_jobs
+// private port of packages/tofu-sql-authority/src; shared owner: worker_jobs
 fn job_document(row: &Row) -> OpResult<Value> {
     Ok(json!({
         "taskId": col_str(row, "task_id")?,
@@ -505,7 +505,7 @@ fn job_row_for_update(session: &Session<'_>, task_id: &str) -> OpResult<Option<R
     )
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_worker_jobs.py::_worker_job_enqueue_owned; shared owner: worker_jobs
+// private port of packages/tofu-sql-authority/src; shared owner: worker_jobs
 pub fn worker_job_enqueue_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
@@ -577,7 +577,7 @@ pub fn worker_job_enqueue_owned(session: &Session<'_>, payload: &Payload) -> OpR
     Ok(json!({"created": true, "job": job_document(&created)?}))
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_worker_jobs.py::_worker_job_wake_owned; shared owner: worker_jobs
+// private port of packages/tofu-sql-authority/src; shared owner: worker_jobs
 pub fn worker_job_wake_owned(
     session: &Session<'_>,
     task_id: &str,
@@ -619,7 +619,7 @@ pub fn worker_job_wake_owned(
     }
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_turns_read.py::_attempt_get (attempt_id/user_id only); shared owner: turns
+// private port of packages/tofu-sql-authority/src (attempt_id/user_id only); shared owner: turns
 pub fn attempt_get(session: &Session<'_>, owner: &Value, attempt_id: &Value) -> OpResult<Value> {
     let mut payload = Payload::new();
     payload.insert("attempt_id".into(), attempt_id.clone());

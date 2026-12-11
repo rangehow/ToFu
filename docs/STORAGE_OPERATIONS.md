@@ -65,7 +65,7 @@ additional, and nonempty job payloads increase this size. Idle horizons and race
 because a lost ACK must resolve the original process-bound claim instead of
 leaving it owned by a living service indefinitely. Heartbeats remain live CAS
 operations and create no receipt. Cross-authority recovery and lost-ACK
-specifications live in `test_worker_execution_witness.py`; the demand service
+specifications live in `test_worker_execution_witness`; the demand service
 also verifies unique claim identities at one shared clock tick.
 
 ## Durable conversation publication
@@ -100,7 +100,7 @@ preparation outcomes and terminal durability debt. It measures correctness and
 joined lifetime, not production provider throughput or automatic crash recovery.
 
 Legacy restart indexes no longer retain claimed conversation tasks or Flow
-phases. `test_worker_recovery_ownership.py` measures unchanged snapshots and
+phases. `test_worker_recovery_ownership` measures unchanged snapshots and
 checkpoints across both recovery commands, plus an empty legacy-recovery probe
 when only worker-owned state remains. It separately proves ordinary orphan
 recovery still runs on all three authorities. This removes reconstructible
@@ -108,11 +108,11 @@ index entries; no execution record, effect receipt or account is reclaimed.
 
 Worker wake retention is independent of job history: two generation counters,
 one authority epoch and the task IDs accumulated by currently waiting clients.
-`test_worker_control.py` checks missed-subscription delivery and shutdown;
-`test_worker_service_remote.py` waits from an empty queue, admits a real job,
+`test_worker_control` checks missed-subscription delivery and shutdown;
+`test_worker_service_remote` waits from an empty queue, admits a real job,
 observes remote Stop and verifies durable cancellation plus zero retained active
 monitors on SQLite, PostgreSQL and TofuDB. There is no notification table, command
-receipt or durable replay stream. `test_worker_commit_wake.py` injects real SQLite
+receipt or durable replay stream. `test_worker_commit_wake` injects real SQLite
 COMMIT acknowledgement loss and verifies one effect and a visible generation
 change, while a failed statement publishes no uncommitted hints. These are
 correctness and logical-retention measurements, not a throughput claim.
@@ -659,9 +659,9 @@ exited test hosts, collected at the next admission. A host or application
 restart is what activates the changed lifecycle code: the manager replaces the
 resident host because its configuration identity covers the storage
 lifecycle modules. Verification: the owning crate's test suite,
-`test_storage_start_refusal.py`, `test_storage_supervisor_liveness.py`,
-`test_storage_monitor_alignment.py`,
-`test_storage_supervisor_restart_identity.py` (real engine: rename deployment,
+`test_storage_start_refusal`, `test_storage_supervisor_liveness`,
+`test_storage_monitor_alignment`,
+`test_storage_supervisor_restart_identity` (real engine: rename deployment,
 then SIGKILL) and the owning crate's test suite (resident
 host and attached application: deployment, engine SIGKILL, admitted-engine
 relaunch and re-attachment).
@@ -698,7 +698,7 @@ writes a Tofu process or Tofu data. Once a minute (`PROBE_INTERVAL_S`) it:
   - `CRITICAL Storage sidecar pid=N failed N consecutive liveness probes`
     (`packages/tofu-storage-client/`);
   - `ERROR [server_manager] worker recovery paused after N failures`
-    (`server_manager.py`).
+    (`tofu-manager`).
 
   Rewording one of these lines changes this contract and its test. A log seen
   for the first time is read from its end; a truncated or replaced one is
@@ -883,7 +883,7 @@ session's claim stays `oob-<id>.claim`.
   until the next verified recovery. `once` starts no session, reveals
   nothing and writes no hand-off record. The repair modules load from the
   checkout; one that fails to load costs the repair layer, never an alert;
-- `config.json` and `oob_alert.py` (the installed copy);
+- `config.json` and `oob_alert` (the installed copy);
 - `state.json`: incident, deliveries and log offsets, replaced each tick;
 - `events.jsonl`: transitions and deliveries only;
 - `probes.jsonl`: one line per tick; the previous day is kept as `.1`;
@@ -1003,7 +1003,7 @@ and `CXXFLAGS`, which remain literal cache inputs. A redacted digest of the
 complete linker identity and the resolved toolchain paths accompanies build
 progress, so a later cache change is attributable without exposing flag values.
 The C-compiler capability probe receives the same resolved environment.
-Verify `test_restart_build_cache.py`: real Cargo reports the same target fresh
+Verify `test_restart_build_cache`: real Cargo reports the same target fresh
 across library aliases and a changed inherited loader path, while removed
 entries and distinct toolchain/flag values do not share a cache. Runtime versus
 declared loader paths stay separated. Alternatives rejected: enlarging the
@@ -1066,9 +1066,9 @@ metadata); parsing in this process (drops failure isolation).
 
 ## Knowledge publication candidates
 
-Problem: a lost committed reply triggered file rollback and left readable metadata pointing to deleted original/visual evidence. Decision: retain each call's candidate bytes once storage entry makes the outcome uncertain, including controls and both receipt retries. Pre-entry failures and positive duplicate/vanished responses still clean candidates. Successful replacement/deletion owns referenced files; uncertain, unreferenced candidates require quiescent reconciliation against the owning authority before removal. There is no automatic age-based deletion or orphan collector. Repeated unresolved publications can accumulate source/asset bytes; monitor the existing owner file roots and available disk, and never infer orphanhood from timeout or age. No worker, queue, payload copy or persistent registry is added; the witness is one call-local boolean. The native regression measures three refused evidence replacements retaining exactly three 31-byte assets (93 bytes) plus the existing 70-byte original. This is logical file-byte accounting, not allocated-block/RSS or latency admission. Alternatives rejected: unconditional rollback loses committed data; trusting only the last error forgets earlier dispatch; deleting by age can race publication. Verify `test_knowledge_publication.py` and `test_native_knowledge_publication.py`, including actual restart, idempotent retry and control failures. `system_native_knowledge_publication_20261015.json`.
+Problem: a lost committed reply triggered file rollback and left readable metadata pointing to deleted original/visual evidence. Decision: retain each call's candidate bytes once storage entry makes the outcome uncertain, including controls and both receipt retries. Pre-entry failures and positive duplicate/vanished responses still clean candidates. Successful replacement/deletion owns referenced files; uncertain, unreferenced candidates require quiescent reconciliation against the owning authority before removal. There is no automatic age-based deletion or orphan collector. Repeated unresolved publications can accumulate source/asset bytes; monitor the existing owner file roots and available disk, and never infer orphanhood from timeout or age. No worker, queue, payload copy or persistent registry is added; the witness is one call-local boolean. The native regression measures three refused evidence replacements retaining exactly three 31-byte assets (93 bytes) plus the existing 70-byte original. This is logical file-byte accounting, not allocated-block/RSS or latency admission. Alternatives rejected: unconditional rollback loses committed data; trusting only the last error forgets earlier dispatch; deleting by age can race publication. Verify `test_knowledge_publication` and `test_native_knowledge_publication`, including actual restart, idempotent retry and control failures. `system_native_knowledge_publication_20261015.json`.
 
-Knowledge directory barriers — Problem: file fsync followed by rename does not flush the containing directory entry. Decision: `file_durability.py` synchronizes changed source/asset directories and their owner/base ancestors through the already-existing durable application data root before metadata dispatch. Test overrides supply an equivalent existing anchor; a missing anchor refuses before file creation. Shared ancestors are deduplicated per call, with children before parents, including entries left by concurrent/failed creators. There is no process cache, new worker, persistent registry or additional file copy. A real native publication of 64 visual files plus one source performs five directory flushes; all bytes and metadata survive normal close/reopen. This verifies the ordering/batching contract, not power-loss behavior. On platforms without `O_DIRECTORY`, the prior file-fsync/rename path remains and this stronger guarantee is unverified. Alternatives rejected: file fsync alone misses rename durability; per-image ancestor flushing repeats identical barriers; swallowing directory errors can commit dangling evidence. Directory faults and controls stop before metadata entry and preserve previous files. Verify directory-durability and native publication tests. In the separate-root native diagnostic (seven directories), the complete barrier median was 0.180 ms for one visual and 0.185 ms for 64, over 100 samples after 20 warmups each. These nested phase clocks are not paired incremental-cost or performance admission. `system_knowledge_directory_durability_20261015.json`.
+Knowledge directory barriers — Problem: file fsync followed by rename does not flush the containing directory entry. Decision: `file_durability` synchronizes changed source/asset directories and their owner/base ancestors through the already-existing durable application data root before metadata dispatch. Test overrides supply an equivalent existing anchor; a missing anchor refuses before file creation. Shared ancestors are deduplicated per call, with children before parents, including entries left by concurrent/failed creators. There is no process cache, new worker, persistent registry or additional file copy. A real native publication of 64 visual files plus one source performs five directory flushes; all bytes and metadata survive normal close/reopen. This verifies the ordering/batching contract, not power-loss behavior. On platforms without `O_DIRECTORY`, the prior file-fsync/rename path remains and this stronger guarantee is unverified. Alternatives rejected: file fsync alone misses rename durability; per-image ancestor flushing repeats identical barriers; swallowing directory errors can commit dangling evidence. Directory faults and controls stop before metadata entry and preserve previous files. Verify directory-durability and native publication tests. In the separate-root native diagnostic (seven directories), the complete barrier median was 0.180 ms for one visual and 0.185 ms for 64, over 100 samples after 20 warmups each. These nested phase clocks are not paired incremental-cost or performance admission. `system_knowledge_directory_durability_20261015.json`.
 
 ## Native loose-block read cost
 
@@ -1190,7 +1190,7 @@ A client-latency verdict therefore needs a quiet volume; rerun on a dedicated
 host from each variant's checkout with that checkout's certified engine:
 
 ```sh
-python3 scripts/tofudb_load_test.py --root <non-tmpfs dir>/<leg> --engine <certified tofu-db> \
+python3 packages/tofu-db/tests/bench_suite.rs --root <non-tmpfs dir>/<leg> --engine <certified tofu-db> \
     --reuse-seed --scales 1,5 --duration 300 --run-id <leg>   # legs A B A B, same seed copy
 ```
 
@@ -1778,7 +1778,7 @@ The complete JSON-safe request freezes before the first enqueue: owner, conversa
 
 Launch configuration survives restart. Problem: `delivery.json` exists only after a first publication attempt, so a result that the restart sweep recovers (finished while the server was down, or reattached and finished later) has no frozen configuration. Published empty, its collective wake runs on the server default model without the launching turn's project: the project tools leave the wire while the transcript still uses them, and every command that turn launches inherits the empty configuration. Decision: `record.json` stores the JSON-safe completion configuration at launch and restart delivery publishes with it; an existing `delivery.json` still wins. Records written before this change carry none and still publish an empty configuration. Alternatives rejected: re-resolving the conversation's saved settings at wake loses per-turn overrides and adds a settings dependency to the registry; freezing the whole envelope at launch is impossible because the result does not exist yet. Spec: `tests/::test_restart_recovered_completion_wakes_with_the_launch_config`.
 
-Permanent versus retryable publication failure. Problem: both backends refuse `queue.enqueue` with `database_not_found` unless the owner's active conversation exists. A completion addressed to a headless request label (`/api/v1/chat/completions` mints `api-…` for inline-message tasks), a never-persisted session label or a deleted conversation was retried forever: an ERROR with traceback every five minutes, a record that every restart resurrected, and a batch fence that never cleared. Decision: the registry (`packages/tofu-tasks/` `deliver_completion`) classifies every publication. A refusal is owner-absent only when the owner-scoped `conversation.get` also returns null (lib/background_command_delivery.py `owner_absence`); an unanswered read, a present owner, storage unavailability, timeouts and lost ACKs stay `failed` and keep the backoff above. Owner absence becomes final only when no live flow can still create the conversation: the launching task is no longer live and `OWNER_CREATION_GRACE_S` (600 s, a fixed deadline) has passed since that was first observed, because a launcher may persist its conversation after its task returns (Feishu runs `run_task_sync` first, then `create_turn_pair(allowCreate)`). A record recovered after restart is final at once, since its launcher and creation flows ended with the old process; overlapping recovery sweeps skip, so one sweep owns a record. Settlement happens once per result: `delivery_status=undeliverable`, one WARNING with the reason, frozen bytes released and the record directory removed exactly like a delivered or headless result, so neither maintenance nor restart retries it and the conversation batch fence treats it as settled. Headless request tasks no longer reach this path: they are created without a saved conversation and start no deferred work ([Headless API](contracts/HEADLESS_API.md)). The result itself stays pollable under the ordinary completed-history retention; after a restart `poll` answers from the conversation's durable receipt or the unsettled record ([Run continuity](RUN_CONTINUITY.md#a-background-handle-outlives-its-process-only-through-its-durable-receipt)). Trash counts as absent: delete already discards queued receipts and restore never revives runtime work (`contracts/conversation_lifecycle_v1.yaml`). Alternatives rejected: treating every `database_not_found` as final drops completions whose owner is created just after the refusal or after the launching task returns; parking until the conversation appears needs a creation hook across owners and keeps never-created labels forever; a durable undeliverable tombstone or retained record has no reader or retention owner; a retry-count or age limit alone would also discard deliveries during long storage outages. Specs: the owning crate's test suite.
+Permanent versus retryable publication failure. Problem: both backends refuse `queue.enqueue` with `database_not_found` unless the owner's active conversation exists. A completion addressed to a headless request label (`/api/v1/chat/completions` mints `api-…` for inline-message tasks), a never-persisted session label or a deleted conversation was retried forever: an ERROR with traceback every five minutes, a record that every restart resurrected, and a batch fence that never cleared. Decision: the registry (`packages/tofu-tasks/` `deliver_completion`) classifies every publication. A refusal is owner-absent only when the owner-scoped `conversation.get` also returns null (packages/tofu-core-rs/src/engine/tools/command_background_wake.rs `owner_absence`); an unanswered read, a present owner, storage unavailability, timeouts and lost ACKs stay `failed` and keep the backoff above. Owner absence becomes final only when no live flow can still create the conversation: the launching task is no longer live and `OWNER_CREATION_GRACE_S` (600 s, a fixed deadline) has passed since that was first observed, because a launcher may persist its conversation after its task returns (Feishu runs `run_task_sync` first, then `create_turn_pair(allowCreate)`). A record recovered after restart is final at once, since its launcher and creation flows ended with the old process; overlapping recovery sweeps skip, so one sweep owns a record. Settlement happens once per result: `delivery_status=undeliverable`, one WARNING with the reason, frozen bytes released and the record directory removed exactly like a delivered or headless result, so neither maintenance nor restart retries it and the conversation batch fence treats it as settled. Headless request tasks no longer reach this path: they are created without a saved conversation and start no deferred work ([Headless API](contracts/HEADLESS_API.md)). The result itself stays pollable under the ordinary completed-history retention; after a restart `poll` answers from the conversation's durable receipt or the unsettled record ([Run continuity](RUN_CONTINUITY.md#a-background-handle-outlives-its-process-only-through-its-durable-receipt)). Trash counts as absent: delete already discards queued receipts and restore never revives runtime work (`contracts/conversation_lifecycle_v1.yaml`). Alternatives rejected: treating every `database_not_found` as final drops completions whose owner is created just after the refusal or after the launching task returns; parking until the conversation appears needs a creation hook across owners and keeps never-created labels forever; a durable undeliverable tombstone or retained record has no reader or retention owner; a retry-count or age limit alone would also discard deliveries during long storage outages. Specs: the owning crate's test suite.
 
 
 `queue.list` retains legacy array modes. Background application reads use
@@ -2201,7 +2201,7 @@ restore, prune) and `backup_copy.rs` (graph copy).
   Neither the helper nor manifest custody proves recovery of the actual epoch,
   the latest acknowledged write frontier, or production disaster recovery.
   the owning crate's test suite covers both framings, missing/conflicting
-  evidence and shell refusal; `test_exact_backup_restore.py` follows both receipt
+  evidence and shell refusal; `test_exact_backup_restore` follows both receipt
   paths on a synthetic older cut and retains default/latest and prune refusal.
   The retired standalone offline handoff consistency fixture (archived in Git history)
   used generated metadata to reject cross-identity substitutions and missing graph,
@@ -2751,8 +2751,8 @@ WAL demand ownership — Problem: maintenance estimates and stat failures fenced
 writes. Decision: remove resource-admission hooks; observe watermarks.
 Alternatives: larger watermarks still refuse valid writes; dropping WAL tails
 or weakening fsync loses durable state; shadow publication failure cannot
-silently select an older authority. Verify `test_storage_fastpath.py` and
-`test_sqlite_writer_watchdog.py`: 32 real FULL-fsync commits create 2,554,432 WAL
+silently select an older authority. Verify `test_storage_fastpath` and
+`test_sqlite_writer_watchdog`: 32 real FULL-fsync commits create 2,554,432 WAL
 bytes above the former 1 MiB refusal threshold in 9.47 ms, then all 32 payloads
 recover after local loss. This measures local commits, not volume throughput. A physical SQLITE_FULL before
 BEGIN still fails without executing the handler or retrying blindly. Closing
@@ -3340,7 +3340,7 @@ the first failure:
    rescheduled pod even though the mount table reports a local block
    filesystem.
 2. Medium. From a shell that carries the production `LD_PRELOAD` and
-   `LIBBGFS_*` environment, run `python3 benchmarks/storage_medium_probe.py
+   `LIBBGFS_*` environment, run `python3 benchmarks/storage_medium_probe
    <scratch-dir>` on the candidate and on DolphinFS in alternating rounds.
    Then restore a backup into a disposable authority on DolphinFS and run
    `tofu-db serve --data-dir <copy> --owner-id <id> --fastpath-dir <base>
@@ -3479,7 +3479,7 @@ WAL pages equalled the primary-key index's byte for byte: 778 KB per Turn, 4.8%
 of the authority's bytes (`.eval-runs/write-amp-20261113/results/ATTRIBUTION.md`).
 
 **Decision:**
-- Fresh authorities create none of the five (`schema.py`,
+- Fresh authorities create none of the five (`schema`,
   `DUPLICATE_KEY_INDEX_NAMES`).
 - Established authorities keep writing them until the explicit offline index
   transition (`scripts/ --offline --no-vacuum --confirm`)
@@ -3643,7 +3643,7 @@ scanner is pinned by its own negative controls). Message text is never
 evidence: a raw `OutOfMemory` with a bound's exact wording classifies as
 `other`. The bound's literal is a `&'static str`, so the wire message cannot
 echo request bytes; retryable refusals keep echoing the code, which
-lib/raw_archive.py relies on to pause capture. No limit value changed. The
+packages/tofu-db/src/history_payload.rs relies on to pause capture. No limit value changed. The
 Python client already keeps non-retryable `database_resource_exhausted` out of
 its replay loop; `is_resource_bound_refusal` shrinks a conversation read page
 on that code. The

@@ -1,6 +1,6 @@
 //! Native Rust implementation of `tofu-sql-authority deep-clean`
-//! (replaces `scripts/storage_deep_clean.py`, `offline_compaction_archive_maintenance.py`,
-//! `offline_task_result_maintenance.py`, and `offline_maintenance.py`).
+//! (replaces `packages/tofu-xtask/src`, `offline_compaction_archive_maintenance`,
+//! `offline_task_result_maintenance`, and `offline_maintenance`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};

@@ -1,25 +1,25 @@
 //! Pure-Rust domain engine for Cluster F:
-//!   - `lib/qr.py` (terminal QR art detector, corner-finder validator, grayscale PNG encoder, signature)
-//!   - `lib/credentials_vault.py` (name/hint/meta/env-var/index/plan/revision/pypirc helpers)
-//!   - `lib/secret_envelope.py` (secret hint, binding builders, envelope verification)
-//!   - `lib/code_server_excludes.py` & `lib/json_store.py` (string-aware JSONC stripper, excludes merge)
-//!   - `lib/model_registration.py` (pricing normalization, model entry normalization, routing cost)
-//!   - `lib/request_parser.py` (proxy JSON percent-unquoting, unknown-key guard, typed field extractors)
-//!   - `lib/media_attachments.py` (budget, source URL, ref projection, bounded chunks, model block formatting)
-//!   - `lib/api_response.py` & `lib/api_v4.py` (RFC 7807 v4 problem derivation, passthrough body, path rewrite, envelope)
-//!   - `lib/utils.py` (LLM JSON repair engine, bracket-match fix, safe_float)
-//!   - `lib/css_bundler.py` (string/comment-aware CSS minifier + content hash)
-//!   - `lib/event_envelope.py` (execution clock validation, envelope stamp/strip/readability)
-//!   - `lib/error_fingerprint.py` (8-rule volatile token normalizer)
-//!   - `lib/branch_meta.py` (branch title regex classifier)
-//!   - `lib/ui_nav.py` (navigation target markdown directory builder)
-//!   - `lib/human_gate_contract.py` (request ID / declared choice / answered round / answer preservation)
-//!   - `lib/shutdown_marker.py` (marker classifier, clean/drained transition, boot ring, storm detector)
-//!   - `lib/env_health.py` (PEP 503 canonical name, ext suffix parser, duplicate/shadow analyzer)
-//!   - `lib/response_assets.py` (rich response block semantic validator)
-//!   - `lib/settings_panels.py` (nav button/marker stripper, marker finder, fragment injector)
-//!   - `lib/safe_fetch.py` (IP public classifier & URL syntax/allow-list precheck)
-//!   - `lib/paper_identity.py`, `lib/image_mime.py`, `lib/pptx_translator.py`
+//!   - `packages/tofu-core-utils/src` (terminal QR art detector, corner-finder validator, grayscale PNG encoder, signature)
+//!   - `packages/tofu-front-rs/host/src/routes/credentials.rs` (name/hint/meta/env-var/index/plan/revision/pypirc helpers)
+//!   - `packages/tofu-front-rs/host/src/routes/fernet.rs` (secret hint, binding builders, envelope verification)
+//!   - `packages/tofu-core-utils/src` & `packages/tofu-core-utils/src/json_store.rs` (string-aware JSONC stripper, excludes merge)
+//!   - `packages/tofu-core-utils/src` (pricing normalization, model entry normalization, routing cost)
+//!   - `packages/tofu-front-rs/host/src/routes/mod.rs` (proxy JSON percent-unquoting, unknown-key guard, typed field extractors)
+//!   - `packages/tofu-core-rs/src/engine/serve/attachment_input.rs` (budget, source URL, ref projection, bounded chunks, model block formatting)
+//!   - `packages/tofu-front-rs/host/src/routes/envelopes.rs` & `packages/tofu-front-rs/host/src/routes/envelopes.rs` (RFC 7807 v4 problem derivation, passthrough body, path rewrite, envelope)
+//!   - `packages/tofu-core-utils/src` (LLM JSON repair engine, bracket-match fix, safe_float)
+//!   - `packages/tofu-core-utils/src` (string/comment-aware CSS minifier + content hash)
+//!   - `packages/tofu-contracts/src/generated_events_v1.rs` (execution clock validation, envelope stamp/strip/readability)
+//!   - `packages/tofu-core-utils/src` (8-rule volatile token normalizer)
+//!   - `packages/tofu-core-utils/src` (branch title regex classifier)
+//!   - `packages/tofu-core-utils/src` (navigation target markdown directory builder)
+//!   - `packages/tofu-core-utils/src` (request ID / declared choice / answered round / answer preservation)
+//!   - `packages/tofu-manager/src` (marker classifier, clean/drained transition, boot ring, storm detector)
+//!   - `packages/tofu-core-utils/src` (PEP 503 canonical name, ext suffix parser, duplicate/shadow analyzer)
+//!   - `packages/tofu-core-utils/src/artifacts` (rich response block semantic validator)
+//!   - `frontend/src/settings-panels` (nav button/marker stripper, marker finder, fragment injector)
+//!   - `packages/tofu-core-utils/src/network_auth` (IP public classifier & URL syntax/allow-list precheck)
+//!   - `packages/tofu-core-utils/src`, `packages/tofu-core-utils/src`, `packages/tofu-core-utils/src`
 
 #![forbid(unsafe_code)]
 
@@ -65,7 +65,7 @@ fn coerce_f64_opt(v: Option<&Value>) -> Option<f64> {
 }
 
 // ============================================================================
-// 1. lib/qr.py
+// 1. packages/tofu-core-utils/src
 // ============================================================================
 
 const QR_FINDER: [[u8; 7]; 7] = [
@@ -379,7 +379,7 @@ pub fn qr_value_to_matrix(v: &Value) -> Vec<Vec<u8>> {
 }
 
 // ============================================================================
-// 2. lib/credentials_vault.py
+// 2. packages/tofu-front-rs/host/src/routes/credentials.rs
 // ============================================================================
 
 fn vault_name_re() -> &'static Regex {
@@ -622,7 +622,7 @@ pub fn vault_parse_pypirc_password(content: &str) -> Option<String> {
 }
 
 // ============================================================================
-// 3. lib/secret_envelope.py
+// 3. packages/tofu-front-rs/host/src/routes/fernet.rs
 // ============================================================================
 
 pub fn secret_env_hint(value: &str) -> String {
@@ -729,7 +729,7 @@ pub fn secret_env_verify(envelope: &Value, expected: &Value, kind: &str) -> Core
 }
 
 // ============================================================================
-// 4. lib/code_server_excludes.py & lib/json_store.py (_strip_jsonc)
+// 4. packages/tofu-core-utils/src & packages/tofu-core-utils/src/json_store.rs (_strip_jsonc)
 // ============================================================================
 
 fn trailing_comma_re() -> &'static Regex {
@@ -871,7 +871,7 @@ pub fn jsonc_compute_merge(user_settings: &Value, canonical_source: &Value) -> V
 }
 
 // ============================================================================
-// 5. lib/model_registration.py
+// 5. packages/tofu-core-utils/src
 // ============================================================================
 
 fn mr_err(msg: impl Into<String>) -> CoreError {
@@ -1148,7 +1148,7 @@ pub fn mr_routing_cost_per_1k(
 }
 
 // ============================================================================
-// 6. lib/request_parser.py
+// 6. packages/tofu-front-rs/host/src/routes/mod.rs
 // ============================================================================
 
 pub fn rp_decode_proxy_json_value(value: &str) -> String {
@@ -1315,7 +1315,7 @@ pub fn rp_extract_bool(
 }
 
 // ============================================================================
-// 7. lib/media_attachments.py
+// 7. packages/tofu-core-rs/src/engine/serve/attachment_input.rs
 // ============================================================================
 
 const MEDIA_DOC_TEXT_CAP: i64 = 48_000;
@@ -1678,7 +1678,7 @@ pub fn media_mcp_image_plan(
 }
 
 // ============================================================================
-// 8. lib/api_response.py & lib/api_v4.py
+// 8. packages/tofu-front-rs/host/src/routes/envelopes.rs & packages/tofu-front-rs/host/src/routes/envelopes.rs
 // ============================================================================
 
 const V4_RECEIPT_KEYS: &[&str] = &[
@@ -1837,7 +1837,7 @@ pub fn api_v4_success_envelope(data: &Value, request_id: &str, server_time_ms: i
 }
 
 // ============================================================================
-// 9. lib/utils.py (repair_json, _bracket_match_fix, safe_float)
+// 9. packages/tofu-core-utils/src (repair_json, _bracket_match_fix, safe_float)
 // ============================================================================
 
 pub fn utils_bracket_match_fix(s: &str) -> String {
@@ -2126,7 +2126,7 @@ pub fn utils_safe_float(v: &Value, default: &Value) -> Value {
 }
 
 // ============================================================================
-// 10. lib/css_bundler.py
+// 10. packages/tofu-core-utils/src
 // ============================================================================
 
 pub fn css_minify(src: &str) -> String {
@@ -2206,7 +2206,7 @@ pub fn css_bundle_content(src: &str) -> Value {
 }
 
 // ============================================================================
-// 11. lib/event_envelope.py
+// 11. packages/tofu-contracts/src/generated_events_v1.rs
 // ============================================================================
 
 const EVENT_FORMAT_VERSION: i64 = 1;
@@ -2320,7 +2320,7 @@ pub fn ev_validate_stream(payloads: &Value) -> CoreResult<Vec<Value>> {
 }
 
 // ============================================================================
-// 12. lib/error_fingerprint.py
+// 12. packages/tofu-core-utils/src
 // ============================================================================
 
 fn fp_url_re() -> &'static Regex {
@@ -2422,7 +2422,7 @@ pub fn error_fingerprint(text: &str, exc_type: &str) -> String {
 }
 
 // ============================================================================
-// 13. lib/branch_meta.py
+// 13. packages/tofu-core-utils/src
 // ============================================================================
 
 fn branch_patterns() -> &'static [(Regex, &'static str)] {
@@ -2456,7 +2456,7 @@ pub fn branch_classify_title(title: &Value) -> Value {
 }
 
 // ============================================================================
-// 14. lib/ui_nav.py
+// 14. packages/tofu-core-utils/src
 // ============================================================================
 
 pub fn ui_nav_build_directory(doc: &Value) -> String {
@@ -2555,7 +2555,7 @@ pub fn ui_nav_build_directory(doc: &Value) -> String {
 }
 
 // ============================================================================
-// 15. lib/human_gate_contract.py
+// 15. packages/tofu-core-utils/src
 // ============================================================================
 
 pub fn hg_require_request_id(value: &Value, field: &str) -> CoreResult<String> {
@@ -2708,7 +2708,7 @@ pub fn hg_preserve_guidance_answers(previous: &Value, candidate: &Value) -> Valu
 }
 
 // ============================================================================
-// 16. lib/shutdown_marker.py
+// 16. packages/tofu-manager/src
 // ============================================================================
 
 const CLEAN_REASONS: &[&str] = &["manual", "signal", "restart", "memory_recycle"];
@@ -2877,7 +2877,7 @@ pub fn shutdown_is_restart_storm(
 }
 
 // ============================================================================
-// 17. lib/env_health.py
+// 17. packages/tofu-core-utils/src
 // ============================================================================
 
 fn eh_canon_re() -> &'static Regex {
@@ -3015,7 +3015,7 @@ pub fn eh_correlate_issues(dupes: &Value, shadows: &Value) -> Vec<Value> {
 }
 
 // ============================================================================
-// 18. lib/response_assets.py (validate_rich blocks)
+// 18. packages/tofu-core-utils/src/artifacts (validate_rich blocks)
 // ============================================================================
 
 fn cit_bad_chars_re() -> &'static Regex {
@@ -3262,7 +3262,7 @@ pub fn rich_resp_validate_blocks(blocks: &Value) -> CoreResult<Value> {
 }
 
 // ============================================================================
-// 19. lib/settings_panels.py
+// 19. frontend/src/settings-panels
 // ============================================================================
 
 fn sp_marker_re() -> &'static Regex {
@@ -3300,7 +3300,7 @@ pub fn sp_strip_tab(html: &str, tab: &str, kind: &str) -> Value {
 }
 
 // ============================================================================
-// 20. lib/safe_fetch.py (IP public classifier matching Python ipaddress.is_global)
+// 20. packages/tofu-core-utils/src/network_auth (IP public classifier matching Python ipaddress.is_global)
 // ============================================================================
 
 fn ipv4_is_public(ip: Ipv4Addr) -> bool {
@@ -3388,7 +3388,7 @@ pub fn safe_fetch_ip_is_public(ip_string: &str) -> bool {
 }
 
 // ============================================================================
-// 21. lib/paper_identity.py, lib/image_mime.py, lib/pptx_translator.py
+// 21. packages/tofu-core-utils/src, packages/tofu-core-utils/src, packages/tofu-core-utils/src
 // ============================================================================
 
 fn paper_hash_re() -> &'static Regex {

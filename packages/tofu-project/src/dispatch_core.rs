@@ -1,9 +1,9 @@
 //! Pure-Rust `lib/project_dispatch/` core domain modules:
-//! - `acceptance.py` (numbered acceptance checks, verdicts, counts)
-//! - `accounting.py` (conserved physical model/tool occurrence ledger & folding)
-//! - `scope.py` (canonical project-relative paths, profile validation, tool arg path extraction)
-//! - `dependencies.py` (prerequisite DAG validation, reachability, status reduction)
-//! - `history.py` & `pending_wakes.py` (history cursors, provenance, wake routing keys)
+//! - `acceptance` (numbered acceptance checks, verdicts, counts)
+//! - `accounting` (conserved physical model/tool occurrence ledger & folding)
+//! - `scope` (canonical project-relative paths, profile validation, tool arg path extraction)
+//! - `dependencies` (prerequisite DAG validation, reachability, status reduction)
+//! - `history` & `pending_wakes` (history cursors, provenance, wake routing keys)
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -101,7 +101,7 @@ fn is_strict_int(v: &Value) -> Option<i64> {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Acceptance (`acceptance.py`)
+//  Acceptance (`acceptance`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn acc_own_checks(arguments: &Value) -> ProjectResult<Vec<String>> {
@@ -247,7 +247,7 @@ pub fn acc_counts(checks_len: usize, results: &[Value]) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Accounting (`accounting.py`)
+//  Accounting (`accounting`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn acct_record_model_event(
@@ -661,7 +661,7 @@ pub fn acct_holder_consumption(holder: &Value) -> (i64, i64, bool) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Scope (`scope.py`)
+//  Scope (`scope`)
 // ═══════════════════════════════════════════════════════════════════
 
 const RUNTIME_TREES: &[&str] = &["data", "logs", "uploads"];
@@ -1130,7 +1130,7 @@ pub fn scope_file_target_check(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Dependencies (`dependencies.py`)
+//  Dependencies (`dependencies`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn dep_check_graph(assignments: &[Value], limit: usize, selected: bool) -> ProjectResult<()> {
@@ -1267,7 +1267,7 @@ pub fn dep_reachable(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  History & Pending Wakes (`history.py`, `pending_wakes.py`)
+//  History & Pending Wakes (`history`, `pending_wakes`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn hist_parse_cursor(cursor: &Value, prefix: &str) -> ProjectResult<Value> {

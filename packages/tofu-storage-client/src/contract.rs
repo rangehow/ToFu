@@ -151,7 +151,7 @@ fn integer(value: &Value) -> i64 {
     value.as_i64().expect("contract integer")
 }
 
-/// `lib/agent_core/storage_errors.py::ERROR_CODES` (the stable taxonomy) plus
+/// `packages/tofu-core-rs/src` (the stable taxonomy) plus
 /// the tool-result query failures it derives from its contract.
 const STABLE_ERROR_CODES: &[&str] = &[
     "database_not_found",
@@ -284,7 +284,7 @@ fn build() -> Contract {
     private_conversation_setting_keys.insert(text(
         &lifecycle["conversationExecutionWitness"]["configKey"],
     ));
-    // lib/conversation_sync/settings_policy.py private wire slots:
+    // packages/tofu-conversation-sync/src private wire slots:
     // the durable declaration and wire-baseline stores have no public contract field.
     private_conversation_setting_keys.insert("_mcpWireDeclarations".to_owned());
     private_conversation_setting_keys.insert("_toolWireBaseline".to_owned());

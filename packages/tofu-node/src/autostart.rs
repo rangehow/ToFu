@@ -1,6 +1,6 @@
 //! Per-user login startup of the Tofu desktop app across Linux, macOS, and Windows.
 //!
-//! Single Rust authority replacing `desktop/autostart.py`'s OS-specific code:
+//! Single Rust authority replacing `desktop/autostart`'s OS-specific code:
 //! - Linux: XDG autostart `.desktop` entry (`$XDG_CONFIG_HOME/autostart/tofu-agent.desktop`
 //!   or `$HOME/.config/autostart/tofu-agent.desktop`), written atomically with mode `0600`.
 //! - macOS: LaunchAgent plist (`$HOME/Library/LaunchAgents/com.tofu.agent.plist`),
@@ -110,7 +110,7 @@ pub fn macos_entry_path(home: &Path) -> PathBuf {
         .join(format!("{LABEL}.plist"))
 }
 
-/// Double-layer XDG `.desktop` `Exec=` argument quoting matching `desktop/autostart.py`.
+/// Double-layer XDG `.desktop` `Exec=` argument quoting matching `desktop/autostart`.
 pub fn desktop_quote(value: &str) -> Result<String, AutostartError> {
     if value.contains('\n') || value.contains('\r') {
         return Err(AutostartError::Value(

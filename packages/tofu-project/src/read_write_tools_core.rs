@@ -1,5 +1,5 @@
 //! Pure-Rust filesystem, formatting, validation, and planning helpers for
-//! `read_tools.py`, `write_tools/_ops.py`, and `tools.py`.
+//! `read_tools`, `write_tools/_ops`, and `tools`.
 //!
 //! Zero `unsafe`, zero new crates.
 
@@ -1090,7 +1090,7 @@ pub fn wt_format_edit_file_report(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  tools.py
+//  tools
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn tl_create_directory(abs_parent: &str, name: &str, is_forbidden: bool) -> Value {

@@ -1,5 +1,5 @@
 //! Lazy-admitting, instance-bound native checkpoint RPC service
-//! (`lib/storage_authority_sql/native_checkpoint_service.py`).
+//! (`packages/tofu-sql-authority/src`).
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex};

@@ -1,5 +1,5 @@
 //! Native Rust handlers for API v4 artifact metadata, preview & lifecycle routes
-//! (mirrors `routes/api_v1/artifacts.py` + `lib/artifacts/{core,presentation_preview}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/artifacts/{core,presentation_preview}.py`):
 //! - `GET` / `HEAD` `/api/v4/artifacts` (supports `?conv=` and `?limit=`)
 //! - `GET` / `HEAD` `/api/v4/artifacts/{artifact_id}`
 //! - `GET` / `HEAD` `/api/v4/artifacts/{artifact_id}/versions`

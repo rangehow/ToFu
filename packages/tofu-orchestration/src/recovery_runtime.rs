@@ -43,7 +43,7 @@ fn compact_json_utf8_len(value: &Value) -> usize {
     serde_json::to_string(value).map_or(0, |s| s.len())
 }
 
-// ── Execution Journal helpers (execution_journal.py) ────────────────────
+// ── Execution Journal helpers (execution_journal) ────────────────────
 
 pub fn build_begin_events(
     definition: &Value,
@@ -164,7 +164,7 @@ pub fn verify_reconciled_record(admission: &Value, record: &Value) -> Result<(),
     Ok(())
 }
 
-// ── Invocation Recovery helpers (invocation_recovery.py) ────────────────
+// ── Invocation Recovery helpers (invocation_recovery) ────────────────
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_completion_candidate(
@@ -334,7 +334,7 @@ pub fn validate_actor_binding(
     Ok(binding)
 }
 
-// ── Invocation Frontier helpers (invocation_frontier.py) ────────────────
+// ── Invocation Frontier helpers (invocation_frontier) ────────────────
 
 #[allow(clippy::too_many_arguments)]
 pub fn validate_actor_frontier_inputs(
@@ -544,7 +544,7 @@ pub fn validate_pending_file_tools(
     Ok(origin)
 }
 
-// ── Continuation helpers (continuation.py) ──────────────────────────────
+// ── Continuation helpers (continuation) ──────────────────────────────
 
 pub fn build_human_request(
     run_id: &str,
@@ -773,7 +773,7 @@ pub fn plan_expire_wait(last_event: &Value, now_ts: f64) -> Value {
     })
 }
 
-// ── Continuity helpers (continuity.py) ──────────────────────────────────
+// ── Continuity helpers (continuity) ──────────────────────────────────
 
 pub fn auto_resume_enabled(raw: &str) -> bool {
     !matches!(

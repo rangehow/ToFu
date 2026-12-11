@@ -103,7 +103,7 @@ const EDIT_FAILURE_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /* Mirror of the edit-failure taxonomy stamped server-side
-   (lib/project_mod/write_tools/_ops.py EK_*): every edit-surface failure
+   (packages/tofu-project/src EK_*): every edit-surface failure
    carries one of these kinds as a bracketed tag on its `[N] FAIL` line. The
    card renders the tag as a per-category chip so the repair move is visible
    at a glance; the full model-facing reason stays on the row tooltip and in

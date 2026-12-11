@@ -1,6 +1,6 @@
 //! Pure-Rust execution, parsing, classification, and formatting engines for
-//! `checkout_landing.py`, `branch_landing.py`, `merge_queue.py`, `lanes.py`,
-//! and `stale_residue.py`.
+//! `checkout_landing`, `branch_landing`, `merge_queue`, `lanes`,
+//! and `stale_residue`.
 //!
 //! Zero `unsafe`, zero new crates.
 

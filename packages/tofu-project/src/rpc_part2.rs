@@ -1135,7 +1135,7 @@ pub fn dispatch_op_part2(
             )
         })()),
 
-        // ── ignore_coverage (tree_index_coverage.py) ─────────────────────
+        // ── ignore_coverage (tree_index_coverage) ─────────────────────
         "cov_compile_rules" => Some((|| {
             let data = ignore_coverage::decode_b64_bytes(req_str(payload, "data_b64")?)?;
             let strip = opt_usize(payload, "strip", 0);
@@ -1211,7 +1211,7 @@ pub fn dispatch_op_part2(
             Ok(Value::Bool(ignore_coverage::git_bool(&raw)))
         })()),
 
-        // ── journal_core (journal.py) ────────────────────────────────────
+        // ── journal_core (journal) ────────────────────────────────────
         "journal_split_entries" => Some((|| {
             let text = req_str(payload, "text")?;
             let (header, entries) = journal_core::split_entries(text);
@@ -1248,7 +1248,7 @@ pub fn dispatch_op_part2(
             Ok(journal_core::plan_rotation(text, threshold, keep_bytes).unwrap_or(Value::Null))
         })()),
 
-        // ── toolchains_core (toolchains.py) ──────────────────────────────
+        // ── toolchains_core (toolchains) ──────────────────────────────
         "tc_is_temporary" => Some((|| {
             let path = req_str(payload, "path")?;
             let tmp_roots = vec_strings(payload, "tmp_roots");
@@ -1296,7 +1296,7 @@ pub fn dispatch_op_part2(
             Ok(Value::Array(toolchains_core::status(root, &tmp_roots)?))
         })()),
 
-        // ── shell_find_core (shell_find.py) ──────────────────────────────
+        // ── shell_find_core (shell_find) ──────────────────────────────
         "shell_find_walk" => Some((|| {
             let base = req_str(payload, "base")?;
             let root = req_str(payload, "root")?;
@@ -1329,7 +1329,7 @@ pub fn dispatch_op_part2(
             .unwrap_or(Value::Null))
         })()),
 
-        // ── context_core (indexer.py + instructions.py) ──────────────────
+        // ── context_core (indexer + instructions) ──────────────────
         "ctx_within_git_tree" => Some((|| {
             let path = req_str(payload, "path")?;
             Ok(Value::Bool(context_core::within_git_tree(path)))

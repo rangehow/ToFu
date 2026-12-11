@@ -307,7 +307,7 @@ pub fn identity_int(value: &Value) -> Option<i64> {
     }
 }
 
-/// `lib/logging_pkg/log_record_values.py::bound_text`.
+/// `packages/tofu-front-rs/host/src/routes/logs`.
 pub fn bound_text(text: &str, max_chars: usize) -> String {
     let limit = max_chars.max(128);
     let chars: Vec<char> = text.chars().collect();
@@ -330,7 +330,7 @@ pub fn bound_text(text: &str, max_chars: usize) -> String {
     format!("{head_text}{marker}{tail_text}")
 }
 
-/// `lib/logging_pkg/log_record_values.py::text_value`.
+/// `packages/tofu-front-rs/host/src/routes/logs`.
 pub fn text_value(value: &Value, max_chars: Option<usize>) -> String {
     let s = py_str(value);
     match max_chars {
@@ -339,7 +339,7 @@ pub fn text_value(value: &Value, max_chars: Option<usize>) -> String {
     }
 }
 
-/// `lib/tool_results/tool_round_identity.py::_identity_text`.
+/// `packages/tofu-core-rs/src/tools_catalog`.
 pub fn identity_text(value: Option<&Value>) -> String {
     let Some(v) = value else {
         return String::new();
@@ -363,7 +363,7 @@ pub fn identity_text(value: Option<&Value>) -> String {
     }
 }
 
-/// `lib/tool_results/tool_round_identity.py::execution_identity`.
+/// `packages/tofu-core-rs/src/tools_catalog`.
 pub fn execution_identity(value: &Value) -> (String, String) {
     let Some(map) = value.as_object() else {
         return (String::new(), String::new());
@@ -379,7 +379,7 @@ pub fn execution_identity(value: &Value) -> (String, String) {
     (identity_text(attempt), identity_text(task))
 }
 
-/// `lib/tool_results/tool_round_identity.py::execution_llm_round`.
+/// `packages/tofu-core-rs/src/tools_catalog`.
 pub fn execution_llm_round(value: &Value) -> Option<Value> {
     let map = value.as_object()?;
     let raw = map.get("llmRound")?;
@@ -395,7 +395,7 @@ pub fn execution_llm_round(value: &Value) -> Option<Value> {
     None
 }
 
-/// `lib/tool_results/tool_rejection.py::tool_rejection_descriptor`.
+/// `packages/tofu-core-rs/src/tools_catalog`.
 pub fn tool_rejection_descriptor(source: &Value) -> Option<Map<String, Value>> {
     let map = source.as_object()?;
     for field in ["rejection", "_rejected", "rejected"] {
@@ -420,13 +420,13 @@ pub fn tool_rejection_descriptor(source: &Value) -> Option<Map<String, Value>> {
     None
 }
 
-/// `lib/tool_results/tool_rejection.py::is_unavailable_tool_rejection`.
+/// `packages/tofu-core-rs/src/tools_catalog`.
 pub fn is_unavailable_tool_rejection(source: &Value) -> bool {
     tool_rejection_descriptor(source)
         .is_some_and(|desc| desc.get("kind").and_then(Value::as_str) == Some("hallucinated"))
 }
 
-/// `lib/model_routing/route_snapshot.py::legacy_route_snapshot`.
+/// `packages/tofu-model-routing/src`.
 pub fn legacy_route_snapshot(model_id: &str, provider_id: &str, route_id: &str) -> Value {
     let mid = py_strip(model_id);
     let pid = py_strip(provider_id);
@@ -460,7 +460,7 @@ pub fn py_round_i64(x: f64) -> i64 {
     x.round_ties_even() as i64
 }
 
-/// `lib/attachments.py::canonical_image_ref`.
+/// `packages/tofu-core-utils/src`.
 pub fn canonical_image_ref(value: &Value) -> String {
     let Some(s) = value.as_str() else {
         return String::new();
@@ -474,7 +474,7 @@ pub fn canonical_image_ref(value: &Value) -> String {
     }
 }
 
-/// `lib/task_replay/persistence_projection.py::trim_tool_round_for_persist`.
+/// `packages/tofu-turn-lifecycle/src`.
 pub fn trim_tool_round_for_persist(round: &Value) -> (Value, bool) {
     let Some(map) = round.as_object() else {
         return (round.clone(), false);

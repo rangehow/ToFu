@@ -1,5 +1,5 @@
 //! Pure-Rust scanner heuristics, safe path resolution, and multi-root config
-//! policy helpers (`lib/project_mod/scanner.py`, `lib/project_mod/config.py`).
+//! policy helpers (`packages/tofu-project/src`, `packages/tofu-project/src`).
 
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;

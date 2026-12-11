@@ -1,4 +1,4 @@
-//! `turn_search_sources.py`: bounded owner-scoped search readers; SQL selects
+//! `turn_search_sources`: bounded owner-scoped search readers; SQL selects
 //! messages, never transcripts.
 //!
 //! Python raises `ValueError(reason)` for malformed/oversized/changed

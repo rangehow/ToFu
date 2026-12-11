@@ -1,4 +1,4 @@
-//! Structural message-list fixes (`lib/llm_sanitize/_messages.py`).
+//! Structural message-list fixes (`packages/tofu-core-utils/src/llm_sanitize`).
 
 use std::collections::HashMap;
 

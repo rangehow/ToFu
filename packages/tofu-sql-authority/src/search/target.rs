@@ -1,4 +1,4 @@
-//! `turn_search_projection.py` storage half: the projection write helpers
+//! `turn_search_projection` storage half: the projection write helpers
 //! (`_apply_turn_to_session` …) and `LocalSQLiteTurnSearchTarget`, the
 //! host-local disposable SQLite with corruption recovery and demand readers.
 

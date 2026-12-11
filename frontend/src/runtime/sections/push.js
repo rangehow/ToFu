@@ -415,7 +415,7 @@ const _push = (() => {
   /* Per-socket correlation id, minted once per connect attempt.
    *
    * A browser `WebSocket` cannot set custom headers, so the id rides a QUERY
-   * PARAM instead of `X-Request-ID` (server.py::_resolve_inbound_rid honors
+   * PARAM instead of `X-Request-ID` (tofu-server::_resolve_inbound_rid honors
    * both channels, so it is one id space across transports). Reconnects mint
    * a FRESH id on purpose: each socket is its own session in the log, and
    * reusing one id across reconnects would merge unrelated lifetimes.

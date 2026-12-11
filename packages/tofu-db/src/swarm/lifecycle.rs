@@ -1,6 +1,6 @@
 //! Exact-run Swarm lifecycle: durable run receipts, writer-epoch fences and
-//! exact teardown, mirroring the SQL authority (`_runs.py`,
-//! `_swarm_admission.py`, `_swarm_teardown.py`) so both backends settle
+//! exact teardown, mirroring the SQL authority (`_runs`,
+//! `_swarm_admission`, `_swarm_teardown`) so both backends settle
 //! identically. A run receipt is tenant-global keyed by the SHA-256 of its run
 //! id (the SQL `swarm_run_lifecycle.run_identity` BLOB primary key); reads stay
 //! owner fenced. A per-swarm-key index supports the legacy "key requires exact

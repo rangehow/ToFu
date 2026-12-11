@@ -1,4 +1,4 @@
-//! `lib/llm/anthropic_outbound/_sse.py` `AnthropicSSETranslator`: Anthropic
+//! `packages/tofu-core-rs/src/engine` `AnthropicSSETranslator`: Anthropic
 //! Messages events → OpenAI chat chunks.
 
 use std::collections::hash_map::Entry;

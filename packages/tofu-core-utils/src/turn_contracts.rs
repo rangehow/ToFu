@@ -1,9 +1,9 @@
 //! Pure-Rust ports of Cluster A turn-contract modules:
-//! - `lib/plan_contract.py`
-//! - `lib/background_command_projection.py`
-//! - `lib/turn_initiation.py`
-//! - `lib/turn_image_transport.py`
-//! - `lib/turn_trace_contract.py`
+//! - `packages/tofu-turn-lifecycle/src`
+//! - `packages/tofu-core-rs/src/engine/tools/command_background_wake.rs`
+//! - `packages/tofu-front-rs/host/src/routes/conversations_ext`
+//! - `packages/tofu-core-utils/src`
+//! - `packages/tofu-core-utils/src`
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +19,7 @@ use crate::pycompat::{
 };
 
 // ============================================================================
-// 1. plan_contract.py
+// 1. plan_contract
 // ============================================================================
 
 pub const MAX_PROPOSED_PLAN_CHARS: usize = 64_000;
@@ -170,7 +170,7 @@ pub fn plan_execution_model_prompt(value: &Value) -> CoreResult<String> {
 }
 
 // ============================================================================
-// 2. background_command_projection.py
+// 2. background_command_projection
 // ============================================================================
 
 pub const BG_COMMAND_MAX_LEN: usize = 2000;
@@ -439,7 +439,7 @@ pub fn normalize_handoff_round(round_record: &Map<String, Value>) -> Map<String,
 }
 
 // ============================================================================
-// 3. turn_initiation.py
+// 3. turn_initiation
 // ============================================================================
 
 pub const INITIATOR_UNKNOWN: &str = "unknown";
@@ -740,7 +740,7 @@ pub fn check_require_human_turn(turn: &Value, has_user_id: bool) -> CoreResult<b
 }
 
 // ============================================================================
-// 4. turn_image_transport.py
+// 4. turn_image_transport
 // ============================================================================
 
 pub const MAX_TURN_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -817,7 +817,7 @@ pub fn legacy_turn_image_payload_desc(image: &Value) -> Option<LegacyImageDesc> 
 }
 
 // ============================================================================
-// 5. turn_trace_contract.py
+// 5. turn_trace_contract
 // ============================================================================
 
 pub const TRACE_CONTRACT_VERSION: i64 = 1;

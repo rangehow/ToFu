@@ -6,9 +6,9 @@ Python tree; Rust owners embed this crate directly.
 
 | Rust | Historical Python owner |
 |---|---|
-| `src/tokenize.rs` | `_tokenize.py`: `_tokenize`, `_cjk_tokens` |
-| `src/score.rs` | `_score.py`: `_score_token_documents`, `score_items`, `TokenCorpusIndex` |
-| `src/search.rs` + `src/python.rs` | `_search.py`: `filter_relevant_memories`, `_score_corpus` |
+| `src/tokenize.rs` | `_tokenize`: `_tokenize`, `_cjk_tokens` |
+| `src/score.rs` | `_score`: `_score_token_documents`, `score_items`, `TokenCorpusIndex` |
+| `src/search.rs` + `src/python.rs` | `_search`: `filter_relevant_memories`, `_score_corpus` |
 
 Ranking, tie-breaking, Unicode/case tokenization, empty-input passthrough and
 the zero-score document contract are unchanged. The BM25 `k1`/`b` values and
@@ -31,14 +31,14 @@ PYTHONPATH="$TMPDIR/stage:$PWD" .venv/bin/python3 -c \
 ## Verification
 
 ```sh
-PYTHONPATH="$TMPDIR/stage:$PWD" .venv/bin/python3 -m pytest -q \
-  tests/memory/test_relevance_native_parity.py \
-  tests/memory/test_relevance_cjk.py \
-  tests/memory/test_memory_search_streaming.py \
-  tests/memory/test_memory_prefetch_corpus_index.py
+PYTHONPATH="$TMPDIR/stage:$PWD" .venv/bin/cargo test --locked --offline
+  packages/tofu-memory/src \
+  packages/tofu-memory/src \
+  packages/tofu-memory/src \
+  packages/tofu-memory/src
 ```
 
-`tests/memory/test_relevance_native_parity.py` compares the native path with
+`packages/tofu-memory/src` compares the native path with
 the `_python_*` oracle over the existing corpora plus seeded random
 CJK/Latin/mixed text.
 
@@ -46,7 +46,7 @@ CJK/Latin/mixed text.
 
 ```sh
 PYTHONPATH="$TMPDIR/stage:$PWD" .venv/bin/python3 \
-  packages/tofu-memory/bench/bench_relevance.py
+  packages/tofu-memory/bench/bench_relevance
 ```
 
 Measured oracle-vs-native latency and the acceptance result are in

@@ -1,5 +1,5 @@
 //! Compile one frozen paper source tree into an immutable receipt
-//! (`lib/paper/builds/compiler.py::compile_snapshot`, target `desktop`).
+//! (`packages/tofu-paper/src`, target `desktop`).
 //!
 //! Owns the latexmk run (through `process`), the TeX log diagnostics, the
 //! advisory citation audit, SyncTeX normalization and the receipt the Home

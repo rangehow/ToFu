@@ -1,7 +1,7 @@
 //! Native Rust handlers for API v4 conversation, compaction, queue & turn routes:
-//! - `GET` / `HEAD` `/api/v4/conversations` (mirrors `routes/conversations.py:list_convs`)
-//! - `GET` / `HEAD` `/api/v4/conversations/search` (mirrors `routes/conversations_search.py`)
-//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}` (mirrors `routes/conversations.py:get_conv`)
+//! - `GET` / `HEAD` `/api/v4/conversations` (mirrors `packages/tofu-front-rs/host/src/routes/conversations.rs`)
+//! - `GET` / `HEAD` `/api/v4/conversations/search` (mirrors `packages/tofu-front-rs/host/src/routes`)
+//! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}` (mirrors `packages/tofu-front-rs/host/src/routes/conversations.rs`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/preview`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/export` (Markdown transcript or bounded text reference)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversationId}/sync` (owned settled and active snapshots, including the browser reference view)
@@ -195,7 +195,7 @@ fn settings_vocabulary() -> &'static SettingsVocabulary {
         let mut private_keys = tofu_storage_client::contract::contract()
             .private_conversation_setting_keys
             .clone();
-        // Matches `lib/conversation_sync/settings_policy.py:PRIVATE_CONVERSATION_SETTING_KEYS`.
+        // Matches `packages/tofu-conversation-sync/src`.
         private_keys.insert("_portableImport".to_owned());
         SettingsVocabulary {
             catalog_keys,
@@ -933,7 +933,7 @@ fn parse_window_args(params: &BTreeMap<String, Vec<String>>) -> (i64, Option<i64
     (window, before)
 }
 
-// ── Metadata & document projection (mirrors routes/conversations.py) ──
+// ── Metadata & document projection (mirrors packages/tofu-front-rs/host/src/routes/conversations.rs) ──
 
 pub(super) fn public_settings(settings: Option<&Value>, sidebar: bool) -> Value {
     let vocab = settings_vocabulary();
@@ -1152,7 +1152,7 @@ pub(super) async fn get_document(
     }
 
     // Complete read: single RPC when it fits, else rev-pinned windowed stitching
-    // matching `lib/conversations/repository.py:ConversationRepository.get_complete`.
+    // matching `packages/tofu-front-rs/host/src/routes/conversations.rs.get_complete`.
     let mut full_payload = Map::new();
     full_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     full_payload.insert("user_id".to_owned(), Value::from(user_id));
@@ -1305,8 +1305,8 @@ pub(super) async fn get_document(
 
 async fn live_busy_conversation_ids(routes: &NativeRoutes, user_id: i64) -> BTreeSet<String> {
     // Best-effort durable-worker active conversation lookup matching
-    // `routes/conversations.py:_live_busy_conversation_ids` +
-    // `lib/durable_worker/activity.py:list_active_conversation_tasks`.
+    // `packages/tofu-front-rs/host/src/routes/conversations.rs` +
+    // `packages/tofu-core-utils/src`.
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(user_id));
     payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));

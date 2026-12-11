@@ -1,5 +1,5 @@
 //! DurableStore over the single storage.v2 client. Payloads follow
-//! turn_lifecycle.py and tasks_pkg/persistence_store.py; application projection
+//! turn_lifecycle and tasks_pkg/persistence_store; application projection
 //! and scheduled-turn admission remain explicit borrowed host authorities.
 
 use std::collections::{BTreeSet, HashMap};

@@ -1,5 +1,5 @@
 //! Offline and single-shot SQLite maintenance CLI commands
-//! (`lib/storage_authority_sql/cli.py`), reusing the Rust authority's
+//! (`packages/tofu-sql-authority/src`), reusing the Rust authority's
 //! `ProjectLease`, `Backend`, `backup`, `fastpath`, and `mount` owners.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -713,7 +713,7 @@ pub fn resolve_readonly_sqlite_authority_info(data_dir: &Path) -> Result<Resolve
 }
 
 /// Fail-closed read-only SQLite authority discovery
-/// (`lib/storage_authority_sql/offline.py::resolve_readonly_sqlite_authority`).
+/// (`packages/tofu-sql-authority/src`).
 /// Never writes and never creates any directory or database file.
 pub fn resolve_readonly_sqlite_authority(data_dir: &Path) -> Result<PathBuf, StorageError> {
     resolve_readonly_sqlite_authority_info(data_dir).map(|resolved| resolved.path)
@@ -725,7 +725,7 @@ pub use crate::maintenance_deep_clean::{
 pub use crate::maintenance_inspect::inspect_conversation;
 
 /// Read-only `integration.status` projection from the persisted SQLite
-/// authority (`lib/project_mod/offline_integration.py::readonly_status`).
+/// authority (`packages/tofu-project/src`).
 /// Never writes, never runs migrations, and never creates a database.
 pub fn integration_status(data_dir: &Path, user_id: i64, project_root: &str) -> Result<Value, StorageError> {
     if user_id < 1 {

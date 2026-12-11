@@ -902,7 +902,7 @@ fn pg_wire_parameterized_types_sqlstate_mapping_and_tx_recovery() {
     assert_eq!(conn.tx_status, TxStatus::Idle);
     assert_eq!(conn.execute("UPDATE t SET x = $1", &[SqlValue::Integer(2)]).unwrap(), 3);
 
-    // Verify full SQLSTATE -> StorageError taxonomy parity with adapters/postgres.py.
+    // Verify full SQLSTATE -> StorageError taxonomy parity with adapters/postgres.
     for (state, code, retryable) in [
         ("40001", "database_busy", true),
         ("40P01", "database_busy", true),

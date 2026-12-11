@@ -155,7 +155,7 @@ fn sniff_image_mime_suffix(bytes: &[u8]) -> Option<(&'static str, &'static str)>
     }
 }
 
-/// Build Volcengine Ark Seedream T2I / I2I request body (matches `zahT3/china/gen/ark.py`).
+/// Build Volcengine Ark Seedream T2I / I2I request body (matches `zahT3/china/gen/ark`).
 pub fn build_ark_seedream_body(
     wire_model: &str,
     prompt: &str,

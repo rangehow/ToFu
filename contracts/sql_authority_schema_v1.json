@@ -1,6 +1,6 @@
 {
  "format": "tofu.sql-authority-schema.v1",
- "generatedBy": "packages/tofu-xtask/src/sql_authority.rs",
+ "generatedBy": "packages/tofu-xtask/src/storage_operations.rs",
  "source": "packages/tofu-sql-authority/src/schema.rs",
  "schemaVersion": 73,
  "tables": [

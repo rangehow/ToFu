@@ -2,7 +2,7 @@
 //!
 //! The Python oracle uses `re` `\w`/`\s` and `str` predicates, which follow
 //! the interpreter's bundled Unicode database. Tables are generated from that
-//! interpreter (`scripts/gen_unicode_tables.py`), so classification does not
+//! interpreter (`packages/tofu-xtask/src`), so classification does not
 //! drift with the Rust standard library's Unicode version.
 
 use std::cmp::Ordering;

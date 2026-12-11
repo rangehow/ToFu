@@ -40,7 +40,7 @@ use super::provider_adapters::ProviderVendor;
 use super::provider_wire::ParsedHttpUrl;
 use super::resident::constant_time_eq;
 
-/// `lib/model_routing/domain.py::CONTRACT_VERSION`.
+/// `packages/tofu-model-routing/src`.
 pub const MODEL_ROUTING_CONTRACT_VERSION: &str = "tofu.model-routing/v2";
 /// `lib/model_routing/repository._SECRET_PURPOSE`.
 const SECRET_PURPOSE: &str = "model-routing-credential";
@@ -51,7 +51,7 @@ const SECRET_ENVELOPE_VERSION: i64 = 1;
 const SECRET_KEY_ENVIRONMENT: &str = "TOFU_SECRET_ENCRYPTION_KEY";
 /// Personal key file name under the configuration directory.
 const SECRET_KEY_FILE: &str = ".secret_encryption.key";
-/// `lib/model_routing/credential_envelope.py::ENVELOPE_FORMAT`.
+/// `packages/tofu-model-routing/src`.
 const CREDENTIAL_ENVELOPE_FORMAT: &str = "tofu.credential-secret/v1";
 /// `lib/secret_envelope._binding`: record IDs hold 1..=256 characters.
 const MAX_RECORD_ID_CHARS: usize = 256;
@@ -984,7 +984,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 }
             };
 
-        // 2. Enumerate & score authorized candidates (matching candidate_compiler.py).
+        // 2. Enumerate & score authorized candidates (matching candidate_compiler).
         struct Candidate<'a> {
             rank: (u8, u64, u64, u64, String, String, String),
             provider_id: String,
@@ -1783,7 +1783,7 @@ fn decode_credential_secret(
     }
 }
 
-/// Open a `lib/secret_envelope.py` Fernet-sealed secret with strict ownership binding.
+/// Open a `packages/tofu-front-rs/host/src/routes/fernet.rs` Fernet-sealed secret with strict ownership binding.
 pub fn open_secret(
     ciphertext: &str,
     owner_user_id: u64,
@@ -1833,7 +1833,7 @@ pub fn open_secret(
     }
 }
 
-/// Seal a `lib/secret_envelope.py`-compatible Fernet secret (useful for tests
+/// Seal a `packages/tofu-front-rs/host/src/routes/fernet.rs`-compatible Fernet secret (useful for tests
 /// and verifying interoperability with `tofu_storage_client::ModelRoutingKnownSecrets`).
 pub fn seal_secret(
     plaintext: &str,

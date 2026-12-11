@@ -1,20 +1,20 @@
 //! Pure storage retry and observed-service deadline decisions.
 //!
 //! Python remains the authority for every table here:
-//! - `lib/storage/retry.py`: `TRANSIENT_STORAGE_CODES`,
+//! - `packages/tofu-storage-client/src`: `TRANSIENT_STORAGE_CODES`,
 //!   `DEFAULT_TRANSIENT_DELAYS_S` and the bounded transient-retry loop.
-//! - `lib/storage/deadline_policy.py`: the bounded service-time window,
+//! - `packages/tofu-storage-client/src`: the bounded service-time window,
 //!   its nearest-rank quantile, and `storage_write_deadline`.
 //! - The attempt-classification table shared by the storage clients
-//!   (`lib/storage/client.py::_call`, `_native.run_storage_retry_loop` and
-//!   `lib/storage/v2_client.py::_call`): transient code + retryable flag,
+//!   (`packages/tofu-storage-client/src`, `_native.run_storage_retry_loop` and
+//!   `packages/tofu-storage-client/src`): transient code + retryable flag,
 //!   command replay only with a pre-dispatch proof, the 50 ms default hint,
 //!   the 0.05 s remaining-budget floor, and the busy/availability growth.
 //!
 //! This module is decision-only: it owns no clock, no sleeping, no RNG and no
 //! I/O. Callers supply the attempt index, the remaining aggregate budget and
 //! the jitter fraction, which keeps every branch replayable by
-//! `tests/storage/test_storage_policy_native_parity.py` and by the crate's own
+//! `packages/tofu-storage-client/tests` and by the crate's own
 //! unit tests. It adds no Python binding, backend selector or runtime cutover;
 //! Python stays the authority for every table.
 
@@ -221,7 +221,7 @@ pub fn transient_answer(code: &str, retryable: bool) -> bool {
     (retryable || code == "database_timeout") && is_transient_storage_code(code)
 }
 
-/// Command replay safety (`v2_client.py::_call`): a pre-dispatch proof, busy
+/// Command replay safety (`v2_client::_call`): a pre-dispatch proof, busy
 /// flow control, an authority deadline that aborted pre-commit, a frame-boundary
 /// close whose receipt replay is safe, or a classified availability failure.
 pub fn command_replay_safe(
@@ -326,13 +326,13 @@ pub fn transient_retry_backoff(
     delays.get(attempt as usize).copied()
 }
 
-/// `v2_client.py` busy-command growth: 2 ms doubling to 250 ms.
+/// `v2_client` busy-command growth: 2 ms doubling to 250 ms.
 pub fn busy_command_delay(attempt: u32) -> f64 {
     (BUSY_COMMAND_BASE_DELAY_SECONDS * 2f64.powi(attempt.min(MAX_BACKOFF_EXPONENT) as i32))
         .min(BUSY_COMMAND_MAX_DELAY_SECONDS)
 }
 
-/// `v2_client.py` availability growth: the first retry keeps the server hint,
+/// `v2_client` availability growth: the first retry keeps the server hint,
 /// then 0.5 s doubling to the 8 s cap.
 pub fn availability_delay(attempt: u32, retry_after_ms: Option<u64>) -> f64 {
     if attempt >= 1 {
@@ -553,7 +553,7 @@ pub fn storage_write_deadline(
 }
 
 /// Compose one stage's budget from its own limit and the caller's remaining
-/// deadline (`checkpoint_control.py`, the commit watches): the stage gets the
+/// deadline (`checkpoint_control`, the commit watches): the stage gets the
 /// smaller of the two, and `None` means the stage must not start.
 pub fn compose_stage_budget(stage_limit_seconds: f64, remaining_seconds: f64) -> Option<f64> {
     if stage_limit_seconds > 0.0 && remaining_seconds > 0.0 {

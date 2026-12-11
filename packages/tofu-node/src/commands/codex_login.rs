@@ -1,7 +1,7 @@
 //! Permission-gated, access-only Codex login snapshot (`codex_login_read`).
-//! Port of `lib/desktop_agent/_codex_login.py`,
-//! `lib/oauth/codex_local_login.py::read_local_login(refresh=True)` and the
-//! parts of `lib/oauth/codex_command_login.py` that read uses.
+//! Port of `packages/tofu-node/src`,
+//! `packages/tofu-oauth/src(refresh=True)` and the
+//! parts of `packages/tofu-oauth/src` that read uses.
 //!
 //! No caller-supplied paths, shell commands, logout or secret-file writes:
 //! the only param is the expected `account_id`. On POSIX the installed Codex
@@ -12,7 +12,7 @@
 //! Results carry the access token only, never the refresh token; failures
 //! are fixed non-secret `shared_login_issue` codes.
 //!
-//! Native protocol bounds (from `codex_command_login.py`): 4 s per exchange,
+//! Native protocol bounds (from `codex_command_login`): 4 s per exchange,
 //! a cold start budget learned per launcher environment within [4 s, 30 s];
 //! a start that times out at the ceiling refuses that launcher's cold starts
 //! for 60 s. Successful native metadata is reused for 30 s and serves as a
@@ -432,7 +432,7 @@ fn file_login(
     Ok(out)
 }
 
-// ── the native Codex command (`codex_command_login.py`) ─────────────────────
+// ── the native Codex command (`codex_command_login`) ─────────────────────
 
 /// What native Codex reported: its authoritative home and login policy.
 #[derive(Clone, Debug)]

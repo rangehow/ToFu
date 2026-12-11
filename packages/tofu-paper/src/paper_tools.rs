@@ -1,5 +1,5 @@
 //! Paper tool execution planning, epoch assembly, result budgeting, usage metering,
-//! and runtime task field builders (`tools.py`, `agent_usage.py`, `*_runtime.py`).
+//! and runtime task field builders (`tools`, `agent_usage`, `*_runtime.py`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -1859,7 +1859,7 @@ pub fn build_paper_tool_round_done(payload: &Value) -> PaperResult<Value> {
     }))
 }
 
-// ── Agent Usage Metering (`agent_usage.py`) ──────────────────────────────────
+// ── Agent Usage Metering (`agent_usage`) ──────────────────────────────────
 
 const USAGE_TEMPLATE_KEYS: &[(&str, &str)] = &[
     ("version", "str"),

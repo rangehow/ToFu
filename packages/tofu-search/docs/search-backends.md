@@ -195,7 +195,7 @@ provenance, and report failures and coverage gaps alongside successes.
 Free search stays the default: without gateway configuration nothing below
 runs. A deployment that owns a billing key for a search gateway (one JSON
 endpoint fronting several commercial search APIs) can add those indexes as
-first-class engines. `search/engines/gateway.py` speaks the gateway's
+first-class engines. `search/engines/gateway` speaks the gateway's
 "universal-search v1" wire format: `POST {query, isFast, timeout, sources, topK}`
 with `Authorization: Bearer <key>`, answering
 `{status, data: {code, msg, results[]}}`.

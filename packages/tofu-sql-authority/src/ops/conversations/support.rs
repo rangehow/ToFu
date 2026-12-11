@@ -1,13 +1,13 @@
 //! Private ports of the turn/projection helpers the conversation and archive
 //! handlers share with other domains:
 //!
-//! - `operations_pkg/_turns_core.py` (`_turn_public`, `_turn_public_metadata`,
+//! - `operations_pkg/_turns_core` (`_turn_public`, `_turn_public_metadata`,
 //!   `_mark_turn_search_projection_dirty`); shared owner: turns
-//! - `turn_projection_head.py` (head state, base load, patch fold); shared owner: turns
-//! - `lib/turn_projection_patch.py::apply_projection_patch`; shared owner: turns
+//! - `turn_projection_head` (head state, base load, patch fold); shared owner: turns
+//! - `packages/tofu-core-utils/src/turn_projection.rs`; shared owner: turns
 //! - `lib/turn_verdict::normalize_turn_settlement` and the
 //!   `lib/error_envelope::make_envelope` kinds it emits; shared owner: turns
-//! - `operations_pkg/_raw_archives.py::_debit_stored_bytes_for_delete`; shared owner: turns
+//! - `operations_pkg/_raw_archives::_debit_stored_bytes_for_delete`; shared owner: turns
 //!
 //! The process-local `TurnProjectionCache` is a reconstructible accelerator
 //! and is not ported: every read reconstructs from durable rows.
@@ -97,7 +97,7 @@ pub fn load(value: &SqlValue) -> OpResult<Value> {
     codec::load(value)
 }
 
-// ── Turn-search dirty markers (`_turns_core.py`) ──────────────────────────
+// ── Turn-search dirty markers (`_turns_core`) ──────────────────────────
 
 const TURN_SEARCH_PROJECTION_NAME: &str = "turn_search.v1";
 
@@ -136,7 +136,7 @@ pub fn mark_conversation_search_projection_dirty(
     mark_turn_search_projection_dirty(session, "conversation", user_id, conversation_id)
 }
 
-// ── Raw-archive usage counter (`_raw_archives.py`) ────────────────────────
+// ── Raw-archive usage counter (`_raw_archives`) ────────────────────────
 
 const RAW_ARCHIVE_USAGE_META_KEY: &str = "raw_archive_stored_bytes";
 
@@ -179,7 +179,7 @@ pub fn debit_stored_bytes_for_delete(session: &Session<'_>, predicate: &str, val
     Ok(())
 }
 
-// ── Projection head (`turn_projection_head.py`) ───────────────────────────
+// ── Projection head (`turn_projection_head`) ───────────────────────────
 
 pub const PROJECTION_HEAD_MAX_PATCHES: i64 = 64;
 pub const PROJECTION_HEAD_MAX_PATCH_BYTES: i64 = 1024 * 1024;
@@ -268,7 +268,7 @@ pub fn projection_from_turn_row(session: &Session<'_>, row: &Row) -> OpResult<Va
     crate::ops::turns::head::projection_from_turn_row(session, row)
 }
 
-// ── Projection patch (`lib/turn_projection_patch.py`) ─────────────────────
+// ── Projection patch (`packages/tofu-core-utils/src/turn_projection.rs`) ─────────────────────
 
 pub const PROJECTION_PATCH_VERSION: i64 = 1;
 
@@ -470,7 +470,7 @@ pub fn normalize_turn_settlement(value: &Value, status: &str) -> Map<String, Val
     settlement
 }
 
-// ── Public turn documents (`_turns_core.py`) ──────────────────────────────
+// ── Public turn documents (`_turns_core`) ──────────────────────────────
 
 const TERMINAL_STATUSES: &[&str] = &["completed", "interrupted", "truncated", "failed", "superseded"];
 

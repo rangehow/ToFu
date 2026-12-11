@@ -1,7 +1,7 @@
-//! `operation_domains/archives.py`: compaction transcript archives
-//! (`operations_pkg/_archives.py`), durable model continuations
-//! (`_model_continuation.py`) and child invocation birth evidence
-//! (`_invocations.py`).
+//! `operation_domains/archives`: compaction transcript archives
+//! (`operations_pkg/_archives`), durable model continuations
+//! (`_model_continuation`) and child invocation birth evidence
+//! (`_invocations`).
 
 use serde_json::{json, Map, Value};
 
@@ -340,7 +340,7 @@ pub(super) fn archive_get(session: &Session<'_>, payload: &Payload) -> OpResult<
     Ok(archive_get_inner(session, payload, false)?.unwrap_or(Value::Null))
 }
 
-/// `operations_pkg/_archives.py::resume_selection_inputs`.
+/// `operations_pkg/_archives::resume_selection_inputs`.
 pub(crate) fn resume_selection_inputs(session: &Session<'_>, conversation_id: &str, user_id: i64) -> OpResult<Value> {
     let mut list_payload = Map::new();
     list_payload.insert("conversation_id".into(), Value::String(conversation_id.to_owned()));

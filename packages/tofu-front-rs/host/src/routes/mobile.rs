@@ -1,7 +1,7 @@
 //! Native Rust handlers for mobile APK / connect pages, link/QR builders,
 //! and native client support reports
-//! (mirrors `routes/api_v1/mobile.py` + `routes/api_v1/client_support.py` +
-//! `lib/client_report_store.py` + `lib/mobile_distribution/` + `lib/qr.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-front-rs/host/src/routes/client_support.rs` + `lib/mobile_distribution/` + `packages/tofu-core-utils/src`):
 //! - `GET` / `HEAD` `/api/v4/mobile/android/apk` (raw conditional/Range APK)
 //! - `GET` / `HEAD` `/api/v4/mobile/android/link` (credential-free URL + pure-Rust QR PNG)
 //! - `GET` / `HEAD` `/api/v4/mobile/android` (raw HTML page)

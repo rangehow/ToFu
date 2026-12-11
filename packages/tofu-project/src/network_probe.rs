@@ -1,4 +1,4 @@
-//! Pure-Rust port of `lib/project_mod/command_network_probe.py`:
+//! Pure-Rust port of `packages/tofu-project/src`:
 //! bounded HTTP-probe planner (`prepare_network_probe`), single transfer
 //! planner (`prepare_file_transfer`), shell stability check
 //! (`transfer_environment_stable`), and whole-script in-place transfer

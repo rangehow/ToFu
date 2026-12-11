@@ -1,5 +1,5 @@
 //! Native Rust handlers for API v4 channel reads and thread configuration
-//! mutations (mirrors `routes/api_v1/channels.py` + `lib/channels/*`):
+//! mutations (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/channels/*`):
 //! - `GET` / `HEAD` `/api/v4/channels/github`
 //! - `GET` / `HEAD` `/api/v4/channels/{wecom,qq,wechat}` (a waiting WeChat
 //!   login renders its QR payload as a native PNG data URI)
@@ -378,7 +378,7 @@ pub(crate) async fn handle(
     }
 }
 
-// ── Channel error responses (mirrors routes/api_v1/channels.py) ───────
+// ── Channel error responses (mirrors packages/tofu-front-rs/host/src/routes) ───────
 
 fn channel_error(
     method: &Method,

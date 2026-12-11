@@ -1,6 +1,6 @@
 //! Pure-Rust `lib/project_dispatch/` delegation & continuation state machines:
-//! - `delegation.py`
-//! - `continuation.py`
+//! - `delegation`
+//! - `continuation`
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -18,7 +18,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Delegation (`delegation.py`)
+//  Delegation (`delegation`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn del_resolve_model_candidates(
@@ -494,7 +494,7 @@ pub fn del_original_granter(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Continuation (`continuation.py`)
+//  Continuation (`continuation`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub const CONTINUATION_BRIEF_MARK: &str =

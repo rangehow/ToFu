@@ -34,7 +34,7 @@ TOFU_REDIS_URL_FILE=/run/secrets/tofu/redis-url
 TOFU_REPLICA_ID=<stable-pod-id>
 ```
 
-The process role maps to owners in lib/process_roles.py:
+The process role maps to owners in packages/tofu-core-utils/src:
 
 | Role | Owned work |
 |---|---|
@@ -105,7 +105,7 @@ acceptance gates in this runbook plus an explicit release change.
 The importer is plan-only by default and does not connect to PostgreSQL:
 
 ```bash
-python scripts/migrate_sqlite_to_postgres.py \
+cargo run --locked --offline -p tofu-xtask -- \
   --source data/tofu.db \
   --postgres-dsn-file /run/secrets/tofu/postgres-dsn \
   --report data/sqlite-to-postgres.report.json
@@ -115,7 +115,7 @@ Run the copy only inside the approved stop-write window, after the Sidecar and
 Web process are stopped:
 
 ```bash
-python scripts/migrate_sqlite_to_postgres.py \
+cargo run --locked --offline -p tofu-xtask -- \
   --source data/tofu.db \
   --postgres-dsn-file /run/secrets/tofu/postgres-dsn \
   --report data/sqlite-to-postgres.report.json \

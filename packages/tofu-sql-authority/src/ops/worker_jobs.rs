@@ -1,5 +1,5 @@
-//! `operation_domains/worker_jobs.py`: durable worker-job claims, leases,
-//! fencing, cancellation and settlement (`operations_pkg/_worker_jobs.py`).
+//! `operation_domains/worker_jobs`: durable worker-job claims, leases,
+//! fencing, cancellation and settlement (`operations_pkg/_worker_jobs`).
 //!
 //! The database is the task authority: every execution starts with
 //! `worker_job.claim_next` and every later write proves the returned fencing
@@ -47,7 +47,7 @@ const WORKER_JOB_COLUMNS: &str = "task_id, user_id, tenant_id, task_kind, payloa
      cancel_sequence, wake_sequence, cancel_requested_at_ms, cancel_reason, replay_cursor, \
      result_ref, error_json, created_at_ms, updated_at_ms, terminal_at_ms";
 
-/// `generated_worker_job_contract.py` (source `contracts/worker_job_lifecycle_v1.json`).
+/// `generated_worker_job_contract` (source `contracts/worker_job_lifecycle_v1.json`).
 const TERMINAL_STATUSES: &[&str] = &["succeeded", "failed", "cancelled"];
 const MAX_CLOCK_MS: i64 = 9_223_372_036_854_775_000;
 const WORKER_LEASE_MAX_NOW_MS: i64 = 9_223_372_036_854_475_000;
@@ -59,7 +59,7 @@ const MAX_ERROR_BYTES: usize = 64 * 1024;
 // Caller clocks are bounded observation/evidence, never lease authority.
 const MAX_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// `lib/automations/contract.py::RESERVED_WORKER_TASK_KINDS`.
+/// `packages/tofu-business-domains/src/automations`.
 fn reserved_task_kinds() -> &'static BTreeSet<String> {
     static KINDS: OnceLock<BTreeSet<String>> = OnceLock::new();
     KINDS.get_or_init(|| {

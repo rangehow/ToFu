@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 /* Contract between the jump registries and generated delivery markup: every
  * setting key must land on a real control of a real settings tab (panels are
- * generated — lib/settings_panels.py → static/settings_panels/ — so a renamed
+ * generated — frontend/src/settings-panels → static/settings_panels/ — so a renamed
  * id breaks jumps silently without this pin), and every page key must name a
  * routed entry point. `?raw` imports keep the check inside the vite graph —
  * node builtins are untyped under tsconfig.vite. */

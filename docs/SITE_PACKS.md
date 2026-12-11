@@ -22,12 +22,12 @@ Site- and company-specific logic historically lived in four unrelated shapes:
 
 - `packages/tofu-core-rs/src/tools_catalog/` hardcoded per-site hints in the `browser_site` tool
   description, leaking them into every user's every agent prompt.
-- lib/auth_sources.py hardcoded `DEFAULT_SOURCES` in Python.
+- packages/tofu-front-rs/host/src/routes/auth_sources.rs hardcoded `DEFAULT_SOURCES` in Python.
 - `packages/tofu-browser/` hardcoded built-in adapters (URLs, login flows,
   extraction JS) behind `_register_builtins()`.
 - static/provider_templates/meituan.json shipped company models to everyone.
 
-The opensource export scrubbed these file-by-file (`export_pkg/_sanitize.py`),
+The opensource export scrubbed these file-by-file (`export_pkg/_sanitize`),
 which treated symptoms: any new hardcoded reference silently became a scrub
 obligation. Meanwhile external users had no supported surface to internalize
 their own sites — including intranet systems reachable only from their browser
@@ -124,8 +124,8 @@ while its normalization step supported 30. A valid zero-scroll setting became
 four scrolls through a truth-value fallback. Mutable schema/step dictionaries
 could change after validation or escape through the public adapter description.
 
-Decision: `_contract.py` reads the machine contract; `_templates.py` shares one
-grammar between admission and rendering. `_inputs.py` prepares its existing
+Decision: `_contract` reads the machine contract; `_templates` shares one
+grammar between admission and rendering. `_inputs` prepares its existing
 defaults and projects every referenced numeric step budget into the operation's
 input schema using `allOf`. Authored constraints remain intact, including their
 required fields, stricter bounds and additional-property policy. Multiple steps
@@ -154,7 +154,7 @@ Alternatives rejected: interpreter-only refusal can occur after earlier writes;
 rewriting supplied values changes the requested operation; independently copied
 numeric limits drift between tool descriptions and execution; a new preflight
 hook would duplicate the adapter's existing JSON-schema admission boundary.
-Verify the owning crate's test suite, `test_browser_adapter_schema_ownership.py`, the public
+Verify the owning crate's test suite, `test_browser_adapter_schema_ownership`, the public
 site-pack API, native adapter/auth contracts and shipped bundle pipelines.
 
 ### Invocation scope and terminal failures
@@ -265,7 +265,7 @@ directories of a source checkout, then roots that installed distributions
 contribute through the `tofu.bundles` entry-point group
 ([`PUBLIC_CORE.md`](PUBLIC_CORE.md) D2). Kinds are `site_packs/`,
 `provider_templates/`, `search_gateways/` and `gateway_profiles/`
-(declared gateway quirks, lib/provider/gateway_profiles.py):
+(declared gateway quirks, packages/tofu-model-routing/src):
 
 ```
 bundles/meituan/
@@ -277,7 +277,7 @@ bundles/meituan/
 
 `bundles/meituan/` is included by the `internal`/`personal` export modes and
 excluded as one whole-directory rule by the `opensource` mode
-(`export_pkg/_lists.py`). The core tree — code, tests, fixtures, tool
+(`export_pkg/_lists`). The core tree — code, tests, fixtures, tool
 descriptions, docs examples — keeps zero references to company hosts, so the
 opensource sanitizer no longer has company references to scrub.
 
@@ -346,7 +346,7 @@ Adjacent loaders adopt the same three-layer shape:
 - **P1 — contract and engine (landed).** The v1 manifest contract; the
   `lib/site_packs/` loader (three layers, hot reload, skip-with-warning) and
   pipeline interpreter; pack-to-`SiteAdapter` projection so `invoke_adapter`,
-  health, and `site_tool.py` keep working unchanged; registry-generated tool
+  health, and `site_tool` keep working unchanged; registry-generated tool
   descriptions; the auth-source catalog projection.
 - **P2 — migration (landed).** Xiaohongshu runs as the core L1 pack;
   ModelPlaza/Friday, the sankuai SSO auth source, the meituan provider

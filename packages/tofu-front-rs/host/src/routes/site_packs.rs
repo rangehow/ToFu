@@ -1,5 +1,5 @@
 //! Native Rust handlers for three-layer site-pack management
-//! (mirrors `routes/api_v1/site_packs.py` + `lib/site_packs/_loader.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-browser/src`):
 //! - `GET` / `HEAD` `/api/v4/site-packs`
 //! - `DELETE` `/api/v4/site-packs/{pack_id}`
 //!
@@ -336,7 +336,7 @@ fn project_operation_input_schema(authored: &Value, raw_steps: &[Value]) -> Valu
 }
 
 /// Project loaded site packs into `SiteAdapter.public_dict()` rows sorted by `id`
-/// with offline health (mirrors `lib/browser/adapters.py:adapters_payload(client_id="")`).
+/// with offline health (mirrors `packages/tofu-browser/src(client_id="")`).
 pub(crate) fn load_offline_adapter_rows(routes: &NativeRoutes) -> Vec<Value> {
     let mut packs = load_packs(routes);
     packs.sort_by(|a, b| a.id.cmp(&b.id));
@@ -492,7 +492,7 @@ pub(crate) fn load_packs(routes: &NativeRoutes) -> Vec<LoadedSitePack> {
 }
 
 /// Project site-pack `auth` sections into `auth_sources` catalog entries
-/// (mirrors `lib/site_packs/_loader.py:pack_auth_catalog`).
+/// (mirrors `packages/tofu-browser/src`).
 pub(crate) fn pack_auth_catalog(routes: &NativeRoutes) -> Vec<Map<String, Value>> {
     let mut order: Vec<String> = Vec::new();
     let mut by_domain: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
@@ -583,7 +583,7 @@ fn is_valid_op_name(name: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Extract `{param}`, `{param|raw}`, `{param|floor:N}` placeholders matching `lib/site_packs/_templates.py`.
+/// Extract `{param}`, `{param|raw}`, `{param|floor:N}` placeholders matching `packages/tofu-browser/src`.
 fn extract_template_params(template: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     let bytes = template.as_bytes();
@@ -865,7 +865,7 @@ fn validate_step(step: &Value, depth: usize) -> Result<(), String> {
 }
 
 /// Validate a `tofu.site-pack/v1` manifest matching `contracts/site_pack_v1.schema.json`
-/// and `lib/site_packs/_manifest.py:_check_semantics`.
+/// and `packages/tofu-browser/src`.
 fn validate_site_pack_manifest(raw: &Map<String, Value>) -> Result<String, String> {
     if raw.is_empty() {
         return Err("body must be a site pack manifest object".to_owned());
@@ -1162,7 +1162,7 @@ fn validate_site_pack_manifest(raw: &Map<String, Value>) -> Result<String, Strin
             validate_step(s, 0)?;
         }
 
-        // Semantic checks matching `lib/site_packs/_manifest.py:_check_semantics`.
+        // Semantic checks matching `packages/tofu-browser/src`.
         let params: HashSet<String> = op
             .get("input_schema")
             .and_then(|s| s.get("properties"))

@@ -1,4 +1,4 @@
-//! Port of `search/dedup.py::canonical_url_key`: the cross-engine URL key.
+//! Port of `search/dedup::canonical_url_key`: the cross-engine URL key.
 
 use crate::{chars, pyurl};
 

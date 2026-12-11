@@ -1,5 +1,5 @@
 //! Native Rust handlers for ALL API v4 billing routes (13/13 = 100% of
-//! `routes/api_v1/billing.py` + `lib/billing/`):
+//! `packages/tofu-front-rs/host/src/routes` + `lib/billing/`):
 //! - `GET` / `HEAD` `/api/v4/billing/wallet`
 //! - `GET` / `HEAD` `/api/v4/billing/ledger`
 //! - `GET` / `HEAD` `/api/v4/billing/redeem-codes`

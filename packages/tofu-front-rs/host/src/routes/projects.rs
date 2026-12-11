@@ -1,7 +1,7 @@
 //! Native Rust handlers for project recent history, git-root hints, Project Brain
 //! projections & mutations, project coordinator bindings, coordinator reports,
 //! project mailbox message receipts, and coordinator request-budget reads
-//! (mirrors `routes/api_v1/project.py` + `routes/api_v1/project_brain.py` +
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes` +
 //! `lib/conversations/{project_brain,project_coordination,coordinator_reports,
 //! project_messages,coordinator_budget}.py`):
 //! - `GET` / `HEAD` / `POST` / `DELETE` `/api/v4/project/recent`
@@ -686,7 +686,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Mirror `lib/request_parser.py:decode_proxy_path_arg`.
+/// Mirror `packages/tofu-front-rs/host/src/routes/mod.rs`.
 fn decode_proxy_path_arg(query: Option<&str>, name: &str) -> String {
     let mut raw = query_param(query, name)
         .unwrap_or_default()
@@ -786,7 +786,7 @@ fn python_ascii_json_string(s: &str) -> String {
     out
 }
 
-/// Mirror `routes/api_v1/project_brain.py:_safe_route_error_response`.
+/// Mirror `packages/tofu-front-rs/host/src/routes`.
 pub(super) enum ProjectRouteError {
     BadRequest(String),
     Forbidden,

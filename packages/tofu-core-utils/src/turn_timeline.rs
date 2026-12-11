@@ -1,4 +1,4 @@
-//! Pure-Rust port of `lib/turn_activity_timeline.py`.
+//! Pure-Rust port of `packages/tofu-core-utils/src/turn_timeline.rs`.
 
 #![forbid(unsafe_code)]
 

@@ -1,9 +1,9 @@
 //! Native Phase 1 Rust SSE owner for `/api/v4/conversation-events`
 //! (multiplexed) and `/api/v4/conversations/{conversationId}/events` (single).
 //!
-//! Mirrors `routes/conversation_sync_v3.py`, `lib/conversation_sync/service.py`,
-//! `lib/conversation_sync/cursor.py`, `lib/conversation_sync/broker.py`, and
-//! `lib/conversation_sync/delivery_runtime.py` against `contracts/conversation_sync_v3.yaml`
+//! Mirrors `packages/tofu-front-rs/host/src/routes/conversations.rs`, `packages/tofu-conversation-sync/src`,
+//! `packages/tofu-conversation-sync/src`, `packages/tofu-conversation-sync/src`, and
+//! `packages/tofu-conversation-sync/src` against `contracts/conversation_sync_v3.yaml`
 //! and `contracts/storage_v2.json`.
 //!
 //! Design invariants:
@@ -79,7 +79,7 @@ const HEADER_LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id"
 
 static NEXT_SUB_ID: AtomicU64 = AtomicU64::new(1);
 
-// ── Cursor codec (byte-identical to lib/conversation_sync/cursor.py) ──
+// ── Cursor codec (byte-identical to packages/tofu-conversation-sync/src) ──
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplayPosition {
@@ -261,7 +261,7 @@ impl SyncStorageError {
         Self::new("database_protocol_error", message, false)
     }
 
-    /// Mirrors `routes/conversation_sync_v3.py:_DEGRADABLE_READ_FAILURES`.
+    /// Mirrors `packages/tofu-front-rs/host/src/routes/conversations.rs`.
     pub fn is_degradable_read_failure(&self) -> bool {
         self.retryable
             || matches!(
@@ -270,7 +270,7 @@ impl SyncStorageError {
             )
     }
 
-    /// Mirrors `lib/agent_core/storage_errors.py:http_status_for_storage_error`.
+    /// Mirrors `packages/tofu-core-rs/src`.
     pub fn http_status(&self) -> StatusCode {
         match self.code.as_str() {
             "database_not_found" => StatusCode::NOT_FOUND,
@@ -1179,7 +1179,7 @@ impl ConversationSse {
             return stream_stop_response(&subscription.close_reason());
         }
 
-        // Ownership/read probe mirrors `routes/conversation_sync_v3.py:1106`.
+        // Ownership/read probe mirrors `packages/tofu-front-rs/host/src/routes/conversations.rs`.
         match self
             .read_changes_page(
                 &parsed.conversation_id,
@@ -1389,7 +1389,7 @@ impl ConversationSse {
         let mut sequence = position.sequence;
         let mut delivered = delivered_cursor;
         let heartbeat_interval = self.config.heartbeat_interval;
-        // Confirm an idle subscription immediately, matching routes/conversation_sync_v3.py:900.
+        // Confirm an idle subscription immediately, matching packages/tofu-front-rs/host/src/routes/conversations.rs.
         let mut heartbeat_at = Instant::now();
         let mut storage_failures: u32 = 0;
 
@@ -2359,7 +2359,7 @@ fn parse_payload_options(
     })
 }
 
-/// Mirror `lib/request_parser.py:decode_proxy_json_value` for double-encoded
+/// Mirror `packages/tofu-front-rs/host/src/routes/mod.rs` for double-encoded
 /// IDE port-proxy query strings (`%5B...` -> `[...`).
 fn decode_proxy_json_value(raw: &str) -> String {
     let mut current = raw.to_owned();
@@ -2631,7 +2631,7 @@ fn parse_single_request(
         }
     };
 
-    // Last-Event-ID takes precedence over ?after= (matches routes/conversation_sync_v3.py:1069).
+    // Last-Event-ID takes precedence over ?after= (matches packages/tofu-front-rs/host/src/routes/conversations.rs).
     let last_event_id = headers
         .get(&HEADER_LAST_EVENT_ID)
         .and_then(|value| value.to_str().ok())

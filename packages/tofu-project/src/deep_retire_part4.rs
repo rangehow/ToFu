@@ -20,7 +20,7 @@ fn truthy_str(v: Option<&Value>) -> bool {
 }
 
 // ============================================================================
-// 1. project_dispatch/dependencies.py
+// 1. project_dispatch/dependencies
 // ============================================================================
 
 pub use tofu_contracts::project_dispatch::{
@@ -29,7 +29,7 @@ pub use tofu_contracts::project_dispatch::{
 };
 
 // ============================================================================
-// 2. project_dispatch/delegation.py
+// 2. project_dispatch/delegation
 // ============================================================================
 
 pub fn pd_del_extract_prior_policy(prior: &Value) -> Value {
@@ -305,7 +305,7 @@ pub fn pd_del_lead_source_payload(
 }
 
 // ============================================================================
-// 3. project_dispatch/service.py
+// 3. project_dispatch/service
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
@@ -522,7 +522,7 @@ pub fn pd_svc_plan_history_evidence(
 }
 
 // ============================================================================
-// 4. project_dispatch/continuation.py
+// 4. project_dispatch/continuation
 // ============================================================================
 
 pub fn pd_cont_check_observed(
@@ -931,7 +931,7 @@ pub fn pd_cont_worker_blocks_check(
 }
 
 // ============================================================================
-// 5. project_dispatch/shared_files.py
+// 5. project_dispatch/shared_files
 // ============================================================================
 
 pub fn pd_sf_check_candidate_workspace(
@@ -1029,7 +1029,7 @@ pub fn pd_sf_build_register_entry(
 }
 
 // ============================================================================
-// 6. project_dispatch/repository.py
+// 6. project_dispatch/repository
 // ============================================================================
 
 pub fn pd_repo_select_restart_resume(
@@ -1228,7 +1228,7 @@ pub fn pd_repo_check_source_turn(
 }
 
 // ============================================================================
-// 7. project_dispatch/admission.py
+// 7. project_dispatch/admission
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
@@ -1357,7 +1357,7 @@ pub fn pd_adm_workspace_unavailable_recovery(code: &str) -> String {
 }
 
 // ============================================================================
-// 8. project_mod/checkout_landing.py
+// 8. project_mod/checkout_landing
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
@@ -1566,7 +1566,7 @@ pub fn cl_finish_generated_steps(
 }
 
 // ============================================================================
-// 9. project_mod/green_spine.py
+// 9. project_mod/green_spine
 // ============================================================================
 
 pub fn gs_candidate_binaries(
@@ -1791,7 +1791,7 @@ pub fn gs_format_revert_result(
 }
 
 // ============================================================================
-// 10. project_mod/network_command.py
+// 10. project_mod/network_command
 // ============================================================================
 
 pub fn netcmd_classify_http_probe(
@@ -1966,7 +1966,7 @@ fn format_py_float(v: f64) -> String {
 }
 
 // ============================================================================
-// 11. project_mod/landing_verification.py
+// 11. project_mod/landing_verification
 // ============================================================================
 
 pub fn lv_classify_attribution(
@@ -2239,7 +2239,7 @@ pub fn lv_finalize_run(
 }
 
 // ============================================================================
-// 12. project_mod/read_tools.py
+// 12. project_mod/read_tools
 // ============================================================================
 
 pub fn rt_format_grep_timeout(
@@ -2370,7 +2370,7 @@ pub fn rt_check_attachment_error(
 }
 
 // ============================================================================
-// 13. project_mod/managed_repository.py
+// 13. project_mod/managed_repository
 // ============================================================================
 
 pub fn mr_error_payload(kind: &str, root: &str, detail: &str, step: &str) -> Value {
@@ -2493,7 +2493,7 @@ pub fn mr_finalize_boundaries(
 }
 
 // ============================================================================
-// 14. project_mod/modifications.py
+// 14. project_mod/modifications
 // ============================================================================
 
 pub fn mc_check_tail_growth(before: &[Value], after: &[Value]) -> Value {
@@ -2647,7 +2647,7 @@ pub fn mc_plan_undo_step(mod_val: &Value, target_exists: bool) -> Value {
 }
 
 // ============================================================================
-// 15. project_mod/branch_landing.py
+// 15. project_mod/branch_landing
 // ============================================================================
 
 pub fn bl_conflict_plan(partial_tree: &str, stage_records: &[String]) -> Value {
@@ -2753,7 +2753,7 @@ pub fn bl_verdict_dict(
 }
 
 // ============================================================================
-// 16. project_mod/workspace_lease.py
+// 16. project_mod/workspace_lease
 // ============================================================================
 
 pub fn wl_blocking_owners(
@@ -2866,7 +2866,7 @@ pub fn wl_build_admission_wait(
 }
 
 // ============================================================================
-// 17. project_mod/run_command.py
+// 17. project_mod/run_command
 // ============================================================================
 
 pub fn rc_credential_markers(credential_env: &Map<String, Value>) -> Value {
@@ -2939,7 +2939,7 @@ pub fn rc_filter_snapshot_targets(
 }
 
 // ============================================================================
-// 18. Final polish: lanes.py / delivery.py / task_delta_delivery.py helpers
+// 18. Final polish: lanes / delivery / task_delta_delivery helpers
 // ============================================================================
 
 pub fn ln_remove_precheck(
@@ -3353,7 +3353,7 @@ pub fn tdd_commit_entangled_result(
 }
 
 // ============================================================================
-// 19. segmented.py & tools.py final polish
+// 19. segmented & tools final polish
 // ============================================================================
 
 fn seg_record_identity<'a>(field: &str, record: &'a Map<String, Value>) -> Option<&'a str> {

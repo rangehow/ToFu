@@ -73,7 +73,7 @@ pub fn dumps(value: &Value) -> Vec<u8> {
 }
 
 /// `orjson.dumps(value, option=orjson.OPT_SORT_KEYS)`; also
-/// `lib/storage/protocol.py::canonical_json`.
+/// `packages/tofu-storage-client/src`.
 pub fn dumps_sorted(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
     write_value(&mut out, value, true);

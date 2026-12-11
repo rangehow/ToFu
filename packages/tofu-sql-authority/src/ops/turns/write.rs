@@ -1,4 +1,4 @@
-//! `operations_pkg/_turns_write.py`: turn/attempt creation, queue binding,
+//! `operations_pkg/_turns_write`: turn/attempt creation, queue binding,
 //! steer, settled append, attempt lifecycle and projection edits.
 
 use serde_json::{json, Value};
@@ -2474,7 +2474,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     Ok(Value::Object(result))
 }
 
-// ── storage/model_continuation.py::model_projections_equal ──────────────
+// ── storage/model_continuation::model_projections_equal ──────────────
 
 const DISPLAY_ONLY_FIELDS: &[&str] = &[
     "_showingTranslation",

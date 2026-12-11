@@ -1,6 +1,6 @@
 //! Node-local config: node ID per host, joined servers, share roots.
 //!
-//! Port of `lib/desktop_agent/config.py` on the same file
+//! Port of `packages/tofu-node/src` on the same file
 //! (`TOFU_DESKTOP_CONFIG`, else `~/.tofu/desktop_agent.json`) with the same
 //! locking (`flock` on `<path>.lock`, as `lib/json_store.update_json_atomic`)
 //! and the same per-host slots, so Python and Rust nodes can share one file
@@ -528,7 +528,7 @@ pub(crate) fn set_public_web_delegation(
 }
 
 /// Insert or replace one attachment, optionally renewing an existing attachment
-/// that already owns `record["url"]` (matching `lib/desktop_agent/config.py`).
+/// that already owns `record["url"]` (matching `packages/tofu-node/src`).
 pub fn save_attachment_renew(
     mut record: Map<String, Value>,
     renew_route: bool,

@@ -1,4 +1,4 @@
-//! Pure-Rust filesystem execution engine for `lib/project_mod/copy_engine.py`.
+//! Pure-Rust filesystem execution engine for `packages/tofu-project/src`.
 //!
 //! Zero `unsafe`, zero new crates. Implements GNU-compatible quoting, tree walk
 //! and validation, sparse-preserving file copy, metadata preservation, symlinks,

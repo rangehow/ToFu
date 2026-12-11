@@ -130,7 +130,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     )
 }
 
-/// Mirror `lib/private_hosts.py:normalize_host` with exact error strings.
+/// Mirror `packages/tofu-core-utils/src/network_auth` with exact error strings.
 fn normalize_private_host_checked(value: &str) -> Result<String, String> {
     let mut raw = value.trim().to_owned();
     if raw.is_empty() {
@@ -175,7 +175,7 @@ fn normalize_private_host_checked(value: &str) -> Result<String, String> {
     Ok(raw)
 }
 
-/// Mirror `lib/private_hosts.py:normalize_host` (returns `None` on unusable entry).
+/// Mirror `packages/tofu-core-utils/src/network_auth` (returns `None` on unusable entry).
 fn normalize_private_host(value: &str) -> Option<String> {
     normalize_private_host_checked(value).ok()
 }
@@ -614,7 +614,7 @@ pub(crate) fn build_human_ui_provenance(
     }))
 }
 
-/// Mirror `routes/api_v1/auth.py:request_provenance` (`_ui_provenance`).
+/// Mirror `packages/tofu-front-rs/host/src/routes` (`_ui_provenance`).
 pub(crate) fn build_request_provenance(
     headers: &HeaderMap,
     query: Option<&str>,

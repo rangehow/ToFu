@@ -1,5 +1,5 @@
 //! Build-bound SyncTeX normalization and forward location in PDF points
-//! (`lib/paper/builds/synctex.py`, `location.py` and the SyncTeX decoder of
+//! (`packages/tofu-paper/src`, `location` and the SyncTeX decoder of
 //! `lib/paper/latex_layout.parse_synctex`).
 //!
 //! Published source labels are logical manifest paths, so queries never

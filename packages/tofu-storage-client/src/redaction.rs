@@ -1,5 +1,5 @@
 //! Write-time redaction of known credential values
-//! (`lib/tool_results/credential_redaction.py`).
+//! (`packages/tofu-core-rs/src/tools_catalog`).
 //!
 //! The known set is exact, never guessed: every credential-vault entry, every
 //! provider key in `server_config.json`, and for an explicit owner every
@@ -369,7 +369,7 @@ impl KnownCredentialRedactor {
     }
 }
 
-/// `lib/credentials_vault.py::env_var_name`: `[^A-Z0-9]+` → `_`, trimmed.
+/// `packages/tofu-front-rs/host/src/routes/credentials.rs`: `[^A-Z0-9]+` → `_`, trimmed.
 pub fn env_var_name(entry: &str) -> String {
     let mut out = String::new();
     let mut in_run = false;

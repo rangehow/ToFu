@@ -1,9 +1,9 @@
 //! Quality & efficiency comparison, LLM-as-judge evaluation aggregation,
 //! revision cycle pure helpers, usage telemetry aggregation, progress projection,
 //! and entailment verification/aggregation
-//! (ports `lib/research/quality_comparison.py`, `lib/research/evaluation.py`,
-//! `lib/research/revision.py`, `lib/research/telemetry.py`,
-//! `lib/research/progress.py`, `lib/research/entailment.py`).
+//! (ports `packages/tofu-research/src/research`, `packages/tofu-research/src/research`,
+//! `packages/tofu-research/src/research`, `packages/tofu-research/src/research`,
+//! `packages/tofu-research/src/research`, `packages/tofu-research/src/research`).
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -15,7 +15,7 @@ use crate::research::observation_audit::{fsum, hypot_slice};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
-// ── Quality & Efficiency Comparison (`lib/research/quality_comparison.py`) ──
+// ── Quality & Efficiency Comparison (`packages/tofu-research/src/research`) ──
 
 pub const QUALITY_METRICS: [&str; 4] = [
     "supported_claim_precision",
@@ -507,7 +507,7 @@ pub fn compare_quality(pairs_val: &Value) -> ResearchResult<Value> {
     }))
 }
 
-// ── Evaluation (`lib/research/evaluation.py`) ───────────────────────────────
+// ── Evaluation (`packages/tofu-research/src/research`) ───────────────────────────────
 
 pub const EVALUATION_SCHEMA_VERSION: i64 = 2;
 pub const EVALUATION_AXES: [&str; 8] = [
@@ -1232,7 +1232,7 @@ pub fn eval_aggregate(
     out
 }
 
-// ── Revision helpers (`lib/research/revision.py`) ───────────────────────────
+// ── Revision helpers (`packages/tofu-research/src/research`) ───────────────────────────
 
 pub const REVISION_MAX_ISSUES: usize = 24;
 pub const MAX_CONTEXT_IDEAS: usize = 12;
@@ -1688,7 +1688,7 @@ pub fn revision_merge_review(
         .collect())
 }
 
-// ── Telemetry (`lib/research/telemetry.py`) ─────────────────────────────────
+// ── Telemetry (`packages/tofu-research/src/research`) ─────────────────────────────────
 
 pub(super) const RESEARCH_USAGE_COUNTERS: [&str; 13] = [
     "calls",
@@ -1804,7 +1804,7 @@ pub fn aggregate_research_usage(
     })
 }
 
-// ── Progress projection (`lib/research/progress.py`) ────────────────────────
+// ── Progress projection (`packages/tofu-research/src/research`) ────────────────────────
 
 pub fn project_progress(previous: &Value, event: &Value, run_id: &str, now_ms: i64) -> Value {
     let mut value = if previous.is_object() && !previous.as_object().unwrap().is_empty() {
@@ -1920,7 +1920,7 @@ pub fn project_progress(previous: &Value, event: &Value, run_id: &str, now_ms: i
     value
 }
 
-// ── Entailment (`lib/research/entailment.py`) ───────────────────────────────
+// ── Entailment (`packages/tofu-research/src/research`) ───────────────────────────────
 
 pub fn verify_quote(card: &Value, sources: &Value) -> bool {
     let (Some(cobj), Some(sobj)) = (card.as_object(), sources.as_object()) else {

@@ -1,6 +1,6 @@
-//! `operations_pkg/_model_continuation.py`: durable derived model context
+//! `operations_pkg/_model_continuation`: durable derived model context
 //! over `storage_records`, with private ports of
-//! `lib/storage/model_continuation.py::{encode_projection, settled_witness}`.
+//! `packages/tofu-storage-client/src::{encode_projection, settled_witness}`.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};

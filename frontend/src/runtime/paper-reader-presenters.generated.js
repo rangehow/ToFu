@@ -1460,7 +1460,7 @@ async function _resolveReviewVenue() {
 }
 
 /** Populate the review venue dropdown from /api/paper/review/venues (single
- *  source of truth: REVIEW_VENUES in lib/paper/review.py). Cached after first
+ *  source of truth: REVIEW_VENUES in packages/tofu-paper/src). Cached after first
  *  fetch. Auto-selects the first venue if none is chosen yet. */
 async function _populateReviewVenueDropdown() {
   var dropdown = document.getElementById('paperReviewVenueDropdown');

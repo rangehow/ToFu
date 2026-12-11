@@ -1,7 +1,7 @@
-//! `operation_domains/core.py`: system, record, project-recent,
+//! `operation_domains/core`: system, record, project-recent,
 //! task-results, event and rate-limit operations.
 //!
-//! System operations live here (`operations_pkg/_common.py`); records and
+//! System operations live here (`operations_pkg/_common`); records and
 //! task results in `core/records.rs`, events and rate limits in
 //! `core/events.rs`, recent projects and relink in `core/project.rs`.
 
@@ -75,7 +75,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "rate_limit.record_and_check", OperationSpec::command(true, events::rate_limit_record_and_check));
 }
 
-/// `_command_receipt_prune` (`operations_pkg/_receipts.py`).
+/// `_command_receipt_prune` (`operations_pkg/_receipts`).
 fn command_receipt_prune(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let created_before = integer(payload, "created_before_ms", None, Some(1), None)?;
     let limit = integer(payload, "limit", Some(1000), Some(1), Some(20_000))?;

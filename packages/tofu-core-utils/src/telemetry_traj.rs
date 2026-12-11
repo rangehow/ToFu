@@ -1,6 +1,6 @@
-//! Pure-Rust ports of `lib/trajectory.py`, `lib/context_experiment_flags.py`,
-//! `lib/dispatch_stats.py`, `lib/subscription_quota.py`, `lib/usage_tracker.py`,
-//! and `lib/context_telemetry.py`.
+//! Pure-Rust ports of `packages/tofu-core-utils/src`, `packages/tofu-core-utils/src`,
+//! `packages/tofu-core-utils/src`, `packages/tofu-front-rs/host/src/routes/providers.rs`, `packages/tofu-core-utils/src/cost_engine.rs`,
+//! and `packages/tofu-core-utils/src`.
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +16,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::pycompat::{py_json_dumps, py_str, py_strip, py_truthy, strict_int};
 
 // ============================================================================
-// 1. lib/trajectory.py
+// 1. packages/tofu-core-utils/src
 // ============================================================================
 
 pub const AVAILABLE_FORMATS: &[&str] = &[
@@ -962,7 +962,7 @@ pub fn flatten_trajectory(
 }
 
 // ============================================================================
-// 2. lib/context_experiment_flags.py
+// 2. packages/tofu-core-utils/src
 // ============================================================================
 
 pub fn normalize_context_experiment_flags(
@@ -1305,7 +1305,7 @@ pub fn context_experiment_arm(request_config: &Value) -> CoreResult<Value> {
 }
 
 // ============================================================================
-// 3. lib/dispatch_stats.py
+// 3. packages/tofu-core-utils/src
 // ============================================================================
 
 fn num_f64_or_zero(v: Option<&Value>) -> f64 {
@@ -1714,7 +1714,7 @@ pub fn group_key_stats_by_provider(snapshot: &Value) -> Value {
 }
 
 // ============================================================================
-// 4. lib/subscription_quota.py
+// 4. packages/tofu-front-rs/host/src/routes/providers.rs
 // ============================================================================
 
 const MAX_QUOTA_CACHE_KEY_CHARS: usize = 256;
@@ -1986,7 +1986,7 @@ pub fn account_quota_cache_key(provider: &str, account_id: &str) -> String {
 }
 
 // ============================================================================
-// 5. lib/usage_tracker.py
+// 5. packages/tofu-core-utils/src/cost_engine.rs
 // ============================================================================
 
 const USAGE_RETENTION_DAYS: i64 = 90;
@@ -2291,7 +2291,7 @@ pub fn usage_query_summary(state: &Value, days: i64, today_iso: &str) -> Value {
 }
 
 // ============================================================================
-// 6. lib/context_telemetry.py
+// 6. packages/tofu-core-utils/src
 // ============================================================================
 
 pub const PROMPT_PROFILE_EVIDENCE_VERSION: &str = "tofu.prompt-profile/v1";

@@ -1,5 +1,5 @@
 //! Chat Goal Mode runs over the orchestration run store
-//! (`operations_pkg/_runs.py`, `lib/goal_runs/contract.py`).
+//! (`operations_pkg/_runs`, `packages/tofu-orchestration/src`).
 
 use serde_json::{json, Map, Value};
 
@@ -20,7 +20,7 @@ const GOAL_RUN_ORCHESTRATION_PREFIX: &str = "chat-goal:";
 const MAX_GOAL_OBJECTIVE_CHARS: usize = 48_000;
 /// `DEFAULT_GOAL_MAX_ITERATIONS`.
 const DEFAULT_GOAL_MAX_ITERATIONS: i64 = 40;
-/// `lib/orchestration/loop_policy.py::MAX_EXECUTOR_MAX_ITERATIONS`.
+/// `packages/tofu-orchestration/src`.
 const MAX_GOAL_MAX_ITERATIONS: i64 = 64;
 /// `_GOAL_STOP_REPORT_MAX_CHARS`.
 const GOAL_STOP_REPORT_MAX_CHARS: usize = 200_000;

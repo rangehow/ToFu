@@ -1,4 +1,4 @@
-//! `operations_pkg/_records.py`: the durable task-event log and the
+//! `operations_pkg/_records`: the durable task-event log and the
 //! rate-limit admission bucket.
 
 use std::collections::BTreeSet;

@@ -1,4 +1,4 @@
-//! Pure-Rust ports of `lib/turn_projection_patch.py` and `lib/turn_projection_segments.py`.
+//! Pure-Rust ports of `packages/tofu-core-utils/src/turn_projection.rs` and `packages/tofu-core-utils/src/turn_projection.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -22,7 +22,7 @@ use crate::turn_contracts::{
 use crate::turn_timeline::normalize_activity_timeline;
 
 // ============================================================================
-// 1. turn_projection_patch.py
+// 1. turn_projection_patch
 // ============================================================================
 
 pub const PROJECTION_PATCH_VERSION: i64 = 1;
@@ -1285,7 +1285,7 @@ pub fn apply_projection_patch(projection: &Value, raw_patch: &Value) -> CoreResu
 }
 
 // ============================================================================
-// 2. turn_projection_segments.py
+// 2. turn_projection_segments
 // ============================================================================
 
 const SEGMENT_TYPES: &[&str] = &["text", "thinking", "tool_use", "system_note"];

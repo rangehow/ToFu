@@ -1,4 +1,4 @@
-//! Occurrence-local untrusted tool evidence for L2 summary input (`_layer2/_summary_evidence.py`).
+//! Occurrence-local untrusted tool evidence for L2 summary input (`_layer2/_summary_evidence`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;

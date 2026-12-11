@@ -1,5 +1,5 @@
 //! Pure-Rust observation merging, dependency construction, affected-file
-//! evaluation, and impact test planning for `lib/project_mod/impact_selection.py`.
+//! evaluation, and impact test planning for `packages/tofu-project/src`.
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

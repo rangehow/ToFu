@@ -1,6 +1,6 @@
 //! Pure-Rust read/grep/find formatting, command construction, symbol extraction,
 //! gitignore pattern loading/matching, directory scanning, and fallback search
-//! walkers (`lib/project_mod/read_tools.py`).
+//! walkers (`packages/tofu-project/src`).
 
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};

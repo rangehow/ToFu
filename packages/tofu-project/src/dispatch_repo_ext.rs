@@ -1,8 +1,8 @@
 //! Pure-Rust `lib/project_dispatch/` extended domain logic:
-//! - `responsibilities.py` (envelope/allowance/occurrence validation, settlement state machine, reserve plan)
-//! - `shared_files.py` (record check, cursor parsing/building, reference check, delivered check)
-//! - `recovery.py` (filter/skip reasons, transitive dependents, log levels, grant selection)
-//! - `segmented.py` (head validation, recovery candidates, delta commit planner, migration batch planner)
+//! - `responsibilities` (envelope/allowance/occurrence validation, settlement state machine, reserve plan)
+//! - `shared_files` (record check, cursor parsing/building, reference check, delivered check)
+//! - `recovery` (filter/skip reasons, transitive dependents, log levels, grant selection)
+//! - `segmented` (head validation, recovery candidates, delta commit planner, migration batch planner)
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -55,7 +55,7 @@ fn check_bounded_id(v: &Value) -> ProjectResult<&str> {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Responsibilities (`responsibilities.py`)
+//  Responsibilities (`responsibilities`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn resp_digest(value: &Value) -> String {
@@ -244,7 +244,7 @@ pub fn resp_reserve_plan(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Shared Files (`shared_files.py`)
+//  Shared Files (`shared_files`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn sf_check_record(
@@ -385,7 +385,7 @@ pub fn sf_find_reference(value: &Value, reference: &Value) -> ProjectResult<Valu
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Recovery (`recovery.py`)
+//  Recovery (`recovery`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn rec_filter_reason(
@@ -550,7 +550,7 @@ pub fn rec_referenced_grants(rows: &[Value], conversation_id: &str, timestamp: f
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Segmented (`segmented.py`)
+//  Segmented (`segmented`)
 // ═══════════════════════════════════════════════════════════════════
 
 use tofu_contracts::project_dispatch_cutover::{seg_collection, seg_identity, SEG_FIELDS};

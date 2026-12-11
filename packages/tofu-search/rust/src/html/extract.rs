@@ -1,5 +1,5 @@
-//! Port of `fetch/html_extract.py::_extract_html_document` after the
-//! trafilatura call, with `_sanitized_soup` and `fetch/html_rendering.py`'s
+//! Port of `fetch/html_extract::_extract_html_document` after the
+//! trafilatura call, with `_sanitized_soup` and `fetch/html_rendering`'s
 //! `javascript_notice`/`rendering_signals` on the same tree.
 //!
 //! trafilatura's own article extraction stays in Python (it runs lxml under a

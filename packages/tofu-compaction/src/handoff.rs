@@ -1,4 +1,4 @@
-//! Compaction handoff carriers, phase classification & batch checks (`_handoff.py`).
+//! Compaction handoff carriers, phase classification & batch checks (`_handoff`).
 
 use std::collections::HashSet;
 

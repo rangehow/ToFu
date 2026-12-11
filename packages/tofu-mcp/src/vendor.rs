@@ -1,5 +1,5 @@
-//! Vendored MCP launchers (`lib/mcp/client/_vendor.py` and
-//! `lib/mcp/vendored.py`, the Python oracles): source resolution, the isolated
+//! Vendored MCP launchers (`packages/tofu-mcp/src` and
+//! `packages/tofu-mcp/src`, the Python oracles): source resolution, the isolated
 //! `uv run --no-project --with-editable <src>` launch argv with its exact-pin
 //! cutoff exemptions, snapshot staleness, the warm/unreachable markers and the
 //! egress-scoped negative cache, the uv pre-warm as an owned process group,
@@ -10,7 +10,7 @@
 //! The registry rows, `_repo_root()`, the interpreter and the proxy pool stay
 //! with the binding (`callback.rs` method `launcher_context`, plus
 //! `global_proxy_url` / `reachable_global_proxy_url`): the Python owner
-//! hot-reloads `vendored.py` and merges bundle rows, so Rust asks per use and
+//! hot-reloads `vendored` and merges bundle rows, so Rust asks per use and
 //! keeps the last good answer when the binding cannot answer.
 
 use crate::callback::BindingCalls;
@@ -39,9 +39,9 @@ pub const WARM_SECONDS: u64 = 300;
 const PREWARM_NEGATIVE_CACHE_HOURS_DEFAULT: f64 = 6.0;
 /// `lib/project_mod/process_group.retire_process_group` `grace_seconds` default.
 const RETIRE_GRACE_SECONDS: Duration = Duration::from_secs(3);
-/// `lib/mcp/types.py` `MCP_COLD_INSTALL_TIMEOUT` default (`TOFU_MCP_COLD_INSTALL_TIMEOUT`).
+/// `packages/tofu-mcp/src` `MCP_COLD_INSTALL_TIMEOUT` default (`TOFU_MCP_COLD_INSTALL_TIMEOUT`).
 pub const MCP_COLD_INSTALL_TIMEOUT_DEFAULT: u64 = 300;
-/// `lib/mcp/vendored.py` `MCP_LAUNCHERS_CONTRACT`.
+/// `packages/tofu-mcp/src` `MCP_LAUNCHERS_CONTRACT`.
 pub const MCP_LAUNCHERS_CONTRACT: &str = "tofu.mcp-launchers/v1";
 /// `_NPM_CACHE_LAUNCHERS`.
 const NPM_CACHE_LAUNCHERS: [&str; 2] = ["npx", "npm"];

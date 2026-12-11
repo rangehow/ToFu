@@ -4,7 +4,7 @@ Owner: `packages/tofu-project/`. Applied by
 `packages/tofu-project/::_get_cmd_env` next to the shared tool paths
 (`process_environment.apply_tool_paths`), after `bind_runtime_base`.
 Specifications: the owning crate's test suite and
-`test_verification_toolchains.py`.
+`test_verification_toolchains`.
 
 Isolated `make test` / landing verification applies the **frozen checkout's**
 registry in its canonical environment too. It never inherits the launcher's
@@ -143,7 +143,7 @@ pins remain the single authority; a pin change requires explicit provisioning.
 ## Document TeX dependencies: additive, signed local-mirror install
 
 The root `texlive2026` entry owns the existing persistent prefix. Its explicit
-install action runs `scripts/install_document_tex_packages.py --location
+install action runs `packages/tofu-xtask/src --location
 "$TOOLCHAIN_LOCATION"`. It adds `latexmk natbib pgfplots geometry lipsum xetex
 ctex` and their TeX Live dependencies. It does **not** update, downgrade, remove,
 or reinstall already-installed packages. No apt/dpkg operation is needed.

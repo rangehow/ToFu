@@ -1,6 +1,6 @@
 //! Derived Responses replay-order witnesses, encrypted state provenance markers,
-//! and bounded assistant phase replay (`lib/llm/responses_replay.py`,
-//! `lib/llm/responses_state_origin.py`, `lib/llm/responses_outbound/_message_phase.py`).
+//! and bounded assistant phase replay (`packages/tofu-core-rs/src/engine`,
+//! `packages/tofu-core-rs/src/engine`, `packages/tofu-core-rs/src/engine`).
 
 #![allow(dead_code)]
 

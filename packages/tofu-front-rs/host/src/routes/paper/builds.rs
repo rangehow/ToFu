@@ -760,7 +760,7 @@ async fn open_retained_build_lease(
     path: &str,
     request_id: &str,
 ) -> LeaseOpenOutcome {
-    // Mirror `lib/paper/builds/cache.py:_build` / `_document`: validate hex identity before storage RPC.
+    // Mirror `packages/tofu-paper/src` / `_document`: validate hex identity before storage RPC.
     if build_id.len() != 32
         || !build_id
             .bytes()

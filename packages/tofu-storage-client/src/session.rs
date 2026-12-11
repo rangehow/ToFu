@@ -340,7 +340,7 @@ impl SessionStream {
         }
     }
 
-    fn into_interrupt_socket(&self) -> io::Result<InterruptSocket> {
+    fn clone_interrupt_socket(&self) -> io::Result<InterruptSocket> {
         match self {
             Self::Tcp(s) => Ok(InterruptSocket::Tcp(s.try_clone()?)),
             #[cfg(unix)]
@@ -491,7 +491,7 @@ impl Session {
         stream.set_write_timeout(Some(timeout))?;
         // A cold connect is cancellable too: the caller's Stop must release a
         // peer that accepted the stream but never answered Hello.
-        let interrupt = stream.into_interrupt_socket().ok();
+        let interrupt = stream.clone_interrupt_socket().ok();
         let _binding = match (cancellation, interrupt) {
             (Some(cancellation), Some(handle)) => Some(cancellation.bind(handle)),
             _ => None,
@@ -553,7 +553,7 @@ impl Session {
 
     /// A clone of the socket that `shutdown` wakes an in-flight exchange with.
     pub fn interrupt_handle(&self) -> io::Result<InterruptSocket> {
-        self.stream.into_interrupt_socket()
+        self.stream.clone_interrupt_socket()
     }
 
     /// Idle receive readiness: the daemon never speaks first, so buffered

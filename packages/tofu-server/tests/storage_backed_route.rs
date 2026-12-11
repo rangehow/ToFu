@@ -1526,10 +1526,7 @@ fn roundtrip_json(bytes: &[u8]) -> (u16, Value) {
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        loop {
-            let Some(line_end) = body.windows(2).position(|window| window == b"\r\n") else {
-                break;
-            };
+        while let Some(line_end) = body.windows(2).position(|window| window == b"\r\n") {
             let size_text = String::from_utf8_lossy(&body[..line_end]);
             let Some(size) = usize::from_str_radix(size_text.trim(), 16)
                 .ok()
@@ -1850,12 +1847,11 @@ fn write_path_roundtrips_are_consistent_on_a_fresh_authority() {
     let (status, definitions_list) =
         roundtrip_request(addr, "GET", "/api/v4/automations/definitions", "");
     assert_eq!(status, 200, "definitions after delete: {definitions_list}");
-    match find_by_id(&definitions_list, "def-roundtrip-1") {
-        Some(entry) => assert_eq!(
+    if let Some(entry) = find_by_id(&definitions_list, "def-roundtrip-1") {
+        assert_eq!(
             entry["status"], "retired",
             "listed definition after delete must be retired: {definitions_list}"
-        ),
-        None => {}
+        )
     }
 
     // Memory items survive create -> update -> toggle -> delete.

@@ -846,11 +846,7 @@ fn decode_chunked_http_body(raw: &[u8]) -> Result<String, ChunkedBodyError> {
     let mut out: Vec<u8> = Vec::new();
     let mut rest = raw;
     let mut offset = 0usize;
-    loop {
-        let Some(split) = rest.windows(2).position(|w| w == b"\r\n") else {
-            // No complete size line remains; nothing further to decode.
-            break;
-        };
+    while let Some(split) = rest.windows(2).position(|w| w == b"\r\n") {
         let size_hex = rest[..split].split(|b| *b == b';').next().unwrap_or(&[]);
         let size_hex = trim_ascii_whitespace(size_hex);
         let size = match std::str::from_utf8(size_hex)
@@ -1293,10 +1289,10 @@ fn load_my_context_markdown(data_root: &Path, owner_user_id: u64) -> Option<Stri
         let mut identities = Vec::new();
         let mut grants = Vec::new();
         for item in items {
-            let status_ok = match item.get("status").and_then(Value::as_str) {
-                None | Some("active") => true,
-                _ => false,
-            };
+            let status_ok = matches!(
+                item.get("status").and_then(Value::as_str),
+                None | Some("active")
+            );
             if !status_ok {
                 continue;
             }
@@ -2160,7 +2156,7 @@ mod tests {
         assert!(
             tail_b
                 .as_deref()
-                .map_or(true, |s| !s.contains("Beta uses DuckDB")),
+                .is_none_or(|s| !s.contains("Beta uses DuckDB")),
             "soft-deleted project memory must never be injected"
         );
 

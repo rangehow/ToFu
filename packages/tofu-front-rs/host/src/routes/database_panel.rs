@@ -620,7 +620,7 @@ fn compute_paths_state(
             .get("TOFU_STORAGE_FASTPATH_DIR")
             .map(|s| s.trim().to_owned())
             .unwrap_or_default();
-        let saved_enabled = panel_fp_enabled.unwrap_or_else(|| {
+        let saved_enabled = panel_fp_enabled.unwrap_or({
             matches!(
                 dotenv_mode.as_str(),
                 "auto" | "required" | "on" | "1" | "true"

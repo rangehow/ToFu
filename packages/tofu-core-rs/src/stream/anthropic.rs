@@ -120,10 +120,7 @@ pub(crate) fn verified_stream_usage(
             }
             "message_stop" if terminal_output => stopped = true,
             "content_block_start" | "content_block_delta" | "content_block_stop"
-                if usage.is_some() && terminal_reason.is_none() =>
-            {
-                ()
-            }
+                if usage.is_some() && terminal_reason.is_none() => {}
             "ping" => (),
             _ => return None,
         }
@@ -154,65 +151,6 @@ fn update_billing_usage(
         }
     }
     Some(())
-}
-
-#[cfg(test)]
-mod billing_usage_tests {
-    use super::*;
-
-    const START: &str = concat!(
-        "event: message_start\r\n",
-        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",",
-        "\"model\":\"wire\",\"usage\":{\"input_tokens\":25,\"output_tokens\":1,",
-        "\"cache_read_input_tokens\":12,\"cache_creation_input_tokens\":10}}}\r\n\r\n",
-    );
-    const DELTA: &str = concat!(
-        ": keepalive\n\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\n",
-        "data: \"usage\":{\"output_tokens\":15}}\n\n",
-    );
-    const STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-
-    #[test]
-    fn verified_anthropic_usage_keeps_native_partitions_and_cumulative_output() {
-        let body = format!("{START}{DELTA}{STOP}");
-        assert_eq!(
-            verified_stream_usage(body.as_bytes(), "wire", "tool_calls"),
-            Some(json!({
-                "input_tokens": 25, "output_tokens": 15,
-                "cache_read_input_tokens": 12, "cache_creation_input_tokens": 10,
-            }))
-        );
-        assert_eq!(
-            verified_stream_usage(body.as_bytes(), "other", "tool_calls"),
-            None
-        );
-        assert_eq!(verified_stream_usage(body.as_bytes(), "wire", "stop"), None);
-    }
-
-    #[test]
-    fn verified_anthropic_usage_rejects_truncation_conflicts_and_trailing_data() {
-        for body in [
-            format!("{START}{DELTA}"),
-            format!("{START}{DELTA}{}", STOP.trim_end()),
-            format!("{START}{DELTA}{STOP}data: garbage\n\n"),
-            format!("{START}{DELTA}{STOP}{STOP}"),
-            format!("{START}{START}{DELTA}{STOP}"),
-            format!("{START}{}{STOP}", DELTA.replace(":15", ":0")),
-            format!("{START}{}{STOP}", DELTA.replace(":15", ":null")),
-            format!("{START}{}{STOP}", DELTA.replace("\"output_tokens\":15", "")),
-            format!(
-                "{START}{DELTA}{}{STOP}",
-                DELTA.replace("tool_use", "end_turn")
-            ),
-        ] {
-            assert_eq!(
-                verified_stream_usage(body.as_bytes(), "wire", "tool_calls"),
-                None,
-                "{body:?}"
-            );
-        }
-    }
 }
 
 fn model_refusal_details(details: Option<&Value>) -> Value {
@@ -679,5 +617,64 @@ impl AnthropicTranslator {
             }
         }
         Ok(vec![Translated::Chunk(Value::Object(chunk))])
+    }
+}
+
+#[cfg(test)]
+mod billing_usage_tests {
+    use super::*;
+
+    const START: &str = concat!(
+        "event: message_start\r\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",",
+        "\"model\":\"wire\",\"usage\":{\"input_tokens\":25,\"output_tokens\":1,",
+        "\"cache_read_input_tokens\":12,\"cache_creation_input_tokens\":10}}}\r\n\r\n",
+    );
+    const DELTA: &str = concat!(
+        ": keepalive\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\n",
+        "data: \"usage\":{\"output_tokens\":15}}\n\n",
+    );
+    const STOP: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    #[test]
+    fn verified_anthropic_usage_keeps_native_partitions_and_cumulative_output() {
+        let body = format!("{START}{DELTA}{STOP}");
+        assert_eq!(
+            verified_stream_usage(body.as_bytes(), "wire", "tool_calls"),
+            Some(json!({
+                "input_tokens": 25, "output_tokens": 15,
+                "cache_read_input_tokens": 12, "cache_creation_input_tokens": 10,
+            }))
+        );
+        assert_eq!(
+            verified_stream_usage(body.as_bytes(), "other", "tool_calls"),
+            None
+        );
+        assert_eq!(verified_stream_usage(body.as_bytes(), "wire", "stop"), None);
+    }
+
+    #[test]
+    fn verified_anthropic_usage_rejects_truncation_conflicts_and_trailing_data() {
+        for body in [
+            format!("{START}{DELTA}"),
+            format!("{START}{DELTA}{}", STOP.trim_end()),
+            format!("{START}{DELTA}{STOP}data: garbage\n\n"),
+            format!("{START}{DELTA}{STOP}{STOP}"),
+            format!("{START}{START}{DELTA}{STOP}"),
+            format!("{START}{}{STOP}", DELTA.replace(":15", ":0")),
+            format!("{START}{}{STOP}", DELTA.replace(":15", ":null")),
+            format!("{START}{}{STOP}", DELTA.replace("\"output_tokens\":15", "")),
+            format!(
+                "{START}{DELTA}{}{STOP}",
+                DELTA.replace("tool_use", "end_turn")
+            ),
+        ] {
+            assert_eq!(
+                verified_stream_usage(body.as_bytes(), "wire", "tool_calls"),
+                None,
+                "{body:?}"
+            );
+        }
     }
 }

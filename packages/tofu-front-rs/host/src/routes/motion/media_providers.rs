@@ -57,9 +57,7 @@ pub fn detect_provider_flavor(
     // Relay wires are namespaced ("klingai/kling-4.0"); prefix/exact
     // checks always run on the bare segment after the last '/'.
     let bare = m.rsplit('/').next().unwrap_or(&m);
-    let ark_token = p
-        .split(|c: char| c == '_' || c == '-')
-        .any(|token| token == "ark");
+    let ark_token = p.split(['_', '-']).any(|token| token == "ark");
     if b.contains("openrouter.ai") || p.contains("openrouter") {
         // The relay host defines the wire protocol; model names served
         // through it (grok-imagine, seedance, veo, ...) must not switch
@@ -1685,7 +1683,7 @@ pub async fn generate_video_owned(
             (vurl, op_name)
         }
         MediaProviderFlavor::MiniMax => {
-            let host = minimax_video_host(&base);
+            let host = minimax_video_host(base);
             // Legacy Hailuo models speak the V1 task protocol; H3 speaks V2.
             if target.wire_model.to_ascii_lowercase().contains("hailuo") {
                 let submit_url = format!("{host}/v1/video_generation");
@@ -1777,7 +1775,7 @@ pub async fn generate_video_owned(
                 .as_str()
                 .ok_or_else(|| "Kling submit returned no task id".to_string())?
                 .to_string();
-            let vurl = poll_kling_video_task(&base, &tid, &headers, timeout_s).await?;
+            let vurl = poll_kling_video_task(base, &tid, &headers, timeout_s).await?;
             (vurl, tid)
         }
         MediaProviderFlavor::RunwayVideo => {
@@ -1824,11 +1822,11 @@ pub async fn generate_video_owned(
                 );
             }
             let first_img_id = match &first_frame_uri {
-                Some(uri) => Some(pixverse_upload_image(&base, &api_key, uri).await?),
+                Some(uri) => Some(pixverse_upload_image(base, &api_key, uri).await?),
                 None => None,
             };
             let last_img_id = match &last_frame_uri {
-                Some(uri) => Some(pixverse_upload_image(&base, &api_key, uri).await?),
+                Some(uri) => Some(pixverse_upload_image(base, &api_key, uri).await?),
                 None => None,
             };
             let (path, body) = match (first_img_id, last_img_id) {
@@ -1873,11 +1871,11 @@ pub async fn generate_video_owned(
             if tid == "null" || tid.is_empty() {
                 return Err("PixVerse submit returned no video_id".to_string());
             }
-            let vurl = poll_pixverse_video_task(&base, &tid, &api_key, timeout_s).await?;
+            let vurl = poll_pixverse_video_task(base, &tid, &api_key, timeout_s).await?;
             (vurl, tid)
         }
         MediaProviderFlavor::DashScopeVideo => {
-            let host = dashscope_video_base(&base);
+            let host = dashscope_video_base(base);
             let body = build_dashscope_video_body(
                 &target.wire_model,
                 prompt,

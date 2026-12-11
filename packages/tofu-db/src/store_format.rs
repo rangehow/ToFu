@@ -545,6 +545,31 @@ fn persist_update(
 }
 
 #[cfg(test)]
+pub(crate) fn write_manifest_for_test(
+    data_dir: &Path,
+    vfs: &dyn Vfs,
+    manifest: &StoreFormatManifest,
+) -> io::Result<()> {
+    let slot0 = encode_slot(manifest)?;
+    let mut bytes = [0_u8; FILE_BYTES];
+    bytes[..SLOT_BYTES].copy_from_slice(&slot0);
+    let path = data_dir.join(STORE_FORMAT_FILE);
+    let mut file = vfs.open(
+        &path,
+        OpenRequest {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..OpenRequest::default()
+        },
+    )?;
+    file.write_all_at(0, &bytes)?;
+    sync_all_barrier(file.as_mut())?;
+    sync_directory_barrier(vfs, data_dir)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::vfs::RealVfs;
@@ -569,29 +594,4 @@ mod tests {
             .expect("watermark still present");
         assert_eq!(reloaded, loaded);
     }
-}
-
-#[cfg(test)]
-pub(crate) fn write_manifest_for_test(
-    data_dir: &Path,
-    vfs: &dyn Vfs,
-    manifest: &StoreFormatManifest,
-) -> io::Result<()> {
-    let slot0 = encode_slot(manifest)?;
-    let mut bytes = [0_u8; FILE_BYTES];
-    bytes[..SLOT_BYTES].copy_from_slice(&slot0);
-    let path = data_dir.join(STORE_FORMAT_FILE);
-    let mut file = vfs.open(
-        &path,
-        OpenRequest {
-            read: true,
-            write: true,
-            create: true,
-            truncate: true,
-            ..OpenRequest::default()
-        },
-    )?;
-    file.write_all_at(0, &bytes)?;
-    sync_all_barrier(file.as_mut())?;
-    sync_directory_barrier(vfs, data_dir)
 }

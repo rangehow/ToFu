@@ -528,7 +528,8 @@ impl Bridge {
             names.extend(
                 locks
                     .iter()
-                    .filter_map(|(name, lock)| lock.try_lock().is_err().then(|| name.clone())),
+                    .filter(|(_, lock)| lock.try_lock().is_err())
+                    .map(|(name, _)| name.clone()),
             );
         }
         // Each name retains its own close acknowledgement. Await them together

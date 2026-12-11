@@ -9,8 +9,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::chars;
-use crate::unicode_re_tables::IGNORECASE_EXTRA;
 use crate::pyre::{collapse_runs, is_decimal, starts_with_ci, word_boundary};
+use crate::unicode_re_tables::IGNORECASE_EXTRA;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Citation {

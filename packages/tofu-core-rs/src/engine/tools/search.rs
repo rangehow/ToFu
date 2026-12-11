@@ -1328,15 +1328,15 @@ fn run_single_grep(workspace: &Path, args: &Value) -> (String, bool) {
                         chunk_lines.push("--".to_owned());
                     }
                 }
-                for c_idx in start..end {
+                for (offset, context_line) in lines[start..end].iter().enumerate() {
+                    let c_idx = start + offset;
                     let c_lineno = c_idx + 1;
                     if last_emitted_line.is_some_and(|p| c_lineno <= p) {
                         continue;
                     }
                     let sep = if c_idx == idx { ':' } else { '-' };
                     chunk_lines.push(clip_grep_line(&format!(
-                        "{rel}{sep}{c_lineno}{sep}{}",
-                        lines[c_idx]
+                        "{rel}{sep}{c_lineno}{sep}{context_line}"
                     )));
                     last_emitted_line = Some(c_lineno);
                 }

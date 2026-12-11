@@ -157,7 +157,7 @@ fn parse_wav_blob_strict(bytes: &[u8]) -> Result<ParsedWav<'_>, String> {
     let data = pcm.ok_or_else(|| "WAV missing data chunk".to_owned())?;
     let frame_size = usize::from(ch) * usize::from(sw);
     let nframes = data.len().checked_div(frame_size).unwrap_or(0);
-    if rate == 0 || nframes == 0 || data.len() % frame_size != 0 || !matches!(sw, 1 | 2 | 3 | 4) {
+    if rate == 0 || nframes == 0 || data.len() % frame_size != 0 || !matches!(sw, 1..=4) {
         return Err("invalid WAV PCM frames".to_owned());
     }
     Ok(ParsedWav {

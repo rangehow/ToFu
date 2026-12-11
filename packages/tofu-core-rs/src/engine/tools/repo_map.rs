@@ -389,8 +389,7 @@ pub fn tool_repo_map(workspace: &Path, args: &Value) -> (String, bool) {
         "# Repo Map ({} source files indexed, ranked by cross-file reference centrality)\n",
         entries.len()
     ));
-    let mut shown_files = 0usize;
-    for idx in order.into_iter().take(max_files) {
+    for (shown_files, idx) in order.into_iter().take(max_files).enumerate() {
         let entry = &entries[idx];
         let mut block = format!("\n{}:\n", entry.rel);
         for def in &entry.defs {
@@ -404,7 +403,6 @@ pub fn tool_repo_map(workspace: &Path, args: &Value) -> (String, bool) {
             break;
         }
         out.push_str(&block);
-        shown_files += 1;
     }
     (out, false)
 }

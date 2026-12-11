@@ -1331,7 +1331,10 @@ mod tests {
                 dense_chars += m.as_str().chars().count();
             }
         }
-        let cjk = text.chars().filter(|&c| ('\u{3000}'..='\u{ffef}').contains(&c)).count();
+        let cjk = text
+            .chars()
+            .filter(|&c| ('\u{3000}'..='\u{ffef}').contains(&c))
+            .count();
         let total = text.chars().count();
         let other = total.saturating_sub(cjk + dense_chars);
         cjk + dense_chars + if other > 0 { other / 3 + 1 } else { 0 }
@@ -1341,13 +1344,17 @@ mod tests {
     fn cheap_estimate_matches_reference_on_deterministic_fuzz() {
         // LCG-driven alphabets mixing dense runs, CJK, separators, symbols.
         let alphabets: Vec<Vec<char>> = vec![
-            vec!['a', 'B', '1', '+', '/', '=', ' ', '\n', '界', '。', '!', 'z'],
+            vec![
+                'a', 'B', '1', '+', '/', '=', ' ', '\n', '界', '。', '!', 'z',
+            ],
             vec!['x'],
             "abcdefghijklmnopＡ ".chars().collect(),
         ];
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = move || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (state >> 33) as usize
         };
         for trial in 0..600 {
@@ -1366,9 +1373,15 @@ mod tests {
         // Boundary lengths around the dense-run threshold.
         for distinct in [15usize, 16, 17] {
             for run in [38usize, 39, 40, 41, 80] {
-                let seed: String = (0..distinct).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+                let seed: String = (0..distinct)
+                    .map(|i| char::from(b'a' + (i % 26) as u8))
+                    .collect();
                 let text = seed.repeat(run / distinct.max(1) + 1)[..run].to_string();
-                assert_eq!(super::cheap_estimate_text(&text), cheap_reference(&text), "distinct={distinct} run={run}");
+                assert_eq!(
+                    super::cheap_estimate_text(&text),
+                    cheap_reference(&text),
+                    "distinct={distinct} run={run}"
+                );
             }
         }
     }

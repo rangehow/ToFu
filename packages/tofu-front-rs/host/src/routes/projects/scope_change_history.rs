@@ -2,8 +2,8 @@
 
 use super::*;
 use tofu_contracts::project_dispatch::{CUTOVER_FORMAT, STORAGE_FORMAT};
-use tofu_project::dispatch_core::pd_sc_build_view;
 use tofu_project::dispatch_changes_budget::sc_command_identity;
+use tofu_project::dispatch_core::pd_sc_build_view;
 use tofu_project::dispatch_repo_ext::{seg_key, seg_validate_head};
 
 // contracts/project_scope_change_v1.schema.json / limits.changesPerProject and $defs.id.
@@ -297,20 +297,20 @@ async fn view_change(
     mailboxes: &mut HashMap<String, Option<NotificationMailbox>>,
 ) -> Result<Option<Value>, RouteStorageError> {
     if row["owner"] != owner || row["request"]["projectPath"] != project {
-        return Err(invalid("Scope change escaped its owned project").into());
+        return Err(invalid("Scope change escaped its owned project"));
     }
     if row
         .get("tenant")
         .is_none_or(|tenant| !tenant.is_null() && !tenant.is_string())
     {
-        return Err(invalid("Invalid scope change tenant").into());
+        return Err(invalid("Invalid scope change tenant"));
     }
     let row_tenant = row["tenant"].as_str().filter(|tenant| !tenant.is_empty());
     if tenant != row_tenant {
         return Ok(None);
     }
     if !row["revocations"].is_array() || row["changeId"].as_str().is_none_or(str::is_empty) {
-        return Err(invalid("Invalid scope change receipt").into());
+        return Err(invalid("Invalid scope change receipt"));
     }
     let notifications = row["notifications"]
         .as_array()

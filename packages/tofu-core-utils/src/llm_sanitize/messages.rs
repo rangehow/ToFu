@@ -458,6 +458,7 @@ pub fn merge_consecutive_same_role(messages: &[Value]) -> MergeResult {
     #[cfg(test)]
     let mut merge_edges: Vec<Value> = Vec::new();
 
+    #[allow(clippy::unused_enumerate_index)]
     for (_offset, msg_val) in messages[1..].iter().enumerate() {
         #[cfg(test)]
         let idx = _offset + 1;

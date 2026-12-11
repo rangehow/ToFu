@@ -170,13 +170,13 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             value,
             condition,
         } => {
-            if condition_matches(*condition, &ctx.slots)? {
+            if condition_matches(*condition, ctx.slots)? {
                 ctx.database
                     .entity_put(ctx.transaction, key.clone(), value.clone())?;
             }
         }
         TransactionIrStep::EntityDelete { key, condition } => {
-            if condition_matches(*condition, &ctx.slots)? {
+            if condition_matches(*condition, ctx.slots)? {
                 ctx.database.entity_delete(ctx.transaction, key.clone())?;
             }
         }

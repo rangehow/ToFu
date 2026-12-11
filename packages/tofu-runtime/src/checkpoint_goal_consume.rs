@@ -387,7 +387,7 @@ pub fn transfer_header(
         return Err(Error::Conflict);
     }
     let scope = Scope {
-        owner: owner,
+        owner,
         task_id: target.clone(),
         epoch: header["epoch"].as_str().ok_or(Error::Invalid)?.into(),
         binding: header["binding"].as_str().ok_or(Error::Invalid)?.into(),

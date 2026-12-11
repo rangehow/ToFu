@@ -104,8 +104,8 @@ fn execute_transport(
 ) -> OpResult<Value> {
     let evaluation = &request.evaluation;
     let payer = evaluation.payer.as_ref().unwrap();
-    session.lock_key("timer", &timer_id);
-    let (observation_key, observation) = read_observation(session, owner, &request)?;
+    session.lock_key("timer", timer_id);
+    let (observation_key, observation) = read_observation(session, owner, request)?;
     let receipt = &observation["value"];
     let claim = &evaluation.worker_claim;
     if matches!(request.action, ModelTransportAction::SettleObservation | ModelTransportAction::PublishObservation) {
@@ -136,7 +136,7 @@ fn execute_transport(
             }
             let now = tofu_contracts::utc::format_timestamp_millis(super::super::core::records::now_ms() as u64);
             let Some(mut fields) =
-                tofu_contracts::timer_management::paid_model_poll(&receipt["observation"], &timer_id, evaluation, now)
+                tofu_contracts::timer_management::paid_model_poll(&receipt["observation"], timer_id, evaluation, now)
             else {
                 return Ok(json!({"outcome":"invalid_reply"}));
             };
@@ -168,7 +168,7 @@ fn execute_transport(
     if !valid_status {
         return fail("database_conflict", "Timer model transport frontier changed");
     }
-    if worker_jobs::timer_model_transport_cursor(session, owner, &timer_id, evaluation, cancelled_lease)?
+    if worker_jobs::timer_model_transport_cursor(session, owner, timer_id, evaluation, cancelled_lease)?
         != claim.fencing_token
     {
         return fail("database_conflict", "Worker did not admit this paid model evaluation");
@@ -216,7 +216,7 @@ fn execute_transport(
             "cancelled_unstarted"
         };
         let finish = json!({
-            "task_id":evaluation_job_id(owner as u64, &timer_id, evaluation.poll_count),"user_id":owner,
+            "task_id":evaluation_job_id(owner as u64, timer_id, evaluation.poll_count),"user_id":owner,
             "worker_id":claim.worker_id,"fencing_token":claim.fencing_token,"terminal_status":"cancelled",
             "now_ms":super::super::core::records::now_ms(),"replay_cursor":claim.fencing_token,
         });

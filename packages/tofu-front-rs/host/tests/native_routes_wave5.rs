@@ -2784,8 +2784,14 @@ async fn wave5_provider_template_compile_returns_a_creatable_bundle() {
         .all(|row| row["model"]["model_id"] == "gpt-6.2-astra"
             || row["capabilities"].as_array().is_some_and(|caps| {
                 caps.iter().any(|c| {
-                    ["image_gen", "video_gen", "audio_gen", "tts", "transcription"]
-                        .contains(&c.as_str().unwrap_or_default())
+                    [
+                        "image_gen",
+                        "video_gen",
+                        "audio_gen",
+                        "tts",
+                        "transcription",
+                    ]
+                    .contains(&c.as_str().unwrap_or_default())
                 })
             })));
 

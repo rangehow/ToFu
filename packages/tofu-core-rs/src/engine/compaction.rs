@@ -301,9 +301,9 @@ pub fn summary_verdict(outcome: &ProviderOutcome) -> Result<String, SummaryFailu
         // failure. No credential-prepare retry applies here — route and
         // credential resolution already happened at composition time,
         // before this dispatch existed to retry.
-        ProviderOutcome::HttpError { status, .. } if matches!(status, 401 | 403) => {
-            Err(SummaryFailure::PermissionDenied)
-        }
+        ProviderOutcome::HttpError {
+            status: 401 | 403, ..
+        } => Err(SummaryFailure::PermissionDenied),
         ProviderOutcome::HttpError { .. } | ProviderOutcome::Internal { .. } => {
             Err(SummaryFailure::DispatchFailed)
         }

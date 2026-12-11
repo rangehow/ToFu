@@ -248,7 +248,7 @@ async fn authorized_text_target(
             .collect(),
         required_context: 1,
         price_currency: "USD".into(),
-        now: now_seconds() as f64,
+        now: now_seconds(),
         ..CompileOptions::default()
     };
     let supported = capability_routes_for_authority(

@@ -816,10 +816,7 @@ fn offline_maintenance_plan(compaction_plan: &Value) -> Value {
     if requires_physical_reclaim {
         if compaction_plan["verified_copy_capacity_ok"].as_bool().unwrap_or(false) {
             mode = "verified_copy";
-            let mut parts = vec![
-                "tofu-sql-authority deep-clean".to_owned(),
-                "--offline".to_owned(),
-            ];
+            let mut parts = vec!["tofu-sql-authority deep-clean".to_owned(), "--offline".to_owned()];
             if mirror_payload_bytes > 0 {
                 parts.push("--retire-legacy-conversation-mirrors".to_owned());
             }

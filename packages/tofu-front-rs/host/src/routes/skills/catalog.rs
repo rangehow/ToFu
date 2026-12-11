@@ -238,14 +238,13 @@ fn parse_clawhub_skill_id(skill_id: &str) -> Option<(String, String)> {
             return None;
         }
         (parts[0], parts[1])
-    } else if let Some(rest) = trimmed.strip_prefix("clawhub.") {
+    } else {
+        let rest = trimmed.strip_prefix("clawhub.")?;
         let parts: Vec<&str> = rest.split('.').collect();
         if parts.len() != 2 {
             return None;
         }
         (parts[0], parts[1])
-    } else {
-        return None;
     };
     if !clawhub_owner_re().is_match(owner) || !clawhub_slug_re().is_match(slug) {
         return None;

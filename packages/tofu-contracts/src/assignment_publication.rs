@@ -138,7 +138,7 @@ impl AssignmentPublication {
             && assignment["publication"]["grantRevision"] == self.grant_revision
             && assignment["publication"]["resultRevision"] == self.result_revision
             && assignment["publication"]["checkpointSha"] == self.checkpoint_sha
-            && assignment["publication"]["subject"] == self.owner.to_string()
+            && assignment["publication"]["subject"] == self.owner
     }
 
     pub fn matches_workspace(&self, row: &Value) -> bool {

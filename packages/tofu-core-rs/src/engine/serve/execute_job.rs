@@ -1009,7 +1009,7 @@ fn execute_conversation_attempt(
                 &claim,
                 "error",
                 "active_turn_registration_failed",
-                &err,
+                err,
                 "active_turn_registration_failed",
             );
             return;

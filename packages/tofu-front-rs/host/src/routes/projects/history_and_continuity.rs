@@ -1223,10 +1223,9 @@ fn epoch_to_ms(value: Option<&Value>) -> Option<i64> {
             return None;
         }
         i
-    } else if let Some(f) = raw.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
-        f as i64
     } else {
-        return None;
+        let f = raw.as_f64().filter(|f| f.is_finite() && *f >= 0.0)?;
+        f as i64
     };
     if num == 0 {
         return None;

@@ -61,7 +61,7 @@ use merge_and_projection::{
     prepare_new_memory_record, project_flat_memory_file, py_repr_str, read_flat_memory_file,
     replace_flat_memory_if_current, scan_flat_memories, serialize_memory_markdown,
     stage_memory_write, target_memory_dir, truncate_utf8, FlatFileOutcome, FlatMemoryLookup,
-    FlatMemoryMergeSource, LocatedMemory,
+    FlatMemoryMergeSource, LocatedFlatMemory, LocatedMemory,
 };
 pub(crate) use merge_and_projection::{
     coerce_str_list, find_lesson_by_id, load_all_lesson_records, load_eligible_flat_memories,

@@ -2052,7 +2052,7 @@ fn resume_created_file(
     match statat(&parent, filename.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => {
             if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
-                || [st.st_dev as u64, st.st_ino as u64] != staged_identity
+                || [{ st.st_dev }, { st.st_ino }] != staged_identity
             {
                 return Err(UndoError::Changed);
             }

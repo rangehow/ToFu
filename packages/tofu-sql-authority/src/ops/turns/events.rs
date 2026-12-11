@@ -422,8 +422,8 @@ fn record_with_scope(
     let slim = truthy(get(payload, "slim")) || text_patch;
     let projection_is_mapping = projection.is_object();
     let mut next: Obj;
-    let next_has_stable_segments: bool;
-    if slim {
+
+    let next_has_stable_segments: bool = if slim {
         let values = if !projection_patch.is_null() { as_obj(&projection) } else { payload.clone() };
         let content = text(get(&values, "content"));
         let thinking = text(get(&values, "thinking"));
@@ -448,7 +448,7 @@ fn record_with_scope(
         }
         let text_changed = content != text(previous.get("content").unwrap_or(&Value::Null))
             || thinking != text(previous.get("thinking").unwrap_or(&Value::Null));
-        next_has_stable_segments = previous_has_stable_segments && !text_changed && status == turn.text("status");
+        previous_has_stable_segments && !text_changed && status == turn.text("status")
     } else {
         next = as_obj(&projection);
         let replaces_document =
@@ -477,8 +477,8 @@ fn record_with_scope(
         }
         // Only the authenticated producer can attest that its patch target
         // already crossed `projection_with_stable_segments`.
-        next_has_stable_segments = !projection_patch.is_null() && segments_stable;
-    }
+        !projection_patch.is_null() && segments_stable
+    };
     let mut preserved = preserve_guidance_answers(&as_obj(&wire_previous), &next)?;
     if let Some(previous) = wire_previous.as_object() {
         tofu_contracts::turn_steer::preserve_omitted_records(previous, &mut preserved);

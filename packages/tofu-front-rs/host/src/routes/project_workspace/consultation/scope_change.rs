@@ -6,10 +6,10 @@ use super::{
 };
 use std::{collections::HashSet, sync::Arc};
 use tofu_contracts::project_dispatch::{COORDINATION_BINDING_NAMESPACE, SCOPE_WRITES_CAPABILITY};
-use tofu_project::dispatch_core::pd_sc_validate_attempt;
 use tofu_project::dispatch_changes_budget::{
     sc_append_plan, sc_command_identity, sc_record_outcome,
 };
+use tofu_project::dispatch_core::pd_sc_validate_attempt;
 
 // contracts/project_scope_change_v1.schema.json limits and $defs.id.
 const MAX_CHANGES: usize = 128;
@@ -555,7 +555,7 @@ impl Dispatch<'_> {
             &pd_sc_notification_body(change),
             "",
             "",
-            i64::try_from(now_millis()).map_err(|_| invalid())?,
+            now_millis(),
             project_mailbox_write::limit("messageChars"),
             project_mailbox_write::limit("messageBytes"),
         )

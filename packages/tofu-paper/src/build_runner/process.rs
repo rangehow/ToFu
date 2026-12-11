@@ -135,10 +135,7 @@ fn pump<R: Read + Send + 'static>(
     keep: Option<u64>,
 ) {
     let mut buffer = [0_u8; 8192];
-    loop {
-        let Ok(count) = pipe.read(&mut buffer) else {
-            break;
-        };
+    while let Ok(count) = pipe.read(&mut buffer) {
         if count == 0 {
             break;
         }

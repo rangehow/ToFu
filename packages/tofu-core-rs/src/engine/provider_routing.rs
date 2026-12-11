@@ -604,7 +604,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             if !offering_cheap && !model_has_cheap(creator_id, model_id) {
                 continue;
             }
-            let price_score = weighted_price(&offering).unwrap_or(u64::MAX);
+            let price_score = weighted_price(offering).unwrap_or(u64::MAX);
             // Enforce strict savings when the main model's weighted price is known.
             if let Some(main_price) = main_weighted_floor {
                 if main_price > 0 && price_score >= main_price {

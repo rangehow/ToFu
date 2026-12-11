@@ -487,10 +487,10 @@ fn create_pair_owned(
             return fail("turn_lane_advanced", "The recovery source changed.");
         }
     }
-    if (input_actor == "human" && queue_id.is_empty()) || truthy(get(payload, "require_lane_idle")) {
-        if lane_has_live_attempt(session, user_id, &conv_id, &lane_id)? {
-            return fail("turn_in_progress", "This lane already has a live generation attempt.");
-        }
+    if ((input_actor == "human" && queue_id.is_empty()) || truthy(get(payload, "require_lane_idle")))
+        && lane_has_live_attempt(session, user_id, &conv_id, &lane_id)?
+    {
+        return fail("turn_in_progress", "This lane already has a live generation attempt.");
     }
     let require_parent_not_stopped = truthy(get(payload, "require_parent_not_stopped"));
     let mut tail: Option<Row> = None;

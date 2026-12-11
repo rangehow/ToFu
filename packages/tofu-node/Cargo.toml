@@ -73,4 +73,7 @@ tempfile.workspace = true
 
 # Uses unsafe code; intentionally does not inherit the workspace
 # unsafe_code = "forbid" lint.
-[lints]
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

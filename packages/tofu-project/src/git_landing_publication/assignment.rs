@@ -92,8 +92,6 @@ pub fn deliver_assignment_delta(
         }
     }
     let branch = delivery_branch(root, env)?;
-    let head = cl_rev(root, &branch, env)?;
-    let commit_delivery = linear_checkpoint(root, env)?;
     if cl_git(
         root,
         &["merge-base", "--is-ancestor", base, checkpoint],
@@ -135,190 +133,206 @@ pub fn deliver_assignment_delta(
             "worktree delivery exceeds the approved file scope",
         ));
     }
-    let merge = cl_git(
-        root,
-        &[
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "-z",
-            "--merge-base",
-            base,
-            &head,
-            checkpoint,
-        ],
-        env,
-        &[],
-        None,
-        false,
-    )?;
-    if merge.code == 1 {
-        let stdout = merge.stdout_str();
-        let paths = stdout
-            .split('\0')
-            .skip(1)
-            .take_while(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect();
-        return Ok(refused_json(
-            "checkpoint overlaps canonical changes",
-            paths,
-            "",
-        ));
-    }
-    let output = merge.stdout_str();
-    let tree = output.split('\0').next().unwrap_or_default().trim();
-    if merge.code != 0 || !validate_oid(tree) {
-        return Err(landing_err("Git could not prepare the worktree delivery"));
-    }
-    let plan = cl_plan_steps_rust(&top, &head, tree, true, &[], &Map::new(), None, env)?;
-    if !plan["refusals"].as_array().is_some_and(Vec::is_empty) {
-        return Ok(refused_json(
-            "local checkout changes overlap the delivery",
-            Vec::new(),
-            "",
-        ));
-    }
-    let steps = plan["steps"]
-        .as_array()
-        .ok_or_else(|| landing_err("Git delivery returned no steps"))?;
-    for step in steps {
-        let path = string(step, "path")?;
-        if !valid_landing_path(path) || !allow_path(path) {
-            return Err(landing_err(
-                "worktree delivery exceeds the approved file scope",
-            ));
-        }
-    }
-    let mode = if !commit_delivery {
-        DeliveryMode::WorkingTree
-    } else {
-        let head_tree = cl_git(
-            root,
-            &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
-            env,
-            &[],
-            None,
-            true,
-        )?;
-        if head_tree.stdout_str().trim() == tree {
-            DeliveryMode::Unchanged
-        } else {
-            DeliveryMode::Committed
-        }
-    };
-    let message = if mode.is_working_tree() {
-        delivery_message(base, checkpoint)
-    } else {
-        let subjects = cl_git(
+    loop {
+        let head = cl_rev(root, &branch, env)?;
+        let commit_delivery = linear_checkpoint(root, env)?;
+        let merge = cl_git(
             root,
             &[
-                "log",
-                "--no-merges",
-                "--format=%s",
-                checkpoint,
-                "--not",
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "-z",
+                "--merge-base",
                 base,
                 &head,
+                checkpoint,
             ],
             env,
             &[],
             None,
-            true,
-        )?
-        .stdout_str();
-        let subject = crate::delivery_verify_core::tdd_delivery_commit_message(
-            workspace,
-            &subjects,
-            checkpoint,
-            "_projectDispatchAdmission",
-        );
-        format!("{subject}{}", committed_trailer(base, mode))
-    };
-    let mut args = vec!["commit-tree", tree, "-p", &head];
-    if head != checkpoint {
-        args.extend(["-p", checkpoint]);
-    }
-    args.extend(["-m", &message]);
-    let identity = [
-        ("GIT_AUTHOR_NAME", "Tofu Workspace Delivery"),
-        ("GIT_AUTHOR_EMAIL", "delivery@tofu.local"),
-        ("GIT_COMMITTER_NAME", "Tofu Workspace Delivery"),
-        ("GIT_COMMITTER_EMAIL", "delivery@tofu.local"),
-    ];
-    let commit = cl_git(root, &args, env, &identity, None, true)?
-        .stdout_str()
-        .trim()
-        .to_owned();
-    let _lock = IndexLock::acquire(&index)?;
-    if let Some(receipt) = previous_delivery(
-        &top,
-        &index,
-        &record_path,
-        &reference,
-        base,
-        checkpoint,
-        env,
-    )? {
-        return Ok(receipt);
-    }
-    if linear_checkpoint(root, env)? != commit_delivery {
-        return Err(ProjectError::workspace_busy(
-            "The repository delivery policy changed during preparation",
-        ));
-    }
-    let revalidation = cl_revalidate_rust(
-        &top,
-        &branch,
-        &head,
-        &paths(steps),
-        &Map::new(),
-        &[],
-        &[],
-        env,
-    )?;
-    if !ok(&revalidation) {
-        return Ok(revalidation);
-    }
-    let index_hash = hash(&read(&index)?);
-    let prepared_index = if mode == DeliveryMode::Committed {
-        let prepared = prepare_landing_index(
-            &index,
+            false,
+        )?;
+        if merge.code == 1 {
+            let stdout = merge.stdout_str();
+            let paths = stdout
+                .split('\0')
+                .skip(1)
+                .take_while(|path| !path.is_empty())
+                .map(str::to_owned)
+                .collect();
+            return Ok(refused_json(
+                "checkpoint overlaps canonical changes",
+                paths,
+                "",
+            ));
+        }
+        let output = merge.stdout_str();
+        let tree = output.split('\0').next().unwrap_or_default().trim();
+        if merge.code != 0 || !validate_oid(tree) {
+            return Err(landing_err("Git could not prepare the worktree delivery"));
+        }
+        let plan = cl_plan_steps_rust(&top, &head, tree, true, &[], &Map::new(), None, env)?;
+        if !plan["refusals"].as_array().is_some_and(Vec::is_empty) {
+            return Ok(refused_json(
+                "local checkout changes overlap the delivery",
+                Vec::new(),
+                "",
+            ));
+        }
+        let steps = plan["steps"]
+            .as_array()
+            .ok_or_else(|| landing_err("Git delivery returned no steps"))?;
+        for step in steps {
+            let path = string(step, "path")?;
+            if !valid_landing_path(path) || !allow_path(path) {
+                return Err(landing_err(
+                    "worktree delivery exceeds the approved file scope",
+                ));
+            }
+        }
+        let mode = if !commit_delivery {
+            DeliveryMode::WorkingTree
+        } else {
+            let head_tree = cl_git(
+                root,
+                &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+                env,
+                &[],
+                None,
+                true,
+            )?;
+            if head_tree.stdout_str().trim() == tree {
+                DeliveryMode::Unchanged
+            } else {
+                DeliveryMode::Committed
+            }
+        };
+        let message = if mode.is_working_tree() {
+            delivery_message(base, checkpoint)
+        } else {
+            let subjects = cl_git(
+                root,
+                &[
+                    "log",
+                    "--no-merges",
+                    "--format=%s",
+                    checkpoint,
+                    "--not",
+                    base,
+                    &head,
+                ],
+                env,
+                &[],
+                None,
+                true,
+            )?
+            .stdout_str();
+            let subject = crate::delivery_verify_core::tdd_delivery_commit_message(
+                workspace,
+                &subjects,
+                checkpoint,
+                "_projectDispatchAdmission",
+            );
+            format!("{subject}{}", committed_trailer(base, mode))
+        };
+        let mut args = vec!["commit-tree", tree, "-p", &head];
+        if head != checkpoint {
+            args.extend(["-p", checkpoint]);
+        }
+        args.extend(["-m", &message]);
+        let identity = [
+            ("GIT_AUTHOR_NAME", "Tofu Workspace Delivery"),
+            ("GIT_AUTHOR_EMAIL", "delivery@tofu.local"),
+            ("GIT_COMMITTER_NAME", "Tofu Workspace Delivery"),
+            ("GIT_COMMITTER_EMAIL", "delivery@tofu.local"),
+        ];
+        let commit = cl_git(root, &args, env, &identity, None, true)?
+            .stdout_str()
+            .trim()
+            .to_owned();
+        let lock = IndexLock::acquire(&index)?;
+        if let Some(receipt) = previous_delivery(
             &top,
-            &index_entries(steps),
-            head.len(),
-            std::process::id(),
+            &index,
+            &record_path,
+            &reference,
+            base,
+            checkpoint,
+            env,
+        )? {
+            return Ok(receipt);
+        }
+        if linear_checkpoint(root, env)? != commit_delivery {
+            return Err(ProjectError::workspace_busy(
+                "The repository delivery policy changed during preparation",
+            ));
+        }
+        let revalidation = cl_revalidate_rust(
+            &top,
+            &branch,
+            &head,
+            &paths(steps),
+            &Map::new(),
+            &[],
+            &[],
             env,
         )?;
-        Some(read(&prepared.0)?)
-    } else {
-        None
-    };
-    let record = PendingLanding {
-        branch_ref: branch,
-        head,
-        commit,
-        source: checkpoint.to_owned(),
-        index_before: index_hash.clone(),
-        index_after: prepared_index
-            .as_ref()
-            .map(|bytes| hash(bytes))
-            .unwrap_or(index_hash),
-        prepared_index: prepared_index
-            .map(|bytes| encode_b64(&bytes))
-            .unwrap_or_default(),
-        steps: steps.clone(),
-        input_snapshot: false,
-        managed_admin: Vec::new(),
-        delivery_ref: Some(reference),
-        delivery_mode: mode,
-    };
-    write_atomic(
-        &record_path,
-        &serde_json::to_vec(&record).map_err(|error| landing_err(error.to_string()))?,
-        0o600,
-    )?;
-    finish(&top, &index, &record_path, &record, env)
+        if !ok(&revalidation) {
+            if revalidation["status"] == "replan" && cl_rev(root, &branch, env)? != head {
+                drop(lock);
+                continue;
+            }
+            return Ok(revalidation);
+        }
+        let index_hash = hash(&read(&index)?);
+        let prepared_index = if mode == DeliveryMode::Committed {
+            let prepared = prepare_landing_index(
+                &index,
+                &top,
+                &index_entries(steps),
+                head.len(),
+                std::process::id(),
+                env,
+            )?;
+            Some(read(&prepared.0)?)
+        } else {
+            None
+        };
+        let record = PendingLanding {
+            branch_ref: branch,
+            head,
+            commit,
+            source: checkpoint.to_owned(),
+            index_before: index_hash.clone(),
+            index_after: prepared_index
+                .as_ref()
+                .map(|bytes| hash(bytes))
+                .unwrap_or(index_hash),
+            prepared_index: prepared_index
+                .as_deref()
+                .map(encode_b64)
+                .unwrap_or_default(),
+            steps: steps.clone(),
+            input_snapshot: false,
+            managed_admin: Vec::new(),
+            delivery_ref: Some(reference),
+            delivery_mode: mode,
+        };
+        write_atomic(
+            &record_path,
+            &serde_json::to_vec(&record).map_err(|error| landing_err(error.to_string()))?,
+            0o600,
+        )?;
+        return finish_fresh(
+            &top,
+            &index,
+            &record_path,
+            &record,
+            prepared_index.as_deref(),
+            env,
+        );
+    }
 }
 
 fn delivery_branch(root: &Path, env: &HashMap<String, String>) -> ProjectResult<String> {

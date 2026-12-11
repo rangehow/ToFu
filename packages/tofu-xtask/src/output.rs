@@ -68,6 +68,70 @@ pub fn rustfmt(root: &Path, relative: &str, source: String) -> Result<String, St
     String::from_utf8(result.stdout).map_err(|error| format!("rustfmt output: {error}"))
 }
 
+/// Format multiple `(path, source)` Rust artefacts concurrently while
+/// preserving deterministic order and first-error reporting.
+pub fn rustfmt_all(root: &Path, items: Vec<(&'static str, String)>) -> Result<Vec<Output>, String> {
+    if items.len() <= 1 {
+        return items
+            .into_iter()
+            .map(|(path, source)| Ok(Output::borrowed(path, rustfmt(root, path, source)?)))
+            .collect();
+    }
+    let results: Vec<Result<Output, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .into_iter()
+            .map(|(path, source)| {
+                scope.spawn(move || Ok(Output::borrowed(path, rustfmt(root, path, source)?)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("rustfmt worker panicked".into()))
+            })
+            .collect()
+    });
+    results.into_iter().collect()
+}
+
+/// Format the selected entries in `outputs` concurrently in place while
+/// preserving deterministic order and first-error reporting.
+pub fn rustfmt_outputs(root: &Path, outputs: &mut [Output], paths: &[&str]) -> Result<(), String> {
+    let mut selected: Vec<(usize, String, String)> = Vec::new();
+    for (idx, output) in outputs.iter_mut().enumerate() {
+        if paths.iter().any(|path| *path == output.path.as_ref()) {
+            let source = std::mem::take(&mut output.text);
+            selected.push((idx, output.path.to_string(), source));
+        }
+    }
+    if selected.len() <= 1 {
+        for (idx, path, source) in selected {
+            outputs[idx].text = rustfmt(root, &path, source)?;
+        }
+        return Ok(());
+    }
+    let formatted: Vec<(usize, Result<String, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = selected
+            .into_iter()
+            .map(|(idx, path, source)| scope.spawn(move || (idx, rustfmt(root, &path, source))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| (0, Err("rustfmt worker panicked".into())))
+            })
+            .collect()
+    });
+    for (idx, result) in formatted {
+        outputs[idx].text = result?;
+    }
+    Ok(())
+}
+
 /// `RUSTFMT` when set, else the `rustfmt` beside the Cargo running this
 /// binary (`cargo run` exports `CARGO`), else `rustfmt` from `PATH`.
 fn rustfmt_program() -> PathBuf {

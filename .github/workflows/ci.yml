@@ -57,10 +57,12 @@ jobs:
         run: |
           fixture="$(cargo run --quiet --locked --offline -p tofu-xtask -- server-test-authority)"
           echo "TOFUDB_CERTIFICATION_BIN=${fixture}" >> "$GITHUB_ENV"
-      - name: Run HTTP front-host, push and composed server suites
+      - name: Run HTTP front-host, push and desktop suites
+        run: cargo run --quiet --locked --offline -p tofu-xtask -- test-parallel -p tofu-front-host
+      - name: Run composed server suite
         run: >-
-          RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast
-          -p tofu-front-host -p tofu-server
+          RUST_TEST_THREADS="${RUST_TEST_THREADS:-8}" cargo test --locked --offline --no-fail-fast
+          -p tofu-server
 
   rust-engine:
     runs-on: ubuntu-latest
@@ -69,8 +71,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch unified workspace dependencies
         run: cargo fetch --locked
-      - name: Run full resident engine unit and integration suites
-        run: RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast -p tofu-core-rs
+      - name: Run resident engine unit tests
+        run: cargo run --quiet --locked --offline -p tofu-xtask -- test-parallel -p tofu-core-rs --lib --bins
+      - name: Run resident engine integration suites
+        run: RUST_TEST_THREADS="${RUST_TEST_THREADS:-8}" cargo test --locked --offline --no-fail-fast -p tofu-core-rs --tests
 
   rust-storage:
     runs-on: ubuntu-latest
@@ -80,9 +84,9 @@ jobs:
       - name: Fetch unified workspace dependencies
         run: cargo fetch --locked
       - name: Run the standalone TofuDB suite
-        run: RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast -p tofu-db
+        run: cargo run --quiet --locked --offline -p tofu-xtask -- test-parallel -p tofu-db
       - name: Run the SQL Authority suite
-        run: RUST_TEST_THREADS=8 cargo test --locked --offline --no-fail-fast -p tofu-sql-authority
+        run: cargo run --quiet --locked --offline -p tofu-xtask -- test-parallel -p tofu-sql-authority
 
   frontend:
     runs-on: ubuntu-latest

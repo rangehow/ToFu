@@ -1,6 +1,6 @@
 //! Durable intent for creating a managed integration checkout.
 
-use super::checkpoint::{checked_oid, direct_revision, revision};
+use super::checkpoint::{checked_oid, direct_revision, revision, AdmissionLease};
 use super::{integration_writer, lane_err, lanes_git, linear_checkpoint, project_identity};
 use crate::error::{ProjectError, ProjectResult};
 use crate::git_lanes_engine::lanes_capture_working_tree;
@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 pub struct ManagedWriter {
-    _admission: File,
+    _admission: AdmissionLease,
     intent: PathBuf,
     input_ref: Option<String>,
     pub project: PathBuf,
@@ -94,6 +94,7 @@ fn create_writer(
     lock.try_lock_exclusive().map_err(|error| {
         ProjectError::workspace_busy(format!("Integration writer lease unavailable: {error}"))
     })?;
+    let lock = AdmissionLease::from_locked(lock);
     let intent = metadata.join(format!("{key}.create.json"));
     let input_ref = assignment.then(|| format!("refs/tofu/assignment-input/{key}"));
     let git = |args: &[&str], check| lanes_git(&project, args, &env, &[], "", None, check);

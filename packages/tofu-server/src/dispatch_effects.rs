@@ -916,9 +916,14 @@ pub struct NativeDispatchEffects {
     conversations: Option<Arc<dyn WorkerConversationPort>>,
     worktree_root: Option<PathBuf>,
     resident_control: Option<PathBuf>,
-    /// Per-repository lock serializing `git worktree add/remove` so parallel
-    /// wave fan-outs never race on `.git/packed-refs.lock` or `.git/config.lock`.
+    /// Per-repository lock held ONLY around short Git worktree admin metadata
+    /// registration/pruning (`.git/worktrees`, `.git/packed-refs.lock`,
+    /// `.git/config.lock`). Working-tree checkout, directory deletion, and
+    /// landing planning execute outside this lock.
     repo_git_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-branch lock serializing duplicate replays of the same DAG attempt
+    /// without blocking sibling wave workers on other branches.
+    branch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl NativeDispatchEffects {
@@ -932,6 +937,7 @@ impl NativeDispatchEffects {
             worktree_root: None,
             resident_control: None,
             repo_git_locks: Mutex::new(HashMap::new()),
+            branch_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -959,6 +965,15 @@ impl NativeDispatchEffects {
         )
     }
 
+    fn branch_lock(&self, project: &str, branch: &str) -> Arc<Mutex<()>> {
+        let mut guard = self.branch_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(format!("{project}\0{branch}"))
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
     fn cleanup_worktree_branch(&self, owner: u64, project: &str, branch: &str) {
         let Some(worktree_root) = &self.worktree_root else {
             return;
@@ -967,17 +982,27 @@ impl NativeDispatchEffects {
         let Some(root_str) = root.to_str() else {
             return;
         };
-        let lock = self.repo_lock(project);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let environment = HashMap::new();
-        let _ = tofu_project::git_lanes_engine::lanes_remove(
-            project,
-            branch,
-            root_str,
-            &[],
-            true,
-            &environment,
-        );
+        let branch_lock = self.branch_lock(project, branch);
+        {
+            let _branch_guard = branch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let repo_lock = self.repo_lock(project);
+            let environment = HashMap::new();
+            let _ = tofu_project::git_lanes_engine::lanes_remove_with_admin_lock(
+                project,
+                branch,
+                root_str,
+                &[],
+                true,
+                &environment,
+                || repo_lock.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+        drop(branch_lock);
+        let key = format!("{project}\0{branch}");
+        let mut map = self.branch_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&key).is_some_and(|arc| Arc::strong_count(arc) == 1) {
+            map.remove(&key);
+        }
     }
 
     fn cleanup_worktree(&self, owner: u64, project: &str, attempt: &str) {
@@ -1029,17 +1054,19 @@ impl NativeDispatchEffects {
                         .filter(|path| std::path::Path::new(path).starts_with(root))
                         .map(str::to_owned))
                 };
-                let lock = self.repo_lock(project);
-                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let branch_lock = self.branch_lock(project, &branch);
+                let _branch_guard = branch_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(path) = find()? {
                     return Ok((path, Some(branch)));
                 }
-                match tofu_project::git_lanes_engine::lanes_create(
+                let repo_lock = self.repo_lock(project);
+                match tofu_project::git_lanes_engine::lanes_create_with_admin_lock(
                     project,
                     &branch,
                     None,
                     root,
                     &environment,
+                    || repo_lock.lock().unwrap_or_else(|e| e.into_inner()),
                 ) {
                     Ok(created) => created["path"]
                         .as_str()
@@ -1184,11 +1211,14 @@ impl DispatchEffectPort for NativeDispatchEffects {
             }));
         }
         let environment = HashMap::new();
-        let landed = {
-            let lock = self.repo_lock(project);
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            tofu_project::git_landing_engine::publication::land(project_path, &branch, &environment)
-        };
+        // `publication::land` plans lock-free (merge-tree, diff, generated
+        // checks) and acquires only the short IndexLock critical section,
+        // replanning automatically when a sibling wave worker advances HEAD.
+        let landed = tofu_project::git_landing_engine::publication::land(
+            project_path,
+            &branch,
+            &environment,
+        );
         match landed {
             Ok(receipt) => match receipt["status"].as_str() {
                 Some("landed") => {

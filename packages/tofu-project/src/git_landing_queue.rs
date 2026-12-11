@@ -87,12 +87,18 @@ impl LandingQueue {
             target,
             env,
         };
-        let _lock = queue.state_lock()?;
-        let mut doc = queue.read()?;
+        // The queue document is replaced atomically via rename, so already-
+        // initialized readers and `status()` calls can validate lock-free and
+        // acquire `state_lock` only when bootstrapping target metadata.
+        let doc = queue.read()?;
         if doc["targetRef"].is_null() {
-            doc["targetRef"] = json!(queue.target);
-            doc["targetCheckout"] = json!(queue.checkout);
-            queue.save(&doc)?;
+            let _lock = queue.state_lock()?;
+            let mut doc = queue.read()?;
+            if doc["targetRef"].is_null() {
+                doc["targetRef"] = json!(queue.target);
+                doc["targetCheckout"] = json!(queue.checkout);
+                queue.save(&doc)?;
+            }
         }
         Ok(queue)
     }
@@ -442,18 +448,25 @@ impl LandingQueue {
 
     pub fn drain(&self) -> ProjectResult<()> {
         let _driver = self.driver_lock()?;
-        self.reconcile()
+        self.reconcile().map(|_| ())
     }
 
-    fn reconcile(&self) -> ProjectResult<()> {
+    fn queue_file_stamp(&self) -> Option<(u64, Option<SystemTime>)> {
+        fs::metadata(&self.queue_file)
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().ok()))
+    }
+
+    fn reconcile(&self) -> ProjectResult<bool> {
         let records = self.pending()?;
         let interrupted = self.pending_publication.try_exists()?;
         if records.is_empty() && !interrupted {
-            return Ok(());
+            return Ok(false);
         }
         if Self::current_branch(&self.checkout, &self.env)? != self.target {
             return Err(landing_err("the integration checkout changed branches"));
         }
+        let mut progressed = false;
         if interrupted {
             let recovered = publication::recover(&self.checkout, &self.env)?;
             if !matches!(field(&recovered, "status"), "no_pending_landing" | "landed") {
@@ -461,9 +474,12 @@ impl LandingQueue {
                     "cannot recover the integration checkout: {recovered}"
                 )));
             }
+            if field(&recovered, "status") == "landed" {
+                progressed = true;
+            }
         }
         if records.is_empty() {
-            return Ok(());
+            return Ok(progressed);
         }
         let mut head = cl_rev(&self.checkout, &self.target, &self.env)?;
         let mut errors = Vec::new();
@@ -509,10 +525,13 @@ impl LandingQueue {
             }
             if status == "landed" {
                 head = field(&result, "commit").to_owned();
+                progressed = true;
+            } else if status == "replan" {
+                progressed = true;
             }
         }
         if errors.is_empty() {
-            Ok(())
+            Ok(progressed)
         } else {
             Err(landing_err(errors.join("\n")))
         }
@@ -544,7 +563,8 @@ impl LandingQueue {
     fn dispatch_repairs(
         &self,
         dispatch: &impl Fn(&Value) -> ProjectResult<Option<Value>>,
-    ) -> ProjectResult<()> {
+    ) -> ProjectResult<bool> {
+        let mut dispatched = false;
         for record in self.pending()? {
             let id = field(&record, "repairId");
             let owner = field(&record, "owner");
@@ -584,9 +604,10 @@ impl LandingQueue {
             if current["repairId"] == id {
                 current["repair"] = receipt;
                 self.save(&doc)?;
+                dispatched = true;
             }
         }
-        Ok(())
+        Ok(dispatched)
     }
 
     fn dispatch_executable(dispatcher: &Path, request: &Value) -> ProjectResult<Option<Value>> {
@@ -607,6 +628,7 @@ impl LandingQueue {
     #[cfg(test)]
     fn repairs(&self, dispatcher: &Path) -> ProjectResult<()> {
         self.dispatch_repairs(&|request| Self::dispatch_executable(dispatcher, request))
+            .map(|_| ())
     }
 
     pub fn serve(&self, dispatcher: &Path) -> ProjectResult<()> {
@@ -625,17 +647,34 @@ impl LandingQueue {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !stopping.load(Ordering::Acquire) {
-                    if let Err(error) = self.dispatch_repairs(dispatch) {
-                        eprintln!("{error}");
+                    let before = self.queue_file_stamp();
+                    let progressed = match self.dispatch_repairs(dispatch) {
+                        Ok(progressed) => progressed,
+                        Err(error) => {
+                            eprintln!("{error}");
+                            false
+                        }
+                    };
+                    if !progressed && self.queue_file_stamp() == before {
+                        std::thread::sleep(IDLE_RECONCILE);
                     }
-                    std::thread::sleep(IDLE_RECONCILE);
                 }
             });
             while !stopping.load(Ordering::Acquire) {
-                if let Err(error) = self.reconcile() {
-                    eprintln!("{error}");
+                let before = self.queue_file_stamp();
+                let progressed = match self.reconcile() {
+                    Ok(progressed) => progressed,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        false
+                    }
+                };
+                // Immediately re-reconcile whenever a landing succeeded, hit
+                // replan, or new queue entries arrived during the pass; sleep
+                // only when truly idle.
+                if !progressed && self.queue_file_stamp() == before {
+                    std::thread::sleep(IDLE_RECONCILE);
                 }
-                std::thread::sleep(IDLE_RECONCILE);
             }
         });
         Ok(())

@@ -17,14 +17,30 @@ pub use publication::{update_integration_refs, IntegrationRefAction};
 const CANDIDATE: &str = "refs/tofu/candidate";
 const STABLE: &str = "refs/tofu/stable";
 
-/// Keeps the same repository admission across preparation, verification and
-/// publication, including across processes serving different owners.
+/// Repository admission and read snapshot for candidate preparation,
+/// verification, and publication across processes serving different owners.
 pub struct CandidateTransaction {
     root: PathBuf,
     common: PathBuf,
-    _lease: File,
+    lease: Option<File>,
     before: Option<String>,
     pub base: String,
+}
+
+impl Drop for CandidateTransaction {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.lease {
+            // A concurrent Git fork can hold a duplicate descriptor until exec
+            // closes it; explicit unlock releases the flock immediately.
+            let _ = FileExt::unlock(lease);
+        }
+    }
+}
+
+enum CandidateLeaseMode {
+    None,
+    TryExclusive,
+    BlockingExclusive,
 }
 
 pub enum CandidatePreparation {
@@ -40,25 +56,63 @@ pub enum CandidatePreparation {
 }
 
 impl CandidateTransaction {
+    /// Open a candidate transaction with a non-blocking exclusive repository
+    /// lease. Fails immediately with `WorkspaceBusy` when another publisher
+    /// holds the lease.
     pub fn open(project: &Path) -> ProjectResult<Self> {
+        Self::open_with_mode(project, CandidateLeaseMode::TryExclusive)
+    }
+
+    /// Open an unlocked read/prepare snapshot for private merge preparation and
+    /// slow verification without holding the shared repository lease.
+    pub fn open_read(project: &Path) -> ProjectResult<Self> {
+        Self::open_with_mode(project, CandidateLeaseMode::None)
+    }
+
+    /// Open a candidate transaction waiting for the short-lived exclusive
+    /// repository lease used strictly for shared ref CAS publication.
+    pub fn open_blocking(project: &Path) -> ProjectResult<Self> {
+        Self::open_with_mode(project, CandidateLeaseMode::BlockingExclusive)
+    }
+
+    fn open_with_mode(project: &Path, mode: CandidateLeaseMode) -> ProjectResult<Self> {
         let (root, common) = project_identity(project)?;
-        let metadata = common.join("tofu-integration");
-        fs::create_dir_all(&metadata)
-            .map_err(|error| lane_err(format!("Cannot open integration metadata: {error}")))?;
-        let lease = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(metadata.join("candidate.lock"))
-            .map_err(|error| {
-                lane_err(format!("Cannot open integration repository lease: {error}"))
-            })?;
-        lease.try_lock_exclusive().map_err(|error| {
-            ProjectError::workspace_busy(format!(
-                "Integration repository lease unavailable: {error}"
-            ))
-        })?;
+        let lease = match mode {
+            CandidateLeaseMode::None => None,
+            CandidateLeaseMode::TryExclusive | CandidateLeaseMode::BlockingExclusive => {
+                let metadata = common.join("tofu-integration");
+                fs::create_dir_all(&metadata).map_err(|error| {
+                    lane_err(format!("Cannot open integration metadata: {error}"))
+                })?;
+                let lease = File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(metadata.join("candidate.lock"))
+                    .map_err(|error| {
+                        lane_err(format!("Cannot open integration repository lease: {error}"))
+                    })?;
+                match mode {
+                    CandidateLeaseMode::TryExclusive => {
+                        lease.try_lock_exclusive().map_err(|error| {
+                            ProjectError::workspace_busy(format!(
+                                "Integration repository lease unavailable: {error}"
+                            ))
+                        })?;
+                    }
+                    CandidateLeaseMode::BlockingExclusive => {
+                        FileExt::lock_exclusive(&lease).map_err(|error| {
+                            lane_err(format!(
+                                "Cannot acquire integration repository lease: {error}"
+                            ))
+                        })?;
+                    }
+                    CandidateLeaseMode::None => unreachable!(),
+                }
+                Some(lease)
+            }
+        };
         let before = direct_revision(&root, CANDIDATE)?;
         let base = match &before {
             Some(candidate) => candidate.clone(),
@@ -68,7 +122,7 @@ impl CandidateTransaction {
         Ok(Self {
             root,
             common,
-            _lease: lease,
+            lease,
             before,
             base,
         })
@@ -388,6 +442,11 @@ impl CandidateTransaction {
     }
 
     fn publish(&self, target: &str) -> ProjectResult<()> {
+        if self.lease.is_none() {
+            return Err(lane_err(
+                "Candidate publication requires the repository lease",
+            ));
+        }
         checked_oid(target)?;
         if self.before.is_none()
             && revision(&self.root, "HEAD")?.as_deref() != Some(self.base.as_str())
@@ -493,5 +552,154 @@ mod tests {
         transaction.publish(&target).unwrap();
         assert_eq!(command(&["rev-parse", CANDIDATE]), target);
         assert_eq!(command(&["rev-parse", "HEAD"]), checkpoint);
+    }
+
+    #[test]
+    fn read_snapshot_prepares_concurrently_without_holding_lease_and_refuses_direct_publish() {
+        let fixture = TempDirGuard::new("integration-candidate-concurrent-").unwrap();
+        let root = fixture.path();
+        let command = |args: &[&str]| {
+            git(root, args, true)
+                .unwrap()
+                .stdout_str()
+                .trim()
+                .to_owned()
+        };
+        let commit = |message| {
+            command(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                message,
+            ])
+        };
+        command(&["init", "-b", "main"]);
+        commit("Base");
+        let base = command(&["rev-parse", "HEAD"]);
+        command(&["update-ref", CANDIDATE, &base]);
+
+        // Create two independent checkpoints on top of base.
+        fs::write(root.join("a.txt"), "a\n").unwrap();
+        command(&["add", "--", "a.txt"]);
+        commit("Checkpoint A");
+        let cp_a = command(&["rev-parse", "HEAD"]);
+        command(&["reset", "--hard", &base]);
+        fs::write(root.join("b.txt"), "b\n").unwrap();
+        command(&["add", "--", "b.txt"]);
+        commit("Checkpoint B");
+        let cp_b = command(&["rev-parse", "HEAD"]);
+
+        // Two unlocked read snapshots can prepare concurrently and never block each other.
+        let reader_a = CandidateTransaction::open_read(root).unwrap();
+        let reader_b = CandidateTransaction::open_read(root).unwrap();
+        let CandidatePreparation::Clean {
+            target: target_a, ..
+        } = reader_a.prepare(&base, &cp_a).unwrap()
+        else {
+            panic!("checkpoint A should prepare cleanly");
+        };
+        let CandidatePreparation::Clean {
+            target: target_b, ..
+        } = reader_b.prepare(&base, &cp_b).unwrap()
+        else {
+            panic!("checkpoint B should prepare cleanly");
+        };
+        // Unlocked snapshots must fail closed if publish() is ever called directly.
+        assert!(reader_a.publish(&target_a).is_err());
+
+        // Publication acquires the short lease, publishes A, and explicitly unlocks on drop.
+        let pub_a = CandidateTransaction::open_blocking(root).unwrap();
+        let dup_fd = pub_a.lease.as_ref().unwrap().try_clone().unwrap();
+        pub_a.publish(&target_a).unwrap();
+        drop(pub_a);
+        // Even with a duplicated descriptor alive (simulating a forked child),
+        // the next publisher acquires the lease immediately without blocking.
+        let pub_b = CandidateTransaction::open(root).unwrap();
+        assert_eq!(pub_b.base, target_a);
+        // target_b was built on the stale base and must be rejected.
+        assert!(pub_b.publish(&target_b).is_err());
+        drop(pub_b);
+        drop(dup_fd);
+    }
+
+    #[test]
+    fn promote_verification_does_not_hold_candidate_lock_and_detects_concurrent_ref_change() {
+        let fixture = TempDirGuard::new("integration-promote-unlocked-").unwrap();
+        let root = fixture.path();
+        let command = |args: &[&str]| {
+            git(root, args, true)
+                .unwrap()
+                .stdout_str()
+                .trim()
+                .to_owned()
+        };
+        let commit = |message| {
+            command(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                message,
+            ])
+        };
+        command(&["init", "-b", "main"]);
+        commit("Base");
+        let base = command(&["rev-parse", "HEAD"]);
+        command(&["update-ref", STABLE, &base]);
+        fs::write(root.join("one.txt"), "one\n").unwrap();
+        command(&["add", "--", "one.txt"]);
+        commit("Candidate 1");
+        let cand1 = command(&["rev-parse", "HEAD"]);
+        command(&["update-ref", CANDIDATE, &cand1]);
+
+        // During verify(), candidate.lock must NOT be held, so another publisher can
+        // acquire CandidateTransaction::open() without WorkspaceBusy.
+        let result = update_integration_refs(
+            root,
+            IntegrationRefAction::Promote {
+                acknowledge_head_divergence: false,
+            },
+            || 1_700_000_000,
+            |_tx, _base, _target, _cmd| {
+                let concurrent = CandidateTransaction::open(root)?;
+                assert_eq!(concurrent.base, cand1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(result["changed"], true);
+        assert_eq!(command(&["rev-parse", STABLE]), cand1);
+
+        // If candidate moves while verify() is running unlocked, CAS refuses safely.
+        fs::write(root.join("two.txt"), "two\n").unwrap();
+        command(&["add", "--", "two.txt"]);
+        commit("Candidate 2");
+        let cand2 = command(&["rev-parse", "HEAD"]);
+        command(&["update-ref", CANDIDATE, &cand2]);
+        fs::write(root.join("three.txt"), "three\n").unwrap();
+        command(&["add", "--", "three.txt"]);
+        commit("Candidate 3");
+        let cand3 = command(&["rev-parse", "HEAD"]);
+
+        let raced = update_integration_refs(
+            root,
+            IntegrationRefAction::Promote {
+                acknowledge_head_divergence: false,
+            },
+            || 1_700_000_001,
+            |_tx, _base, _target, _cmd| {
+                command(&["update-ref", CANDIDATE, &cand3]);
+                Ok(())
+            },
+        );
+        assert!(matches!(raced, Err(ProjectError::WorkspaceBusy(_))));
+        assert_eq!(command(&["rev-parse", STABLE]), cand1);
     }
 }

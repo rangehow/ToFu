@@ -73,6 +73,7 @@ mod schema_ts;
 mod storage_and_replay;
 mod storage_operations;
 mod storage_v2;
+mod test_parallel;
 mod tofudb_ir;
 mod wire_fixtures;
 mod yaml_json;
@@ -150,21 +151,14 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         Output::borrowed(api_v1::CONTRACT, api_v1::render_yaml(&api_paths)?),
         Output::borrowed(
             api_v1::RUST_OUTPUT,
-            output::rustfmt(
-                root,
-                api_v1::RUST_OUTPUT,
-                api_v1::render_rust(&api, tofu_contracts::route_registry::ROUTES)?,
-            )?,
+            api_v1::render_rust(&api, tofu_contracts::route_registry::ROUTES)?,
         ),
         Output::borrowed(
             api_v1::INDEX_OUTPUT,
             api_v1::render_index(&api, tofu_contracts::route_registry::ROUTES)?,
         ),
         // Events v1
-        Output::borrowed(
-            events::RUST_OUTPUT,
-            output::rustfmt(root, events::RUST_OUTPUT, events::render_rust(&events)?)?,
-        ),
+        Output::borrowed(events::RUST_OUTPUT, events::render_rust(&events)?),
         Output::borrowed(events::TS_OUTPUT, events::render_typescript(&events)?),
         // Storage operations v1
         Output::borrowed(
@@ -174,11 +168,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         // Storage v2
         Output::borrowed(
             storage_v2::RUST_OUTPUT,
-            output::rustfmt(
-                root,
-                storage_v2::RUST_OUTPUT,
-                storage_v2::render_rust(&storage_v2_doc)?,
-            )?,
+            storage_v2::render_rust(&storage_v2_doc)?,
         ),
         // API v4 SDK bootstrap clients
         Output::borrowed(
@@ -201,19 +191,11 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         // Conversation sync v3
         Output::borrowed(
             conversation_sync::RUST_NOTE_VOCABULARY_OUTPUT,
-            output::rustfmt(
-                root,
-                conversation_sync::RUST_NOTE_VOCABULARY_OUTPUT,
-                conversation_sync::render_rust_note_vocabulary(&conv_sync)?,
-            )?,
+            conversation_sync::render_rust_note_vocabulary(&conv_sync)?,
         ),
         Output::borrowed(
             conversation_sync::RUST_CHANGE_PAGE_OUTPUT,
-            output::rustfmt(
-                root,
-                conversation_sync::RUST_CHANGE_PAGE_OUTPUT,
-                conversation_sync::render_rust_change_page(&conv_sync)?,
-            )?,
+            conversation_sync::render_rust_change_page(&conv_sync)?,
         ),
         Output::borrowed(
             conversation_sync::TYPESCRIPT_OUTPUT,
@@ -262,11 +244,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         ),
         Output::borrowed(
             project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
-            output::rustfmt(
-                root,
-                project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
-                project_contracts::render_dispatch_storage_rs(&dispatch_storage)?,
-            )?,
+            project_contracts::render_dispatch_storage_rs(&dispatch_storage)?,
         ),
         // Domain schema TS & embedded JSON mirrors
         Output::borrowed(
@@ -290,14 +268,10 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         // Storage & replay contracts
         Output::borrowed(
             storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,
-            output::rustfmt(
+            storage_and_replay::render_model_context_projection(&read(
                 root,
-                storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,
-                storage_and_replay::render_model_context_projection(&read(
-                    root,
-                    storage_and_replay::MODEL_CONTEXT_CONTRACT,
-                )?)?,
-            )?,
+                storage_and_replay::MODEL_CONTEXT_CONTRACT,
+            )?)?,
         ),
         Output::borrowed(
             storage_and_replay::DELIVERY_RS_OUTPUT,
@@ -346,11 +320,40 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             checkpoint_storage_abi.rust,
         ),
     ];
-    outputs.extend(tofudb_ir::render_all(&ir_loaded, root)?);
-    outputs.extend(wire_fixtures::render_outputs(
-        &read(root, wire_fixtures::EVENTS_CONTRACT)?,
-        &read(root, wire_fixtures::SYNC_CONTRACT)?,
-    )?);
+    let rustfmt_paths = [
+        api_v1::RUST_OUTPUT,
+        events::RUST_OUTPUT,
+        storage_v2::RUST_OUTPUT,
+        conversation_sync::RUST_NOTE_VOCABULARY_OUTPUT,
+        conversation_sync::RUST_CHANGE_PAGE_OUTPUT,
+        project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
+        storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,
+    ];
+    let (fmt_res, ir_res, wire_res) = std::thread::scope(|scope| {
+        let fmt_handle =
+            scope.spawn(|| output::rustfmt_outputs(root, &mut outputs, &rustfmt_paths));
+        let ir_handle = scope.spawn(|| tofudb_ir::render_all(&ir_loaded, root));
+        let wire_handle = scope.spawn(|| {
+            wire_fixtures::render_outputs(
+                &read(root, wire_fixtures::EVENTS_CONTRACT)?,
+                &read(root, wire_fixtures::SYNC_CONTRACT)?,
+            )
+        });
+        (
+            fmt_handle
+                .join()
+                .unwrap_or_else(|_| Err("rustfmt_outputs panicked".into())),
+            ir_handle
+                .join()
+                .unwrap_or_else(|_| Err("tofudb_ir::render_all panicked".into())),
+            wire_handle
+                .join()
+                .unwrap_or_else(|_| Err("wire_fixtures::render_outputs panicked".into())),
+        )
+    });
+    fmt_res?;
+    outputs.extend(ir_res?);
+    outputs.extend(wire_res?);
     Ok(outputs)
 }
 
@@ -458,6 +461,9 @@ fn run() -> Result<ExitCode, String> {
     }
     if args.first().is_some_and(|arg| arg == "bench") {
         return bench::run(&args[1..], &resolve_root(explicit)?);
+    }
+    if args.first().is_some_and(|arg| arg == "test-parallel") {
+        return test_parallel::run(&args[1..], &resolve_root(explicit)?);
     }
     let command = parse_args(&args)?;
     let root = resolve_root(explicit)?;

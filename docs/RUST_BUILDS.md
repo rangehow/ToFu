@@ -18,10 +18,19 @@ reads `cargo metadata` and rejects normal-dependency cycles, a normal
 leaf layers. CI runs the unified workspace in parallel buckets; the split is
 the workflow, not a second crate list.
 
-The composed server and resident recovery targets (`make test-server` and
-`make test-engine-recovery`) launch several native processes per test. They set
-`RUST_TEST_THREADS=8` to keep fixture concurrency within the suites' fixed
-deadlines on many-core hosts. This setting belongs to the test harness.
+Pure-Rust, storage, front-host and project `Makefile` / CI suites run via
+`tofu-xtask test-parallel`, which builds once (`cargo test --no-run`) and
+executes all produced lib/bin/integration test binaries concurrently without
+Cargo's one-binary-at-a-time bottleneck or a hardcoded thread cap. Only the
+multi-process resident integration and composed server targets
+(`make test-server`, `make test-engine-recovery`, and `tofu-core-rs --tests`)
+default to `RUST_TEST_THREADS="${RUST_TEST_THREADS:-8}"` (caller-overridable)
+to keep concurrent multi-process fixtures within their deadlines on many-core
+hosts. `tofu-xtask contracts` formats generated Rust outputs concurrently via
+`rustfmt_outputs` / `rustfmt_all`, and `packages/tofu-db/build.rs` emits
+`cargo:rerun-if-changed` for `.cargo` only when that directory exists so
+repeated `cargo test` commands do not spuriously recompile `tofu-db` and
+downstream crates. This setting belongs to the test harness.
 `make test-server` builds the standalone TofuDB fixture from the current
 checkout and verifies the crate manifest in Cargo’s executable report.
 All `tofu-xtask` commands resolve the checkout from the invocation directory

@@ -198,10 +198,10 @@ fn main() {
         let manifest = parse_manifest(&location.join("Cargo.toml"));
         let paths = crate_source_paths(&location, &manifest);
         println!("cargo:rerun-if-changed={}", location.join("src").display());
-        println!(
-            "cargo:rerun-if-changed={}",
-            location.join(".cargo").display()
-        );
+        let cargo_dir = location.join(".cargo");
+        if cargo_dir.exists() {
+            println!("cargo:rerun-if-changed={}", cargo_dir.display());
+        }
         let prefix = if relative.as_os_str().is_empty() {
             PathBuf::from("tofu-db")
         } else {

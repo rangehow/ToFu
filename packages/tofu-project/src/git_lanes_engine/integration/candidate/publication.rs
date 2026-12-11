@@ -26,7 +26,10 @@ pub fn update_integration_refs(
     observed_at: impl FnOnce() -> u64,
     verify: impl FnOnce(&CandidateTransaction, &str, &str, Option<&str>) -> ProjectResult<()>,
 ) -> ProjectResult<Value> {
-    let transaction = CandidateTransaction::open(project)?;
+    // Prepare and run slow verification without holding the shared repository
+    // lease; reacquire the exclusive lease strictly for the final CAS checks
+    // and ref updates.
+    let transaction = CandidateTransaction::open_read(project)?;
     let root = &transaction.root;
     let head = revision(root, "HEAD")?.ok_or_else(|| lane_err("Canonical checkout has no HEAD"))?;
     let candidate = &transaction.base;
@@ -87,14 +90,6 @@ pub fn update_integration_refs(
             .or(integration)
     };
     verify(&transaction, base, &target, command.map(String::as_str))?;
-    if integration_gates(root, &transaction.common)? != gates {
-        return Err(ProjectError::workspace_busy(
-            "Git gate policy changed during verification",
-        ));
-    }
-    if reconcile {
-        transaction.require_clean_checkout()?;
-    }
     let tree = revision(root, &format!("{target}^{{tree}}"))?
         .ok_or_else(|| lane_err("Verified target tree is missing"))?;
     let evidence = da_gate_record(
@@ -124,8 +119,26 @@ pub fn update_integration_refs(
     .stdout_str();
     let object = checked_oid(object.trim())?;
     let absent = "0".repeat(object.len());
-    let old_evidence = direct_revision(root, evidence_ref)?.unwrap_or_else(|| absent.clone());
     let expected_stable = stable_ref.as_deref().unwrap_or(&absent);
+
+    // Short critical section: linearize shared ref CAS against concurrent
+    // candidate/stable publishers.
+    let publish_tx = CandidateTransaction::open_blocking(project)?;
+    if integration_gates(&publish_tx.root, &publish_tx.common)? != gates {
+        return Err(ProjectError::workspace_busy(
+            "Git gate policy changed during verification",
+        ));
+    }
+    if reconcile {
+        publish_tx.require_clean_checkout()?;
+    }
+    if publish_tx.base != *candidate || publish_tx.before != transaction.before {
+        return Err(ProjectError::workspace_busy(
+            "Integration refs changed during verification",
+        ));
+    }
+    let old_evidence =
+        direct_revision(&publish_tx.root, evidence_ref)?.unwrap_or_else(|| absent.clone());
     let mut updates = format!(
         "verify HEAD {head}\noption no-deref\nupdate {evidence_ref} {object} {old_evidence}\n"
     );
@@ -139,7 +152,7 @@ pub fn update_integration_refs(
         ));
     }
     lanes_git(
-        root,
+        &publish_tx.root,
         &["update-ref", "--create-reflog", "--stdin"],
         &HashMap::new(),
         &[],
@@ -148,6 +161,7 @@ pub fn update_integration_refs(
         true,
     )
     .map_err(|_| ProjectError::workspace_busy("Integration refs changed during verification"))?;
+    drop(publish_tx);
     Ok(json!({
         "ok":true,"changed":true,"headSha":head,"previousCandidateSha":candidate,
         "candidateSha":target,"stableSha":if reconcile {stable.as_str()} else {target.as_str()},

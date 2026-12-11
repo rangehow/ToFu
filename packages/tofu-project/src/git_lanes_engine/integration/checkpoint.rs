@@ -10,10 +10,24 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
+pub(super) struct AdmissionLease(File);
+
+impl AdmissionLease {
+    pub(super) fn from_locked(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for AdmissionLease {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 pub struct CheckpointPin {
     project: PathBuf,
     reference: String,
-    _admission: File,
+    _admission: AdmissionLease,
     pub checkpoint: String,
     pub base: String,
 }
@@ -112,6 +126,7 @@ pub fn prepare_integration_checkpoint(
     admission.try_lock_exclusive().map_err(|error| {
         ProjectError::workspace_busy(format!("Writer checkpoint lease unavailable: {error}"))
     })?;
+    let admission = AdmissionLease::from_locked(admission);
 
     let snapshot = lanes_capture_working_tree(checkout, &HashMap::new())?;
     let head = checked_oid(snapshot["head"].as_str().unwrap_or_default())?;

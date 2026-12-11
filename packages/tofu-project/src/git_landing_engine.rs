@@ -1153,29 +1153,269 @@ fn cl_smudged_rust(
     }
 }
 
+/// Check whether repository-level `core.autocrlf` / `core.eol` can rewrite
+/// blob bytes during checkout smudge. On Unix, unset/`false`/`input` for
+/// `core.autocrlf` and unset/`lf`/`native` for `core.eol` perform no smudge
+/// EOL conversion.
+fn cl_repo_config_forces_smudge(top: &Path, env: &HashMap<String, String>) -> bool {
+    let Ok(out) = cl_git(
+        top,
+        &["config", "--get-regexp", r"^core\.(autocrlf|eol)$"],
+        env,
+        &[],
+        None,
+        false,
+    ) else {
+        return true;
+    };
+    if out.code == 1 && out.stderr.is_empty() {
+        return false;
+    }
+    if out.code != 0 {
+        return true;
+    }
+    for line in out.stdout_str().lines() {
+        let mut parts = line.splitn(2, ' ');
+        let key = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let val = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        match key.as_str() {
+            "core.autocrlf" if !matches!(val.as_str(), "" | "false" | "input") => return true,
+            "core.eol" if !matches!(val.as_str(), "" | "lf" | "native") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Identify regular-file paths that require Git smudge filtering via one
+/// batched `git check-attr -z` call. Any path with an active `filter`,
+/// `ident`, `working-tree-encoding`, or non-`lf` `eol` attribute (or omitted
+/// from the output) falls back to `git cat-file --filters`.
+fn cl_paths_needing_filters(
+    top: &Path,
+    paths: &[&str],
+    env: &HashMap<String, String>,
+) -> HashSet<String> {
+    let mut unique: Vec<&str> = Vec::with_capacity(paths.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(paths.len());
+    for &p in paths {
+        if seen.insert(p) {
+            unique.push(p);
+        }
+    }
+    if unique.is_empty() {
+        return HashSet::new();
+    }
+    if cl_repo_config_forces_smudge(top, env) {
+        return unique.into_iter().map(str::to_owned).collect();
+    }
+    let mut stdin_buf = Vec::new();
+    for p in &unique {
+        stdin_buf.extend_from_slice(p.as_bytes());
+        stdin_buf.push(0);
+    }
+    let Ok(out) = cl_git(
+        top,
+        &[
+            "check-attr",
+            "-z",
+            "filter",
+            "ident",
+            "eol",
+            "working-tree-encoding",
+            "--stdin",
+        ],
+        env,
+        &[],
+        Some(&stdin_buf),
+        false,
+    ) else {
+        return unique.into_iter().map(str::to_owned).collect();
+    };
+    if out.code != 0 {
+        return unique.into_iter().map(str::to_owned).collect();
+    }
+    let Ok(text) = std::str::from_utf8(&out.stdout) else {
+        return unique.into_iter().map(str::to_owned).collect();
+    };
+    let mut fields = text.split('\0');
+    let mut observed: HashMap<&str, usize> = HashMap::with_capacity(unique.len());
+    let mut filtered: HashSet<String> = HashSet::new();
+    while let (Some(path), Some(attr), Some(info)) = (fields.next(), fields.next(), fields.next()) {
+        if path.is_empty() {
+            break;
+        }
+        *observed.entry(path).or_insert(0) += 1;
+        let active = match attr {
+            "eol" => !matches!(info, "unspecified" | "unset" | "lf"),
+            _ => !matches!(info, "unspecified" | "unset"),
+        };
+        if active {
+            filtered.insert(path.to_owned());
+        }
+    }
+    for p in unique {
+        if observed.get(p).copied().unwrap_or(0) != 4 {
+            filtered.insert(p.to_owned());
+        }
+    }
+    filtered
+}
+
+/// Fetch raw blob bytes for a deduplicated list of OIDs in one
+/// `git cat-file --batch` invocation without UTF-8 or base64 round-trips.
+fn cl_cat_file_batch_raw(
+    top: &Path,
+    oids: &[&str],
+    env: &HashMap<String, String>,
+) -> ProjectResult<HashMap<String, Vec<u8>>> {
+    let mut unique: Vec<&str> = Vec::with_capacity(oids.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(oids.len());
+    for &oid in oids {
+        if seen.insert(oid) {
+            unique.push(oid);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stdin_buf = String::new();
+    for oid in &unique {
+        stdin_buf.push_str(oid);
+        stdin_buf.push('\n');
+    }
+    let raw = cl_git(
+        top,
+        &["cat-file", "--batch"],
+        env,
+        &[],
+        Some(stdin_buf.as_bytes()),
+        true,
+    )?
+    .stdout;
+    let mut out = HashMap::with_capacity(unique.len());
+    let mut cursor = 0usize;
+    for oid in unique {
+        let Some(rel_nl) = raw[cursor..].iter().position(|&b| b == b'\n') else {
+            return Err(landing_err(format!(
+                "git cat-file --batch ended before header for {oid}"
+            )));
+        };
+        let header = std::str::from_utf8(&raw[cursor..cursor + rel_nl])
+            .map_err(|_| landing_err("git cat-file --batch header is not UTF-8"))?;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() < 3 || parts[1] != "blob" {
+            return Err(landing_err(format!(
+                "git cat-file --batch returned unexpected entry for {oid}: {header}"
+            )));
+        }
+        let size: usize = parts[2]
+            .parse()
+            .map_err(|_| landing_err(format!("invalid blob size in cat-file header: {header}")))?;
+        let data_start = cursor + rel_nl + 1;
+        let data_end = data_start
+            .checked_add(size)
+            .ok_or_else(|| landing_err("blob size overflow in cat-file --batch"))?;
+        if data_end + 1 > raw.len() || raw[data_end] != b'\n' {
+            return Err(landing_err(format!(
+                "git cat-file --batch payload truncated for {oid}"
+            )));
+        }
+        out.insert(oid.to_owned(), raw[data_start..data_end].to_vec());
+        cursor = data_end + 1;
+    }
+    Ok(out)
+}
+
+/// Fetch smudged bytes for many `(path, mode, oid)` entries while minimizing
+/// Git subprocess forks: symlinks and unfiltered files are retrieved in ONE
+/// `git cat-file --batch` call; only paths with active smudge attributes run
+/// `git cat-file --filters` (in parallel when there are several).
+fn cl_smudge_entries_rust(
+    top: &Path,
+    items: &[(&str, &str, &str)],
+    env: &HashMap<String, String>,
+) -> ProjectResult<Vec<Vec<u8>>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if items.len() == 1 {
+        let (path, mode, oid) = items[0];
+        return Ok(vec![cl_smudged_rust(top, path, mode, oid, env)?]);
+    }
+    let regular_paths: Vec<&str> = items
+        .iter()
+        .filter(|(_, mode, _)| *mode != "120000")
+        .map(|(path, _, _)| *path)
+        .collect();
+    let filtered_paths = cl_paths_needing_filters(top, &regular_paths, env);
+    let mut raw_oids: Vec<&str> = Vec::new();
+    let mut filtered_indices: Vec<usize> = Vec::new();
+    for (idx, (path, mode, oid)) in items.iter().enumerate() {
+        if *mode == "120000" || !filtered_paths.contains(*path) {
+            raw_oids.push(*oid);
+        } else {
+            filtered_indices.push(idx);
+        }
+    }
+    let raw_map = cl_cat_file_batch_raw(top, &raw_oids, env)?;
+    let mut filtered_results: HashMap<usize, Vec<u8>> =
+        HashMap::with_capacity(filtered_indices.len());
+    if filtered_indices.len() == 1 {
+        let idx = filtered_indices[0];
+        let (path, mode, oid) = items[idx];
+        filtered_results.insert(idx, cl_smudged_rust(top, path, mode, oid, env)?);
+    } else if !filtered_indices.is_empty() {
+        let results: Vec<(usize, ProjectResult<Vec<u8>>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = filtered_indices
+                .iter()
+                .map(|&idx| {
+                    let (path, mode, oid) = items[idx];
+                    scope.spawn(move || (idx, cl_smudged_rust(top, path, mode, oid, env)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| (0, Err(landing_err("smudge worker panicked"))))
+                })
+                .collect()
+        });
+        for (idx, res) in results {
+            filtered_results.insert(idx, res?);
+        }
+    }
+    let mut output = Vec::with_capacity(items.len());
+    for (idx, (_, _, oid)) in items.iter().enumerate() {
+        if let Some(bytes) = filtered_results.remove(&idx) {
+            output.push(bytes);
+        } else if let Some(bytes) = raw_map.get(*oid) {
+            output.push(bytes.clone());
+        } else {
+            return Err(landing_err(format!("missing batched blob for {oid}")));
+        }
+    }
+    Ok(output)
+}
+
 const LOCAL_TEXT_OVERLAP: &str =
     "the branch and uncommitted edits in the checkout change the same lines";
 
-#[allow(clippy::too_many_arguments)]
-fn cl_merge_file_rust(
+fn cl_merge_file_bytes_rust(
     top: &Path,
-    path: &str,
     current_data: &[u8],
-    old_mode: &str,
-    old_oid: &str,
-    new_mode: &str,
-    new_oid: &str,
+    base_bytes: &[u8],
+    landed_bytes: &[u8],
     env: &HashMap<String, String>,
 ) -> ProjectResult<(Option<Vec<u8>>, String)> {
-    let base_bytes = cl_smudged_rust(top, path, old_mode, old_oid, env)?;
-    let landed_bytes = cl_smudged_rust(top, path, new_mode, new_oid, env)?;
     let tmp = TempDirGuard::new("git-land-file-")?;
     let p_chk = tmp.path().join("checkout");
     let p_base = tmp.path().join("base");
     let p_land = tmp.path().join("landed");
     fs::write(&p_chk, current_data)?;
-    fs::write(&p_base, &base_bytes)?;
-    fs::write(&p_land, &landed_bytes)?;
+    fs::write(&p_base, base_bytes)?;
+    fs::write(&p_land, landed_bytes)?;
     let s_chk = p_chk.to_string_lossy().into_owned();
     let s_base = p_base.to_string_lossy().into_owned();
     let s_land = p_land.to_string_lossy().into_owned();
@@ -1344,95 +1584,121 @@ pub fn cl_plan_steps_rust(
     let mut deleted: HashSet<String> = HashSet::new();
     let mut blocked_indices: Vec<usize> = Vec::new();
 
-    let classify_one = |step: &mut StepWork, cur_entry: Option<Value>| -> ProjectResult<String> {
-        let old_pair = step.old.as_ref().map(|(m, o)| (m.as_str(), o.as_str()));
-        let new_pair = step.new.as_ref().map(|(m, o)| (m.as_str(), o.as_str()));
-        let cur_pair = cur_entry.as_ref().and_then(|v| {
-            let obj = v.as_object()?;
-            Some((obj.get("mode")?.as_str()?, obj.get("oid")?.as_str()?))
-        });
-        let is_vite = gi_vite_graph_path(&step.path);
-        let res = cl_classify_step(old_pair, new_pair, cur_pair, is_vite);
-        let dec = res.get("decision").and_then(Value::as_str).unwrap_or("");
-        match dec {
-            "keep" => Ok(String::new()),
-            "delete" => {
-                step.action = "delete".to_owned();
-                Ok(String::new())
-            }
-            "write_smudged" => {
-                step.action = "write".to_owned();
-                step.executable = res
-                    .get("executable")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if let Some((nm, no)) = step.new.as_ref() {
-                    let bytes = cl_smudged_rust(top_p, &step.path, nm, no, env)?;
-                    step.data_b64 = encode_b64(&bytes);
+    struct PendingWrite {
+        step_idx: usize,
+        smudge_idx: usize,
+    }
+    struct PendingMerge {
+        step_idx: usize,
+        base_smudge_idx: usize,
+        new_smudge_idx: usize,
+        current_bytes: Vec<u8>,
+        executable: bool,
+    }
+    let mut smudge_requests: Vec<(String, String, String)> = Vec::new();
+    let mut pending_writes: Vec<PendingWrite> = Vec::new();
+    let mut pending_merges: Vec<PendingMerge> = Vec::new();
+
+    let mut classify_one =
+        |step_idx: usize, step: &mut StepWork, cur_entry: Option<Value>| -> ProjectResult<String> {
+            let old_pair = step.old.as_ref().map(|(m, o)| (m.as_str(), o.as_str()));
+            let new_pair = step.new.as_ref().map(|(m, o)| (m.as_str(), o.as_str()));
+            let cur_pair = cur_entry.as_ref().and_then(|v| {
+                let obj = v.as_object()?;
+                Some((obj.get("mode")?.as_str()?, obj.get("oid")?.as_str()?))
+            });
+            let is_vite = gi_vite_graph_path(&step.path);
+            let res = cl_classify_step(old_pair, new_pair, cur_pair, is_vite);
+            let dec = res.get("decision").and_then(Value::as_str).unwrap_or("");
+            match dec {
+                "keep" => Ok(String::new()),
+                "delete" => {
+                    step.action = "delete".to_owned();
+                    Ok(String::new())
                 }
-                Ok(String::new())
-            }
-            "vite_delete" | "vite_write" => {
-                let is_del = dec == "vite_delete";
-                step.action = if is_del { "delete" } else { "write" }.to_owned();
-                if is_del {
-                    step.data_b64.clear();
-                } else if let Some((nm, no)) = step.new.as_ref() {
-                    let bytes = cl_smudged_rust(top_p, &step.path, nm, no, env)?;
-                    step.data_b64 = encode_b64(&bytes);
+                "write_smudged" => {
+                    step.action = "write".to_owned();
+                    step.executable = res
+                        .get("executable")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if let Some((nm, no)) = step.new.as_ref() {
+                        let smudge_idx = smudge_requests.len();
+                        smudge_requests.push((step.path.clone(), nm.clone(), no.clone()));
+                        pending_writes.push(PendingWrite {
+                            step_idx,
+                            smudge_idx,
+                        });
+                    }
+                    Ok(String::new())
                 }
-                step.executable = res
-                    .get("executable")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                step.carried = false;
-                step.disposed = res
-                    .get("disposed")
+                "vite_delete" | "vite_write" => {
+                    let is_del = dec == "vite_delete";
+                    step.action = if is_del { "delete" } else { "write" }.to_owned();
+                    if is_del {
+                        step.data_b64.clear();
+                    } else if let Some((nm, no)) = step.new.as_ref() {
+                        let smudge_idx = smudge_requests.len();
+                        smudge_requests.push((step.path.clone(), nm.clone(), no.clone()));
+                        pending_writes.push(PendingWrite {
+                            step_idx,
+                            smudge_idx,
+                        });
+                    }
+                    step.executable = res
+                        .get("executable")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    step.carried = false;
+                    step.disposed = res
+                        .get("disposed")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    Ok(String::new())
+                }
+                "need_merge" => {
+                    let cur_b64 = step
+                        .current
+                        .get("data_b64")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let cur_bytes = if cur_b64.is_empty() {
+                        Vec::new()
+                    } else {
+                        decode_b64(cur_b64)?
+                    };
+                    let (om, oo) = step
+                        .old
+                        .as_ref()
+                        .ok_or_else(|| landing_err("merge requested without old entry"))?;
+                    let (nm, no) = step
+                        .new
+                        .as_ref()
+                        .ok_or_else(|| landing_err("merge requested without new entry"))?;
+                    let base_smudge_idx = smudge_requests.len();
+                    smudge_requests.push((step.path.clone(), om.clone(), oo.clone()));
+                    let new_smudge_idx = smudge_requests.len();
+                    smudge_requests.push((step.path.clone(), nm.clone(), no.clone()));
+                    pending_merges.push(PendingMerge {
+                        step_idx,
+                        base_smudge_idx,
+                        new_smudge_idx,
+                        current_bytes: cur_bytes,
+                        executable: res
+                            .get("executable")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    });
+                    Ok(String::new())
+                }
+                _ => Ok(res
+                    .get("reason")
                     .and_then(Value::as_str)
                     .unwrap_or("")
-                    .to_owned();
-                Ok(String::new())
+                    .to_owned()),
             }
-            "need_merge" => {
-                let cur_b64 = step
-                    .current
-                    .get("data_b64")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let cur_bytes = if cur_b64.is_empty() {
-                    Vec::new()
-                } else {
-                    decode_b64(cur_b64)?
-                };
-                let (om, oo) = step
-                    .old
-                    .as_ref()
-                    .ok_or_else(|| landing_err("merge requested without old entry"))?;
-                let (nm, no) = step
-                    .new
-                    .as_ref()
-                    .ok_or_else(|| landing_err("merge requested without new entry"))?;
-                let (merged, reason) =
-                    cl_merge_file_rust(top_p, &step.path, &cur_bytes, om, oo, nm, no, env)?;
-                let Some(bytes) = merged else {
-                    return Ok(reason);
-                };
-                step.action = "write".to_owned();
-                step.data_b64 = encode_b64(&bytes);
-                step.carried = true;
-                step.executable = res
-                    .get("executable")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                Ok(String::new())
-            }
-            _ => Ok(res
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()),
-        }
-    };
+        };
 
     for (idx, step) in steps.iter_mut().enumerate() {
         let kind = step
@@ -1482,7 +1748,7 @@ pub fn cl_plan_steps_rust(
             step.new.as_ref().map(|(m, _)| m.as_str()),
             use_sha256,
         )?;
-        let refusal = classify_one(step, cur_entry)?;
+        let refusal = classify_one(idx, step, cur_entry)?;
         if !refusal.is_empty() {
             refusals.push((step.path.clone(), refusal));
         } else if step.action == "delete" {
@@ -1501,9 +1767,73 @@ pub fn cl_plan_steps_rust(
             refusals.push((steps[idx].path.clone(), format!("{blocker} is in the way")));
             continue;
         }
-        let refusal = classify_one(&mut steps[idx], None)?;
+        let refusal = classify_one(idx, &mut steps[idx], None)?;
         if !refusal.is_empty() {
             refusals.push((steps[idx].path.clone(), refusal));
+        }
+    }
+
+    if !smudge_requests.is_empty() {
+        let borrowed: Vec<(&str, &str, &str)> = smudge_requests
+            .iter()
+            .map(|(p, m, o)| (p.as_str(), m.as_str(), o.as_str()))
+            .collect();
+        let smudged = cl_smudge_entries_rust(top_p, &borrowed, env)?;
+        for pw in pending_writes {
+            steps[pw.step_idx].data_b64 = encode_b64(&smudged[pw.smudge_idx]);
+        }
+        if pending_merges.len() == 1 {
+            let pm = &pending_merges[0];
+            let (merged, reason) = cl_merge_file_bytes_rust(
+                top_p,
+                &pm.current_bytes,
+                &smudged[pm.base_smudge_idx],
+                &smudged[pm.new_smudge_idx],
+                env,
+            )?;
+            if let Some(bytes) = merged {
+                let step = &mut steps[pm.step_idx];
+                step.action = "write".to_owned();
+                step.data_b64 = encode_b64(&bytes);
+                step.carried = true;
+                step.executable = pm.executable;
+            } else if !reason.is_empty() {
+                refusals.push((steps[pm.step_idx].path.clone(), reason));
+            }
+        } else if !pending_merges.is_empty() {
+            let merge_results: Vec<ProjectResult<(Option<Vec<u8>>, String)>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = pending_merges
+                        .iter()
+                        .map(|pm| {
+                            let cur = pm.current_bytes.as_slice();
+                            let base = smudged[pm.base_smudge_idx].as_slice();
+                            let new_b = smudged[pm.new_smudge_idx].as_slice();
+                            scope.spawn(move || {
+                                cl_merge_file_bytes_rust(top_p, cur, base, new_b, env)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err(landing_err("merge-file worker panicked")))
+                        })
+                        .collect()
+                });
+            for (pm, result) in pending_merges.iter().zip(merge_results) {
+                let (merged, reason) = result?;
+                if let Some(bytes) = merged {
+                    let step = &mut steps[pm.step_idx];
+                    step.action = "write".to_owned();
+                    step.data_b64 = encode_b64(&bytes);
+                    step.carried = true;
+                    step.executable = pm.executable;
+                } else if !reason.is_empty() {
+                    refusals.push((steps[pm.step_idx].path.clone(), reason));
+                }
+            }
         }
     }
 
@@ -1537,12 +1867,18 @@ pub fn cl_smudge_batch_rust(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let top_p = Path::new(top);
-    let mut out = Map::new();
-    for item in items {
-        let path = item.get("path").and_then(Value::as_str).unwrap_or("");
-        let mode = item.get("mode").and_then(Value::as_str).unwrap_or("100644");
-        let oid = item.get("oid").and_then(Value::as_str).unwrap_or("");
-        let bytes = cl_smudged_rust(top_p, path, mode, oid, env)?;
+    let specs: Vec<(&str, &str, &str)> = items
+        .iter()
+        .map(|item| {
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+            let mode = item.get("mode").and_then(Value::as_str).unwrap_or("100644");
+            let oid = item.get("oid").and_then(Value::as_str).unwrap_or("");
+            (path, mode, oid)
+        })
+        .collect();
+    let smudged = cl_smudge_entries_rust(top_p, &specs, env)?;
+    let mut out = Map::with_capacity(specs.len());
+    for ((path, _, _), bytes) in specs.into_iter().zip(smudged) {
         out.insert(path.to_owned(), Value::String(encode_b64(&bytes)));
     }
     Ok(Value::Object(out))

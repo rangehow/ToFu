@@ -4252,22 +4252,35 @@ fn render_migration_suffix(document: &Object, lines: &mut Vec<String>) -> Result
 }
 
 pub fn render_all(loaded: &LoadedContracts, root: &Path) -> Result<Vec<Output>, String> {
-    let clock_text = render_clock(loaded)?;
-    Ok(vec![
-        Output::borrowed(
-            PAPER_OUTPUT,
-            output::rustfmt(root, PAPER_OUTPUT, render_paper(loaded)?)?,
-        ),
-        Output::borrowed(
-            IR_OUTPUT,
-            output::rustfmt(root, IR_OUTPUT, render_native_ir(loaded)?)?,
-        ),
-        Output::borrowed(
-            SEARCH_OUTPUT,
-            output::rustfmt(root, SEARCH_OUTPUT, render_search(loaded)?)?,
-        ),
-        Output::borrowed(CLOCK_OUTPUT, clock_text),
-    ])
+    let (paper_raw, ir_raw, search_raw, clock_text) = std::thread::scope(|scope| {
+        let paper = scope.spawn(|| render_paper(loaded));
+        let ir = scope.spawn(|| render_native_ir(loaded));
+        let search = scope.spawn(|| render_search(loaded));
+        let clock = scope.spawn(|| render_clock(loaded));
+        (
+            paper
+                .join()
+                .unwrap_or_else(|_| Err("render_paper panicked".into())),
+            ir.join()
+                .unwrap_or_else(|_| Err("render_native_ir panicked".into())),
+            search
+                .join()
+                .unwrap_or_else(|_| Err("render_search panicked".into())),
+            clock
+                .join()
+                .unwrap_or_else(|_| Err("render_clock panicked".into())),
+        )
+    });
+    let mut outputs = output::rustfmt_all(
+        root,
+        vec![
+            (PAPER_OUTPUT, paper_raw?),
+            (IR_OUTPUT, ir_raw?),
+            (SEARCH_OUTPUT, search_raw?),
+        ],
+    )?;
+    outputs.push(Output::borrowed(CLOCK_OUTPUT, clock_text?));
+    Ok(outputs)
 }
 
 #[cfg(test)]

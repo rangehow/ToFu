@@ -21,8 +21,8 @@ pub(crate) use input_snapshot::record_working_input;
 const PENDING: &str = "tofu-landing-pending.json";
 
 struct IndexLock {
-    _index: OwnedGitLock,
-    _lease: File,
+    index: Option<OwnedGitLock>,
+    lease: File,
 }
 
 struct OwnedGitLock {
@@ -38,18 +38,30 @@ impl IndexLock {
             .write(true)
             .mode(0o600)
             .open(index.with_file_name("tofu-landing-publication.lock"))?;
-        lease.try_lock_exclusive().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                ProjectError::WorkspaceBusy("Another native landing owns the index".into())
-            } else {
-                error.into()
+        // Serialize competing native publishers cleanly via blocking flock
+        // instead of failing immediately with WorkspaceBusy; an external Git
+        // `.git/index.lock` still fails immediately in `OwnedGitLock::acquire`.
+        FileExt::lock_exclusive(&lease)?;
+        let lock = match OwnedGitLock::acquire(index, "index") {
+            Ok(lock) => lock,
+            Err(error) => {
+                let _ = FileExt::unlock(&lease);
+                return Err(error);
             }
-        })?;
-        let lock = OwnedGitLock::acquire(index, "index")?;
+        };
         Ok(Self {
-            _index: lock,
-            _lease: lease,
+            index: Some(lock),
+            lease,
         })
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        // Release `.git/index.lock` FIRST before unlocking the native lease so
+        // the next waiting publisher never races against our unlink.
+        drop(self.index.take());
+        let _ = FileExt::unlock(&self.lease);
     }
 }
 
@@ -184,27 +196,32 @@ pub(super) fn checkout(
     start: &Path,
     env: &HashMap<String, String>,
 ) -> ProjectResult<(String, PathBuf)> {
-    let top = cl_git(
+    let out = cl_git(
         start,
-        &["rev-parse", "--show-toplevel"],
-        env,
-        &[],
-        None,
-        true,
-    )?
-    .stdout_str()
-    .trim_end_matches('\n')
-    .to_owned();
-    let index = cl_git(
-        Path::new(&top),
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-path",
+            "index",
+        ],
         env,
         &[],
         None,
         true,
     )?
     .stdout_str();
-    Ok((top, PathBuf::from(index.trim_end_matches('\n'))))
+    let mut lines = out.lines();
+    let top = lines
+        .next()
+        .filter(|line| !line.is_empty())
+        .ok_or_else(|| landing_err("git rev-parse omitted the repository top-level"))?
+        .to_owned();
+    let index = lines
+        .next()
+        .filter(|line| !line.is_empty())
+        .ok_or_else(|| landing_err("git rev-parse omitted the index path"))?;
+    Ok((top, PathBuf::from(index)))
 }
 
 pub(super) fn pending_path(index: &Path) -> PathBuf {
@@ -286,6 +303,36 @@ fn valid_landing_path(path: &str) -> bool {
         })
 }
 
+fn sync_paths_parallel(paths: &[PathBuf]) -> ProjectResult<()> {
+    if paths.len() <= 1 {
+        for path in paths {
+            sync(path)?;
+        }
+        return Ok(());
+    }
+    let results: Vec<ProjectResult<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .iter()
+            .map(|path| scope.spawn(move || sync(path)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(landing_err("fsync worker panicked")))
+            })
+            .collect()
+    });
+    for result in results {
+        result?;
+    }
+    Ok(())
+}
+
+struct FreshPublication<'a> {
+    prepared_index: Option<&'a [u8]>,
+}
+
 fn finish(
     top: &str,
     index: &Path,
@@ -293,47 +340,89 @@ fn finish(
     record: &PendingLanding,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
+    finish_inner(top, index, record_path, record, None, env)
+}
+
+fn finish_fresh(
+    top: &str,
+    index: &Path,
+    record_path: &Path,
+    record: &PendingLanding,
+    prepared_index: Option<&[u8]>,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    finish_inner(
+        top,
+        index,
+        record_path,
+        record,
+        Some(FreshPublication { prepared_index }),
+        env,
+    )
+}
+
+fn finish_inner(
+    top: &str,
+    index: &Path,
+    record_path: &Path,
+    record: &PendingLanding,
+    fresh: Option<FreshPublication<'_>>,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
     let root = Path::new(top);
-    if let Some(reference) = &record.delivery_ref {
-        if let Some(published) = assignment::delivery_ref(root, reference, env)? {
-            if published != record.commit {
-                return Ok(conflicts(Vec::new()));
-            }
-            let receipt = assignment::delivery_receipt(
-                root,
-                record.delivery_mode,
-                &record.commit,
-                &record.head,
-                &record.source,
-                env,
-            )?;
-            fs::remove_file(record_path)?;
-            sync(record_path.parent().expect("recovery record has a parent"))?;
-            return Ok(receipt);
-        }
-    }
-    let branch = cl_git(root, &["symbolic-ref", "-q", "HEAD"], env, &[], None, false)?.stdout_str();
-    if branch.trim() != record.branch_ref || !cl_operations_in_progress(root, env)?.is_empty() {
-        return Ok(conflicts(Vec::new()));
-    }
-    let head = cl_rev(root, &record.branch_ref, env)?;
-    let index_hash = hash(&read_index(index, record.input_snapshot)?);
-    if (record.delivery_ref.is_some() && head != record.head)
-        || (head != record.head && head != record.commit)
-        || (index_hash != record.index_before && index_hash != record.index_after)
-        || (head == record.commit && index_hash != record.index_after)
-    {
-        return Ok(conflicts(Vec::new()));
-    }
-    let prepared_index = if index_hash != record.index_after {
-        let bytes = decode_b64(&record.prepared_index)?;
-        if hash(&bytes) != record.index_after {
-            return Err(landing_err("recovery index checksum does not match"));
-        }
-        Some(bytes)
+    let (head, owned_prepared_index, fresh_prepared_index): (
+        String,
+        Option<Vec<u8>>,
+        Option<&[u8]>,
+    ) = if let Some(fresh_pub) = fresh {
+        // Caller already validated branch, HEAD, operations-in-progress,
+        // and index under this same IndexLock via `cl_revalidate_rust`.
+        (record.head.clone(), None, fresh_pub.prepared_index)
     } else {
-        None
+        if let Some(reference) = &record.delivery_ref {
+            if let Some(published) = assignment::delivery_ref(root, reference, env)? {
+                if published != record.commit {
+                    return Ok(conflicts(Vec::new()));
+                }
+                let receipt = assignment::delivery_receipt(
+                    root,
+                    record.delivery_mode,
+                    &record.commit,
+                    &record.head,
+                    &record.source,
+                    env,
+                )?;
+                fs::remove_file(record_path)?;
+                sync(record_path.parent().expect("recovery record has a parent"))?;
+                return Ok(receipt);
+            }
+        }
+        let branch =
+            cl_git(root, &["symbolic-ref", "-q", "HEAD"], env, &[], None, false)?.stdout_str();
+        if branch.trim() != record.branch_ref || !cl_operations_in_progress(root, env)?.is_empty() {
+            return Ok(conflicts(Vec::new()));
+        }
+        let head = cl_rev(root, &record.branch_ref, env)?;
+        let index_hash = hash(&read_index(index, record.input_snapshot)?);
+        if (record.delivery_ref.is_some() && head != record.head)
+            || (head != record.head && head != record.commit)
+            || (index_hash != record.index_before && index_hash != record.index_after)
+            || (head == record.commit && index_hash != record.index_after)
+        {
+            return Ok(conflicts(Vec::new()));
+        }
+        let prepared_index = if index_hash != record.index_after {
+            let bytes = decode_b64(&record.prepared_index)?;
+            if hash(&bytes) != record.index_after {
+                return Err(landing_err("recovery index checksum does not match"));
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        (head, prepared_index, None)
     };
+    let prepared_index_bytes = fresh_prepared_index.or(owned_prepared_index.as_deref());
     let (_config_lock, pending_admin) =
         managed_adoption::prepare_admin(index, &record.managed_admin)?;
 
@@ -379,6 +468,7 @@ fn finish(
         }
     }
 
+    let mut files_to_sync = Vec::new();
     let mut parents = BTreeSet::new();
     for step in &record.steps {
         if step["action"] == "keep" {
@@ -390,7 +480,7 @@ fn finish(
         }
         let path = root.join(relative);
         if step["action"] == "write" && step["new"]["mode"] != "120000" {
-            sync(&path)?;
+            files_to_sync.push(path.clone());
         }
         for parent in path
             .ancestors()
@@ -402,11 +492,13 @@ fn finish(
             }
         }
     }
-    for parent in parents.iter().rev() {
-        sync(parent)?;
-    }
+    // Preserve durability barrier: sync all written files first, then all
+    // affected parent directories, before replacing the Git index or ref.
+    sync_paths_parallel(&files_to_sync)?;
+    let parent_dirs: Vec<PathBuf> = parents.into_iter().rev().collect();
+    sync_paths_parallel(&parent_dirs)?;
     managed_adoption::install_admin(index, pending_admin)?;
-    if let Some(bytes) = prepared_index {
+    if let Some(bytes) = prepared_index_bytes {
         let mode = match fs::metadata(index) {
             Ok(metadata) => metadata.permissions().mode(),
             Err(error) if record.input_snapshot && error.kind() == std::io::ErrorKind::NotFound => {
@@ -414,7 +506,7 @@ fn finish(
             }
             Err(error) => return Err(landing_err(error.to_string())),
         };
-        write_atomic(index, &bytes, mode)?;
+        write_atomic(index, bytes, mode)?;
     }
     if let Some(reference) = &record.delivery_ref {
         assignment::publish_delivery_ref(root, record, reference, env)?;
@@ -757,296 +849,356 @@ fn publish(
         return Ok(validation);
     }
     let source = string(&validation, "source")?;
-    let head_state = bl_loop_head_state_rust(&top, target, source, env)?;
-    if !ok(&head_state) {
-        return Ok(head_state);
-    }
-    let head = string(&head_state, "head")?;
-    let merge = bl_merge_tree_in_memory_rust(&top, head, source, env)?;
-    if !ok(&merge) {
-        return Ok(merge);
-    }
-    let tree = string(&merge, "tree")?;
-    let delta = cl_git(
-        Path::new(&top),
-        &[
-            "diff",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--no-abbrev",
-            "--no-ext-diff",
-            head,
-            tree,
-        ],
-        env,
-        &[],
-        None,
-        true,
-    )?;
-    let delta = std::str::from_utf8(&delta.stdout)
-        .map_err(|_| landing_err("landing requires UTF-8 Git paths"))?;
-    let changes = cl_parse_changes(delta);
-    let changed_paths: Vec<String> = changes
-        .iter()
-        .filter_map(|change| change[0].as_str().map(str::to_owned))
-        .collect();
-    if changed_paths.iter().any(|path| !valid_landing_path(path)) {
-        return Ok(refused_json(
-            "landing includes an unsupported Git path",
-            Vec::new(),
-            "",
-        ));
-    }
-    let families = gi_affected_families(&changed_paths);
-    for family in families {
-        let (verification, command) = match family.as_str() {
-            "i18n" => (
-                verify_generated_tree(Path::new(&top), tree, &family, env),
-                "npm run generate:i18n",
-            ),
-            "runtime" => (
-                verify_generated_tree(Path::new(&top), tree, &family, env),
-                "npm run generate:runtime",
-            ),
-            "styles" => (
-                verify_generated_tree(Path::new(&top), tree, &family, env),
-                "npm run generate:styles",
-            ),
-            _ => (
-                Err(landing_err(
-                    "landing requires generated-output reconciliation",
-                )),
-                "the owning generator",
-            ),
-        };
-        if let Err(error) = verification {
-            let mut outcome = refused_json(
-                &error.to_string(),
-                vec![family],
-                &format!("Run {command} against the merged sources and retry."),
-            );
-            outcome["repair_kind"] = json!("generated_outputs");
-            return Ok(outcome);
-        }
-    }
-    let mut plan = cl_plan_steps_rust(
-        &top,
-        head,
-        tree,
-        validation["file_mode"] == true,
-        &[],
-        &Map::new(),
-        Some(&changes),
-        env,
-    )?;
-    let Value::Array(mut steps) = plan["steps"].take() else {
-        return Err(landing_err("Git did not return landing steps"));
-    };
-    let refusals = plan["refusals"]
-        .as_array()
-        .ok_or_else(|| landing_err("Git did not return landing refusals"))?;
-    if matches!(
+    let auto_replan = matches!(
         mode,
         PublicationMode::Publish | PublicationMode::Queued { .. }
-    ) {
-        if matches!(mode, PublicationMode::Queued { .. })
-            && steps.iter().any(|step| step["carried"] == true)
-        {
-            return Err(ProjectError::WorkspaceBusy(
-                "the integration checkout acquired local edits".into(),
-            ));
+    );
+    loop {
+        let head_state = bl_loop_head_state_rust(&top, target, source, env)?;
+        if !ok(&head_state) {
+            return Ok(head_state);
         }
-        if !refusals.is_empty() {
-            return Ok(refused_json(
-                "local edits overlap the landing",
-                refusals.iter().map(|row| format!("{}: {}", row[0].as_str().unwrap_or(""), row[1].as_str().unwrap_or(""))).collect(),
-                "Use prepare-landing --resolution-dir <new directory> to review overlapping text, or resolve structural changes separately.",
-            ));
+        let head = string(&head_state, "head")?;
+        let merge = bl_merge_tree_in_memory_rust(&top, head, source, env)?;
+        if !ok(&merge) {
+            return Ok(merge);
         }
-    } else {
-        let mut inputs = Vec::new();
-        let mut blocked = Vec::new();
-        for row in refusals {
-            let path = row[0].as_str().unwrap_or_default();
-            let step = steps.iter().find(|step| step["path"] == path);
-            if let Some(step) = step {
-                let reason = row[1].as_str();
-                let text_overlap = reason == Some(LOCAL_TEXT_OVERLAP);
-                let add_collision = step["old"].is_null()
-                    && reason == Some(crate::landing_ops_core::LOCAL_ADDITION_COLLISION);
-                if text_overlap || add_collision {
-                    if let Some(input) = conflict_inputs(&top, step, env)? {
-                        inputs.push(input);
-                        continue;
-                    }
-                }
-            }
-            blocked.push(format!(
-                "{path}: {}",
-                row[1].as_str().unwrap_or("unsupported conflict")
-            ));
-        }
-        if !blocked.is_empty() {
-            return Ok(refused_json(
-                "landing has conflicts outside regular text files",
-                blocked,
-                "",
-            ));
-        }
-        for step in steps
-            .iter()
-            .filter(|step| step["carried"] == true && step["action"] == "write")
-        {
-            if let Some(input) = conflict_inputs(&top, step, env)? {
-                inputs.push(input);
-            }
-        }
-        inputs.sort_by(|left, right| left.path.path.cmp(&right.path.path));
-        let manifest = ResolutionManifest {
-            format: RESOLUTION_FORMAT.to_owned(),
-            branch_ref: target.to_owned(),
-            head: head.to_owned(),
-            source: source.to_owned(),
-            tree: tree.to_owned(),
-            paths: inputs.iter().map(|input| input.path.clone()).collect(),
-        };
-        match mode {
-            PublicationMode::Prepare(directory) => {
-                if inputs.is_empty() {
-                    return Ok(
-                        json!({"status":"no_conflicts","previous_head":head,"source":source}),
-                    );
-                }
-                write_bundle(directory, &manifest, &inputs)?;
-                return Ok(
-                    json!({"status":"prepared","directory":directory,"paths":manifest.paths.iter().map(|entry| &entry.path).collect::<Vec<_>>() }),
-                );
-            }
-            PublicationMode::Resolve(directory) => {
-                let expected: ResolutionManifest = serde_json::from_slice(&read(
-                    &directory.join("manifest.json"),
-                )?)
-                .map_err(|error| landing_err(format!("invalid resolution manifest: {error}")))?;
-                if expected != manifest {
-                    return Ok(refused_json(
-                        "resolution inputs changed",
-                        Vec::new(),
-                        "Prepare a fresh resolution and review the changed inputs.",
-                    ));
-                }
-                for input in &manifest.paths {
-                    let Some(bytes) = reviewed_text(directory, &input.path)? else {
-                        return Ok(refused_json(
-                            "resolution is missing or contains conflict markers",
-                            vec![input.path.clone()],
-                            "Write the reviewed text under resolved/.",
-                        ));
-                    };
-                    let step = steps
-                        .iter_mut()
-                        .find(|step| step["path"] == input.path)
-                        .expect("resolution path comes from the landing plan");
-                    step["action"] = json!("write");
-                    step["data_b64"] = json!(encode_b64(&bytes));
-                    step["carried"] = json!(true);
-                    step["executable"] = json!(step["new"]["mode"] == "100755");
-                }
-            }
-            PublicationMode::Publish | PublicationMode::Queued { .. } => unreachable!(),
-        }
-    }
-    let unsupported: Vec<String> = steps
-        .iter()
-        .filter(|step| step["current"]["kind"] == "blocked")
-        .filter_map(|step| step["path"].as_str().map(str::to_owned))
-        .collect();
-    if !unsupported.is_empty() {
-        return Ok(refused_json(
-            "landing changes a file into a directory",
-            unsupported,
-            "",
-        ));
-    }
-    let commit = bl_commit_tree_rust(
-        &top,
-        tree,
-        head,
-        source,
-        &format!(
-            "Merge '{}' into '{}'",
-            match mode {
-                PublicationMode::Queued { branch, .. } => branch,
-                _ => string(&preflight, "label")?,
-            },
-            string(&preflight, "target")?
-        ),
-        env,
-    )?;
-
-    if matches!(mode, PublicationMode::Queued { .. })
-        && !cl_git(
+        let tree = string(&merge, "tree")?;
+        let delta = cl_git(
             Path::new(&top),
-            &["status", "--porcelain", "-z"],
+            &[
+                "diff",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+                "--no-ext-diff",
+                head,
+                tree,
+            ],
             env,
             &[],
             None,
             true,
-        )?
-        .stdout
-        .is_empty()
-    {
-        return Err(ProjectError::WorkspaceBusy(
-            "the integration checkout has local edits".into(),
-        ));
+        )?;
+        let delta = std::str::from_utf8(&delta.stdout)
+            .map_err(|_| landing_err("landing requires UTF-8 Git paths"))?;
+        let changes = cl_parse_changes(delta);
+        let changed_paths: Vec<String> = changes
+            .iter()
+            .filter_map(|change| change[0].as_str().map(str::to_owned))
+            .collect();
+        if changed_paths.iter().any(|path| !valid_landing_path(path)) {
+            return Ok(refused_json(
+                "landing includes an unsupported Git path",
+                Vec::new(),
+                "",
+            ));
+        }
+        let families = gi_affected_families(&changed_paths);
+        let verify_family = |family: &str| -> (ProjectResult<()>, &'static str) {
+            match family {
+                "i18n" => (
+                    verify_generated_tree(Path::new(&top), tree, family, env),
+                    "npm run generate:i18n",
+                ),
+                "runtime" => (
+                    verify_generated_tree(Path::new(&top), tree, family, env),
+                    "npm run generate:runtime",
+                ),
+                "styles" => (
+                    verify_generated_tree(Path::new(&top), tree, family, env),
+                    "npm run generate:styles",
+                ),
+                _ => (
+                    Err(landing_err(
+                        "landing requires generated-output reconciliation",
+                    )),
+                    "the owning generator",
+                ),
+            }
+        };
+        let family_results: Vec<(String, ProjectResult<()>, &'static str)> = if families.len() <= 1
+        {
+            families
+                .into_iter()
+                .map(|family| {
+                    let (verification, command) = verify_family(&family);
+                    (family, verification, command)
+                })
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = families
+                    .into_iter()
+                    .map(|family| {
+                        scope.spawn(move || {
+                            let (verification, command) = verify_family(&family);
+                            (family, verification, command)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            (
+                                String::new(),
+                                Err(landing_err("generated verification worker panicked")),
+                                "the owning generator",
+                            )
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for (family, verification, command) in family_results {
+            if let Err(error) = verification {
+                let mut outcome = refused_json(
+                    &error.to_string(),
+                    vec![family],
+                    &format!("Run {command} against the merged sources and retry."),
+                );
+                outcome["repair_kind"] = json!("generated_outputs");
+                return Ok(outcome);
+            }
+        }
+        let mut plan = cl_plan_steps_rust(
+            &top,
+            head,
+            tree,
+            validation["file_mode"] == true,
+            &[],
+            &Map::new(),
+            Some(&changes),
+            env,
+        )?;
+        let Value::Array(mut steps) = plan["steps"].take() else {
+            return Err(landing_err("Git did not return landing steps"));
+        };
+        let refusals = plan["refusals"]
+            .as_array()
+            .ok_or_else(|| landing_err("Git did not return landing refusals"))?;
+        if matches!(
+            mode,
+            PublicationMode::Publish | PublicationMode::Queued { .. }
+        ) {
+            if matches!(mode, PublicationMode::Queued { .. })
+                && steps.iter().any(|step| step["carried"] == true)
+            {
+                return Err(ProjectError::WorkspaceBusy(
+                    "the integration checkout acquired local edits".into(),
+                ));
+            }
+            if !refusals.is_empty() {
+                return Ok(refused_json(
+                    "local edits overlap the landing",
+                    refusals
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{}: {}",
+                                row[0].as_str().unwrap_or(""),
+                                row[1].as_str().unwrap_or("")
+                            )
+                        })
+                        .collect(),
+                    "Use prepare-landing --resolution-dir <new directory> to review overlapping text, or resolve structural changes separately.",
+                ));
+            }
+        } else {
+            let mut inputs = Vec::new();
+            let mut blocked = Vec::new();
+            for row in refusals {
+                let path = row[0].as_str().unwrap_or_default();
+                let step = steps.iter().find(|step| step["path"] == path);
+                if let Some(step) = step {
+                    let reason = row[1].as_str();
+                    let text_overlap = reason == Some(LOCAL_TEXT_OVERLAP);
+                    let add_collision = step["old"].is_null()
+                        && reason == Some(crate::landing_ops_core::LOCAL_ADDITION_COLLISION);
+                    if text_overlap || add_collision {
+                        if let Some(input) = conflict_inputs(&top, step, env)? {
+                            inputs.push(input);
+                            continue;
+                        }
+                    }
+                }
+                blocked.push(format!(
+                    "{path}: {}",
+                    row[1].as_str().unwrap_or("unsupported conflict")
+                ));
+            }
+            if !blocked.is_empty() {
+                return Ok(refused_json(
+                    "landing has conflicts outside regular text files",
+                    blocked,
+                    "",
+                ));
+            }
+            for step in steps
+                .iter()
+                .filter(|step| step["carried"] == true && step["action"] == "write")
+            {
+                if let Some(input) = conflict_inputs(&top, step, env)? {
+                    inputs.push(input);
+                }
+            }
+            inputs.sort_by(|left, right| left.path.path.cmp(&right.path.path));
+            let manifest = ResolutionManifest {
+                format: RESOLUTION_FORMAT.to_owned(),
+                branch_ref: target.to_owned(),
+                head: head.to_owned(),
+                source: source.to_owned(),
+                tree: tree.to_owned(),
+                paths: inputs.iter().map(|input| input.path.clone()).collect(),
+            };
+            match mode {
+                PublicationMode::Prepare(directory) => {
+                    if inputs.is_empty() {
+                        return Ok(
+                            json!({"status":"no_conflicts","previous_head":head,"source":source}),
+                        );
+                    }
+                    write_bundle(directory, &manifest, &inputs)?;
+                    return Ok(
+                        json!({"status":"prepared","directory":directory,"paths":manifest.paths.iter().map(|entry| &entry.path).collect::<Vec<_>>() }),
+                    );
+                }
+                PublicationMode::Resolve(directory) => {
+                    let expected: ResolutionManifest =
+                        serde_json::from_slice(&read(&directory.join("manifest.json"))?).map_err(
+                            |error| landing_err(format!("invalid resolution manifest: {error}")),
+                        )?;
+                    if expected != manifest {
+                        return Ok(refused_json(
+                            "resolution inputs changed",
+                            Vec::new(),
+                            "Prepare a fresh resolution and review the changed inputs.",
+                        ));
+                    }
+                    for input in &manifest.paths {
+                        let Some(bytes) = reviewed_text(directory, &input.path)? else {
+                            return Ok(refused_json(
+                                "resolution is missing or contains conflict markers",
+                                vec![input.path.clone()],
+                                "Write the reviewed text under resolved/.",
+                            ));
+                        };
+                        let step = steps
+                            .iter_mut()
+                            .find(|step| step["path"] == input.path)
+                            .expect("resolution path comes from the landing plan");
+                        step["action"] = json!("write");
+                        step["data_b64"] = json!(encode_b64(&bytes));
+                        step["carried"] = json!(true);
+                        step["executable"] = json!(step["new"]["mode"] == "100755");
+                    }
+                }
+                PublicationMode::Publish | PublicationMode::Queued { .. } => unreachable!(),
+            }
+        }
+        let unsupported: Vec<String> = steps
+            .iter()
+            .filter(|step| step["current"]["kind"] == "blocked")
+            .filter_map(|step| step["path"].as_str().map(str::to_owned))
+            .collect();
+        if !unsupported.is_empty() {
+            return Ok(refused_json(
+                "landing changes a file into a directory",
+                unsupported,
+                "",
+            ));
+        }
+        let commit = bl_commit_tree_rust(
+            &top,
+            tree,
+            head,
+            source,
+            &format!(
+                "Merge '{}' into '{}'",
+                match mode {
+                    PublicationMode::Queued { branch, .. } => branch,
+                    _ => string(&preflight, "label")?,
+                },
+                string(&preflight, "target")?
+            ),
+            env,
+        )?;
+
+        if matches!(mode, PublicationMode::Queued { .. })
+            && !cl_git(
+                Path::new(&top),
+                &["status", "--porcelain", "-z"],
+                env,
+                &[],
+                None,
+                true,
+            )?
+            .stdout
+            .is_empty()
+        {
+            return Err(ProjectError::WorkspaceBusy(
+                "the integration checkout has local edits".into(),
+            ));
+        }
+        let lock = IndexLock::acquire(&index)?;
+        if record_path.exists()
+            || managed_adoption::pending(Path::new(&top))
+            || input_snapshot::policy_journal_path(&index).exists()
+        {
+            return Ok(refused_json(
+                "an interrupted landing is pending",
+                Vec::new(),
+                "Run recover-landing.",
+            ));
+        }
+        let metadata = paths(&steps);
+        let revalidation =
+            cl_revalidate_rust(&top, target, head, &metadata, &Map::new(), &[], &[], env)?;
+        if !ok(&revalidation) {
+            if auto_replan
+                && revalidation["status"] == "replan"
+                && cl_rev(Path::new(&top), target, env)? != head
+            {
+                // Another publisher monotonically advanced HEAD while we planned
+                // or waited for IndexLock; drop the lock and replan immediately.
+                drop(lock);
+                continue;
+            }
+            return Ok(revalidation);
+        }
+        let before = hash(&read(&index)?);
+        let prepared = prepare_landing_index(
+            &index,
+            &top,
+            &index_entries(&steps),
+            head.len(),
+            std::process::id(),
+            env,
+        )?;
+        let index_bytes = read(&prepared.0)?;
+        let record = PendingLanding {
+            branch_ref: target.into(),
+            head: head.into(),
+            commit,
+            source: source.into(),
+            index_before: before,
+            index_after: hash(&index_bytes),
+            prepared_index: encode_b64(&index_bytes),
+            steps,
+            input_snapshot: false,
+            managed_admin: Vec::new(),
+            delivery_ref: None,
+            delivery_mode: DeliveryMode::WorkingTree,
+        };
+        write_atomic(
+            &record_path,
+            &serde_json::to_vec(&record).map_err(|error| landing_err(error.to_string()))?,
+            0o600,
+        )?;
+        return finish_fresh(&top, &index, &record_path, &record, Some(&index_bytes), env);
     }
-    let _lock = IndexLock::acquire(&index)?;
-    if record_path.exists()
-        || managed_adoption::pending(Path::new(&top))
-        || input_snapshot::policy_journal_path(&index).exists()
-    {
-        return Ok(refused_json(
-            "an interrupted landing is pending",
-            Vec::new(),
-            "Run recover-landing.",
-        ));
-    }
-    let metadata = paths(&steps);
-    let revalidation =
-        cl_revalidate_rust(&top, target, head, &metadata, &Map::new(), &[], &[], env)?;
-    if !ok(&revalidation) {
-        return Ok(revalidation);
-    }
-    let before = hash(&read(&index)?);
-    let prepared = prepare_landing_index(
-        &index,
-        &top,
-        &index_entries(&steps),
-        head.len(),
-        std::process::id(),
-        env,
-    )?;
-    let index_bytes = read(&prepared.0)?;
-    let record = PendingLanding {
-        branch_ref: target.into(),
-        head: head.into(),
-        commit,
-        source: source.into(),
-        index_before: before,
-        index_after: hash(&index_bytes),
-        prepared_index: encode_b64(&index_bytes),
-        steps,
-        input_snapshot: false,
-        managed_admin: Vec::new(),
-        delivery_ref: None,
-        delivery_mode: DeliveryMode::WorkingTree,
-    };
-    write_atomic(
-        &record_path,
-        &serde_json::to_vec(&record).map_err(|error| landing_err(error.to_string()))?,
-        0o600,
-    )?;
-    finish(&top, &index, &record_path, &record, env)
 }
 
 pub fn recover(start: &Path, env: &HashMap<String, String>) -> ProjectResult<Value> {
@@ -1680,5 +1832,130 @@ mod tests {
         assert_eq!(git(top, &["rev-parse", "HEAD"]), commit);
         assert_eq!(git(top, &["status", "--porcelain"]), "");
         assert!(!journal.exists());
+    }
+
+    #[test]
+    fn concurrent_disjoint_landings_all_succeed_via_blocking_lock_and_auto_replan() {
+        let dir = TempDirGuard::new("landing-concurrent-replan-").unwrap();
+        let top = dir.path();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        git(top, &["init", "-b", "main"]);
+        git(top, &["config", "user.name", "Test"]);
+        git(top, &["config", "user.email", "test@example.com"]);
+        fs::write(top.join("base.txt"), "base\n").unwrap();
+        git(top, &["add", "base.txt"]);
+        git(top, &["commit", "-m", "base"]);
+        let base_sha = git(top, &["rev-parse", "HEAD"]);
+
+        let mut branches = Vec::new();
+        for idx in 0..6 {
+            let branch = format!("topic-{idx}");
+            git(top, &["checkout", "-b", &branch, &base_sha]);
+            let name = format!("dir-{idx}/file-{idx}.txt");
+            fs::create_dir_all(top.join(format!("dir-{idx}"))).unwrap();
+            fs::write(top.join(&name), format!("content-{idx}\n")).unwrap();
+            git(top, &["add", &name]);
+            git(top, &["commit", "-m", &format!("add {name}")]);
+            let tip = git(top, &["rev-parse", "HEAD"]);
+            branches.push((branch, tip, name, format!("content-{idx}\n")));
+        }
+        git(top, &["checkout", "main"]);
+
+        // Launch all 6 landings simultaneously on the same checkout.
+        let barrier = std::sync::Barrier::new(branches.len());
+        let outcomes: Vec<Value> = std::thread::scope(|scope| {
+            let handles: Vec<_> = branches
+                .iter()
+                .map(|(branch, _, _, _)| {
+                    let b = branch.as_str();
+                    let barrier = &barrier;
+                    let env = &env;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        land(top, b, env).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for receipt in &outcomes {
+            assert_eq!(receipt["status"], "landed", "unexpected outcome: {receipt}");
+        }
+        assert_eq!(git(top, &["status", "--porcelain"]), "");
+        for (_, tip, name, expected) in &branches {
+            assert_eq!(
+                fs::read_to_string(top.join(name)).unwrap(),
+                *expected,
+                "missing landed content for {name}"
+            );
+            assert_eq!(
+                cl_git(
+                    top,
+                    &["merge-base", "--is-ancestor", tip, "HEAD"],
+                    &env,
+                    &[],
+                    None,
+                    false
+                )
+                .unwrap()
+                .code,
+                0,
+                "branch tip {tip} must be ancestor of HEAD"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_landing_preserves_unfiltered_files_symlinks_and_crlf_attributes() {
+        let dir = TempDirGuard::new("landing-batched-smudge-").unwrap();
+        let top = dir.path();
+        let env: HashMap<String, String> = std::env::vars().collect();
+        git(top, &["init", "-b", "main"]);
+        git(top, &["config", "user.name", "Test"]);
+        git(top, &["config", "user.email", "test@example.com"]);
+        fs::write(
+            top.join(".gitattributes"),
+            "* text=auto eol=lf\n*.bat text eol=crlf\n",
+        )
+        .unwrap();
+        git(top, &["add", ".gitattributes"]);
+        git(top, &["commit", "-m", "base"]);
+
+        git(top, &["checkout", "-b", "bulk"]);
+        for idx in 0..24 {
+            let name = format!("batch/file-{idx:02}.txt");
+            fs::create_dir_all(top.join("batch")).unwrap();
+            fs::write(top.join(&name), format!("line1-{idx}\nline2-{idx}\n")).unwrap();
+        }
+        fs::write(top.join("win.bat"), "echo hello\necho world\n").unwrap();
+        std::os::unix::fs::symlink("batch/file-00.txt", top.join("link.txt")).unwrap();
+        git(top, &["add", "batch", "win.bat", "link.txt"]);
+        git(
+            top,
+            &["commit", "-m", "add bulk files, crlf bat, and symlink"],
+        );
+        git(top, &["checkout", "main"]);
+
+        let receipt = land(top, "bulk", &env).unwrap();
+        assert_eq!(receipt["status"], "landed", "{receipt}");
+        assert_eq!(git(top, &["status", "--porcelain"]), "");
+        for idx in 0..24 {
+            let name = format!("batch/file-{idx:02}.txt");
+            assert_eq!(
+                fs::read(top.join(&name)).unwrap(),
+                format!("line1-{idx}\nline2-{idx}\n").into_bytes()
+            );
+        }
+        // The `.bat` file has `eol=crlf`, so smudge MUST produce CRLF bytes.
+        assert_eq!(
+            fs::read(top.join("win.bat")).unwrap(),
+            b"echo hello\r\necho world\r\n"
+        );
+        // The symlink target must be preserved verbatim.
+        assert_eq!(
+            fs::read_link(top.join("link.txt")).unwrap(),
+            PathBuf::from("batch/file-00.txt")
+        );
     }
 }

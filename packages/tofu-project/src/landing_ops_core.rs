@@ -254,7 +254,11 @@ pub fn cl_apply_steps(top: &str, steps: &[Value], pid: u32) -> ProjectResult<()>
         let tmp = full.with_file_name(format!(".{fname}.git-land-{pid}"));
         let _ = fs::remove_file(&tmp);
         let data = b64_dec(step.get("data_b64").and_then(Value::as_str).unwrap_or(""))?;
-        let new_mode = step.get("new_mode").and_then(Value::as_str);
+        let new_mode = step.get("new_mode").and_then(Value::as_str).or_else(|| {
+            step.get("new")
+                .and_then(|n| n.get("mode"))
+                .and_then(Value::as_str)
+        });
         if new_mode == Some("120000") {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;

@@ -110,6 +110,39 @@ impl IntegrationService {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let checkout_owned = checkout.to_path_buf();
+        let (gs_tx, gs_rx) =
+            std::sync::mpsc::channel::<(String, tofu_project::green_spine::GreenSpineConfig)>();
+        let gs_checkout = checkout_owned.clone();
+        let gs_logger = Arc::clone(&logger);
+        let gs_stopping = Arc::clone(&stop);
+        // Offload Green Spine verification/bisection onto its own per-checkout
+        // thread so slow test bisects never stall repair dispatch or the
+        // landing queue loop.
+        std::thread::Builder::new()
+            .name("tofu-green-spine".into())
+            .spawn(move || {
+                while let Ok((landed_sha, gs_cfg)) = gs_rx.recv() {
+                    if gs_stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let report = tofu_project::green_spine::verify_and_bisect_green_spine(
+                        &gs_checkout,
+                        &[landed_sha],
+                        &gs_cfg,
+                    );
+                    if !report.passed {
+                        gs_logger.warn(
+                            "integration.green_spine.regression",
+                            &[
+                                ("repo", report.repo_root),
+                                ("culprit", report.bisect.culprit_commit.unwrap_or_default()),
+                                ("reverted", report.reverted_commit.unwrap_or_default()),
+                            ],
+                        );
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
         std::thread::Builder::new()
             .name("tofu-integration".into())
             .spawn(move || {
@@ -124,24 +157,7 @@ impl IntegrationService {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
-                            let report = tofu_project::green_spine::verify_and_bisect_green_spine(
-                                &checkout_owned,
-                                &[landed_sha.to_owned()],
-                                &gs_cfg,
-                            );
-                            if !report.passed {
-                                logger.warn(
-                                    "integration.green_spine.regression",
-                                    &[
-                                        ("repo", report.repo_root),
-                                        (
-                                            "culprit",
-                                            report.bisect.culprit_commit.unwrap_or_default(),
-                                        ),
-                                        ("reverted", report.reverted_commit.unwrap_or_default()),
-                                    ],
-                                );
-                            }
+                            let _ = gs_tx.send((landed_sha.to_owned(), gs_cfg));
                         }
                     }
                     Ok(result)

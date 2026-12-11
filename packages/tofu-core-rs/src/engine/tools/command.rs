@@ -1027,7 +1027,7 @@ pub fn verify_project_integration_gate(
         || !builtin_files.is_empty()
     {
         transaction.check_checkout(target, |checkout| {
-            for name in builtin_files {
+            let check_one = |idx: usize, name: &String| -> tofu_project::error::ProjectResult<()> {
                 let path = checkout
                     .join(name)
                     .canonicalize()
@@ -1043,7 +1043,34 @@ pub fn verify_project_integration_gate(
                     serde_json::from_reader::<_, serde_json::Value>(file)
                         .map_err(|error| ProjectError::value(format!("{name}: {error}")))?;
                 } else {
-                    check_javascript_syntax(checkout, &path, name, cancel)?;
+                    check_javascript_syntax(checkout, &path, name, idx, cancel)?;
+                }
+                Ok(())
+            };
+            if builtin_files.len() <= 1 {
+                for (idx, name) in builtin_files.iter().enumerate() {
+                    check_one(idx, name)?;
+                }
+            } else {
+                let results = std::thread::scope(|scope| {
+                    let handles: Vec<_> = builtin_files
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, name)| scope.spawn(move || check_one(idx, name)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(ProjectError::value(
+                                    "Built-in syntax verification worker panicked",
+                                ))
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                for result in results {
+                    result?;
                 }
             }
             if let Some(command) = command {
@@ -1069,6 +1096,7 @@ fn check_javascript_syntax(
     checkout: &Path,
     source: &Path,
     name: &str,
+    index: usize,
     cancel: &CancelToken,
 ) -> tofu_project::error::ProjectResult<()> {
     use tofu_project::error::ProjectError;
@@ -1076,7 +1104,7 @@ fn check_javascript_syntax(
     let extension = if name.ends_with(".cjs") { "cjs" } else { "mjs" };
     let input = checkout
         .join(".git")
-        .join(format!("tofu-syntax.{extension}"));
+        .join(format!("tofu-syntax-{index}.{extension}"));
     std::fs::copy(source, &input)
         .map_err(|_| ProjectError::value("Cannot stage JavaScript syntax input"))?;
     let mut command = Command::new("node");
@@ -1092,6 +1120,7 @@ fn check_javascript_syntax(
         registry: None,
     };
     let outcome = execute_prepared_command(&mut command, &spec, cancel, true, None);
+    let _ = std::fs::remove_file(&input);
     if outcome.is_error() && outcome.error_kind.as_deref() != Some("spawn_failed") {
         return Err(ProjectError::value(format!(
             "JavaScript syntax check failed for {name}"

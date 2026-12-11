@@ -138,6 +138,44 @@ the prepared index, then advances the target branch by compare-and-swap. The
 receipt names the previous `HEAD` and carried paths. Unrelated staged changes
 and the source branch are retained.
 
+### Lock narrowing and batching decisions (2026-12-11)
+
+- **Problem**: Slow private work (verification gates, worktree checkouts/deletions,
+  and multi-file blob smudging) ran under coarse repository locks (`candidate.lock`,
+  `NativeDispatchEffects::repo_git_locks`, and non-blocking `IndexLock`), while
+  per-file `git cat-file --filters` forks, redundant post-revalidation index
+  checks, serial `fsync` loops, unconditional 1 s queue sleeps, and synchronous
+  Green Spine bisects serialized concurrent merges.
+- **Decision**:
+  1. Candidate preparation and gate verification (`CandidateTransaction::open_read`)
+     run unlocked; `CandidateTransaction::open_blocking` is acquired strictly
+     for shared ref CAS (`apply_intent` / `update_integration_refs`), with
+     explicit `FileExt::unlock` on drop so concurrently forked Git children
+     never pin a flock.
+  2. DAG worktree creation/cleanup (`lanes_create_with_admin_lock` /
+     `lanes_remove_with_admin_lock`) hold the per-repo admin lock only for
+     `.git/worktrees` and ref registration/pruning (`worktree add --no-checkout`,
+     atomic rename + `worktree prune` + `branch -d`), while working-tree
+     population (`git reset --hard`), dependency bridging, recursive directory
+     deletion, and `verify_node`'s `publication::land` execute unlocked.
+  3. Competing native publishers serialize cleanly via blocking `flock` on
+     `tofu-landing-publication.lock` (keeping external `.git/index.lock`
+     detection fail-fast via `OwnedGitLock`), automatically replan when `HEAD`
+     monotonically advances, batch unfiltered blobs and symlinks through a single
+     `git cat-file --batch` (after `core.autocrlf`/`core.eol` + `check-attr -z`),
+     skip redundant revalidation checks on the fresh `IndexLock` path (while
+     keeping full disk verification in `recover`), and parallelize written-file
+     and parent-directory `fsync` barriers.
+  4. `LandingQueue::open` reads atomically-written queue state lock-free when
+     already initialized, `serve_with_dispatch` re-reconciles immediately after
+     progress or queue-file updates instead of sleeping `IDLE_RECONCILE`, and
+     `IntegrationService` offloads Green Spine verification/bisection to a
+     dedicated per-checkout thread.
+- **Alternatives considered**: Adding retry counts or backoff timers around
+  `WorkspaceBusy` (rejected: violates no-tuning-hyperparameters and still wastes
+  wall time during long lock holds); skipping `fsync` or external `index.lock`
+  checks (rejected: weakens crash-recovery and external-Git safety invariants).
+
 For a requested merge, use the publisher's commit receipt and confirm the
 verified source is an ancestor of the destination branch with
 `git merge-base --is-ancestor <source-commit> <target-branch>`. If publication

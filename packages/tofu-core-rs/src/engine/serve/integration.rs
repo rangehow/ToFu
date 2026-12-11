@@ -95,7 +95,7 @@ impl IntegrationWorker<'_> {
         if row["superseded"] == true
             || matches!(row["state"].as_str(), Some("discarded" | "checkpointed"))
         {
-            if let Ok(candidate) = self.candidate() {
+            if let Ok(candidate) = self.candidate_read() {
                 candidate
                     .release_unbound_intent(&self.execution.job_id)
                     .map_err(|error| error.to_string())?;
@@ -112,7 +112,7 @@ impl IntegrationWorker<'_> {
         if row["state"] == "quarantined" {
             return Ok("failed");
         }
-        let candidate = self.candidate();
+        let candidate = self.candidate_read();
         if row["state"] == "merged" {
             if let (Ok(candidate), Some(target)) = (candidate, row["candidate_sha"].as_str()) {
                 if let Err(err) = candidate.release_intent(&self.execution.job_id, target) {
@@ -127,7 +127,7 @@ impl IntegrationWorker<'_> {
         if row["state"] != "integrating" {
             return Err("Integration workspace did not transition to integrating".into());
         }
-        let candidate = match candidate {
+        let mut candidate = match candidate {
             Ok(candidate) => candidate,
             Err(error) if !stored.is_null() || matches!(error, ProjectError::WorkspaceBusy(_)) => {
                 return Err(error.to_string());
@@ -135,47 +135,87 @@ impl IntegrationWorker<'_> {
             Err(_) => return self.quarantine("The registered project repository is unavailable"),
         };
         let intent = if stored.is_null() {
-            let claim = self.claim_state()?;
-            if worker_cancellation_requested(&claim) {
-                self.quarantine("Integration was cancelled before candidate publication")?;
-                return Ok("cancelled");
-            }
-            if self.ctx.shutdown.load(Ordering::SeqCst) {
-                return Err("Resident is shutting down".into());
-            }
-            let intent = match self.prepare(&candidate) {
-                Ok(intent) => intent,
-                Err(error)
-                    if self.cancel.is_cancelled()
-                        || self.ctx.shutdown.load(Ordering::SeqCst)
-                        || matches!(&error, ProjectError::WorkspaceBusy(_)) =>
-                {
-                    return Err(error.to_string());
+            loop {
+                let claim = self.claim_state()?;
+                if worker_cancellation_requested(&claim) {
+                    self.quarantine("Integration was cancelled before candidate publication")?;
+                    return Ok("cancelled");
                 }
-                Err(error) => return self.quarantine(&error.to_string()),
-            };
-            candidate
-                .pin_intent(&self.execution.job_id, &intent.target)
-                .map_err(|error| error.to_string())?;
-            let prepared = self.advance(
-                "prepare",
-                IntegrationProgress::Prepared {
-                    intent: intent.clone(),
-                },
-            )?;
-            if prepared["origin"][EXECUTION_FIELD]["intent"] != json!(intent) {
-                return Err("Storage did not acknowledge the exact integration intent".into());
+                if self.ctx.shutdown.load(Ordering::SeqCst) {
+                    return Err("Resident is shutting down".into());
+                }
+                // Run merge-tree and slow verification gates outside the
+                // repository lease; only shared ref linearization acquires it.
+                let (intent, command) = match self.prepare(&candidate) {
+                    Ok(prepared) => prepared,
+                    Err(error)
+                        if self.cancel.is_cancelled()
+                            || self.ctx.shutdown.load(Ordering::SeqCst)
+                            || matches!(&error, ProjectError::WorkspaceBusy(_)) =>
+                    {
+                        return Err(error.to_string());
+                    }
+                    Err(error) => return self.quarantine(&error.to_string()),
+                };
+                if self.ctx.shutdown.load(Ordering::SeqCst) {
+                    return Err("Resident is shutting down".into());
+                }
+                let publisher = self
+                    .candidate_for_publish()
+                    .map_err(|error| error.to_string())?;
+                if publisher.base != intent.base {
+                    // Another publisher advanced refs/tofu/candidate while our
+                    // private verification ran; release the lease and replay
+                    // cleanly against the new base without stranding a stale
+                    // prepared intent in storage.
+                    drop(publisher);
+                    candidate = self.candidate_read().map_err(|error| error.to_string())?;
+                    continue;
+                }
+                if publisher
+                    .gate_command()
+                    .map_err(|error| error.to_string())?
+                    != command
+                {
+                    return Err(ProjectError::workspace_busy(
+                        "The integration gate changed during verification",
+                    )
+                    .to_string());
+                }
+                // Short critical section: pin intent, record durable prepare,
+                // and CAS refs/tofu/candidate before releasing the lease.
+                publisher
+                    .pin_intent(&self.execution.job_id, &intent.target)
+                    .map_err(|error| error.to_string())?;
+                let prepared = self.advance(
+                    "prepare",
+                    IntegrationProgress::Prepared {
+                        intent: intent.clone(),
+                    },
+                )?;
+                if prepared["origin"][EXECUTION_FIELD]["intent"] != json!(intent) {
+                    return Err("Storage did not acknowledge the exact integration intent".into());
+                }
+                publisher
+                    .apply_intent(&self.execution.job_id, &intent)
+                    .map_err(|error| error.to_string())?;
+                drop(publisher);
+                break intent;
             }
-            intent
         } else {
-            serde_json::from_value(stored.clone())
-                .map_err(|_| "Stored integration intention is malformed".to_string())?
+            let intent: CandidateIntent = serde_json::from_value(stored.clone())
+                .map_err(|_| "Stored integration intention is malformed".to_string())?;
+            // Recovery path: finish publishing the already-durable intent
+            // under the short repository lease without repeating verification.
+            let publisher = self
+                .candidate_for_publish()
+                .map_err(|error| error.to_string())?;
+            publisher
+                .apply_intent(&self.execution.job_id, &intent)
+                .map_err(|error| error.to_string())?;
+            drop(publisher);
+            intent
         };
-        // The repository lease surrounds the durable prepare and Git CAS.
-        // Recovery can finish an accepted intent without repeating its test.
-        candidate
-            .apply_intent(&self.execution.job_id, &intent)
-            .map_err(|error| error.to_string())?;
         let done = self.advance(
             "merge",
             IntegrationProgress::Merged {
@@ -194,16 +234,29 @@ impl IntegrationWorker<'_> {
         Ok("succeeded")
     }
 
-    fn candidate(&self) -> Result<CandidateTransaction, ProjectError> {
+    fn verified_root(&self) -> Result<PathBuf, ProjectError> {
         let project = Path::new(&self.execution.project_path);
         let root = integration_project_root(project)?;
         if root != project {
             return Err(ProjectError::value("Registered project path changed"));
         }
-        CandidateTransaction::open(&root)
+        Ok(root)
     }
 
-    fn prepare(&self, candidate: &CandidateTransaction) -> Result<CandidateIntent, ProjectError> {
+    fn candidate_read(&self) -> Result<CandidateTransaction, ProjectError> {
+        let root = self.verified_root()?;
+        CandidateTransaction::open_read(&root)
+    }
+
+    fn candidate_for_publish(&self) -> Result<CandidateTransaction, ProjectError> {
+        let root = self.verified_root()?;
+        CandidateTransaction::open_blocking(&root)
+    }
+
+    fn prepare(
+        &self,
+        candidate: &CandidateTransaction,
+    ) -> Result<(CandidateIntent, Option<String>), ProjectError> {
         let (target, tree, paths, retained_paths) =
             match candidate.prepare(&self.execution.base_sha, &self.execution.checkpoint_sha)? {
                 CandidatePreparation::Clean {
@@ -256,12 +309,15 @@ impl IntegrationWorker<'_> {
             },
         )?;
         acceptance["checkpointRevision"] = json!(self.execution.checkpoint_sha);
-        Ok(CandidateIntent {
-            base: candidate.base.clone(),
-            target,
-            tree,
-            acceptance,
-        })
+        Ok((
+            CandidateIntent {
+                base: candidate.base.clone(),
+                target,
+                tree,
+                acceptance,
+            },
+            command,
+        ))
     }
 
     fn quarantine(&self, reason: &str) -> Result<&'static str, String> {

@@ -1047,6 +1047,24 @@ pub fn lanes_create(
     lane_root_str: &str,
     caller_env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
+    lanes_create_with_admin_lock(top, branch, base, lane_root_str, caller_env, || ())
+}
+
+/// Create a linked worktree while holding the caller-supplied repository admin
+/// lock ONLY around shared `.git/worktrees` and ref registration. Working-tree
+/// checkout (`git reset --hard`) and dependency symlinking execute outside the
+/// lock so parallel DAG wave workers populate their checkouts concurrently.
+pub fn lanes_create_with_admin_lock<F, G>(
+    top: &str,
+    branch: &str,
+    base: Option<&str>,
+    lane_root_str: &str,
+    caller_env: &HashMap<String, String>,
+    mut lock_admin: F,
+) -> ProjectResult<Value>
+where
+    F: FnMut() -> G,
+{
     let top_p = Path::new(top);
     lanes_git(
         top_p,
@@ -1057,11 +1075,6 @@ pub fn lanes_create(
         None,
         true,
     )?;
-    if !branch_tip(top_p, branch, caller_env).is_empty() {
-        return Err(lane_err(format!(
-            "branch {branch} already exists; continue it with `tofu-project-cli lanes-restore {branch}` or choose another name"
-        )));
-    }
     let base_ref = match base.filter(|s| !s.is_empty()) {
         Some(b) => b.to_owned(),
         None => trunk_ref(top_p, caller_env)?,
@@ -1083,30 +1096,72 @@ pub fn lanes_create(
     fs::create_dir_all(root_p)
         .map_err(|e| ProjectError::os(format!("cannot create lane root: {e}")))?;
     let slug = lanes_branch_slug(branch);
-    let target = PathBuf::from(ln_free_path(lane_root_str, &slug));
-    let recycled = take_spare_rust(root_p, &target, caller_env);
-    if recycled {
-        lanes_git(
-            &target,
-            &["checkout", "-q", "-B", branch, &start],
-            caller_env,
-            &[],
-            "",
-            None,
-            true,
-        )?;
-    } else {
-        let target_s = target.to_string_lossy().into_owned();
-        lanes_git(
-            top_p,
-            &["worktree", "add", "-q", "-b", branch, &target_s, &start],
-            caller_env,
-            &[],
-            "",
-            None,
-            true,
-        )?;
-    }
+
+    // Short critical section: shared branch check, spare claim, and worktree
+    // admin registration without populating working-tree files.
+    let (target, recycled) = {
+        let _admin = lock_admin();
+        if !branch_tip(top_p, branch, caller_env).is_empty() {
+            return Err(lane_err(format!(
+                "branch {branch} already exists; continue it with `tofu-project-cli lanes-restore {branch}` or choose another name"
+            )));
+        }
+        let target = PathBuf::from(ln_free_path(lane_root_str, &slug));
+        let recycled = take_spare_rust(root_p, &target, caller_env);
+        if recycled {
+            lanes_git(
+                top_p,
+                &["branch", branch, &start],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?;
+            let full_ref = format!("refs/heads/{branch}");
+            lanes_git(
+                &target,
+                &["symbolic-ref", "HEAD", &full_ref],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?;
+        } else {
+            let target_s = target.to_string_lossy().into_owned();
+            lanes_git(
+                top_p,
+                &[
+                    "worktree",
+                    "add",
+                    "--no-checkout",
+                    "-q",
+                    "-b",
+                    branch,
+                    &target_s,
+                    &start,
+                ],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?;
+        }
+        (target, recycled)
+    };
+
+    // Private checkout population and dependency bridging run unlocked.
+    lanes_git(
+        &target,
+        &["reset", "--hard", "-q", &start],
+        caller_env,
+        &[],
+        "",
+        None,
+        true,
+    )?;
     bridge_deps(top_p, &target, caller_env);
     Ok(json!({
         "path": target.to_string_lossy(),
@@ -1714,6 +1769,32 @@ pub fn lanes_remove(
     has_free_space: bool,
     caller_env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
+    lanes_remove_with_admin_lock(
+        top,
+        branch,
+        lane_root_str,
+        lane_parents,
+        has_free_space,
+        caller_env,
+        || (),
+    )
+}
+
+/// Remove a merged linked worktree while holding the caller-supplied repository
+/// admin lock ONLY around worktree metadata pruning and branch deletion.
+/// Slow status inspection and recursive directory deletion execute unlocked.
+pub fn lanes_remove_with_admin_lock<F, G>(
+    top: &str,
+    branch: &str,
+    lane_root_str: &str,
+    lane_parents: &[String],
+    has_free_space: bool,
+    caller_env: &HashMap<String, String>,
+    mut lock_admin: F,
+) -> ProjectResult<Value>
+where
+    F: FnMut() -> G,
+{
     let top_p = Path::new(top);
     let trunk = trunk_ref(top_p, caller_env)?;
     let tip = branch_tip(top_p, branch, caller_env);
@@ -1787,29 +1868,100 @@ pub fn lanes_remove(
         &saved,
     )?;
     let checkout_str = checkout.as_deref().unwrap_or("");
-    let outcome = lanes_retire(
-        top,
-        checkout_str,
-        &tip,
-        lane_root_str,
-        has_free_space,
-        false,
-        caller_env,
-    )?;
-    if outcome == "kept" {
-        return Err(lane_err(format!(
-            "lane {branch} has uncommitted or untracked files in {checkout_str}"
-        )));
-    }
-    lanes_git(
-        top_p,
-        &["branch", "-q", "-d", branch],
+    let cp = Path::new(checkout_str);
+    // Check working-tree cleanliness outside the repository admin lock.
+    let status = lanes_git(
+        cp,
+        &["status", "--porcelain", "--untracked-files=normal"],
         caller_env,
         &[],
         "",
         None,
-        true,
+        false,
     )?;
+    if status.code != 0 || !status.stdout_str().trim().is_empty() {
+        return Err(lane_err(format!(
+            "lane {branch} has uncommitted or untracked files in {checkout_str}"
+        )));
+    }
+    let root_real = realpath_lossy(Path::new(lane_root_str));
+    let checkout_real = realpath_lossy(cp);
+
+    // Short critical section: claim spare slot or rename directory aside,
+    // prune `.git/worktrees` metadata, and delete the branch ref.
+    let mut deferred_delete: Option<PathBuf> = None;
+    let outcome = {
+        let _admin = lock_admin();
+        if checkout_real.parent() == Some(root_real.as_path())
+            && has_free_space
+            && !has_any_spare(&root_real)
+        {
+            lanes_git(
+                cp,
+                &["checkout", "-q", "--detach", &tip],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?;
+            let spare_path = root_real.join(format!("{SPARE_PREFIX}{}", unique_hex_12()));
+            move_checkout_rust(cp, &spare_path, caller_env)?;
+            lanes_git(
+                top_p,
+                &["branch", "-q", "-d", branch],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?;
+            "spare".to_owned()
+        } else {
+            let staged = cp
+                .parent()
+                .map(|parent| parent.join(format!(".tofu-removing-{}", unique_hex_12())))
+                .filter(|staging| fs::rename(cp, staging).is_ok());
+            if let Some(staging) = staged {
+                deferred_delete = Some(staging);
+                lanes_git(
+                    top_p,
+                    &["worktree", "prune"],
+                    caller_env,
+                    &[],
+                    "",
+                    None,
+                    true,
+                )?;
+            } else {
+                let cp_s = cp.to_string_lossy().into_owned();
+                lanes_git(
+                    top_p,
+                    &["worktree", "remove", &cp_s],
+                    caller_env,
+                    &[],
+                    "",
+                    None,
+                    true,
+                )?;
+            }
+            lanes_git(
+                top_p,
+                &["branch", "-q", "-d", branch],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?;
+            "removed".to_owned()
+        }
+    };
+
+    // Delete the staged worktree directory tree outside the repository lock.
+    if let Some(staging) = deferred_delete {
+        let _ = fs::remove_dir_all(&staging);
+    }
     Ok(json!({
         "checkout": checkout_str,
         "outcome": outcome,
@@ -3061,4 +3213,126 @@ pub fn gom_threshold_git(
         }
     }
     Ok(default_val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn concurrent_lanes_create_and_remove_with_admin_lock_populate_and_clean_cleanly() {
+        let fixture = TempDirGuard::new("lanes-concurrent-admin-lock-").unwrap();
+        let repo = fixture.path().join("repo");
+        let lane_root = fixture.path().join("lanes");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&lane_root).unwrap();
+        let env = HashMap::new();
+        let run = |dir: &Path, args: &[&str]| {
+            lanes_git(dir, args, &env, &[], "", None, true)
+                .unwrap()
+                .stdout_str()
+        };
+        run(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        run(&repo, &["add", "seed.txt"]);
+        run(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let top_s = repo.to_string_lossy().into_owned();
+        let root_s = lane_root.to_string_lossy().into_owned();
+        let admin_lock = Arc::new(Mutex::new(()));
+
+        // Fan out 6 parallel worktree creations sharing only the short admin lock.
+        let created: Vec<(String, PathBuf)> = std::thread::scope(|scope| {
+            (0..6)
+                .map(|idx| {
+                    let branch = format!("dag/1/worker-{idx}");
+                    let top_s = top_s.clone();
+                    let root_s = root_s.clone();
+                    let env = env.clone();
+                    let lock = Arc::clone(&admin_lock);
+                    scope.spawn(move || {
+                        let out = lanes_create_with_admin_lock(
+                            &top_s,
+                            &branch,
+                            None,
+                            &root_s,
+                            &env,
+                            || lock.lock().unwrap(),
+                        )
+                        .unwrap();
+                        let path = PathBuf::from(out["path"].as_str().unwrap());
+                        assert_eq!(fs::read_to_string(path.join("seed.txt")).unwrap(), "seed\n");
+                        (branch, path)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        assert_eq!(created.len(), 6);
+
+        // Fan out 6 parallel worktree removals (all merged into main since ahead == 0).
+        let parents = vec![root_s.clone()];
+        let outcomes: Vec<String> = std::thread::scope(|scope| {
+            created
+                .into_iter()
+                .map(|(branch, _)| {
+                    let top_s = top_s.clone();
+                    let root_s = root_s.clone();
+                    let parents = parents.clone();
+                    let env = env.clone();
+                    let lock = Arc::clone(&admin_lock);
+                    scope.spawn(move || {
+                        let out = lanes_remove_with_admin_lock(
+                            &top_s,
+                            &branch,
+                            &root_s,
+                            &parents,
+                            true,
+                            &env,
+                            || lock.lock().unwrap(),
+                        )
+                        .unwrap();
+                        out["outcome"].as_str().unwrap().to_owned()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        assert!(outcomes.iter().any(|o| o == "spare"));
+        assert!(outcomes.iter().any(|o| o == "removed"));
+        // No staging `.tofu-removing-*` directories may remain after cleanup.
+        let stray_removing = fs::read_dir(&lane_root).unwrap().flatten().any(|ent| {
+            ent.file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".tofu-removing-"))
+        });
+        assert!(!stray_removing);
+        // A follow-up creation recycles the retained spare worktree cleanly.
+        let recycled =
+            lanes_create_with_admin_lock(&top_s, "dag/1/recycled", None, &root_s, &env, || {
+                admin_lock.lock().unwrap()
+            })
+            .unwrap();
+        assert_eq!(recycled["recycled"], true);
+        let recycled_path = PathBuf::from(recycled["path"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(recycled_path.join("seed.txt")).unwrap(),
+            "seed\n"
+        );
+    }
 }

@@ -6,7 +6,7 @@ use super::{
 };
 use std::{collections::HashSet, sync::Arc};
 use tofu_contracts::project_dispatch::{COORDINATION_BINDING_NAMESPACE, SCOPE_WRITES_CAPABILITY};
-use tofu_project::deep_retire_part3::pd_sc_validate_attempt;
+use tofu_project::dispatch_core::pd_sc_validate_attempt;
 use tofu_project::dispatch_changes_budget::{
     sc_append_plan, sc_command_identity, sc_record_outcome,
 };
@@ -535,7 +535,7 @@ fn effect_error(error: Error) -> String {
 
 impl Dispatch<'_> {
     async fn scope_notice(&self, change: &Value, recipient: &str) -> Result<Value, Error> {
-        use tofu_project::deep_retire_part3::pd_sc_notification_body;
+        use tofu_project::dispatch_core::pd_sc_notification_body;
         use tofu_turn_lifecycle::project_domain::{mailbox_binding_json, prepare_submit_message};
         use tofu_turn_lifecycle::project_mailbox_write;
 

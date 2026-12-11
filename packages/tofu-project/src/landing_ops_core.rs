@@ -6,6 +6,7 @@
 
 use base64::Engine;
 use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -1217,6 +1218,598 @@ pub fn sr_replace_file(
         let _ = fs::remove_file(&tmp);
         return Err(ProjectError::os(format!("replace {target}: {e}")));
     }
-    let _ = BTreeSet::<String>::new();
     Ok(())
+}
+
+// ============================================================================
+// Checkout / branch landing planning & conflict helpers
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+pub fn cl_entry_of(
+    kind: &str,
+    data_b64: &str,
+    executable: bool,
+    oid: &str,
+    file_mode: bool,
+    old_mode: Option<&str>,
+    new_mode: Option<&str>,
+    use_sha256: bool,
+) -> ProjectResult<Option<Value>> {
+    if kind == "link" {
+        let data = b64_dec(data_b64)?;
+        let header = format!("blob {}\0", data.len());
+        let hex = if use_sha256 {
+            let mut h = Sha256::new();
+            h.update(header.as_bytes());
+            h.update(&data);
+            format!("{:x}", h.finalize())
+        } else {
+            let mut buf = Vec::with_capacity(header.len() + data.len());
+            buf.extend_from_slice(header.as_bytes());
+            buf.extend_from_slice(&data);
+            let digest = crate::dispatch_changes_budget::sha1_bytes(&buf);
+            let mut out = String::with_capacity(40);
+            for b in digest {
+                out.push_str(&format!("{b:02x}"));
+            }
+            out
+        };
+        return Ok(Some(json!({"mode": "120000", "oid": hex})));
+    }
+    if kind != "file" {
+        return Ok(None);
+    }
+    let mode = if file_mode {
+        if executable {
+            "100755"
+        } else {
+            "100644"
+        }
+    } else {
+        old_mode
+            .filter(|m| *m != "120000")
+            .or_else(|| new_mode.filter(|m| *m != "120000"))
+            .unwrap_or("100644")
+    };
+    Ok(Some(json!({"mode": mode, "oid": oid})))
+}
+
+pub fn cl_filter_plan_changes(changes: &[Value]) -> Value {
+    let mut kept = Vec::new();
+    let mut refusals = Vec::new();
+    for row in changes {
+        let Some(arr) = row.as_array() else { continue };
+        if arr.len() != 3 {
+            continue;
+        }
+        let path = arr[0].as_str().unwrap_or("");
+        let bad_mode = [1usize, 2usize].iter().any(|&idx| {
+            arr[idx]
+                .as_object()
+                .and_then(|o| o.get("mode"))
+                .and_then(Value::as_str)
+                .map(|m| !matches!(m, "100644" | "100755" | "120000"))
+                .unwrap_or(false)
+        });
+        if path.contains('\n') || bad_mode {
+            refusals.push(json!([
+                path,
+                "submodules and newline paths are not supported"
+            ]));
+        } else {
+            kept.push(row.clone());
+        }
+    }
+    json!({"kept": kept, "refusals": refusals})
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cl_finish_generated_steps(
+    output_paths: &[String],
+    observed_meta: &Map<String, Value>,
+    existing_steps: &Map<String, Value>,
+    before_entries: &Map<String, Value>,
+    committed_entries: &Map<String, Value>,
+    outputs_b64: &Map<String, Value>,
+    current_b64: &Map<String, Value>,
+    committed_b64: &Map<String, Value>,
+    before_b64: &Map<String, Value>,
+) -> Value {
+    let mut actions = Vec::new();
+    for path in output_paths {
+        let Some(state) = observed_meta.get(path).and_then(Value::as_object) else {
+            continue;
+        };
+        let kind = state.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !matches!(kind, "file" | "missing") {
+            return json!({
+                "ok": false,
+                "reason": "generated output has an unsafe file type",
+                "paths": [path],
+            });
+        }
+        let is_new = !existing_steps.contains_key(path);
+        if is_new
+            && outputs_b64.get(path) == current_b64.get(path)
+            && committed_b64.get(path) == before_b64.get(path)
+        {
+            continue;
+        }
+        let (old_mode, new_mode) = if is_new {
+            (
+                before_entries
+                    .get(path)
+                    .and_then(|e| e.get("mode"))
+                    .and_then(Value::as_str),
+                committed_entries
+                    .get(path)
+                    .and_then(|e| e.get("mode"))
+                    .and_then(Value::as_str),
+            )
+        } else {
+            let st = existing_steps.get(path).unwrap();
+            (
+                st.get("old_mode").and_then(Value::as_str),
+                st.get("new_mode").and_then(Value::as_str),
+            )
+        };
+        let state_exec = state
+            .get("executable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let base_exec = old_mode == Some("100755");
+        let new_exec = new_mode == Some("100755");
+        let executable = if kind == "file" && state_exec != base_exec {
+            state_exec
+        } else {
+            new_exec
+        };
+        let data = outputs_b64.get(path);
+        let carried = data != committed_b64.get(path) || executable != new_exec;
+        let action = if data == current_b64.get(path) && executable == state_exec {
+            "keep"
+        } else if data.is_none() {
+            "delete"
+        } else {
+            "write"
+        };
+        actions.push(json!({
+            "path": path,
+            "is_new": is_new,
+            "executable": executable,
+            "carried": carried,
+            "data_b64": data.and_then(Value::as_str).unwrap_or(""),
+            "action": action,
+        }));
+    }
+    json!({"ok": true, "actions": actions})
+}
+
+pub fn bl_merge_conflict_advice(
+    unmerged_stdout: &str,
+    merged_stdout: &str,
+    all_generated: bool,
+    paths_override: Option<&[String]>,
+) -> Value {
+    let paths: Vec<String> = match paths_override {
+        Some(p) => p.to_vec(),
+        None => {
+            let mut set = BTreeSet::new();
+            for entry in unmerged_stdout.split('\0') {
+                if let Some((_, p)) = entry.split_once('\t') {
+                    set.insert(p.to_owned());
+                }
+            }
+            set.into_iter().collect()
+        }
+    };
+    let advice = bl_conflict_advice(!paths.is_empty() && all_generated);
+    let display_paths = if !paths.is_empty() {
+        paths
+    } else {
+        merged_stdout
+            .lines()
+            .filter(|l| l.starts_with("CONFLICT"))
+            .map(str::to_owned)
+            .collect()
+    };
+    json!({"paths": display_paths, "advice": advice})
+}
+
+pub fn bl_conflict_plan(partial_tree: &str, stage_records: &[String]) -> Value {
+    let mut path_set: BTreeSet<String> = BTreeSet::new();
+    for rec in stage_records {
+        if let Some((_, p)) = rec.split_once('\t') {
+            path_set.insert(p.to_owned());
+        }
+    }
+    let paths: Vec<String> = path_set.into_iter().collect();
+    let zero = "0".repeat(partial_tree.len());
+    let mut removals = String::new();
+    for p in &paths {
+        removals.push_str(&format!("0 {zero}\t{p}\0"));
+    }
+    let mut stage_stdin = String::new();
+    for rec in stage_records {
+        stage_stdin.push_str(rec);
+        stage_stdin.push('\0');
+    }
+    json!({
+        "paths": paths,
+        "removals": removals,
+        "stage_stdin": stage_stdin,
+    })
+}
+
+pub fn bl_conflict_advice(all_generated: bool) -> String {
+    if all_generated {
+        "Only generated files conflict. Merge the current branch into the worktree branch, \
+         regenerate these files from the merged sources with their generators (never hand-merge \
+         them), run their checks, commit there, then rerun."
+            .to_owned()
+    } else {
+        "Merge the current branch into the worktree branch, resolve and commit there, then rerun."
+            .to_owned()
+    }
+}
+
+pub fn bl_classify_merge_tree(returncode: i64, stdout: &str, stderr: &str) -> Value {
+    if returncode == 0 {
+        let tree = stdout.split('\0').next().unwrap_or("").trim();
+        return json!({"status": "ok", "tree": tree});
+    }
+    if returncode == 1 {
+        let tokens: Vec<String> = stdout
+            .split('\0')
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if tokens.is_empty() {
+            return json!({"status": "error", "detail": "git merge-tree reported a conflict with empty output"});
+        }
+        return json!({
+            "status": "conflict",
+            "partial_tree": tokens[0].trim(),
+            "stage_records": tokens[1..],
+        });
+    }
+    let err_raw = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    let lower = err_raw.to_lowercase();
+    if lower.contains("unrelated histories") {
+        return json!({"status": "unrelated"});
+    }
+    if returncode == 129 || lower.contains("unknown option") {
+        return json!({"status": "unsupported"});
+    }
+    let clipped: String = err_raw.chars().take(800).collect();
+    json!({"status": "error", "detail": format!("git merge-tree failed: {clipped}")})
+}
+
+// ============================================================================
+// Lane formatting, cleanup, remove, and restore helpers
+// ============================================================================
+
+pub fn ln_format_lane_row(
+    branch: &str,
+    checkout: &str,
+    counts_stdout: &str,
+    uncommitted: usize,
+    saved: &str,
+    landing: Option<&str>,
+) -> Value {
+    let parts: Vec<&str> = counts_stdout.split_whitespace().collect();
+    let (behind, ahead) = if parts.len() == 2 {
+        (
+            parts[0]
+                .parse::<i64>()
+                .ok()
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+            parts[1]
+                .parse::<i64>()
+                .ok()
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+        )
+    } else {
+        (Value::Null, Value::Null)
+    };
+    let saved_short: String = saved.chars().take(12).collect();
+    let mut obj = Map::new();
+    obj.insert("branch".into(), Value::String(branch.to_owned()));
+    obj.insert("checkout".into(), Value::String(checkout.to_owned()));
+    obj.insert("behind".into(), behind);
+    obj.insert("ahead".into(), ahead);
+    obj.insert("uncommitted".into(), Value::from(uncommitted));
+    obj.insert("savedWork".into(), Value::String(saved_short));
+    if let Some(l) = landing {
+        obj.insert("landing".into(), Value::String(l.to_owned()));
+    }
+    Value::Object(obj)
+}
+
+pub fn ln_cleanup_dry_run_entry(
+    branch: &str,
+    checkout: &str,
+    dirty: bool,
+    wip: &str,
+    wip_contained: bool,
+) -> Value {
+    let wip_short: String = wip.chars().take(12).collect();
+    if dirty {
+        json!({
+            "bucket": "saved",
+            "entry": {
+                "branch": branch,
+                "checkout": checkout,
+                "wip": wip_short,
+                "kept": true,
+                "reason": "unmerged-working-tree",
+                "outcome": "would-save",
+            }
+        })
+    } else if !wip.is_empty() && !wip_contained {
+        json!({
+            "bucket": "saved",
+            "entry": {
+                "branch": branch,
+                "checkout": checkout,
+                "wip": wip_short,
+                "outcome": "would-save",
+            }
+        })
+    } else {
+        json!({
+            "bucket": "cleaned",
+            "entry": {
+                "branch": branch,
+                "checkout": checkout,
+                "outcome": "would-clean",
+            }
+        })
+    }
+}
+
+pub fn ln_cleanup_wip_ref_entry(branch: &str, wip: &str, contained: bool, dry_run: bool) -> Value {
+    let wip_short: String = wip.chars().take(12).collect();
+    if dry_run {
+        json!({
+            "bucket": if contained { "cleaned" } else { "saved" },
+            "drop_wip": false,
+            "entry": {
+                "branch": branch,
+                "checkout": "",
+                "wip": wip_short,
+                "outcome": if contained { "would-drop-wip" } else { "would-save" },
+            }
+        })
+    } else if contained {
+        json!({
+            "bucket": "cleaned",
+            "drop_wip": true,
+            "entry": {
+                "branch": branch,
+                "checkout": "",
+                "outcome": "wip-dropped",
+            }
+        })
+    } else {
+        json!({
+            "bucket": "saved",
+            "drop_wip": false,
+            "entry": {
+                "branch": branch,
+                "checkout": "",
+                "wip": wip_short,
+                "reason": "unmerged-wip",
+            }
+        })
+    }
+}
+
+pub fn ln_remove_precheck(
+    branch: &str,
+    trunk: &str,
+    tip: &str,
+    checkout: Option<&str>,
+    is_lane: bool,
+    ahead: i64,
+    saved: &str,
+) -> ProjectResult<()> {
+    if tip.is_empty() {
+        return Err(ProjectError::runtime(format!(
+            "branch {branch} does not exist"
+        )));
+    }
+    let Some(co) = checkout else {
+        return Err(ProjectError::runtime(format!(
+            "branch {branch} has no lane checkout; give it one with \
+             `tofu-project-cli lanes-restore {branch}` first"
+        )));
+    };
+    if !is_lane {
+        return Err(ProjectError::runtime(format!(
+            "branch {branch} is checked out in {co}, which is not a lane"
+        )));
+    }
+    if ahead != 0 {
+        let plural = if ahead > 1 { "s" } else { "" };
+        let trunk_short = trunk.strip_prefix("refs/heads/").unwrap_or(trunk);
+        return Err(ProjectError::runtime(format!(
+            "lane {branch} has {ahead} commit{plural} {trunk_short} does not contain; \
+             land it with `tofu-project-cli land {branch}`"
+        )));
+    }
+    if !saved.is_empty() {
+        let short = &saved[..saved.len().min(12)];
+        return Err(ProjectError::runtime(format!(
+            "lane {branch} has saved uncommitted work at refs/tofu/lanes/{branch}; \
+             inspect it with `git show {short}`"
+        )));
+    }
+    Ok(())
+}
+
+pub fn ln_restore_status_message(
+    wip: &str,
+    recovered: bool,
+    wip_parent_matches_tip: bool,
+    replayed: Option<&str>,
+) -> Value {
+    if wip.is_empty() {
+        let msg = if recovered {
+            "recovered the branch from its saved work; no working tree was saved"
+        } else {
+            "restored; no uncommitted work was saved"
+        };
+        return json!({"apply": false, "message": msg});
+    }
+    let wshort = &wip[..wip.len().min(12)];
+    if !wip_parent_matches_tip {
+        return json!({
+            "apply": false,
+            "message": format!(
+                "restored; the saved uncommitted work ({wshort}) predates the \
+                 branch tip, inspect it with `git show {wshort}`"
+            ),
+        });
+    }
+    if let Some(rep) = replayed {
+        let rshort = &rep[..rep.len().min(12)];
+        return json!({
+            "apply": false,
+            "message": format!(
+                "restored; the saved work ({wshort}) reproduces the tree of \
+                 {rshort}, a state this lane already left, so it was not applied"
+            ),
+        });
+    }
+    let msg = if recovered {
+        "recovered the branch and its saved uncommitted work"
+    } else {
+        "restored with its saved uncommitted work"
+    };
+    json!({"apply": true, "message": msg})
+}
+
+pub fn ln_cleanup_guard_entry(
+    branch: &str,
+    checkout: &str,
+    checkout_real: &str,
+    cwd_real: &str,
+    in_skip: bool,
+    in_active: bool,
+) -> Value {
+    let cwd_inside = cwd_real == checkout_real
+        || (!checkout_real.is_empty()
+            && cwd_real.starts_with(checkout_real)
+            && (checkout_real.ends_with('/')
+                || cwd_real.as_bytes().get(checkout_real.len()) == Some(&b'/')));
+    let reason = if cwd_inside {
+        Some("current-checkout")
+    } else if in_skip {
+        Some("requested")
+    } else if in_active {
+        Some("active-binding")
+    } else {
+        None
+    };
+    match reason {
+        Some(r) => json!({"branch": branch, "checkout": checkout, "reason": r}),
+        None => Value::Null,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ln_cleanup_finalize_entry(
+    branch: &str,
+    checkout: &str,
+    outcome: &str,
+    wip_unmerged: bool,
+    saved_wip: &str,
+    wip: &str,
+    delete_rc: i64,
+    delete_stderr: &str,
+) -> Value {
+    if outcome == "kept" {
+        return json!({
+            "bucket": "kept",
+            "entry": {"branch": branch, "checkout": checkout, "reason": "retire-kept"},
+            "drop_wip": false,
+        });
+    }
+    if wip_unmerged {
+        let chosen = if !saved_wip.is_empty() {
+            saved_wip
+        } else {
+            wip
+        };
+        let short = &chosen[..chosen.len().min(12)];
+        let reason = if !saved_wip.is_empty() {
+            "unmerged-working-tree"
+        } else {
+            "unmerged-wip"
+        };
+        return json!({
+            "bucket": "saved",
+            "entry": {
+                "branch": branch,
+                "checkout": checkout,
+                "wip": short,
+                "outcome": outcome,
+                "reason": reason,
+            },
+            "drop_wip": false,
+        });
+    }
+    if delete_rc != 0 {
+        let trimmed = delete_stderr.trim();
+        let detail: String = trimmed.chars().take(300).collect();
+        return json!({
+            "bucket": "kept",
+            "entry": {
+                "branch": branch,
+                "checkout": checkout,
+                "reason": "branch-delete-failed",
+                "detail": detail,
+            },
+            "drop_wip": false,
+        });
+    }
+    json!({
+        "bucket": "cleaned",
+        "entry": {"branch": branch, "checkout": checkout, "outcome": outcome},
+        "drop_wip": !wip.is_empty() || !saved_wip.is_empty(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lane_remove_precheck_and_restore_status() {
+        assert!(ln_remove_precheck("feat", "refs/heads/main", "", None, false, 0, "").is_err());
+        assert!(
+            ln_remove_precheck("feat", "refs/heads/main", "abc", Some("/w"), true, 0, "").is_ok()
+        );
+        let msg = ln_restore_status_message("abcdef1234567890", false, false, None);
+        assert_eq!(msg["apply"], false);
+        assert!(msg["message"].as_str().unwrap().contains("abcdef123456"));
+    }
+
+    #[test]
+    fn cl_entry_of_symlink_sha1() {
+        let b64 = b64_enc(b"target/path");
+        let e = cl_entry_of("link", &b64, false, "", true, None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(e["mode"], "120000");
+        assert_eq!(e["oid"].as_str().unwrap().len(), 40);
+    }
 }

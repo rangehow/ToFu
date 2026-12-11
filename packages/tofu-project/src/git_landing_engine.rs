@@ -4,7 +4,7 @@
 //!
 //! Zero `unsafe`, zero new crates, strictly reusing existing `tofu-project`
 //! pure parsers/classifiers (`landing_core`, `landing_ops_core`,
-//! `deep_retire_part3`, `deep_retire_part4`, `insertion_conflicts`,
+//! `landing_ops_core`, `insertion_conflicts`,
 //! `workspace_meta`, `git_lanes_engine`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -18,19 +18,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
-use crate::deep_retire_part3::bl_merge_conflict_advice;
-use crate::deep_retire_part4::{
-    bl_classify_merge_tree, bl_conflict_advice, bl_conflict_plan, cl_entry_of,
-    cl_filter_plan_changes, cl_finish_generated_steps,
-};
 use crate::error::{ProjectError, ProjectResult};
 use crate::git_lanes_engine;
 use crate::insertion_conflicts;
 use crate::landing_core::{cl_check_staged, cl_parse_changes};
 use crate::landing_ops_core::{
-    bl_blob_defect_check, bl_parse_blobs_batch, bl_sanity_candidates, cl_apply_steps,
-    cl_classify_step, cl_index_records, cl_parse_cat_file_batch, cl_parse_ls_tree_entries,
-    cl_read_current,
+    bl_blob_defect_check, bl_classify_merge_tree, bl_conflict_advice, bl_conflict_plan,
+    bl_merge_conflict_advice, bl_parse_blobs_batch, bl_sanity_candidates, cl_apply_steps,
+    cl_classify_step, cl_entry_of, cl_filter_plan_changes, cl_finish_generated_steps,
+    cl_index_records, cl_parse_cat_file_batch, cl_parse_ls_tree_entries, cl_read_current,
 };
 use crate::workspace_meta::{wt_has_main_checkout, wt_main_worktree, wt_worktree_with_branch};
 

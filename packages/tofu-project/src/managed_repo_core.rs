@@ -903,3 +903,90 @@ pub fn checkpoint_credential_patterns(
     }
     patterns
 }
+
+pub fn mr_validate_repo_layout(
+    root: &str,
+    toplevel: &str,
+    common: &str,
+    has_staged_without_commits: bool,
+) -> Value {
+    if toplevel != root {
+        return json!({
+            "ok": false,
+            "reason": format!(
+                "Project root {root} is a subdirectory of the Git repository {toplevel}; Tofu \
+                 prepares only whole folders and never changes an enclosing repository."
+            ),
+            "remedy": format!("Open {toplevel} as the project, or move this folder outside {toplevel}."),
+            "remedy_zh": format!("\u{8bf7}\u{5c06} {toplevel} \u{4f5c}\u{4e3a}\u{9879}\u{76ee}\u{6253}\u{5f00}\u{ff0c}\u{6216}\u{628a}\u{8be5}\u{6587}\u{4ef6}\u{5939}\u{79fb}\u{5230} {toplevel} \u{4e4b}\u{5916}\u{3002}"),
+            "code": "inside_other_repository",
+        });
+    }
+    let git_dir = Path::new(root).join(".git");
+    let common_path = Path::new(common);
+    if common_path != git_dir {
+        if common_path.file_name().and_then(|s| s.to_str()) == Some(".git") {
+            let parent = common_path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return json!({
+                "ok": false,
+                "reason": format!("Project root {root} is a linked Git worktree of {parent}."),
+                "remedy": format!("Open {parent} as the project."),
+                "remedy_zh": format!("\u{8bf7}\u{5c06} {parent} \u{4f5c}\u{4e3a}\u{9879}\u{76ee}\u{6253}\u{5f00}\u{3002}"),
+                "code": "linked_worktree",
+            });
+        }
+        return json!({
+            "ok": false,
+            "reason": format!("Project root {root} keeps its Git data outside the folder ({common})."),
+            "remedy": "Open a folder that keeps its own Git data as the project.",
+            "remedy_zh": "\u{8bf7}\u{5c06}\u{81ea}\u{5e26} Git \u{6570}\u{636e}\u{7684}\u{6587}\u{4ef6}\u{5939}\u{4f5c}\u{4e3a}\u{9879}\u{76ee}\u{6253}\u{5f00}\u{3002}",
+            "code": "external_git_data",
+        });
+    }
+    if has_staged_without_commits {
+        return json!({
+            "ok": false,
+            "reason": format!(
+                "The Git repository {root} has staged files but no commits; Tofu does not \
+                 commit what someone else staged."
+            ),
+            "remedy": "Commit the staged files with your Git tool, or ask the person who staged them to, then delegate the work again.",
+            "remedy_zh": "\u{8be5}\u{4ed3}\u{5e93}\u{5df2}\u{6709}\u{6682}\u{5b58}\u{7684}\u{6587}\u{4ef6}\u{4f46}\u{8fd8}\u{6ca1}\u{6709}\u{63d0}\u{4ea4}\u{ff1b}Tofu \u{4e0d}\u{4f1a}\u{66ff}\u{4ed6}\u{4eba}\u{63d0}\u{4ea4}\u{6682}\u{5b58}\u{5185}\u{5bb9}\u{3002}\u{8bf7}\u{5148}\u{63d0}\u{4ea4}\u{8fd9}\u{4e9b}\u{6682}\u{5b58}\u{6587}\u{4ef6}\u{ff0c}\u{7136}\u{540e}\u{91cd}\u{65b0}\u{59d4}\u{6d3e}\u{3002}",
+            "code": "staged_without_commits",
+        });
+    }
+    json!({"ok": true})
+}
+
+pub fn mr_build_manifest(
+    shared: &[String],
+    skipped: &[String],
+    baseline: &str,
+    large_file_bytes: i64,
+    bulk_directory_files: i64,
+    nested_projects: Option<&str>,
+    shared_folders: &[String],
+) -> Value {
+    let mut data = Map::new();
+    data.insert("version".into(), json!(1));
+    data.insert("baseline".into(), json!(baseline));
+    data.insert("shared".into(), json!(shared));
+    data.insert("skipped".into(), json!(skipped));
+    data.insert(
+        "policy".into(),
+        json!({
+            "largeFileBytes": large_file_bytes,
+            "bulkDirectoryFiles": bulk_directory_files,
+        }),
+    );
+    if let Some(np) = nested_projects {
+        data.insert("nestedProjects".into(), json!(np));
+    }
+    if !shared_folders.is_empty() {
+        data.insert("sharedFolders".into(), json!(shared_folders));
+    }
+    Value::Object(data)
+}

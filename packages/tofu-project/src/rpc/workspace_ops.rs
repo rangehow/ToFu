@@ -1,4 +1,4 @@
-//! Part 2 `packages/tofu-project/src/` RPC operation router.
+//! Workspace, edit, grep, and toolchain RPC operations for `tofu-project`.
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -124,7 +124,7 @@ pub(crate) fn map_strings(payload: &Value, key: &str) -> BTreeMap<String, String
 }
 
 #[allow(clippy::redundant_closure_call)]
-pub fn dispatch_op_part2(
+pub(super) fn dispatch_op_workspace(
     state: &mut RpcState,
     op: &str,
     payload: &Value,

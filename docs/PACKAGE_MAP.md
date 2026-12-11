@@ -89,7 +89,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-overleaf-mcp` | `error`, `overleaf_mcp` |
 | `tofu-paper` | `bib_citations`, `build_ops`, `build_runner`, `error`, `overleaf_build`, `overleaf_ops`, `paper_build`, `paper_tools`, … |
 | `tofu-process-identity` | `checkpoint_writer`, `path_reference` |
-| `tofu-project` | `ansi_normalize`, `command_heredoc`, `command_setup`, `command_structure`, `command_targets`, `content_shadow_core`, `context_core`, `copy_exec`, … |
+| `tofu-project` | `ansi_normalize`, `command_heredoc`, `command_setup`, `command_structure`, `command_targets`, `context_core`, `copy_plan`, `dag_pump`, … |
 | `tofu-research` | `error`, `json_util`, `research`, `zip_util` |
 | `tofu-resource-fabric` | `access`, `adapters`, `capability`, `changes`, `colab`, `colab_execution`, `command_services`, `discovery`, … |
 | `tofu-runtime` | `agent_checkpoint`, `checkpoint_control`, `checkpoint_goal_claim`, `checkpoint_goal_codec`, `checkpoint_goal_consume`, `checkpoint_goal_context`, `checkpoint_goal_policy`, `checkpoint_journal`, … |

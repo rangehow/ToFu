@@ -28,12 +28,6 @@ pub use integration::{
     ManagedReferences,
 };
 
-use crate::deep_retire_core::{ln_cleanup_dry_run_entry, ln_cleanup_wip_ref_entry};
-use crate::deep_retire_part3::ln_format_lane_row;
-use crate::deep_retire_part4::{
-    ln_cleanup_finalize_entry, ln_cleanup_guard_entry, ln_remove_precheck,
-    ln_restore_status_message,
-};
 use crate::delivery_verify_core::{
     gom_format_counts, gom_format_report, gom_parse_object_counts, gom_remove_unused_commit_graph,
 };
@@ -42,7 +36,9 @@ use crate::landing_core::{
     lanes_branch_slug, lanes_is_checkpoint_body, lanes_parse_checkouts, lanes_parse_reflog_trees,
 };
 use crate::landing_ops_core::{
-    ln_free_path, ln_move_checkout, ln_unreachable_spares, sr_match_discarded_batch,
+    ln_cleanup_dry_run_entry, ln_cleanup_finalize_entry, ln_cleanup_guard_entry,
+    ln_cleanup_wip_ref_entry, ln_format_lane_row, ln_free_path, ln_move_checkout,
+    ln_remove_precheck, ln_restore_status_message, ln_unreachable_spares, sr_match_discarded_batch,
     sr_replace_file,
 };
 use crate::managed_repo_core::{excludes_file_text, outermost, plan_content, validate_manifest};
@@ -3284,7 +3280,7 @@ mod tests {
         let common = fixture.path().join("common");
         fs::create_dir_all(&common).unwrap();
         let manifest = common.join("tofu-managed.json");
-        let trusted = serde_json::to_vec(&crate::deep_retire_part4::mr_build_manifest(
+        let trusted = serde_json::to_vec(&crate::managed_repo_core::mr_build_manifest(
             &["src/lib.rs".to_owned()],
             &[],
             "baseline-commit",

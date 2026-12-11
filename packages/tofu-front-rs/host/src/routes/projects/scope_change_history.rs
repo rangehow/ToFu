@@ -2,7 +2,7 @@
 
 use super::*;
 use tofu_contracts::project_dispatch::{CUTOVER_FORMAT, STORAGE_FORMAT};
-use tofu_project::deep_retire_part3::pd_sc_build_view;
+use tofu_project::dispatch_core::pd_sc_build_view;
 use tofu_project::dispatch_changes_budget::sc_command_identity;
 use tofu_project::dispatch_repo_ext::{seg_key, seg_validate_head};
 

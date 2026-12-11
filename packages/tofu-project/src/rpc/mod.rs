@@ -1,5 +1,8 @@
 //! JSON-lines RPC dispatcher and per-daemon state for `tofu-project`.
 
+mod dispatch;
+mod workspace_ops;
+
 use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1457,11 +1460,9 @@ pub fn dispatch_op(state: &mut RpcState, op: &str, payload: &Value) -> ProjectRe
         }
 
         other => {
-            if let Some(res) = crate::rpc_part2::dispatch_op_part2(state, other, payload) {
+            if let Some(res) = workspace_ops::dispatch_op_workspace(state, other, payload) {
                 res
-            } else if let Some(res) =
-                crate::rpc_dispatch::dispatch_op_dispatch(state, other, payload)
-            {
+            } else if let Some(res) = dispatch::dispatch_op_dispatch(state, other, payload) {
                 res
             } else {
                 Err(ProjectError::value(format!(

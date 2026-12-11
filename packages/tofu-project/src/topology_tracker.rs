@@ -319,7 +319,8 @@ pub fn record_worker_progress(
 pub fn worker_exceeded_no_progress_budget(node: &DagTaskNode, now_ms: i64) -> bool {
     match &node.state {
         TaskNodeState::Running {
-            last_progress_at_ms, ..
+            last_progress_at_ms,
+            ..
         } if *last_progress_at_ms > 0 => {
             now_ms.saturating_sub(*last_progress_at_ms) > WORKER_NO_PROGRESS_BUDGET_MS
         }
@@ -741,9 +742,8 @@ mod tests {
                 break;
             }
         }
-        let aborted_at_ms = aborted_at_ms.expect(
-            "a claim that is renewed forever by a heartbeat must not hide a wedged turn",
-        );
+        let aborted_at_ms = aborted_at_ms
+            .expect("a claim that is renewed forever by a heartbeat must not hide a wedged turn");
         assert!(
             aborted_at_ms <= started_at_ms + WORKER_NO_PROGRESS_BUDGET_MS + 20_000,
             "the abort is bounded by the budget plus one heartbeat: {aborted_at_ms}"
@@ -782,7 +782,11 @@ mod tests {
         }
         assert!(matches!(
             nodes["n1"].state,
-            TaskNodeState::Running { step_count: 0, touched_files_count: 0, .. }
+            TaskNodeState::Running {
+                step_count: 0,
+                touched_files_count: 0,
+                ..
+            }
         ));
         assert!(!worker_exceeded_no_progress_budget(
             &nodes["n1"],

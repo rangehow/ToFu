@@ -24,9 +24,7 @@ use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 use tofu_project::dag_pump::{
     AbortWorkerCommand, CoordinatorWakeSignal, SpawnWorkerCommand, TransitionEffects,
 };
-use tofu_project::topology_tracker::{
-    DEFAULT_WORKER_LEASE_TTL_MS, WORKER_NO_PROGRESS_BUDGET_MS,
-};
+use tofu_project::topology_tracker::{DEFAULT_WORKER_LEASE_TTL_MS, WORKER_NO_PROGRESS_BUDGET_MS};
 
 fn sha256_hex(value: &[u8]) -> String {
     hex::encode(Sha256::digest(value))

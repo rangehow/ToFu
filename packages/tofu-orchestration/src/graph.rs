@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::{json, Map, Value};
 
-use crate::specs::{py_repr, py_str_repr, resolve_node_runtime_param, MAX_SUBFLOW_DEPTH};
+use crate::specs::{py_repr, resolve_node_runtime_param, MAX_SUBFLOW_DEPTH};
 
 // ── GraphNavigator ──────────────────────────────────────────────────────
 
@@ -876,9 +876,4 @@ pub fn validate_fanout_expansion_specs(text: &str) -> Result<Value, String> {
     }
 
     Ok(Value::Array(specs))
-}
-
-#[allow(dead_code)]
-fn _keep_py_str_repr() -> String {
-    py_str_repr("")
 }

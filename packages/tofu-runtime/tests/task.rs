@@ -18,16 +18,27 @@ struct Ports {
     events: Mutex<Vec<Value>>,
     order: Mutex<Vec<&'static str>>,
 }
+fn take_decrement(counter: &AtomicUsize) -> bool {
+    loop {
+        let current = counter.load(Ordering::SeqCst);
+        let Some(next) = current.checked_sub(1) else {
+            return false;
+        };
+        if counter
+            .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
 impl TerminalPersistence for Ports {
     fn persist_once(&self, c: &TerminalCandidate) -> Result<(), PortError> {
         assert!(c.receipt.outcome.is_terminal());
         self.writes.fetch_add(1, Ordering::SeqCst);
         self.order.lock().unwrap().push("persist");
-        if self
-            .fail_write
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            .is_ok()
-        {
+        if take_decrement(&self.fail_write) {
             return Err(PortError);
         }
         Ok(())
@@ -37,11 +48,7 @@ impl TerminalPublisher for Ports {
     fn publish_once(&self, _: &TerminalCandidate, event: &Value) -> Result<(), PortError> {
         self.deliveries.fetch_add(1, Ordering::SeqCst);
         self.order.lock().unwrap().push("publish");
-        if self
-            .fail_delivery
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            .is_ok()
-        {
+        if take_decrement(&self.fail_delivery) {
             return Err(PortError);
         }
         self.events.lock().unwrap().push(event.clone());

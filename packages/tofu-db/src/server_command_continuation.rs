@@ -7,7 +7,7 @@ use crate::semantic::OwnedAdmittedRequest;
 pub(crate) enum OwnedCommandOutcome<T> {
     Ready(T),
     Finished(RequestDispatch),
-    Fallback(OwnedAdmittedRequest),
+    Fallback(#[allow(dead_code)] OwnedAdmittedRequest),
 }
 pub(crate) struct CompiledOwnedCommand {
     admitted: OwnedAdmittedRequest,

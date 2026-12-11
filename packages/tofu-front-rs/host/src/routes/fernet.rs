@@ -528,27 +528,6 @@ pub(crate) fn vault_normalize_name(raw: &str) -> Result<String, String> {
     Ok(name)
 }
 
-#[allow(dead_code)]
-pub(crate) fn is_managed_vault_name(raw: &str) -> bool {
-    let n = raw.trim().to_ascii_lowercase();
-    if n.starts_with("channel.") {
-        return true;
-    }
-    if let Some(rest) = n.strip_prefix("skill.") {
-        if let Some((left, right)) = rest.split_once('_') {
-            return left.len() == 24
-                && right.len() == 32
-                && left
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && right
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        }
-    }
-    false
-}
-
 pub(crate) fn vault_hint(value: &str) -> String {
     let trimmed = value.trim();
     let chars: Vec<char> = trimmed.chars().collect();
@@ -782,15 +761,6 @@ pub(crate) fn vault_list_entries_raw(config_dir: &Path) -> Vec<Value> {
         }
     }
     out
-}
-
-#[allow(dead_code)]
-pub(crate) fn vault_hint_for(config_dir: &Path, name: &str) -> String {
-    vault_list_entries_raw(config_dir)
-        .into_iter()
-        .find(|e| e.get("name").and_then(Value::as_str) == Some(name))
-        .and_then(|e| e.get("hint").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_default()
 }
 
 // ── Bound Secret Envelope (`packages/tofu-front-rs/host/src/routes/fernet.rs`) ──────────────────

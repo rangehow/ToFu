@@ -23,9 +23,8 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
-use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 const PENDING_RESUME_MAX_ITEMS: usize = 50;
 
@@ -1032,88 +1031,6 @@ impl NativeRoutes {
 
 /// Admit a bound channel owner's command-chat message as a human Turn.
 ///
-/// This is the server-internal counterpart of `POST /conversations/{id}/turns`:
-/// the caller has already established that the sender is the account's bound
-/// owner in its command chat. It is never exposed as an HTTP route and it
-/// grants no scope beyond the owner's ordinary attended chat.
-#[allow(dead_code)]
-pub(crate) async fn submit_channel_text(
-    routes: &NativeRoutes,
-    owner: i64,
-    conversation_id: &str,
-    text: &str,
-    command_id: &str,
-) -> Result<Value, String> {
-    submit_channel_text_with_origin(routes, owner, conversation_id, text, command_id, None).await
-}
-
-/// Admit a bound channel owner's command-chat message as a human Turn, stamping
-/// optional `origin.channel = {channel, thread, eventIds, title}` metadata and
-/// steering/queueing cleanly when the conversation is busy.
-#[allow(dead_code)]
-pub(crate) async fn submit_channel_text_with_origin(
-    routes: &NativeRoutes,
-    owner: i64,
-    conversation_id: &str,
-    text: &str,
-    command_id: &str,
-    channel_origin: Option<Value>,
-) -> Result<Value, String> {
-    let principal = AuthContext {
-        key_id: "channel.wechat".to_owned(),
-        name: "微信 channel".to_owned(),
-        scopes: BTreeSet::from([
-            "chat".to_owned(),
-            "conversations".to_owned(),
-            "tasks".to_owned(),
-        ]),
-        rate_limit_rpm: 0,
-        rate_limit_tpd: 0,
-        via_open_mode: false,
-        owner_user_id: Some(owner),
-        account_user_id: "channel.wechat".to_owned(),
-        tenant_id: routes.store.bound_tenant_id().map(|id| id.to_string()),
-    };
-    let mut parsed = Map::new();
-    parsed.insert("commandId".to_owned(), json!(command_id));
-    parsed.insert("message".to_owned(), json!({"text": text}));
-    parsed.insert("config".to_owned(), json!({}));
-    parsed.insert("injectMode".to_owned(), json!("steer"));
-    if let Some(channel) = channel_origin.filter(|v| v.is_object()) {
-        parsed.insert(
-            "origin".to_owned(),
-            json!({
-                "initiator": "human",
-                "channel": channel,
-            }),
-        );
-    }
-    let response = turn_submit::submit(
-        routes,
-        &Method::POST,
-        "/api/v4/conversations/{id}/turns",
-        "channel-turn",
-        &principal,
-        owner,
-        conversation_id,
-        parsed,
-        now_millis(),
-    )
-    .await;
-    let status = response.status();
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|error| error.to_string())?
-        .to_bytes();
-    let value: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if !status.is_success() {
-        return Err(format!("channel Turn admission failed: {value}"));
-    }
-    Ok(value.get("data").cloned().unwrap_or(value))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

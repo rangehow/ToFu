@@ -1,7 +1,7 @@
 //! Paper tool execution planning, epoch assembly, result budgeting, usage metering,
-//! and runtime task field builders (`tools`, `agent_usage`, `*_runtime.py`).
+//! and runtime task field builders.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -2553,10 +2553,6 @@ pub fn build_paper_task_fields(payload: &Value) -> PaperResult<Value> {
         ))),
     }
 }
-
-/// Helper: sort `BTreeMap` copy for deterministic tests.
-#[allow(dead_code)]
-fn _btreemap_marker(_: BTreeMap<String, Value>) {}
 
 #[cfg(test)]
 mod tests {

@@ -17,7 +17,7 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Frame};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
@@ -408,23 +408,6 @@ fn check_resolved_public_addrs(
         return Err(format!("No IP addresses resolved for {host}"));
     }
     Ok(())
-}
-
-/// SSRF guard for user-supplied remote URLs (e.g. image fetch).
-#[allow(dead_code)]
-pub(crate) fn validate_public_fetch_url(
-    raw_url: &str,
-    allow_hosts_env: Option<&str>,
-) -> Result<(), String> {
-    let PublicFetchHostCheck::ResolveDns { host, port } =
-        check_public_fetch_url_host(raw_url, allow_hosts_env)?
-    else {
-        return Ok(());
-    };
-    let addrs = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
-    check_resolved_public_addrs(&host, addrs)
 }
 
 /// Async SSRF guard for user-supplied remote URLs; uses bounded

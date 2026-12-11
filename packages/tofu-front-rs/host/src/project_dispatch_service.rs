@@ -910,6 +910,13 @@ pub trait DispatchEffectPort: Send + Sync + 'static {
         false
     }
 
+    /// Wake the resident execution host (`tofu-engine serve`) so newly
+    /// dispatched worker jobs or queued conversation items on an idle lane
+    /// start immediately without waiting for the next horizon tick.
+    fn wake_resident(&self, _owner: i64) -> bool {
+        false
+    }
+
     fn abort_worker(
         &self,
         owner_user_id: i64,
@@ -2208,10 +2215,112 @@ fn task_creator_grant_project_path(task: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Sweep due `scheduler.task.*` entries (Router Watchdog, Portfolio Review, AND
-/// general user-scheduled `command`/`shell`/`agent`/`prompt`/`project_wake`
-/// cron and `once:` jobs) via the native storage scheduler (`scheduler.task.claim_due`),
-/// recording each execution via `scheduler.task.record_result` and `scheduler.task.update`.
+async fn has_pending_queued_source_prefix(
+    routes: &NativeRoutes,
+    user_id: i64,
+    conv_id: &str,
+    prefix: &str,
+) -> bool {
+    let mut payload = Map::new();
+    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    payload.insert("user_id".to_owned(), Value::from(user_id));
+    payload.insert("mode".to_owned(), Value::String("preview".to_owned()));
+    let Ok(Value::Array(rows)) = routes.query("queue.list", payload).await else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        row.get("sourceMessageId")
+            .and_then(Value::as_str)
+            .is_some_and(|src| src.starts_with(prefix))
+    })
+}
+
+async fn count_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> usize {
+    let mut live_q = Map::new();
+    live_q.insert("namespace".to_owned(), json!("watchdog.signals.v1"));
+    live_q.insert("user_id".to_owned(), json!(user_id));
+    live_q.insert("prefix".to_owned(), json!("sig:"));
+    let mut open_q = Map::new();
+    open_q.insert("namespace".to_owned(), json!("router.watchdog.open.v1"));
+    open_q.insert("user_id".to_owned(), json!(user_id));
+    open_q.insert("prefix".to_owned(), json!(format!("{user_id}:")));
+    let (live_rows, open_rows) = tokio::join!(
+        routes.query("record.list", live_q),
+        routes.query("record.list", open_q),
+    );
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(Value::Array(rows)) = live_rows {
+        for row in rows {
+            if let Some(val) = row.get("value").and_then(Value::as_object) {
+                if val.get("status").and_then(Value::as_str) == Some("open") {
+                    if let Some(id) = val
+                        .get("id")
+                        .or_else(|| val.get("signalId"))
+                        .and_then(Value::as_str)
+                        .or_else(|| row.get("key").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                    {
+                        seen.insert(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(Value::Array(rows)) = open_rows {
+        for row in rows {
+            if let Some(val) = row.get("value").and_then(Value::as_object) {
+                let owner_ok = val
+                    .get("owner")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|o| o == user_id);
+                if owner_ok && val.get("status").and_then(Value::as_str) != Some("resolved") {
+                    if let Some(id) = val
+                        .get("signalId")
+                        .or_else(|| val.get("id"))
+                        .and_then(Value::as_str)
+                        .or_else(|| row.get("key").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                    {
+                        seen.insert(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    seen.len()
+}
+
+async fn count_active_portfolio_opportunities(routes: &NativeRoutes, user_id: i64) -> usize {
+    let mut q = Map::new();
+    q.insert(
+        "namespace".to_owned(),
+        json!("router.portfolio.opportunity.v1"),
+    );
+    q.insert("user_id".to_owned(), json!(user_id));
+    q.insert("prefix".to_owned(), json!(format!("{user_id}:")));
+    let Ok(Value::Array(rows)) = routes.query("record.list", q).await else {
+        return 0;
+    };
+    rows.iter()
+        .filter(|row| {
+            row.get("value")
+                .and_then(Value::as_object)
+                .and_then(|val| val.get("state").and_then(Value::as_str))
+                .is_some_and(|state| {
+                    !matches!(
+                        state,
+                        "closed" | "completed" | "cancelled" | "killed" | "expired"
+                    )
+                })
+        })
+        .count()
+}
+
+/// Sweep due `scheduler.task.*` entries (Router Watchdog, Portfolio Review,
+/// built-in maintenance tasks, AND general user-scheduled
+/// `command`/`shell`/`agent`/`prompt`/`project_wake` cron and `once:` jobs)
+/// via the native storage scheduler (`scheduler.task.claim_due`), recording each
+/// execution via `scheduler.task.record_result` and `scheduler.task.update`.
 pub async fn sweep_due_router_scheduler_tasks(
     routes: &NativeRoutes,
     user_id: i64,
@@ -2396,11 +2505,35 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
         let is_watchdog = matches!(
             system_key,
             "router-watchdog-review" | "router_watchdog_review"
-        );
+        ) || task_type == "router_watchdog_review";
         let is_portfolio = matches!(
             system_key,
             "router-portfolio-review" | "router_portfolio_review"
+        ) || task_type == "router_portfolio_review";
+        let is_storage_backup = task_type == "storage_backup"
+            || matches!(system_key, "storage-backup" | "storage_backup");
+        let is_storage_reclaim = task_type == "storage_reclaim"
+            || matches!(system_key, "storage-reclaim" | "storage_reclaim");
+        let is_daily_report_backfill = task_type == "daily_report_backfill"
+            || matches!(
+                system_key,
+                "daily-report-backfill" | "daily_report_backfill"
+            );
+        let is_non_chat_builtin = matches!(
+            task_type,
+            "provider_probe_daily"
+                | "model_intelligence_daily"
+                | "proactive_digest"
+                | "proactive_quiet_release"
+        ) || matches!(
+            system_key,
+            "daily-provider-probe"
+                | "model-intelligence-update"
+                | "proactive-digest"
+                | "proactive-quiet-release"
         );
+        let is_commitment_due = task_type == tofu_contracts::coordinator_deadline::TASK_TYPE;
+        let is_conversational = matches!(task_type, "agent" | "prompt" | "project_wake");
         let max_exec = task
             .get("max_executions")
             .and_then(Value::as_i64)
@@ -2466,6 +2599,65 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 "Scheduled python tasks are retired; migrate to command, prompt, or agent"
                     .to_owned(),
             )
+        } else if is_storage_backup {
+            // Built-in storage backup runs deterministically against storage authority,
+            // never through conversation/router chat dispatch.
+            let backups_dir =
+                crate::routes::resolve_realpath_lexical(&routes.data_dir().join("backups"));
+            let _ = std::fs::create_dir_all(&backups_dir);
+            let mut rpc_payload = Map::new();
+            rpc_payload.insert(
+                "destination_dir".to_owned(),
+                Value::String(backups_dir.to_string_lossy().into_owned()),
+            );
+            exec_task_id = format!("sched-backup:{task_id}:{now_iso}");
+            match routes.command("system.backup", rpc_payload, None).await {
+                Ok(val) => {
+                    did_execute = true;
+                    executed += 1;
+                    let summary = tofu_scheduler::manager::format_storage_backup(&val)
+                        .unwrap_or_else(|_| "Storage backup completed".to_owned());
+                    (true, summary)
+                }
+                Err(error) => {
+                    exec_status = "error";
+                    (false, format!("storage backup failed: {}", error.message))
+                }
+            }
+        } else if is_storage_reclaim {
+            // Built-in storage reclaim rings the storage authority doorbell directly.
+            exec_task_id = format!("sched-reclaim:{task_id}:{now_iso}");
+            match routes.command("system.reclaim", Map::new(), None).await {
+                Ok(val) => {
+                    did_execute = true;
+                    executed += 1;
+                    let summary = tofu_scheduler::manager::format_storage_reclaim(&val)
+                        .unwrap_or_else(|_| "Storage reclaim requested".to_owned());
+                    (true, summary)
+                }
+                Err(error) => {
+                    exec_status = "error";
+                    (false, format!("storage reclaim failed: {}", error.message))
+                }
+            }
+        } else if is_daily_report_backfill {
+            // Deterministic native Rust backfill; never send legacy Python names to chat.
+            exec_task_id = format!("sched-daily-report:{task_id}:{now_iso}");
+            let summary =
+                crate::routes::daily_report::backfill_yesterday_if_missing(routes, user_id).await;
+            did_execute = true;
+            executed += 1;
+            (true, summary)
+        } else if is_non_chat_builtin {
+            // Non-conversational built-in maintenance tasks must never fall through into
+            // `wake_coordinator` and dump their description strings into Global Router chat.
+            exec_status = "skipped";
+            (
+                true,
+                format!(
+                    "System maintenance task '{task_type}' runs outside conversation wake; skipped chat dispatch"
+                ),
+            )
         } else if matches!(task_type, "command" | "shell") && !is_watchdog && !is_portfolio {
             if command_text.is_empty() {
                 exec_status = "error";
@@ -2482,6 +2674,16 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 }
                 (ok, out)
             }
+        } else if !is_watchdog && !is_portfolio && !is_commitment_due && !is_conversational {
+            // Fail closed on unknown non-conversational task types instead of leaking
+            // raw internal payloads into the Global Router chat.
+            exec_status = "skipped";
+            (
+                true,
+                format!(
+                    "Unsupported non-conversational scheduled task_type '{task_type}'; skipped chat wake"
+                ),
+            )
         } else {
             // Optional pre-flight shell condition gate for agent/prompt tasks so
             // unmet conditions skip LLM spend cleanly.
@@ -2529,6 +2731,8 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let mut skip_reason: Option<String> = None;
+                let mut structured_brief: Option<String> = None;
                 let (target_conv, wake_project) = if is_watchdog {
                     let norm = crate::routes::normalize_project_path(&watchdog_home);
                     let digest = crate::routes::sha256_hex(norm.as_bytes());
@@ -2552,19 +2756,116 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                     });
+                    // Never fall back to Global Router for Watchdog periodic reviews:
+                    // if Watchdog is not provisioned, skip cleanly.
                     match wd_conv {
-                        Some(id) => (Some(id), watchdog_home.clone()),
-                        None => (
-                            crate::routes::router::global_router_conversation_id(routes, user_id)
-                                .await,
-                            router_home.clone(),
-                        ),
+                        Some(id) => {
+                            let open_signals = count_open_watchdog_signals(routes, user_id).await;
+                            let already_queued = has_pending_queued_source_prefix(
+                                routes,
+                                user_id,
+                                &id,
+                                &format!("sched-wake:{task_id}:"),
+                            )
+                            .await;
+                            if already_queued {
+                                skip_reason = Some(
+                                    "Watchdog review already queued; skipped duplicate wake"
+                                        .to_owned(),
+                                );
+                                (None, watchdog_home.clone())
+                            } else if open_signals == 0 {
+                                skip_reason = Some(
+                                    "No open watchdog fault signals; skipped LLM review wake"
+                                        .to_owned(),
+                                );
+                                (None, watchdog_home.clone())
+                            } else {
+                                structured_brief = Some(format!(
+                                    "Scheduled Watchdog review: {open_signals} open fault signal(s) detected. Call watchdog_snapshot, inspect open signals and stalled leads, and take or schedule recovery."
+                                ));
+                                (Some(id), watchdog_home.clone())
+                            }
+                        }
+                        None => {
+                            skip_reason = Some(
+                                "Watchdog conversation not provisioned; skipped review wake"
+                                    .to_owned(),
+                            );
+                            (None, watchdog_home.clone())
+                        }
                     }
                 } else if is_portfolio {
-                    (
-                        crate::routes::router::global_router_conversation_id(routes, user_id).await,
-                        router_home.clone(),
-                    )
+                    let gr_conv =
+                        crate::routes::router::global_router_conversation_id(routes, user_id).await;
+                    match gr_conv {
+                        Some(id) => {
+                            let active_opps =
+                                count_active_portfolio_opportunities(routes, user_id).await;
+                            let already_queued = has_pending_queued_source_prefix(
+                                routes,
+                                user_id,
+                                &id,
+                                &format!("sched-wake:{task_id}:"),
+                            )
+                            .await;
+                            if already_queued {
+                                skip_reason = Some(
+                                    "Portfolio review already queued; skipped duplicate wake"
+                                        .to_owned(),
+                                );
+                                (None, router_home.clone())
+                            } else if active_opps == 0 {
+                                skip_reason = Some(
+                                    "No active portfolio opportunities; skipped LLM review wake"
+                                        .to_owned(),
+                                );
+                                (None, router_home.clone())
+                            } else {
+                                structured_brief = Some(format!(
+                                    "Scheduled Router portfolio review: {active_opps} active opportunity record(s). Inspect bound projects, open boards, and pending opportunities."
+                                ));
+                                (Some(id), router_home.clone())
+                            }
+                        }
+                        None => (None, router_home.clone()),
+                    }
+                } else if is_commitment_due {
+                    let parsed_cmd = serde_json::from_str::<Value>(command_text).ok();
+                    let conv_from_cmd = parsed_cmd
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("coordinatorId")
+                                .or_else(|| v.get("coordinator_id"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or(explicit_target);
+                    let project_from_cmd = parsed_cmd
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("projectPath")
+                                .or_else(|| v.get("project_path"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let resolved_project = match (project_from_cmd, &conv_from_cmd) {
+                        (Some(p), _) => p,
+                        (None, Some(cid)) => {
+                            resolve_conversation_project_path(routes, user_id, cid)
+                                .await
+                                .unwrap_or_else(|| router_home.clone())
+                        }
+                        (None, None) => router_home.clone(),
+                    };
+                    structured_brief = Some(format!(
+                        "[Coordinator commitment due] A scheduled board commitment is now due for project '{resolved_project}'. Inspect open commitments on your board and take or report the next action."
+                    ));
+                    (conv_from_cmd, resolved_project)
                 } else if let Some(target_id) = explicit_target {
                     // Preserve the target conversation's own workspace/projectPath so
                     // ordinary chats are never hijacked into `global_router_l0`.
@@ -2592,7 +2893,10 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     true
                 };
 
-                if !project_admits {
+                if let Some(reason) = skip_reason {
+                    exec_status = "skipped";
+                    (true, reason)
+                } else if !project_admits {
                     exec_status = "skipped";
                     (
                         true,
@@ -2603,12 +2907,10 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                 } else if let Some(router_conv) = target_conv {
                     let wake_key = format!("sched-wake:{task_id}:{now_iso}");
                     exec_task_id = wake_key.clone();
-                    let brief = if !command_text.is_empty() {
+                    let brief = if let Some(structured) = structured_brief {
+                        structured
+                    } else if !command_text.is_empty() {
                         command_text.to_owned()
-                    } else if is_watchdog {
-                        "Scheduled Watchdog review due; call watchdog_snapshot and inspect stalled leads or open fault signals.".to_owned()
-                    } else if is_portfolio {
-                        "Scheduled Router portfolio review due; inspect bound projects, open boards, and pending opportunities.".to_owned()
                     } else {
                         format!(
                             "Scheduled task '{}' is due.",
@@ -2997,6 +3299,22 @@ mod tests {
                         None => Value::Null,
                     })
                 }
+                "record.list" => {
+                    let ns = payload["namespace"].as_str().unwrap_or("");
+                    let prefix = payload["prefix"].as_str().unwrap_or("");
+                    let rows: Vec<Value> = self
+                        .records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|((r_ns, r_key), _)| r_ns == ns && r_key.starts_with(prefix))
+                        .map(|((_, r_key), (ver, val))| {
+                            json!({"key": r_key, "version": ver, "value": val})
+                        })
+                        .collect();
+                    Ok(Value::Array(rows))
+                }
+                "queue.list" | "conversation.list" => Ok(json!([])),
                 _ => Ok(Value::Null),
             }
         }
@@ -3364,6 +3682,191 @@ mod tests {
         assert!(!cmds
             .iter()
             .any(|(op, p)| op == "scheduler.task.claim_due" && p["task_id"] == "t-once-future"));
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn scheduler_sweep_dispatches_builtins_natively_and_never_pollutes_global_router() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-sched-builtins-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&data_dir);
+        let owner = 9i64;
+        let router_home = crate::routes::resolve_realpath_lexical(
+            &data_dir.join("router").join(owner.to_string()),
+        );
+        let watchdog_home =
+            crate::routes::resolve_realpath_lexical(&router_home.join(".tofu-watchdog"));
+        let router_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&router_home.to_string_lossy()).as_bytes(),
+        );
+        let wd_digest = crate::routes::sha256_hex(
+            crate::routes::normalize_project_path(&watchdog_home.to_string_lossy()).as_bytes(),
+        );
+        store.records.lock().unwrap().insert(
+            (
+                "project.coordination.binding.v1".into(),
+                format!("{owner}:{router_digest}"),
+            ),
+            (
+                1,
+                json!({
+                    "conversationId": "coordinator-global",
+                    "projectPath": router_home.to_string_lossy(),
+                }),
+            ),
+        );
+        store.records.lock().unwrap().insert(
+            (
+                "project.coordination.binding.v1".into(),
+                format!("{owner}:{wd_digest}"),
+            ),
+            (
+                1,
+                json!({
+                    "conversationId": "coordinator-watchdog",
+                    "projectPath": watchdog_home.to_string_lossy(),
+                }),
+            ),
+        );
+        *store.tasks.lock().unwrap() = vec![
+            json!({
+                "id": "system-9-daily-report-backfill",
+                "user_id": owner,
+                "system_key": "daily-report-backfill",
+                "name": "Daily Report Backfill",
+                "schedule": "* * * * *",
+                "task_type": "daily_report_backfill",
+                "command": "lib.daily_report._backfill_yesterday_if_missing()",
+                "enabled": true
+            }),
+            json!({
+                "id": "system-9-storage-backup",
+                "user_id": owner,
+                "system_key": "storage-backup",
+                "name": "Storage Backup",
+                "schedule": "* * * * *",
+                "task_type": "storage_backup",
+                "command": "storage.system.backup",
+                "enabled": true
+            }),
+            json!({
+                "id": "system-9-storage-reclaim",
+                "user_id": owner,
+                "system_key": "storage-reclaim",
+                "name": "Storage Reclaim",
+                "schedule": "* * * * *",
+                "task_type": "storage_reclaim",
+                "command": "storage.system.reclaim",
+                "enabled": true
+            }),
+            json!({
+                "id": "system-9-provider-probe",
+                "user_id": owner,
+                "system_key": "daily-provider-probe",
+                "name": "Daily Provider Detection",
+                "schedule": "* * * * *",
+                "task_type": "provider_probe_daily",
+                "command": "Fresh detection and recommended grant removal",
+                "enabled": true
+            }),
+            json!({
+                "id": "system-9-router-watchdog-review",
+                "user_id": owner,
+                "system_key": "router-watchdog-review",
+                "name": "Watchdog review",
+                "schedule": "* * * * *",
+                "task_type": "router_watchdog_review",
+                "command": "Periodic Router Watchdog review (docs/ROUTER.md R7). Informational: docstring",
+                "enabled": true
+            }),
+            json!({
+                "id": "system-9-router-portfolio-review",
+                "user_id": owner,
+                "system_key": "router-portfolio-review",
+                "name": "Portfolio review",
+                "schedule": "* * * * *",
+                "task_type": "router_portfolio_review",
+                "command": "Deterministic portfolio review (docs/ROUTER.md R10): docstring",
+                "enabled": true
+            }),
+            json!({
+                "id": "commitment-due-1",
+                "user_id": owner,
+                "name": "Coordinator commitment due",
+                "schedule": "once:2026-12-10 10:00",
+                "task_type": "coordinator_commitment_due",
+                "command": "{\"bindingRevision\":1,\"coordinatorId\":\"coordinator-global\",\"owner\":9,\"projectPath\":\"/work/p\"}",
+                "target_conv_id": "coordinator-global",
+                "enabled": true,
+                "run_count": 0
+            }),
+        ];
+
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+        });
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:05:00",
+            1_796_897_100_000,
+        )
+        .await
+        .unwrap();
+
+        {
+            let wakes = port.wakes.lock().unwrap();
+            // ONLY the structured commitment-due notice may wake a conversation —
+            // zero built-ins (`daily_report_backfill`, `storage_backup`, `storage_reclaim`,
+            // `provider_probe_daily`) and zero quiet watchdog/portfolio reviews may wake chat!
+            assert_eq!(wakes.len(), 1, "{wakes:?}");
+            assert_eq!(wakes[0].1, "coordinator-global");
+            assert!(
+                wakes[0].2.contains("[Coordinator commitment due]")
+                    && !wakes[0].2.contains("bindingRevision")
+                    && !wakes[0].2.contains("_backfill_yesterday_if_missing"),
+                "unexpected wake brief: {:?}",
+                wakes[0].2
+            );
+
+            // Verify storage_backup and storage_reclaim ran native storage commands directly.
+            let cmds = store.commands.lock().unwrap();
+            assert!(cmds.iter().any(|(op, _)| op == "system.backup"));
+            assert!(cmds.iter().any(|(op, _)| op == "system.reclaim"));
+        }
+
+        // Now add an open watchdog fault signal and verify Watchdog wakes with a
+        // structured prompt (NEVER the informational docstring and NEVER Global Router).
+        store.records.lock().unwrap().insert(
+            ("watchdog.signals.v1".into(), "sig:fault-1".into()),
+            (1, json!({"id": "sig:fault-1", "status": "open"})),
+        );
+        let _ = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:06:00",
+            1_796_897_160_000,
+        )
+        .await
+        .unwrap();
+        let wakes = port.wakes.lock().unwrap();
+        let wd_wake = wakes
+            .iter()
+            .find(|(_, conv, _)| conv == "coordinator-watchdog")
+            .expect("watchdog must wake when an open fault signal exists");
+        assert!(
+            wd_wake.2.contains("1 open fault signal")
+                && !wd_wake.2.contains("Informational: docstring"),
+            "unexpected watchdog wake brief: {:?}",
+            wd_wake.2
+        );
 
         let _ = std::fs::remove_dir_all(data_dir);
     }

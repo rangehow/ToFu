@@ -344,7 +344,7 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
         "conv_id": router_conv_id,
         "queue_id": queue_id,
         "kind": "peer_msg",
-        "priority": 100,
+        "priority": tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE,
         "message": {
             "role": "user",
             "content": notice_text,
@@ -360,12 +360,20 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
         "config": Value::Object(wake_config),
         "created_at_ms": now_ms,
     });
-    let _ = ctx.client.command(
-        "queue.enqueue",
-        enqueue_payload.as_object(),
-        Some(&format!("relay-enqueue:{queue_id}")),
-        None,
-    );
+    if ctx
+        .client
+        .command(
+            "queue.enqueue",
+            enqueue_payload.as_object(),
+            Some(&format!("relay-enqueue:{queue_id}")),
+            None,
+        )
+        .is_ok()
+    {
+        if let Some(hook) = &ctx.wake_hook {
+            hook();
+        }
+    }
 }
 
 fn dispatch_specialized_job(
@@ -570,14 +578,32 @@ fn handle_non_pending_attempt(
                 }
             }
             finish_worker_job(&ctx.client, task_id, claim, "succeeded", json!({}));
+            let cfg = attempt
+                .get("config")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            drain_next_queued_turn(ctx, conversation_id, &cfg);
             true
         }
         "interrupted" => {
             finish_worker_job(&ctx.client, task_id, claim, "cancelled", json!({}));
+            let cfg = attempt
+                .get("config")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            drain_next_queued_turn(ctx, conversation_id, &cfg);
             true
         }
         "failed" => {
             finish_worker_job(&ctx.client, task_id, claim, "failed", json!({}));
+            let cfg = attempt
+                .get("config")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            drain_next_queued_turn(ctx, conversation_id, &cfg);
             true
         }
         "running" => {
@@ -629,6 +655,12 @@ fn execute_conversation_attempt(
             attempt_id: attempt_id.to_owned(),
         };
         settle_pending_interruption(ctx, &claim, &identity, cause);
+        let cfg = attempt
+            .get("config")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        drain_next_queued_turn(ctx, conversation_id, &cfg);
     };
     if worker_cancellation_requested(&job) {
         settle_pending("user_abort");
@@ -3293,7 +3325,12 @@ fn settle_channel_outbox_delivery(
             .and_then(Value::as_array)
         {
             for steer in steers.iter().rev() {
-                if steer.pointer("/author/actor").and_then(Value::as_str) == Some("human") {
+                let is_human_steer = steer
+                    .pointer("/author/actor")
+                    .or_else(|| steer.pointer("/author/kind"))
+                    .and_then(Value::as_str)
+                    == Some("human");
+                if is_human_steer {
                     if let Some(ch) = steer
                         .pointer("/author/origin/channel")
                         .filter(|v| v.is_object())
@@ -3640,14 +3677,135 @@ fn enqueue_canonical_channel_outbox(
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QueueDrainOutcome {
+    Empty,
+    Dispatched,
+    LaneBusy,
+    Failed,
+}
+
+fn hydrate_queued_turn_config(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    next_config: &mut Map<String, Value>,
+) {
+    let missing_core = next_config
+        .get("model")
+        .and_then(Value::as_str)
+        .is_none_or(|m| m.trim().is_empty())
+        || !next_config.contains_key("sessionRole")
+        || !next_config.contains_key("projectPath");
+    if !missing_core {
+        return;
+    }
+    let Ok(conv) = ctx.client.query(
+        "conversation.get",
+        json!({
+            "user_id": ctx.owner_user_id,
+            "conv_id": conversation_id,
+            "include_messages": false,
+            "derive_messages": false,
+        })
+        .as_object(),
+        None,
+        None,
+    ) else {
+        return;
+    };
+    let Some(settings) = conv
+        .get("settings")
+        .or_else(|| conv.pointer("/metadata/settings"))
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    for key in [
+        "model",
+        "fallbackModel",
+        "provider_id",
+        "preferredProviderId",
+        "modelRef",
+        "thinkingDepth",
+        "projectPath",
+        "projectPaths",
+        "readOnlyPaths",
+        "autoApply",
+        "autoTranslate",
+        "searchMode",
+        "fetchEnabled",
+        "browserEnabled",
+        "codeExecEnabled",
+        "memoryEnabled",
+        "planMode",
+        "uiLang",
+    ] {
+        let should_fill = match next_config.get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.trim().is_empty(),
+            _ => false,
+        };
+        if should_fill {
+            if let Some(val) = settings.get(key).filter(|v| !v.is_null()) {
+                if val.as_str().is_none_or(|s| !s.trim().is_empty()) {
+                    next_config.insert(key.to_owned(), val.clone());
+                }
+            }
+        }
+    }
+    if next_config
+        .get("workspace")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        if let Some(path) = next_config
+            .get("projectPath")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+        {
+            next_config.insert("workspace".into(), json!(path));
+        }
+    }
+    if next_config
+        .get("sessionRole")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        let project = next_config
+            .get("projectPath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/');
+        let router_suffix = format!("/router/{}", ctx.owner_user_id);
+        let watchdog_suffix = format!("/router/{}/.tofu-watchdog", ctx.owner_user_id);
+        if settings.get("_globalRouter") == Some(&Value::Bool(true))
+            || project.ends_with(&router_suffix)
+        {
+            next_config.insert("sessionRole".into(), json!("global_router_l0"));
+        } else if settings.get("_routerWatchdog") == Some(&Value::Bool(true))
+            || project.ends_with(&watchdog_suffix)
+        {
+            next_config.insert("sessionRole".into(), json!("watchdog"));
+        } else if settings
+            .get("_coordinatorProvision")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            next_config.insert("sessionRole".into(), json!("project_coordinator_l1"));
+        }
+    }
+}
+
 /// Drain the next queued Turn/message for `conversation_id` after terminal
-/// settlement so queued human, channel, and coordinator turns always execute
-/// automatically once the lane becomes idle.
-fn drain_next_queued_turn(
+/// settlement or idle-queue sweep so queued human, channel, and coordinator
+/// turns always execute automatically once the lane becomes idle.
+pub(super) fn drain_next_queued_turn(
     ctx: &ServeContext,
     conversation_id: &str,
     settled_config: &Map<String, Value>,
-) {
+) -> QueueDrainOutcome {
     let now_ms = now_unix_ms();
     let dequeue_payload = json!({
         "user_id": ctx.owner_user_id,
@@ -3660,14 +3818,15 @@ fn drain_next_queued_turn(
         .command("queue.dequeue", dequeue_payload.as_object(), None, None)
     {
         Ok(val) if val.is_object() => val,
-        _ => return,
+        Ok(_) => return QueueDrainOutcome::Empty,
+        Err(_) => return QueueDrainOutcome::Failed,
     };
     let Some(queue_id) = item
         .get("queueId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     else {
-        return;
+        return QueueDrainOutcome::Empty;
     };
 
     // Case 1: Paired queued turn (has an existing pending attempt bound to `queue_id`).
@@ -3681,7 +3840,7 @@ fn drain_next_queued_turn(
             "user_id": ctx.owner_user_id,
             "queue_id": queue_id,
         });
-        match ctx.client.command(
+        return match ctx.client.command(
             "turn.queue.activate",
             activate_payload.as_object(),
             None,
@@ -3700,8 +3859,12 @@ fn drain_next_queued_turn(
                         "tofu-engine serve: failed dispatching activated queue attempt {attempt_id}: {}",
                         err.message
                     );
-                } else if let Some(hook) = &ctx.wake_hook {
-                    hook();
+                    QueueDrainOutcome::Failed
+                } else {
+                    if let Some(hook) = &ctx.wake_hook {
+                        hook();
+                    }
+                    QueueDrainOutcome::Dispatched
                 }
             }
             Err(err) if err.code == "turn_in_progress" => {
@@ -3711,15 +3874,16 @@ fn drain_next_queued_turn(
                     None,
                     None,
                 );
+                QueueDrainOutcome::LaneBusy
             }
             Err(err) => {
                 eprintln!(
                     "tofu-engine serve: turn.queue.activate failed for {queue_id}: {}",
                     err.message
                 );
+                QueueDrainOutcome::Failed
             }
-        }
-        return;
+        };
     }
 
     // Case 2: Turn-less queued item (created via `queue.enqueue` from steer
@@ -3764,7 +3928,7 @@ fn drain_next_queued_turn(
             None,
             None,
         );
-        return;
+        return QueueDrainOutcome::Empty;
     }
 
     let kind = item.get("kind").and_then(Value::as_str).unwrap_or("real");
@@ -3772,7 +3936,7 @@ fn drain_next_queued_turn(
         && payload_obj.get("_isVirtualUser") != Some(&Value::Bool(true))
         && payload_obj
             .get("author")
-            .and_then(|author| author.get("actor"))
+            .and_then(|author| author.get("actor").or_else(|| author.get("kind")))
             .and_then(Value::as_str)
             .is_none_or(|actor| actor == "human")
         && payload_obj
@@ -3806,33 +3970,7 @@ fn drain_next_queued_turn(
             }
         }
     }
-    if next_config
-        .get("model")
-        .and_then(Value::as_str)
-        .is_none_or(|m| m.trim().is_empty())
-    {
-        if let Ok(conv) = ctx.client.query(
-            "conversation.get",
-            json!({
-                "user_id": ctx.owner_user_id,
-                "conv_id": conversation_id,
-                "include_messages": false,
-                "derive_messages": false,
-            })
-            .as_object(),
-            None,
-            None,
-        ) {
-            if let Some(model) = conv
-                .pointer("/settings/model")
-                .or_else(|| conv.pointer("/metadata/settings/model"))
-                .and_then(Value::as_str)
-                .filter(|m| !m.trim().is_empty())
-            {
-                next_config.insert("model".into(), json!(model));
-            }
-        }
-    }
+    hydrate_queued_turn_config(ctx, conversation_id, &mut next_config);
 
     let command_id = payload_obj
         .get("_msgId")
@@ -3899,6 +4037,7 @@ fn drain_next_queued_turn(
             if let Some(hook) = &ctx.wake_hook {
                 hook();
             }
+            QueueDrainOutcome::Dispatched
         }
         Err(err) if err.code == "turn_in_progress" => {
             let _ = ctx.client.command(
@@ -3907,6 +4046,7 @@ fn drain_next_queued_turn(
                 None,
                 None,
             );
+            QueueDrainOutcome::LaneBusy
         }
         Err(err) => {
             eprintln!(
@@ -3919,8 +4059,175 @@ fn drain_next_queued_turn(
                 None,
                 None,
             );
+            QueueDrainOutcome::Failed
         }
     }
+}
+
+/// Self-healing idle-queue and unbound-attempt backstop run by `tofu-engine serve`
+/// on boot, on `"wake"` RPCs, and on periodic horizon re-anchors:
+///
+/// 1. Read-only `queue.conversations.list_all(reap_probe)` + `queue.reap` only when
+///    expired queue leases actually exist (zero writes when idle).
+/// 2. Read-only `turn.attempt.dispatchable.list` to bind & dispatch any accepted
+///    unbound `pending` attempts.
+/// 3. For every queued conversation owned by `ctx.owner_user_id` with no active
+///    worker job and no live in-memory turn, drain its highest-priority queued item.
+///    If draining reports `turn_in_progress` despite zero live execution, trigger
+///    `turn.recover` for orphaned non-worker attempts and retry once.
+pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
+    let now_ms = now_unix_ms();
+    let mut dispatched = 0usize;
+
+    // 1. Dispatch any accepted unbound pending attempts (`taskId == ""`).
+    if let Ok(Value::Array(attempts)) = ctx.client.query(
+        "turn.attempt.dispatchable.list",
+        json!({
+            "created_before_ms": now_ms.saturating_sub(2_000),
+            "limit": 16,
+        })
+        .as_object(),
+        None,
+        None,
+    ) {
+        for row in attempts {
+            let row_owner = row
+                .get("ownerUserId")
+                .or_else(|| row.get("userId"))
+                .and_then(Value::as_u64);
+            if row_owner != Some(ctx.owner_user_id) {
+                continue;
+            }
+            let Some(attempt_id) = row
+                .pointer("/attempt/attemptId")
+                .or_else(|| row.get("attemptId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let cmd_id = format!("dispatchable-backstop:{attempt_id}");
+            if dispatch_attempt_worker(&ctx.client, ctx.owner_user_id, attempt_id, now_ms, &cmd_id)
+                .is_ok()
+            {
+                dispatched += 1;
+            }
+        }
+    }
+
+    // 2. Read-only probe of all queued conversations and expired queue leases.
+    let probe = match ctx.client.query(
+        "queue.conversations.list_all",
+        json!({
+            "reap_probe_contract": "tofu.queue.reap-probe/v1",
+            "now_ms": now_ms,
+        })
+        .as_object(),
+        None,
+        None,
+    ) {
+        Ok(val) => val,
+        Err(_) => return dispatched,
+    };
+
+    if probe.get("hasExpiredLeases") == Some(&Value::Bool(true)) {
+        let _ = ctx.client.command(
+            "queue.reap",
+            json!({"now_ms": now_ms, "force_reclaim": false}).as_object(),
+            None,
+            None,
+        );
+    }
+
+    let conversations: Vec<String> = probe
+        .get("conversations")
+        .and_then(Value::as_array)
+        .or_else(|| probe.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row.get("userId").and_then(Value::as_u64) == Some(ctx.owner_user_id))
+                .filter_map(|row| {
+                    row.get("convId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if conversations.is_empty() {
+        return dispatched;
+    }
+
+    // Build busy set once (O(active_jobs)) so active conversations incur zero queue writes.
+    let mut busy_convs: HashSet<String> = ctx
+        .registry
+        .list_owned(ctx.owner_user_id)
+        .into_iter()
+        .filter_map(|row| {
+            row.get("conversationId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    if let Ok(Value::Array(active_jobs)) = ctx.client.query(
+        "worker_job.active.list",
+        json!({
+            "user_id": ctx.owner_user_id,
+            "task_kinds": [CONVERSATION_JOB_KIND, PLANNER_JOB_KIND],
+        })
+        .as_object(),
+        None,
+        None,
+    ) {
+        for row in active_jobs {
+            if let Some(cid) = row
+                .get("conversationId")
+                .or_else(|| row.get("convId"))
+                .or_else(|| row.pointer("/payload/conversationId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                busy_convs.insert(cid.to_owned());
+            }
+        }
+    }
+
+    let mut ran_orphan_recovery = false;
+    let empty_cfg = Map::new();
+    for conv_id in conversations {
+        if busy_convs.contains(&conv_id) {
+            continue;
+        }
+        match drain_next_queued_turn(ctx, &conv_id, &empty_cfg) {
+            QueueDrainOutcome::Dispatched => {
+                dispatched += 1;
+            }
+            QueueDrainOutcome::LaneBusy if !ran_orphan_recovery => {
+                ran_orphan_recovery = true;
+                let recovered = super::recover_orphaned_non_worker_turns(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    now_ms.saturating_sub(5_000),
+                );
+                if recovered > 0
+                    && drain_next_queued_turn(ctx, &conv_id, &empty_cfg)
+                        == QueueDrainOutcome::Dispatched
+                {
+                    dispatched += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if dispatched > 0 {
+        if let Some(hook) = &ctx.wake_hook {
+            hook();
+        }
+    }
+    dispatched
 }
 
 pub(super) fn interruptible_sleep(wait_state: &(Mutex<bool>, Condvar), duration: Duration) {
@@ -4068,6 +4375,7 @@ fn settle_attempt_refusal(
         } else {
             finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
         }
+        drain_next_queued_turn(ctx, &identity.conversation_id, &Map::new());
     } else {
         eprintln!(
             "tofu-engine serve: {cause} refusal could not settle {}",
@@ -4511,6 +4819,334 @@ mod settlement_and_queue_tests {
                 .is_some_and(|rows| rows.iter().any(|r| r["conversationId"] == "conv-drain-1")),
             "expected drained queued item to dispatch a worker_job: {active_jobs}"
         );
+
+        drop(ctx);
+        drop(client);
+        drop(lease);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root_path);
+    }
+
+    #[test]
+    fn idle_queue_sweep_recovers_orphan_attempt_hydrates_router_role_and_prioritizes_human() {
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let owner = 11u64;
+        let root_path = std::env::temp_dir().join(format!(
+            "tofu-idle-queue-sweep-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&root_path).unwrap();
+        let db_dir = root_path.join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, owner, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, owner, Some(1)))
+                .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let outbox_hits = Arc::new(AtomicUsize::new(0));
+        let ctx = test_serve_context(
+            Arc::clone(&client),
+            root_path.clone(),
+            owner,
+            Arc::clone(&wake_hits),
+            Arc::clone(&outbox_hits),
+        );
+
+        let router_conv = "coordinator-router-idle-test";
+        let router_home = root_path.join("router").join(owner.to_string());
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": router_conv,
+                    "user_id": owner,
+                    "settings": {
+                        "_globalRouter": true,
+                        "model": "deepseek-v4.1-flash",
+                        "projectPath": router_home.to_string_lossy(),
+                    },
+                })
+                .as_object(),
+                Some("seed-gr"),
+                None,
+            )
+            .unwrap();
+
+        // 1. Seed a legacy orphaned non-worker pending attempt (like 2026-12-08 sched-wake)
+        // created 60 seconds ago without any `worker_job`.
+        let orphan_pair = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": router_conv,
+                    "user_id": owner,
+                    "command_id": "sched-wake:legacy-orphan",
+                    "input_actor": "virtual_user",
+                    "input_projection": {"role": "user", "content": "stale wake"},
+                    "config": {"model": "deepseek-v4.1-flash"},
+                    "require_lane_idle": true,
+                })
+                .as_object(),
+                Some("seed-orphan-pair"),
+                None,
+            )
+            .unwrap();
+        let orphan_att = orphan_pair["attempt"]["attemptId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        client
+            .command(
+                "turn.attempt.bind",
+                json!({
+                    "user_id": owner,
+                    "attempt_id": orphan_att,
+                    "task_id": "sched-wake:legacy-orphan",
+                })
+                .as_object(),
+                Some("bind-orphan"),
+                None,
+            )
+            .unwrap();
+
+        // 2. Enqueue a nonhuman peer_msg FIRST (priority 60), THEN a human steer-fallback
+        // message SECOND (priority 10). Human MUST preempt the peer_msg!
+        let now_ms = now_unix_ms() as i64;
+        client
+            .command(
+                "queue.enqueue",
+                json!({
+                    "conv_id": router_conv,
+                    "user_id": owner,
+                    "queue_id": "q-peer-1",
+                    "kind": "peer_msg",
+                    "priority": tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE,
+                    "message": {
+                        "role": "user",
+                        "content": "background peer wake",
+                        "text": "background peer wake",
+                        "_isVirtualUser": true,
+                        "_msgId": "peer-wake-1",
+                    },
+                    "config": {},
+                    "created_at_ms": now_ms - 10_000,
+                })
+                .as_object(),
+                Some("enq-peer-1"),
+                None,
+            )
+            .unwrap();
+        client
+            .command(
+                "queue.enqueue",
+                json!({
+                    "conv_id": router_conv,
+                    "user_id": owner,
+                    "queue_id": "q-human-1",
+                    "kind": "real",
+                    "priority": tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN_STEER_FALLBACK,
+                    "message": {
+                        "role": "user",
+                        "content": "你还好吗",
+                        "text": "你还好吗",
+                        "_msgId": "human-msg-1",
+                        "_steerFallback": true,
+                        "origin": {"initiator": "human"},
+                    },
+                    "config": {},
+                    "created_at_ms": now_ms - 5_000,
+                })
+                .as_object(),
+                Some("enq-human-1"),
+                None,
+            )
+            .unwrap();
+
+        // Recover orphan on boot (passing a future cutoff so our freshly created orphan
+        // qualifies without sleeping 5 seconds), then run idle-queue sweep.
+        let recovered = super::super::recover_orphaned_non_worker_turns(
+            &client,
+            owner,
+            now_unix_ms().saturating_add(1_000),
+        );
+        assert_eq!(recovered, 1, "orphan non-worker attempt must be recovered");
+        let dispatched = sweep_idle_queues_and_dispatchables(&ctx);
+        assert_eq!(
+            dispatched, 1,
+            "idle queued router must dispatch immediately"
+        );
+
+        // Verify the human message preempted the peer_msg and hydrated Global Router settings!
+        let remaining_queue = client
+            .query(
+                "queue.list",
+                json!({"user_id": owner, "conv_id": router_conv}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let rem_rows = remaining_queue.as_array().unwrap();
+        assert_eq!(rem_rows.len(), 1, "{remaining_queue}");
+        assert_eq!(rem_rows[0]["queueId"], "q-peer-1");
+
+        let active_jobs = client
+            .query(
+                "worker_job.active.list",
+                json!({"user_id": owner, "task_kinds": ["conversation-attempt"]}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let job = active_jobs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["conversationId"] == router_conv)
+            .expect("dispatched conversation-attempt job must exist");
+        let new_attempt_id = job["attemptId"]
+            .as_str()
+            .or_else(|| {
+                job["taskId"]
+                    .as_str()
+                    .and_then(|t| t.strip_prefix("conversation-attempt:"))
+            })
+            .unwrap();
+        let att_doc = client
+            .query(
+                "turn.attempt.get",
+                json!({
+                    "user_id": owner,
+                    "attempt_id": new_attempt_id,
+                    "include_execution_config": true,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(att_doc["config"]["model"], "deepseek-v4.1-flash");
+        assert_eq!(att_doc["config"]["sessionRole"], "global_router_l0");
+        assert_eq!(
+            att_doc["config"]["projectPath"],
+            router_home.to_string_lossy().as_ref()
+        );
+
+        // 3. Also verify ResidentDurableStore::requeue_steers preserves a committed steer
+        // even when it was ALSO mirrored into `live_steers` via `registry.enqueue_steer`!
+        let steer_cmd = "live-notified-steer-1";
+        let steer_block = format!("{}{}", tofu_contracts::turn_steer::BLOCK_PREFIX, steer_cmd);
+        client
+            .command(
+                "turn.steer.commit",
+                json!({
+                    "conversation_id": router_conv,
+                    "user_id": owner,
+                    "attempt_id": new_attempt_id,
+                    "command_id": steer_cmd,
+                    "text": "Urgent follow-up",
+                    "images": [],
+                    "author": {"actor": "human", "origin": {"initiator": "human"}},
+                })
+                .as_object(),
+                Some("commit-live-steer-test"),
+                None,
+            )
+            .unwrap();
+        let task_id = format!("conversation-attempt:{new_attempt_id}");
+        let turn_id = att_doc["turnId"].as_str().unwrap().to_owned();
+        let identity = StorageIdentity {
+            owner_user_id: owner,
+            conversation_id: router_conv.to_owned(),
+            task_id: task_id.clone(),
+            turn_id,
+            attempt_id: new_attempt_id.to_owned(),
+        };
+        let registry = ActiveTurnRegistry::new();
+        let _reg_guard = registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: owner,
+                task_id: task_id.clone(),
+                conversation_id: router_conv.to_owned(),
+                turn_id: identity.turn_id.clone(),
+                attempt_id: new_attempt_id.to_owned(),
+                status: "running".to_owned(),
+                cancel: CancelToken::new(),
+                pid: None,
+            })
+            .unwrap();
+        registry
+            .enqueue_steer(
+                owner,
+                &task_id,
+                json!({
+                    "blockId": steer_block,
+                    "commandId": steer_cmd,
+                    "text": "Urgent follow-up",
+                    "deliveryState": "pending",
+                    "author": {"actor": "human", "origin": {"initiator": "human"}},
+                }),
+            )
+            .unwrap();
+        let inner_store = StorageV2DurableStore::new(
+            Arc::clone(&client),
+            identity,
+            CheckpointArchive {
+                archive_id: format!("ckpt-{new_attempt_id}"),
+                created_at_ms: now_unix_ms(),
+            },
+            Arc::new(LiveProjection::new(
+                0,
+                1,
+                String::new(),
+                String::new(),
+                Vec::new(),
+            )),
+            Arc::new(StorageQueueSteerRequeue::new(
+                Arc::clone(&client),
+                json!({"model": "deepseek-v4.1-flash"}),
+            )),
+        )
+        .unwrap();
+        let resident_store = ResidentDurableStore::new(inner_store, Arc::clone(&registry), task_id);
+        let taken = resident_store.take_steers().unwrap();
+        assert!(
+            taken.iter().any(|s| s["blockId"] == steer_block),
+            "steer must be visible in take_steers: {taken:?}"
+        );
+        resident_store.requeue_steers(&taken).unwrap();
+        let after_requeue = client
+            .query(
+                "queue.list",
+                json!({"user_id": owner, "conv_id": router_conv}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let requeued_row = after_requeue
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["payload"]["content"] == "Urgent follow-up")
+            .expect("live-notified committed steer must be requeued, never silently dropped");
+        assert_eq!(requeued_row["kind"], "real");
+        assert_eq!(
+            requeued_row["priority"],
+            tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN_STEER_FALLBACK
+        );
+        assert_eq!(requeued_row["payload"]["_steerFallback"], true);
 
         drop(ctx);
         drop(client);

@@ -97,6 +97,7 @@ pub(super) async fn handle_chat_queue_remove(
     if !removed {
         return Some(v4_not_found(method, "Not found", path, request_id));
     }
+    routes.notify_conv_changed(owner_id, conv_id, None, false);
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -167,6 +168,9 @@ pub(super) async fn handle_chat_queue_clear(
         .as_object()
         .map(|o| int_field(o, "cleared"))
         .unwrap_or(0);
+    if cleared > 0 {
+        routes.notify_conv_changed(owner_id, conv_id, None, false);
+    }
     Some(v4_json_response(
         method,
         StatusCode::OK,

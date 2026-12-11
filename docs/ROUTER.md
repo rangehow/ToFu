@@ -213,6 +213,36 @@ is `contracts/hope_queue_policy_v1.schema.json`.
   - *Alternatives considered*: Keeping per-platform ad-hoc polling loops or
     synchronous `wait_for_turn` bridges (rejected: head-of-line blocks inbound chat,
     drops async delegated project reports, and bypasses outbox durability).
+- **Four-plane injection/queue model, native system-scheduler isolation, and idle-queue self-healing** (2026-12-11):
+  - *Problem*: Built-in system maintenance scheduler tasks (`daily_report_backfill`,
+    `storage_backup`, `storage_reclaim`, `provider_probe_daily`, `model_intelligence_daily`,
+    `proactive_digest`, `proactive_quiet_release`, quiet Watchdog/Portfolio reviews, and
+    JSON `coordinator_commitment_due` rows) fell through `sweep_due_router_scheduler_tasks_at`
+    into `wake_coordinator`, dumping raw internal command strings (e.g.
+    `lib.daily_report._backfill_yesterday_if_missing()`) into Global Router and Watchdog chats.
+    Simultaneously, queue priorities were inverted across producers (`peer_msg` at 50 ahead of
+    browser human `real` at 100), closed steer windows queued immediately onto now-idle lanes
+    without retrying `turn.create_pair`, channel human steers omitted `author.actor="human"` and
+    `notify_steer`, `ResidentDurableStore::requeue_steers` dropped live-notified committed steers,
+    and neither `turn.recover` nor `tofu-engine serve` drained queued items on idle conversations
+    or unbound dispatchable attempts.
+  - *Decision*: Separated system maintenance (native Rust storage/daily-report handlers, never
+    chat) and gated service reviews (Watchdog only on open signals with no Global Router fallback
+    and duplicate-queue suppression; Portfolio only on active opportunities; structured
+    commitment-due text) from user conversational wakes (`agent`/`prompt`/`project_wake`); defined
+    one canonical ascending queue priority scale in `packages/tofu-contracts/src/turn_steer.rs`
+    (`HUMAN_STEER_FALLBACK=10 < HUMAN=20 < PEER_OR_WAKE=60 < BACKGROUND_RECEIPT=80 < CONTINUATION=100`);
+    aligned all three steer ingresses (`turn_submit.rs`, `inbound_delivery.rs`, `dispatch_effects.rs`)
+    to retry `turn.create_pair` once on closed steer window before queuing with `_steerFallback`,
+    send `notify_steer` + `wake_resident`, and preserve `author.actor="human"`; fixed
+    `ResidentDurableStore::requeue_steers` to requeue every storage-committed unconsumed steer;
+    and wired `sweep_idle_queues_and_dispatchables` (`turn.attempt.dispatchable.list` +
+    `queue.conversations.list_all(reap_probe_contract)` + `queue.reap` + full conversation
+    config/role hydration + orphan retry) across `tofu-engine serve` boot, wake RPCs, horizon ticks,
+    and every terminal attempt exit.
+  - *Alternatives considered*: Adding a second scheduler queue or timer-based retry loop in
+    `tofu-server` (rejected: duplicates `tofu-db`/`tofu-sql-authority` queue authority and violates
+    Standing Principles 4 and 5).
 
 ## Verification
 

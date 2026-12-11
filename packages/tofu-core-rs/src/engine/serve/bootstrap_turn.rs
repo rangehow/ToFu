@@ -1199,6 +1199,9 @@ pub(super) fn recover_crashed_running_attempt(
         || worker_cancellation_requested(&closed)
         || ctx.shutdown.load(Ordering::SeqCst)
     {
+        if !ctx.shutdown.load(Ordering::SeqCst) {
+            super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+        }
         return;
     }
 
@@ -1206,6 +1209,7 @@ pub(super) fn recover_crashed_running_attempt(
         eprintln!(
             "tofu-engine serve: auto-resume standing down for {attempt_id} ({guard}); waiting for manual Continue"
         );
+        super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
         return;
     }
 
@@ -1222,6 +1226,7 @@ pub(super) fn recover_crashed_running_attempt(
                 })
         },
     ) {
+        super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
         return;
     }
     let successor_cmd = format!("restart-resume:{attempt_id}");

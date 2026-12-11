@@ -946,6 +946,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     }
     if !shutdown.load(Ordering::SeqCst) {
         let _ = recover_orphaned_non_worker_turns(&ctx.client, ctx.owner_user_id, started_at_ms);
+        let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
     }
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
     let claim_incarnation = random_hex(16);
@@ -1043,16 +1044,21 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                             watch_cursor = cursor.clone();
                         }
                         propagate_cancel_hints(&authority.client, &registry, &worker_id, &reply);
+                        let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
                     }
                     Err(err) => {
                         if shutdown.load(Ordering::SeqCst) {
                             break;
                         }
-                        // A `wake` RPC intentionally cancelled this watch; re-probe horizon right away.
+                        // A `wake` RPC intentionally cancelled this watch; sweep any newly
+                        // queued idle conversations and re-probe horizon right away.
                         if token.is_cancelled() {
+                            let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
                             continue;
                         }
-                        if err.code != "database_timeout" {
+                        if err.code == "database_timeout" {
+                            let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
+                        } else {
                             watch_cursor = Value::Null;
                             interruptible_sleep(
                                 &wake_state,

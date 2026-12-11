@@ -1276,7 +1276,7 @@ pub(super) async fn submit(
         if let Some((attempt_id, task_id)) =
             find_active_steerable_attempt(routes, owner, conversation_id).await
         {
-            match commit_live_steer(
+            if let Ok(result) = commit_live_steer(
                 routes,
                 owner,
                 conversation_id,
@@ -1289,41 +1289,26 @@ pub(super) async fn submit(
             )
             .await
             {
-                Ok(result) => {
-                    routes.notify_conv_changed(owner, conversation_id, None, false);
-                    return v4_json_response(
-                        method,
-                        StatusCode::OK,
-                        &json!({
-                            "steered": true,
-                            "injectMode": "steer",
-                            "attemptId": attempt_id,
-                            "taskId": task_id,
-                            "conversationId": conversation_id,
-                            "commandId": command,
-                            "result": result,
-                        }),
-                        request_id,
-                    );
-                }
-                Err(_) => {
-                    // Steer window closed or attempt transitioned; fall back cleanly to queue.
-                    return enqueue_turn_input(
-                        routes,
-                        method,
-                        path,
-                        request_id,
-                        owner,
-                        conversation_id,
-                        &command,
-                        &input_projection,
-                        &config,
-                        request_started_at_ms,
-                        true,
-                    )
-                    .await;
-                }
+                routes.notify_conv_changed(owner, conversation_id, None, false);
+                return v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "steered": true,
+                        "injectMode": "steer",
+                        "attemptId": attempt_id,
+                        "taskId": task_id,
+                        "conversationId": conversation_id,
+                        "commandId": command,
+                        "result": result,
+                    }),
+                    request_id,
+                );
             }
+            // Steer window closed: fall through to `turn.create_pair` first so a lane
+            // that just settled starts immediately instead of sitting idle in the queue.
+            // If the lane is still genuinely busy (`turn_in_progress`), the error arm
+            // below falls back cleanly to durable queue admission with `_steerFallback`.
         }
     }
 
@@ -1461,7 +1446,10 @@ async fn find_active_steerable_attempt(
 ) -> Option<(String, String)> {
     let payload = Map::from_iter([
         ("user_id".into(), json!(owner)),
-        ("task_kinds".into(), json!(["conversation-attempt"])),
+        (
+            "task_kinds".into(),
+            json!(["conversation-attempt", "conversation-plan"]),
+        ),
     ]);
     let Value::Array(rows) = routes.query("worker_job.active.list", payload).await.ok()? else {
         return None;
@@ -1499,6 +1487,7 @@ async fn find_active_steerable_attempt(
             .or_else(|| {
                 task_id
                     .strip_prefix("conversation-attempt:")
+                    .or_else(|| task_id.strip_prefix("conversation-plan:"))
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
             })?;
@@ -1586,13 +1575,21 @@ async fn enqueue_turn_input(
         if let Some(content) = obj.get("content").cloned() {
             obj.entry("text".to_owned()).or_insert(content);
         }
+        if fell_back_from_steer {
+            obj.insert("_steerFallback".to_owned(), Value::Bool(true));
+        }
     }
+    let priority = if fell_back_from_steer {
+        tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN_STEER_FALLBACK
+    } else {
+        tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN
+    };
     let payload = Map::from_iter([
         ("conv_id".into(), json!(conversation_id)),
         ("user_id".into(), json!(owner)),
         ("queue_id".into(), json!(queue_id)),
         ("kind".into(), json!("real")),
-        ("priority".into(), json!(100)),
+        ("priority".into(), json!(priority)),
         ("message".into(), message),
         ("config".into(), Value::Object(config.clone())),
         ("created_at_ms".into(), json!(created_at_ms)),
@@ -1604,6 +1601,9 @@ async fn enqueue_turn_input(
     {
         Ok(item) => {
             routes.notify_conv_changed(owner, conversation_id, None, false);
+            if let Some(port) = routes.dispatch_effects() {
+                let _ = tokio::task::spawn_blocking(move || port.wake_resident(owner)).await;
+            }
             v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2134,6 +2134,7 @@ mod tests {
         tenant: u64,
         active_jobs: Value,
         reject_steer: bool,
+        busy_turn_in_progress: bool,
         writes: Mutex<Vec<(String, Map<String, Value>)>>,
     }
 
@@ -2174,6 +2175,13 @@ mod tests {
                 )),
                 "turn.steer.commit" => Ok(json!({"committed": true})),
                 "queue.enqueue" => Ok(json!({"queued": true, "queueId": payload["queue_id"]})),
+                "turn.create_pair" if self.busy_turn_in_progress => Err(RouteStorageError::new(
+                    "turn_in_progress",
+                    "Conversation lane is busy",
+                    false,
+                    None,
+                    None,
+                )),
                 "turn.create_pair" => Ok(json!({
                     "ok": true,
                     "_needsStart": false,
@@ -2187,6 +2195,7 @@ mod tests {
 
     struct RecordingSteerPort {
         steers: Mutex<Vec<(i64, String, String, String, Option<Value>)>>,
+        wakes: std::sync::atomic::AtomicUsize,
     }
 
     impl crate::project_dispatch_service::DispatchEffectPort for RecordingSteerPort {
@@ -2205,6 +2214,11 @@ mod tests {
                 text.to_owned(),
                 author.cloned(),
             ));
+            true
+        }
+
+        fn wake_resident(&self, _owner: i64) -> bool {
+            self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             true
         }
 
@@ -2233,11 +2247,18 @@ mod tests {
             tenant: 37,
             active_jobs: json!([]),
             reject_steer: false,
+            busy_turn_in_progress: false,
             writes: Mutex::default(),
+        });
+        let steer_port = Arc::new(RecordingSteerPort {
+            steers: Mutex::default(),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
         });
         let data_dir = std::env::temp_dir().join(format!("tofu-turn-queue-{}", std::process::id()));
         std::fs::create_dir_all(&data_dir).unwrap();
-        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(&data_dir)
+            .with_dispatch_effects(steer_port.clone());
         let mut body = browser_body();
         body["injectMode"] = json!("queue");
         body["origin"] = json!({
@@ -2258,12 +2279,20 @@ mod tests {
         assert_eq!(writes[0].1["conv_id"], "conv-busy");
         assert_eq!(writes[0].1["kind"], "real");
         assert_eq!(
+            writes[0].1["priority"],
+            tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN
+        );
+        assert_eq!(
             writes[0].1["message"]["origin"]["channel"]["thread"],
             "wx-thread-1"
         );
         assert_eq!(
             writes[0].1["config"]["origin"]["channel"]["eventIds"],
             json!(["ev-1", "ev-2"])
+        );
+        assert_eq!(
+            steer_port.wakes.load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
         drop(writes);
         let _ = std::fs::remove_dir_all(data_dir);
@@ -2281,10 +2310,12 @@ mod tests {
             tenant: 37,
             active_jobs: active_jobs.clone(),
             reject_steer: false,
+            busy_turn_in_progress: false,
             writes: Mutex::default(),
         });
         let steer_port = Arc::new(RecordingSteerPort {
             steers: Mutex::default(),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
         });
         let data_dir = std::env::temp_dir().join(format!("tofu-turn-steer-{}", std::process::id()));
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -2315,25 +2346,68 @@ mod tests {
             assert_eq!(notified[0].1, "conversation-attempt:att-live");
         }
 
-        // Closed steer window falls back cleanly to queue.enqueue.
+        // Case A: Steer window closed because the active attempt ALREADY settled (lane idle):
+        // must immediately start a fresh Turn instead of falsely queuing on an idle lane!
+        let settled_store = Arc::new(SteerQueueStore {
+            tenant: 37,
+            active_jobs: active_jobs.clone(),
+            reject_steer: true,
+            busy_turn_in_progress: false,
+            writes: Mutex::default(),
+        });
+        let settled_routes =
+            NativeRoutes::with_store(settled_store.clone()).with_data_dir(&data_dir);
+        let (status, resp) = request(
+            &settled_routes,
+            "conv-live",
+            "chat",
+            Some("37"),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["data"]["attempt"]["attemptId"], "att-new");
+        assert!(resp["data"].get("queued").is_none());
+        {
+            let writes = settled_store.writes.lock().unwrap();
+            assert_eq!(writes[0].0, "turn.steer.commit");
+            assert_eq!(writes[1].0, "turn.create_pair");
+        }
+
+        // Case B: Steer window closed while lane is STILL busy (`turn_in_progress`):
+        // falls back cleanly to queue.enqueue with `_steerFallback: true`, human
+        // steer-fallback priority (10), and wakes the resident engine.
         let closed_store = Arc::new(SteerQueueStore {
             tenant: 37,
             active_jobs,
             reject_steer: true,
+            busy_turn_in_progress: true,
             writes: Mutex::default(),
         });
-        let closed_routes = NativeRoutes::with_store(closed_store.clone()).with_data_dir(&data_dir);
+        let closed_routes = NativeRoutes::with_store(closed_store.clone())
+            .with_data_dir(&data_dir)
+            .with_dispatch_effects(steer_port.clone());
         let (status, resp) = request(&closed_routes, "conv-live", "chat", Some("37"), body).await;
         assert_eq!(status, StatusCode::OK, "{resp}");
         assert_eq!(resp["data"]["queued"], true);
         assert_eq!(resp["data"]["fellBackFromSteer"], true);
         let writes = closed_store.writes.lock().unwrap();
-        assert_eq!(writes.len(), 2);
-        assert_eq!(writes[0].0, "turn.steer.commit");
-        assert_eq!(writes[1].0, "queue.enqueue");
+        let enqueue_write = writes
+            .iter()
+            .find(|(op, _)| op == "queue.enqueue")
+            .expect("must enqueue on busy closed steer window");
         assert_eq!(
-            writes[1].1["message"]["origin"]["channel"]["thread"],
+            enqueue_write.1["priority"],
+            tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN_STEER_FALLBACK
+        );
+        assert_eq!(enqueue_write.1["message"]["_steerFallback"], true);
+        assert_eq!(
+            enqueue_write.1["message"]["origin"]["channel"]["thread"],
             "wx-steer"
+        );
+        assert_eq!(
+            steer_port.wakes.load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
         drop(writes);
         let _ = std::fs::remove_dir_all(data_dir);

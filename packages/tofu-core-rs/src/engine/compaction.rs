@@ -111,15 +111,24 @@ impl AdmissionBudget {
 
     /// Resolve dispatch budget with the 272K long-context pricing-tier cliff
     /// guard and optional 180K dispatch-only coordinator ceiling.
+    ///
+    /// Physical capacity (`context_window - output_tokens`) is resolved against
+    /// the model's real `context_window` first; the 272K pricing-tier cliff and
+    /// 180K coordinator cap then bound the *prompt/input* ceiling so models
+    /// whose `max_output_tokens` exceeds 272K on a 1M window (e.g. 384K output
+    /// on a 1M context window) never collapse `hard_ceiling` to 1.
     pub fn resolve_with_cost_guards(
         context_window: u64,
         output_tokens: u64,
         is_dispatch_coordinator: bool,
     ) -> Self {
-        let guarded_window =
-            context_window.min(super::ledger_runtime::LONG_CONTEXT_PRICE_CLIFF_TOKENS);
-        let mut budget = Self::resolve(guarded_window, output_tokens);
-        budget.context_window = context_window;
+        let mut budget = Self::resolve(context_window, output_tokens);
+        let cliff = super::ledger_runtime::LONG_CONTEXT_PRICE_CLIFF_TOKENS;
+        if context_window > cliff {
+            let cliff_safety = window_safety(cliff);
+            budget.window_safety = budget.window_safety.min(cliff_safety);
+            budget.hard_ceiling = budget.hard_ceiling.min(cliff_safety.max(1));
+        }
         if is_dispatch_coordinator {
             let cap = super::ledger_runtime::DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS;
             budget.hard_ceiling = budget.hard_ceiling.min(cap);
@@ -987,5 +996,18 @@ mod tests {
             AdmissionBudget::resolve(128_000, 8_000),
             "models already below 180K keep their natural physical budget"
         );
+        // 1M-window model whose max_output_tokens (384K) exceeds the 272K input
+        // pricing cliff must NOT collapse hard_ceiling to 1 (ToolSchemaFloor).
+        let large_output_coord =
+            AdmissionBudget::resolve_with_cost_guards(1_000_000, 384_000, true);
+        assert!(
+            large_output_coord.hard_ceiling >= 150_000
+                && large_output_coord.hard_ceiling <= 180_000,
+            "1M model with 384K max_output_tokens must keep healthy prompt ceiling, got {}",
+            large_output_coord.hard_ceiling
+        );
+        // Physical output reservation is still enforced when it is the tighter bound.
+        let output_tight = AdmissionBudget::resolve_with_cost_guards(1_000_000, 900_000, false);
+        assert_eq!(output_tight.hard_ceiling, 100_000);
     }
 }

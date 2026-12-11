@@ -243,6 +243,37 @@ succeeded. `landing-queue-status` reads pending intents;
 `drain-landing-queue` runs one publication pass using the same exclusive driver
 lease. Green Spine verification retains its separate ref and state.
 
+### Crash-consistent metadata stores
+
+Every durable metadata document this domain owns is published by one protocol
+(`packages/tofu-project/src/state_file.rs`): a private temporary file in the same
+directory, `flush` plus `sync_all`, `rename` over the primary path, then
+`sync_all` of the parent directory. A document is never written in place and a
+directory entry is never left un-fsynced, so an interrupted save leaves either
+the previous document or the new one.
+
+Each save also refreshes a `<name>.lkg` copy of the bytes that were just
+published. A load that meets a truncated, zero-length or unparsable document
+moves it to `<name>.corrupt-<timestamp>`, appends one structured line to
+`<name>.recovery.jsonl` (`event`, `kind`, `store`, `quarantine`, `restored`,
+`detail`), and serves a recovery source instead of failing. Nothing is deleted
+and no load panics.
+
+| Store | Recovery source |
+|---|---|
+| `tofu-merge-queue.json` landing intents | last known good, else the empty queue document |
+| `.git/tofu-workspaces/<digest>.json` workspace binding | last known good, else an absent binding |
+| `tofu-managed.json` managed-folder manifest | last known good, else "unmanaged" |
+| path-verification cache | last known good, else an empty cache (derived data) |
+| discovery journal (append-only JSONL) | its own valid prefix, damaged bytes copied aside |
+| worktree `admin/gitdir`, staged manifests | atomic replacement only (no fallback needed) |
+
+The empty fallbacks are legitimate states, not corruption: an empty landing
+queue is reconciled against the branches that still exist, an absent binding is
+created on first use, and an unmanaged folder is the state before adoption. The
+landing queue is the only store whose loss would drop work, which is why it
+never falls back without first trying the last known good document.
+
 ### Lanes
 
 The native replacement for a lane is an ordinary Git worktree on fast local

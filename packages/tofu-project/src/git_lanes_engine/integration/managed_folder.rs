@@ -849,7 +849,11 @@ pub fn prepare_managed_folder(
         );
         let bytes =
             serde_json::to_vec_pretty(&manifest).map_err(|error| lane_err(error.to_string()))?;
-        fs::write(candidate.directory.join("tofu-managed.json"), &bytes).map_err(os_error)?;
+        // The candidate directory is published by a single directory rename, but
+        // the manifest itself is still written crash-consistently: an
+        // interrupted staging write must never leave a readable partial manifest.
+        crate::state_file::write_atomic(&candidate.directory.join("tofu-managed.json"), &bytes)
+            .map_err(os_error)?;
         sync_repository(&candidate.directory)?;
         if let Some(repository) = unborn.as_ref() {
             prepare_adoption_config(&candidate, repository)?;

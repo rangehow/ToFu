@@ -10,11 +10,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{ProjectError, ProjectResult};
 use crate::shlex_compat;
@@ -83,17 +80,55 @@ pub fn binding_record_path(
     ))
 }
 
+/// Structural validation of one binding record.
+///
+/// Only damage is an error here: a record for another conversation or a
+/// binding whose root disappeared is a *stale* binding, which the lookup below
+/// rejects without quarantining anything.
+fn binding_parse(bytes: &[u8]) -> Result<Value, String> {
+    let payload: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let obj = payload
+        .as_object()
+        .ok_or("the workspace binding is not an object")?;
+    let version = obj
+        .get("version")
+        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() });
+    if version != Some(BINDING_SCHEMA_VERSION) {
+        return Err(format!("unsupported workspace binding version {version:?}"));
+    }
+    for key in ["conversation", "canonical", "root"] {
+        if obj.get(key).and_then(Value::as_str).is_none() {
+            return Err(format!("the workspace binding has no {key}"));
+        }
+    }
+    Ok(payload)
+}
+
+/// Read one binding record.
+///
+/// A damaged record is quarantined next to the bindings directory as
+/// `<digest>.json.corrupt-<ts>` with one structured diagnostic, then served from
+/// the last known good record. With no trustworthy copy the binding is absent,
+/// which callers already handle by creating a fresh binding.
 pub fn binding_read(canonical: &str, conversation: &str, home: Option<&str>) -> Option<Value> {
     let path = binding_record_path(canonical, conversation, home)?;
-    let text = fs::read_to_string(&path).ok()?;
-    let payload: Value = serde_json::from_str(&text).ok()?;
-    let obj = payload.as_object()?;
-    let ver = obj
-        .get("version")
-        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })?;
-    if ver != BINDING_SCHEMA_VERSION {
-        return None;
+    let loaded = crate::state_file::load_document(
+        Path::new(&path),
+        "workspace-binding",
+        binding_parse,
+        || Value::Null,
+    )
+    .ok()?;
+    if let Some(recovery) = loaded.recovery {
+        eprintln!(
+            "tofu: recovered the workspace binding from {} at {} ({})",
+            recovery.restored.as_str(),
+            recovery.store.display(),
+            recovery.detail
+        );
     }
+    let payload = loaded.value;
+    let obj = payload.as_object()?;
     if obj
         .get("conversation")
         .and_then(Value::as_str)
@@ -163,29 +198,10 @@ pub fn binding_write(
     );
     payload.insert("version".into(), json!(BINDING_SCHEMA_VERSION));
 
-    let parent = Path::new(&path)
-        .parent()
-        .ok_or_else(|| ProjectError::Value("invalid workspace binding record path".into()))?;
-    fs::create_dir_all(parent)?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = parent.join(format!(".tmp-{}-{nanos}", std::process::id()));
-    let serialized = serde_json::to_string(&Value::Object(payload))
+    let serialized = serde_json::to_vec(&Value::Object(payload))
         .map_err(|e| ProjectError::Value(e.to_string()))?;
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(serialized.as_bytes())?;
-        f.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(ProjectError::from(e));
-    }
+    crate::state_file::write_document(Path::new(&path), "workspace-binding", &serialized)
+        .map_err(ProjectError::from)?;
     Ok(path)
 }
 
@@ -487,27 +503,46 @@ pub fn disc_ancestors_in(path: &str, paths: &HashSet<String>) -> Vec<String> {
     out
 }
 
+/// Replay the append-only discovery journal and repair a damaged tail.
+///
+/// The journal is append-only, so its recovery source is its own valid prefix:
+/// records before the first unparsable or invalid line stay authoritative, the
+/// damaged bytes are preserved in `<journal>.corrupt-<ts>`, one structured
+/// diagnostic is written, and the journal is truncated back to the last valid
+/// record boundary. A journal whose header does not match this repository's
+/// layout belongs to another layout: it is renamed aside (quarantined) instead
+/// of deleted, and the load reports an empty journal.
 pub fn disc_journal_load(path: &str, expected_header: &Value) -> ProjectResult<Value> {
-    let Ok(data) = fs::read(path) else {
-        return Ok(json!({}));
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(ProjectError::from(e)),
     };
+    // An empty journal is a fresh journal, not a damaged one.
+    if data.is_empty() {
+        return Ok(json!({}));
+    }
     let mut records = Map::new();
     let mut offset = 0usize;
     let mut header: Option<Value> = None;
+    let mut damage: Option<String> = None;
     let mut pos = 0usize;
     while pos < data.len() {
         let Some(nl) = data[pos..].iter().position(|&b| b == b'\n') else {
+            damage = Some(format!("truncated record at byte {pos}"));
             break;
         };
         let line = &data[pos..pos + nl + 1];
         pos += nl + 1;
         let Ok(val) = serde_json::from_slice::<Value>(line) else {
+            damage = Some(format!("unparsable record at byte {offset}"));
             break;
         };
         if header.is_none() {
             let matches = val == *expected_header;
             header = Some(val);
             if !matches {
+                damage = Some("the journal header belongs to another layout".into());
                 break;
             }
         } else if disc_valid_record(&val) {
@@ -515,18 +550,62 @@ pub fn disc_journal_load(path: &str, expected_header: &Value) -> ProjectResult<V
                 records.insert(d.to_owned(), val);
             }
         } else {
+            damage = Some(format!("invalid record at byte {offset}"));
             break;
         }
         offset += line.len();
     }
+    let journal = Path::new(path);
     if header.as_ref() != Some(expected_header) {
-        let _ = fs::remove_file(path);
+        let quarantine = crate::state_file::quarantine_document(journal)?;
+        if let Some(quarantine) = &quarantine {
+            eprintln!(
+                "tofu: quarantined the discovery journal {} as {} ({})",
+                journal.display(),
+                quarantine.display(),
+                damage.as_deref().unwrap_or("unexpected header")
+            );
+        }
+        crate::state_file::report(
+            "discovery-journal",
+            journal,
+            quarantine,
+            crate::state_file::Restored::Empty,
+            damage.unwrap_or_else(|| "unexpected header".into()),
+        );
         return Ok(json!({}));
     }
     if offset != data.len() {
-        if let Ok(f) = OpenOptions::new().write(true).open(path) {
-            let _ = f.set_len(offset as u64);
+        let detail = damage.unwrap_or_else(|| format!("trailing bytes after byte {offset}"));
+        let quarantine = crate::state_file::quarantine_copy(
+            journal,
+            "discovery-journal",
+            crate::state_file::Restored::ValidPrefix,
+            &format!("{detail}; keeping {} valid records", records.len()),
+        )?;
+        // Trimming the damaged tail is a repair, not a precondition for serving
+        // the records: a read-only or busy journal still reports its valid prefix.
+        let repaired = OpenOptions::new()
+            .write(true)
+            .open(journal)
+            .and_then(|file| file.set_len(offset as u64).and_then(|()| file.sync_all()));
+        if let Err(error) = repaired {
+            crate::state_file::report(
+                "discovery-journal",
+                journal,
+                quarantine.clone(),
+                crate::state_file::Restored::ValidPrefix,
+                format!("{detail}; the damaged tail could not be trimmed: {error}"),
+            );
         }
+        eprintln!(
+            "tofu: repaired the discovery journal {} at byte {offset} ({detail}); damaged bytes kept at {}",
+            journal.display(),
+            quarantine
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(unavailable)".into())
+        );
     }
     Ok(Value::Object(records))
 }
@@ -805,13 +884,50 @@ pub fn vi_checksum(entries: &Value) -> String {
     hex::encode(h.finalize())
 }
 
+fn vi_parse_cache(bytes: &[u8]) -> Result<Value, String> {
+    let saved: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let obj = saved
+        .as_object()
+        .ok_or("the path-verification cache is not an object")?;
+    let entries = obj
+        .get("entries")
+        .ok_or("the path-verification cache has no entries")?;
+    if !entries.is_object() {
+        return Err("the path-verification cache entries are not an object".into());
+    }
+    let checksum = obj
+        .get("checksum")
+        .and_then(Value::as_str)
+        .ok_or("the path-verification cache has no checksum")?;
+    if checksum != vi_checksum(entries) {
+        return Err("the path-verification cache checksum does not match its entries".into());
+    }
+    Ok(saved)
+}
+
+/// Read the path-verification cache.
+///
+/// The cache is derived data, so a damaged file costs nothing to repair: it is
+/// quarantined with one structured diagnostic and the *last known good* cache is
+/// restored, otherwise the cache is reported empty and recomputed by the caller.
 pub fn vi_read_cache(path: &str, extractor: &str) -> Map<String, Value> {
-    let Ok(txt) = fs::read_to_string(path) else {
+    let Ok(loaded) = crate::state_file::load_document(
+        Path::new(path),
+        "path-verification-cache",
+        vi_parse_cache,
+        || Value::Null,
+    ) else {
         return Map::new();
     };
-    let Ok(saved) = serde_json::from_str::<Value>(&txt) else {
-        return Map::new();
-    };
+    if let Some(recovery) = loaded.recovery {
+        eprintln!(
+            "tofu: recovered the path-verification cache from {} at {} ({})",
+            recovery.restored.as_str(),
+            recovery.store.display(),
+            recovery.detail
+        );
+    }
+    let saved = loaded.value;
     let Some(obj) = saved.as_object() else {
         return Map::new();
     };
@@ -829,9 +945,6 @@ pub fn vi_read_cache(path: &str, extractor: &str) -> Map<String, Value> {
     let Some(entries_obj) = entries_val.as_object() else {
         return Map::new();
     };
-    if obj.get("checksum").and_then(Value::as_str) != Some(vi_checksum(entries_val).as_str()) {
-        return Map::new();
-    }
     let mut out = Map::new();
     for (name, entry) in entries_obj {
         let Some(eo) = entry.as_object() else {
@@ -850,31 +963,15 @@ pub fn vi_read_cache(path: &str, extractor: &str) -> Map<String, Value> {
 }
 
 pub fn vi_publish_cache(path: &str, payload: &Value) -> String {
-    let target = Path::new(path);
-    if let Some(parent) = target.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            return e.to_string();
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp = parent.join(format!(".vi-tmp-{}-{nanos}", std::process::id()));
-        let s = match serde_json::to_string(payload) {
-            Ok(s) => s,
-            Err(e) => return e.to_string(),
-        };
-        let res = (|| -> std::io::Result<()> {
-            fs::write(&tmp, s.as_bytes())?;
-            fs::rename(&tmp, target)?;
-            Ok(())
-        })();
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp);
-            return e.to_string();
-        }
+    let serialized = match serde_json::to_vec(payload) {
+        Ok(serialized) => serialized,
+        Err(e) => return e.to_string(),
+    };
+    match crate::state_file::write_document(Path::new(path), "path-verification-cache", &serialized)
+    {
+        Ok(()) => String::new(),
+        Err(e) => e.to_string(),
     }
-    String::new()
 }
 
 // ═══════════════════════════════════════════════════════

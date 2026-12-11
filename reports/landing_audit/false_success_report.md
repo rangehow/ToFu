@@ -24,6 +24,28 @@ all 88 commits of `diffusion-restored`) are not in any target branch.**
 Ground truth is always git: a claim "landed" is true only if the worker's tip commit is an ancestor
 of the project's target branch (`git merge-base --is-ancestor <tip> <target>`).
 
+### 1.1 Where assignments are persisted — and what that costs this audit
+
+* `data/tofu.db` (sqlite, the path the assignment suggested) is a **stale mirror**: readable with
+  `sqlite3 'file:tofu.db?mode=ro&immutable=1'`, 25 316 `storage_records` rows, newest `updated_at`
+  **2026-11-29 07:01:22Z** (oldest 2026-11-24). It contains **zero** records in any
+  `*.worker.assignment.*` namespace (so no `landed_sha`, no `review_status`), and only 5 008
+  `project.dispatch.documents.v2` rows of which 4 709 are assignment docs (the live store has 1 517
+  assignment docs today). Anything read from it would describe a pre-December state.
+* The live authority is the LSM store `data/tofudb-authority/` served over the `storage.v2`
+  protocol; the resident client config is `data/native-storage-connection.json`. All numbers in this
+  report come from that live service through read-only `record.list` / `record.get` /
+  `project.dispatch.list` / `project.dispatch.get` calls (`tools/record_read.rs`).
+* **Retention caveat that bounds every conclusion below:** `project.worker.assignment.v1` currently
+  holds exactly **118** records for owner 1, `created_at` spanning 2026-12-11T11:43Z →
+  2026-12-11T22:48Z (2026-12-11 19:43 → 2026-12-12 06:48 local, +08).
+  Records older than that are gone from the namespace, so "every acceptance that ever claimed a
+  landing" cannot be enumerated from records — for earlier periods only the git census in §6 is
+  admissible, and the dispatch docs (which never store `landed_sha`) are the only review trail.
+* Consequence for the ToFu project specifically: **zero** of its 41 live assignment records carry
+  `review_status=accepted` or a `landed_sha`; ToFu's accepted population exists only in the dispatch
+  ledger (350 accepts, §5) and in git (§6).
+
 ## 2. Damage — class A: proven false landing (14)
 
 Definition (all four must hold, all verified): `review_status = accepted`, `landed_sha` present,
@@ -48,8 +70,9 @@ started from and the worker produced **no commit at all**.
 | asgn-d80db3926cdb | parallel-restored | 8dcb18c5c | 0 | 0 / 1 | Establish stated venue targets for Paper B and C4L |
 | asgn-fc43537119b5 | parallel-restored | 365770d9d | 0 | 0 / 1 | Draft AI Disclosure Statement grounded in commit audit |
 
-Column 2–5 are in `data/claims_verdicts.tsv` (`class = NO_OP_FALSE_SUCCESS`); columns 6–7 come from
-`data/assignment_worktrees.tsv`.
+Column 2–5 are in `data/claims_verdicts.tsv` (`audit_class = NO_OP_FALSE_SUCCESS`); columns 6–7 come
+from `data/assignment_worktrees.tsv`. `claims_verdicts.tsv` also carries the `audit_class` and
+`requested_label` columns used in §4 for every one of the 33 rows.
 
 **Severity split inside class A.** Nine of the fourteen are investigation/report tasks whose result
 legitimately need not be a code commit (`…write evidence report`, `…ranked objections`,
@@ -111,8 +134,8 @@ the target branch (`git rev-list --count base..landed = 2`).
 | asgn-ed133c9f164e | 365770d9d | 0 | 21 / 20 | Fix Paper 3 and Paper A anonymity breaches at source, then rebuild |
 
 `asgn-ed133c9f164e` is the worst of these: a source-level fix brief, 41 uncommitted file changes
-sitting in its worktree, accepted as "landed" on a commit that was already on `main` before the
-assignment started.
+sitting in its worktree, accepted as "landed" on a merge commit that is 2 commits past this
+assignment's own base and was authored by other work.
 
 ## 4. Classes C and D — for completeness (not damage)
 
@@ -128,6 +151,14 @@ assignment started.
 **Totals for the 33 record-level landing assertions:** 14 false (A) + 4 misattributed (B) +
 4 unverifiable/empty (D) = **22 of 33 (67 %) contain no evidence that the accepted work reached the
 target**; 11 (33 %) pass.
+
+Mapping to the three labels requested by the assignment:
+
+| requested label | rows here | count |
+|---|---|---|
+| `LANDED` (tip is ancestor of `landed_sha` **and** `base..landed_sha` > 0) | C | 11 |
+| `NO-OP-FALSE-SUCCESS` (`tip == base`, `base..landed_sha == 0`) | A (14) + B (4) | **18** |
+| `UNVERIFIABLE` (record/branch missing, or no `landed_sha` written) | D | 4 |
 
 ## 5. The dispatch ledger: 849 acceptances, 61 traceable, 14 provably unlanded
 
@@ -199,6 +230,24 @@ Highest-value unlanded work (ordered by commits that never reached a target):
    and the **root repo — `worker/asgn-1eff114b882f` ("Paper A′: handoff patch …") and
    `worker/asgn-7f7a01ae815c` ("Reconcile ICML 2027 venue record …")**, each 1 unmerged commit.
 
+### 6.1 `worker/*` branches in the sibling repositories (read-only check)
+
+| repo | target | `worker/*` branches | merged into target | unmerged (commits beyond merge base) |
+|---|---|---|---|---|
+| knowledge-restored | main | 35 | 31 | **4** — `worker/asgn-31b7726c1ba8`(1), `worker/asgn-a2af80bdb436`(1), `worker/asgn-bc529b456c38`(1), `worker/asgn-e7284a3eb02f`(1) |
+| parallel-restored | main | 34 | 34 | 0 |
+| diffusion-restored | master | 0 | 0 | 0 (its work is on `work/*` / `notes/*`, see above) |
+| mtr-restored | master | 0 | 0 | 0 (its work is on `reconcile/wip-2026-11-15`) |
+| resume | main | 1 | 1 | 0 |
+| root `/mnt/…/github-recovery-2026-11` | main | 8 | 6 | **2** — `worker/asgn-1eff114b882f`(1), `worker/asgn-7f7a01ae815c`(1) |
+
+No repository was locked; all six were readable and quiescent, and no command in this audit mutated
+any of them (no fetch, no checkout, no reset, no gc).
+
+The four knowledge-restored `worker/asgn-*` deliveries are the most actionable single item in the
+whole census: they are 1-commit, same-day, `status=completed`, `review_status` still absent — i.e.
+work that is about to be reviewed against a target branch that does not contain it.
+
 ## 7. Where the unlanded bytes are, and what blocks re-landing
 
 * **118/118 assignment worktrees still exist** under `ToFu/data/worktrees/asgn-*` (registered
@@ -207,10 +256,20 @@ Highest-value unlanded work (ordered by commits that never reached a target):
 * **209 project-integration worktrees** under `ToFu/data/integration/worktrees/<project-hash>/u1/`:
   **113 dirty, 98 with `HEAD` outside the target, 19 both dirty and unlanded.**
   → `data/integration_worktree_census.tsv`, `data/integration_worktree_dirty.tsv`.
-* **Project checkouts are clean enough to receive merges** (`data/project_checkout_state.tsv`):
-  ToFu, parallel-restored, resume, mtr-restored clean; root 41 untracked only; knowledge-restored
-  2 modified + 7 untracked; diffusion-restored 1 untracked.
-  Interactive merges are therefore **not** blocked by dirty trees.
+* **Project checkouts are clean enough to receive merges** — per-project dirty state
+  (`data/project_checkout_state.tsv`), split as tracked-modified / deleted / untracked:
+
+| repo | target | modified | deleted | untracked | blocks a re-merge? |
+|---|---|---|---|---|---|
+| ToFu | main | 0 | 0 | 0 | no |
+| parallel-restored | main | 0 | 0 | 0 | no |
+| resume | main | 0 | 0 | 0 | no |
+| mtr-restored | master | 0 | 0 | 0 | no |
+| diffusion-restored | master | 0 | 0 | 1 | no |
+| knowledge-restored | main | 2 | 0 | 7 | no (2 modified files only) |
+| root `/mnt/…/github-recovery-2026-11` | main | 0 | 0 | 41 | no (untracked only) |
+
+  Interactive merges are therefore **not** blocked by dirty trees in any of the seven repos.
 * One observed transient worth recording: at 06:36 the ToFu checkout reported **1 186**
   `git status --porcelain` entries and at 07:02 reported 0 — a landing/`cargo`-scale rewrite was in
   flight on the shared checkout while this audit started. No audit command wrote to any repo.

@@ -111,15 +111,17 @@ pub fn parse_uuid_bytes(s: &str) -> ProjectResult<[u8; 16]> {
         .trim()
         .trim_start_matches("urn:uuid:")
         .trim_matches(|c| c == '{' || c == '}');
-    let hex: String = stripped.chars().filter(|&c| c != '-').collect();
-    if hex.len() != 32 {
-        return Err(ProjectError::value("badly formed hexadecimal UUID string"));
+    let bad = || ProjectError::value("badly formed hexadecimal UUID string");
+    // Validate the ASCII hex alphabet on bytes *before* slicing: a multi-byte
+    // scalar of the right total length would otherwise split mid-character.
+    let hex: Vec<u8> = stripped.bytes().filter(|byte| *byte != b'-').collect();
+    if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return Err(bad());
     }
     let mut out = [0u8; 16];
-    for i in 0..16 {
-        let byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-            .map_err(|_| ProjectError::value("badly formed hexadecimal UUID string"))?;
-        out[i] = byte;
+    for (index, pair) in hex.chunks_exact(2).enumerate() {
+        let text = std::str::from_utf8(pair).map_err(|_| bad())?;
+        out[index] = u8::from_str_radix(text, 16).map_err(|_| bad())?;
     }
     Ok(out)
 }

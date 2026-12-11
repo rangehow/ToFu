@@ -278,7 +278,7 @@ fn create_pair_owned(
     let (conv_id, user_id) = turn_identity(payload)?;
     let planner_dispatch =
         get(payload, "dispatch_mode") == tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE;
-    let dispatch_mode =
+    let mut dispatch_mode =
         if planner_dispatch { "conversation_executor".to_owned() } else { attempt_dispatch_mode(payload)? };
     let command_id = required_text(payload, "command_id", 256)?;
     let lane_id = text_or(get(payload, "lane_id"), "main");
@@ -304,6 +304,13 @@ fn create_pair_owned(
         Value::Bool(value) => *value,
         _ => return fail("database_protocol_error", "dispatch_worker requires a boolean"),
     };
+    // Same contract as the canonical authority: `dispatch_worker` already names
+    // direct conversation-executor admission, so an omitted `dispatch_mode` is
+    // normalized instead of refused, and only a real queue binding or a foreign
+    // declared mode stays a protocol error.
+    if dispatch_worker && dispatch_mode.is_empty() {
+        dispatch_mode = "conversation_executor".to_owned();
+    }
     if dispatch_worker && (dispatch_mode != "conversation_executor" || !queue_id.is_empty()) {
         return fail("database_protocol_error", "Worker admission requires a non-queued executor Turn");
     }

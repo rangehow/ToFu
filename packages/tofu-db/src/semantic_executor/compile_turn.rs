@@ -1681,6 +1681,18 @@ pub(super) fn compile_turn(
                     ))
                 }
             };
+            // `dispatch_worker` names exactly one delivery path: a direct
+            // conversation-executor Turn. `dispatch_mode` is an optional wire
+            // declaration of that same fact, so a producer that asks for worker
+            // dispatch without repeating it is unambiguous, not conflicting.
+            // Refusing that pair turned every delegation into a permanent
+            // protocol error and kept the attempt out of the dispatchable index
+            // (no executor could ever claim it). Normalize the declaration and
+            // keep the fence for genuine conflicts: an unsupported dispatch mode
+            // or a real queue binding on worker dispatch.
+            if dispatch_worker && dispatch_mode.is_empty() {
+                dispatch_mode = "conversation_executor".to_owned();
+            }
             if dispatch_worker
                 && (dispatch_mode != "conversation_executor" || queue_binding.is_some())
             {

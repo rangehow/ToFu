@@ -95,3 +95,19 @@ incremental = false
 # Keep vector/BM25 latency benchmarks in tofu-harness-index optimized during cargo test.
 [profile.test.package.tofu-harness-index]
 opt-level = 3
+
+# Keep full file:line backtraces for workspace crates while stripping DWARF and
+# optimizing third-party dependencies once for fast dev/test execution.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+debug = 0
+opt-level = 2

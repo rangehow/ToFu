@@ -568,6 +568,7 @@ impl MockHttpServer {
                 if stop_clone.load(Ordering::SeqCst) {
                     break;
                 }
+                let _ = stream.set_nodelay(true);
                 let h = Arc::clone(&handler);
                 workers.push(thread::spawn(move || h(stream)));
             }
@@ -1299,6 +1300,8 @@ fn resident_serve_sigkill_mid_turn_recovers_via_engine_recovery_on_restart() {
 
     let (r2_entered_tx, r2_entered_rx) = mpsc::channel::<()>();
     let r2_entered_tx = Mutex::new(Some(r2_entered_tx));
+    let (crash_release_tx, crash_release_rx) = mpsc::channel::<()>();
+    let crash_release_rx = Mutex::new(crash_release_rx);
     let crash_phase = Arc::new(AtomicBool::new(true));
     let crash_phase_srv = Arc::clone(&crash_phase);
     let provider_round2_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1336,7 +1339,10 @@ fn resident_serve_sigkill_mid_turn_recovers_via_engine_recovery_on_restart() {
             if let Some(tx) = r2_entered_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
-            thread::sleep(Duration::from_secs(15));
+            let _ = crash_release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15));
         } else {
             // Recovery phase: complete cleanly from the adopted checkpoint.
             let _ = sse_chunk(
@@ -1389,6 +1395,7 @@ fn resident_serve_sigkill_mid_turn_recovers_via_engine_recovery_on_restart() {
 
     // Hard SIGKILL child #1 mid-turn!
     let dead_pid = child1.sigkill_and_reap();
+    let _ = crash_release_tx.send(());
     client1.close();
 
     // Reopen TofuDB on the same persistent directory (rotates lease authority epoch so

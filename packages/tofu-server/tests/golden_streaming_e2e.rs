@@ -2516,31 +2516,29 @@ fn canonicalize_projection(proj: &mut Value) {
 
 #[test]
 fn golden_streaming_e2e_all_scenarios_and_fixture_parity() {
+    let (s1, s2, s3, s4, s5, s6) = thread::scope(|scope| {
+        let h1 = scope.spawn(run_scenario_1_execute_json_batch);
+        let h2 = scope.spawn(run_scenario_2_execute_js_ptc_program);
+        let h3 = scope.spawn(run_scenario_3_direct_readonly_and_search_tools);
+        let h4 = scope.spawn(run_scenario_4_direct_mutating_command_and_edit);
+        let h5 = scope.spawn(run_scenario_5_multi_round_narration_and_storage_parity);
+        let h6 = scope.spawn(run_scenario_6_schema_rejection_and_legacy_initiator);
+        (
+            h1.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            h2.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            h3.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            h4.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            h5.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            h6.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+        )
+    });
     let mut scenarios = Map::new();
-    scenarios.insert(
-        "execute_json_batch".to_owned(),
-        run_scenario_1_execute_json_batch(),
-    );
-    scenarios.insert(
-        "execute_js_ptc_program".to_owned(),
-        run_scenario_2_execute_js_ptc_program(),
-    );
-    scenarios.insert(
-        "direct_readonly_and_search_tools".to_owned(),
-        run_scenario_3_direct_readonly_and_search_tools(),
-    );
-    scenarios.insert(
-        "direct_mutating_command_and_edit".to_owned(),
-        run_scenario_4_direct_mutating_command_and_edit(),
-    );
-    scenarios.insert(
-        "multi_round_narration_and_storage_parity".to_owned(),
-        run_scenario_5_multi_round_narration_and_storage_parity(),
-    );
-    scenarios.insert(
-        "schema_rejection_and_legacy_initiator".to_owned(),
-        run_scenario_6_schema_rejection_and_legacy_initiator(),
-    );
+    scenarios.insert("execute_json_batch".to_owned(), s1);
+    scenarios.insert("execute_js_ptc_program".to_owned(), s2);
+    scenarios.insert("direct_readonly_and_search_tools".to_owned(), s3);
+    scenarios.insert("direct_mutating_command_and_edit".to_owned(), s4);
+    scenarios.insert("multi_round_narration_and_storage_parity".to_owned(), s5);
+    scenarios.insert("schema_rejection_and_legacy_initiator".to_owned(), s6);
 
     let fixture = json!({
         "format": "tofu.golden-streaming-e2e/v1",

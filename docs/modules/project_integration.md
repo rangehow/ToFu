@@ -161,11 +161,15 @@ and the source branch are retained.
   3. Competing native publishers serialize cleanly via blocking `flock` on
      `tofu-landing-publication.lock` (keeping external `.git/index.lock`
      detection fail-fast via `OwnedGitLock`), automatically replan when `HEAD`
-     monotonically advances, batch unfiltered blobs and symlinks through a single
-     `git cat-file --batch` (after `core.autocrlf`/`core.eol` + `check-attr -z`),
-     skip redundant revalidation checks on the fresh `IndexLock` path (while
-     keeping full disk verification in `recover`), and parallelize written-file
-     and parent-directory `fsync` barriers.
+     monotonically advances, run independent read-only Git queries in parallel
+     across preflight (`bl_land_now_preflight_rust`), validation
+     (`bl_land_now_validate_rust`), head-state checks (`bl_loop_head_state_rust`),
+     batched blob smudging (`core.autocrlf`/`core.eol`, `check-attr -z`, and
+     `git cat-file --batch` overlapped in `cl_smudge_entries_rust`), and
+     `IndexLock` revalidation (`cl_revalidate_rust`), skip redundant revalidation
+     checks on the fresh `IndexLock` path (while keeping full disk verification
+     in `recover`), and parallelize written-file and parent-directory `fsync`
+     barriers.
   4. `LandingQueue::open` reads atomically-written queue state lock-free when
      already initialized, `serve_with_dispatch` re-reconciles immediately after
      progress or queue-file updates instead of sleeping `IDLE_RECONCILE`, and

@@ -81,7 +81,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-manager` | `certification`, `child`, `datapaths`, `envpolicy`, `execution_plan`, `fingerprint`, `flock`, `front_door`, … |
 | `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `health_probe`, `host`, … |
 | `tofu-media-studio` | `common`, `motion`, `slides` |
-| `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `redact`, `storage`, `working_facts` |
+| `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `project_memory`, `redact`, `storage`, `working_facts` |
 | `tofu-model-routing` | `candidate`, `catalog`, `controls`, `creator_identity`, `display_names`, `domain`, `envelope`, `error`, … |
 | `tofu-node` | `autostart`, `cli`, `commands`, `config`, `contract`, `host_identity`, `http`, `inventory`, … |
 | `tofu-oauth` | `account_usage`, `accounts`, `antigravity`, `cloaking`, `codex_native`, `error`, `flow_manager`, `json_util`, … |

@@ -19241,6 +19241,13 @@ let backgroundConversationActivity = new Map();
             register: function (body, key) { return api.registerSharedFile(body, key); },
             refresh: function (body, key) { return api.refreshSharedFile(body, key); },
           },
+          memory: isRouterWatchdog(root) ? undefined : {
+            read: function (path, signal) { return api.projectMemory(path, signal); },
+            mutate: function (body) { return api.mutateProjectMemory(body); },
+            sync: function (path, conversationId) { return api.syncProjectMemory(path, conversationId); },
+            exportBundle: function (path) { return api.exportProjectMemory(path); },
+            importBundle: function (path, bundle) { return api.importProjectMemory(path, bundle); },
+          },
 
           reports: {
             read: function (path, signal) { return sharedRead('coordinatorReports', [path], signal); },

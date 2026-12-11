@@ -1,0 +1,74 @@
+# Portable Repo-Native Project Memory
+
+Schema authority: [`contracts/project_memory_v1.schema.json`](../contracts/project_memory_v1.schema.json).
+Pure-Rust domain owner: `packages/tofu-memory/src/project_memory/mod.rs` (with `compaction.rs` and `portable.rs`).
+
+## Problem, decision, and alternatives
+
+**Problem:** Project Coordinator conversations run for months and accumulate architectural decisions, rejected alternatives, domain rules, and operational lessons inside session-scoped context ledgers (`EpisodeBlock` / `EraBlock` / `RuleBoard`) and local database namespaces (`owner_memory_v1` without per-project isolation). Moving Tofu to another server, starting a fresh Coordinator session, switching models, or collaborating with external agents (Claude Code, Codex, OpenCode, Cursor, Antigravity) loses that memory because native backups couple host credentials/paths and external agents cannot read TofuDB binaries. Meanwhile, deleting or editing distilled memories lacked tombstones and owner protection, risking ghost resurrection during compaction or sync.
+
+**Decision:** Invert authority for project-scoped memory so the project workspace's open Markdown tree `.tofu/memory/` is the **single write authority**, while TofuDB (`tofu-harness-index`) serves as a rebuildable hybrid BM25+HNSW retrieval projection scoped strictly by `project_uid`:
+
+```text
+<project_root>/
+├── AGENTS.md                  # Optional 1-hop pointer to .tofu/memory/INDEX.md & STATE.md
+└── .tofu/memory/
+    ├── manifest.json          # Host-independent project_uid, revision, content_digest, sync watermarks
+    ├── INDEX.md               # Deterministically generated 1-hop directory (never hand-edited)
+    ├── STATE.md               # Structured live handoff state (objective, focus, open threads, blockers, compaction snapshot)
+    ├── RULES.md               # Durable project-wide rules synced with Coordinator RuleBoard
+    ├── tombstones.json        # Content-free deletion & resurrection guards (id + source_fingerprints)
+    ├── decisions/*.md         # Architectural & product ADRs (what + why + rejected alternatives)
+    ├── lessons/*.md           # Verified operational lessons and pitfalls
+    ├── context/*.md           # Domain mental models, module boundaries, terminology
+    ├── digests/*.md           # Era / milestone rollups distilled from online compaction
+    └── .trash/*.md            # Soft-deleted items retained for one-click restore until purged
+```
+
+**Alternatives rejected:**
+- Keeping `owner_memory_v1` in TofuDB as authority with one-way import from disk (changes never write back to the repo, external edits are ignored, and server migration loses project memory).
+- Exporting raw database backups (couples OAuth credentials, host paths, and unrelated projects).
+- Running a second LLM extraction pass on every turn (redundant cost when online compaction already seals structured `EpisodeBlock` and `EraBlock` payloads).
+- Hard-deleting files without tombstones (online compaction backfill or bundle import resurrects memories the owner deleted).
+
+## Lifecycle, update, delete, and owner protection
+
+1. **Optimistic concurrency (Revision CAS):** Every card carries `revision >= 1` and `content_sha256`; mutations accept `expected_revision` and fail closed on stale revisions (`Conflict`).
+2. **Explicit lifecycle states:** `active`, `superseded` (keeps audit trail with `superseded_by` and `invalidated_at`; excluded from active search by default), `disproved` (explicitly refuted), and `deleted`.
+3. **Soft-delete + Tombstone + Restore + Hard Purge:**
+   - Default `delete` moves the file to `.tofu/memory/.trash/<id>.md` and records `{id, source_fingerprints, deleted_by, deleted_at, reason, purged: false}` in `tombstones.json`.
+   - Active folders and `INDEX.md` stay completely clean for humans and external agents, while `restore` brings the exact card back.
+   - `tombstones.json` prevents online compaction, legacy backfill, and older bundle imports from resurrecting deleted items.
+   - `purge` permanently erases `.trash/<id>.md` bytes while preserving the content-free tombstone (unless `forget_tombstone=true` is explicitly supplied by the owner).
+4. **Owner protection:** Items or rules with `owner_locked: true` (or `trust: "owner-stated"` or `deleted_by: "owner"`) cannot be overwritten, deleted, or resurrected by automated agents or compaction; agents must propose a new item or ask the owner.
+5. **Fail-closed secret gate:** All writes pass through `tofu_memory::redact::secret_findings` before touching disk. Any credential or token shape is refused.
+6. **Code-anchor staleness:** `related_paths` (always repo-relative) and `repo_file` SHA-256 anchors are evaluated on read to surface `stale_anchors` hints when referenced code changed or disappeared.
+
+## Online compaction and live Coordinator integration
+
+- **Real-time online compaction hook (`packages/tofu-core-rs/src/engine/ledger_runtime.rs`):** When `ResidentCompactionWorker` commits `turn.compaction.seal_episode` or `turn.compaction.seal_era` for a Coordinator session (`ProjectCoordinatorL1`, `AttendedCoordinator`, `GlobalRouterL0`), it deterministically crystallizes `pinned_decisions` + `rejected_alternatives` into `decisions/` (`trust: "inferred"`, `review_state: "pending"`), `EraBlock` summaries into `digests/`, and `unresolved_threads` into `STATE.md`'s `compaction_snapshot` section — with zero extra LLM calls, idempotent `source_fingerprint` deduplication, and full tombstone/owner-lock enforcement.
+- **Bidirectional `rule_board` sync:** Coordinator `rule_board` mutations mirror into `.tofu/memory/RULES.md` (refusing to overwrite/remove `owner_locked` rules), and new Coordinator sessions seed their initial context and `RuleBoard` from `.tofu/memory/RULES.md`.
+- **Online Lead backfill:** `turn.compaction.load_slice(kind="archive_snapshot")` reads an already-running Coordinator's existing `RuleBoard`, sealed `EpisodeBlock`s, and `EraBlock`s in one read-only query. Both automatic first-turn bootstrap (bounded, fail-soft) and explicit `sync` (via Lead tool, HTTP API, UI button, or CLI) populate `.tofu/memory/` for already-online Leads without resetting their conversation.
+- **KV-cache-friendly injection:** `RULES.md` and compact `INDEX.md` load in Layer 1 static session prefix (`build_stable_turn1_context`); `STATE.md` and strictly project-scoped hybrid BM25+HNSW memory hits load in Layer 4 tail (`build_turn_tail_injection`), wrapped as untrusted reference data (`docs/ROUTER.md` R9).
+- **Scoped Coordinator tool:** `project_memory` (`read`, `list`, `record`, `update`, `supersede`, `delete`, `restore`, `state`, `rule`, `sync`) is exposed to Coordinators while keeping them dispatch-only for source code; L2 Workers stay read-only.
+
+## Portability and cross-agent interoperability
+
+- **Git-native server migration:** Clone the repo on the new server and register the project — Tofu detects `.tofu/memory/manifest.json` (`project_uid`), rebuilds the local `tofu-harness-index` projection from disk, and cold-starts the new Coordinator with full `STATE.md` + `RULES.md` + `INDEX.md`.
+- **Portable archive bundle (`tofu.project_memory_bundle.v1`):** `tofu project-memory export` / `import` and `/api/v4/project/memory/{export,import}` transfer `.tofu/memory/` as a SHA-256-verified, host-independent, secret-free JSON package with tombstone-aware idempotent merge.
+- **External agent interop:**
+  - `AGENTS.md` 1-hop link (`tofu project-memory init-agents-link`) lets Claude Code, Codex, Cursor, OpenCode, and Antigravity read `.tofu/memory/` directly with zero Tofu runtime dependency.
+  - `tofu-agent-runtime` (`HandoffSummary::from_project_memory_dir`) projects `STATE.md`, `RULES.md`, and `INDEX.md` into Codex / ACP sessions automatically.
+  - `tofu project-memory mcp --project <path>` exposes a local stdio MCP server (`memory_search`, `memory_get`, `memory_list`, `memory_state`, `memory_propose`) for external IDE/CLI agents.
+
+## Verification
+
+```sh
+cargo test --locked --offline -p tofu-memory
+cargo test --locked --offline -p tofu-db --lib ledger_ops
+cargo test --locked --offline -p tofu-core-rs
+cargo test --locked --offline -p tofu-front-host
+cargo test --locked --offline -p tofu-cli
+cargo test --locked --offline -p tofu-agent-runtime
+make test-frontend
+```

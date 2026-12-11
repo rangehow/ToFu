@@ -537,7 +537,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "search_memories",
-        "Hybrid search (BM25+HNSW+RRF+TemporalBoost) over durable owner memories.",
+        "Hybrid search (BM25+HNSW+RRF+TemporalBoost) over durable owner memories and repo-native .tofu/memory/ project cards.",
         json!({
             "type": "object",
             "properties": {
@@ -546,6 +546,43 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
                 "tag": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50}
             }
+        }),
+    );
+    add(
+        "project_memory",
+        "Manage portable, repo-native project memory in .tofu/memory/ (decisions, lessons, domain context, digests, STATE.md handoff, RULES.md standing rules, soft-delete/restore, and online compaction sync). Safe for dispatch-only Coordinators; never touches source code.",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "list", "read", "record", "update", "supersede", "delete", "restore", "state", "rule", "sync"]
+                },
+                "id": {"type": "string"},
+                "target": {"type": "string", "description": "For read: memory id or 'state'|'rules'|'index'"},
+                "kind": {"type": "string", "enum": ["decision", "lesson", "context", "digest"]},
+                "title": {"type": "string"},
+                "summary": {"type": "string"},
+                "body": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "related_paths": {"type": "array", "items": {"type": "string"}},
+                "supersedes_id": {"type": "string"},
+                "expected_revision": {"type": "integer", "minimum": 1},
+                "status": {"type": "string", "enum": ["active", "superseded", "disproved"]},
+                "reason": {"type": "string"},
+                "include_inactive": {"type": "boolean"},
+                "pending_only": {"type": "boolean"},
+                "trash": {"type": "boolean"},
+                "objective": {"type": "string"},
+                "active_focus": {"type": "array", "items": {"type": "string"}},
+                "open_threads": {"type": "array", "items": {"type": "string"}},
+                "blockers": {"type": "array", "items": {"type": "string"}},
+                "recent_milestones": {"type": "array", "items": {"type": "string"}},
+                "key": {"type": "string"},
+                "value": {"type": "string"},
+                "op": {"type": "string", "enum": ["set", "remove"]}
+            },
+            "required": ["action"]
         }),
     );
     add(
@@ -1936,7 +1973,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                 ],
             );
             if memory_on {
-                push_unique(specs, &catalog, &["search_memories"]);
+                push_unique(specs, &catalog, &["search_memories", "project_memory"]);
             }
             if opts.conversation_input_allowed && human_on {
                 push_unique(specs, &catalog, &["ask_human"]);
@@ -1988,7 +2025,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                 ],
             );
             if memory_on {
-                push_unique(specs, &catalog, &["search_memories"]);
+                push_unique(specs, &catalog, &["search_memories", "project_memory"]);
             }
             if opts.role == SessionRole::AttendedCoordinator
                 && opts.conversation_input_allowed
@@ -2040,6 +2077,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "read_artifact",
                     "list_artifacts",
                     "search_memories",
+                    "project_memory",
                     "inspect_image",
                     "inspect_video",
                     "motion_video_env_check",
@@ -2156,6 +2194,9 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "merge_memories",
                     ],
                 );
+                if opts.has_project_workspace {
+                    push_unique(specs, &catalog, &["project_memory"]);
+                }
                 if opts.has_project_workspace
                     || bool_toggle(opts.config, "knowledgeEnabled", "knowledge_enabled", false)
                 {

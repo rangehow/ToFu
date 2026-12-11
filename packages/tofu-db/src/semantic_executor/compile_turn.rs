@@ -1682,13 +1682,17 @@ pub(super) fn compile_turn(
                     ))
                 }
             };
-            // `dispatch_worker` may only dispatch through the conversation
-            // executor. An *unstated* mode is not a contradiction: it is what
-            // every engine build before the 2026-12-10 producer pairing fix
-            // sent, and refusing it made one missing field refuse every
-            // delegated Worker birth with a non-retryable protocol error. The
-            // durability guard that matters is the queue binding, because a
-            // queued Turn starts when its queue row drains, not now.
+            // `dispatch_worker` names exactly one delivery path: a direct
+            // conversation-executor Turn. `dispatch_mode` is an optional wire
+            // declaration of that same fact, so a producer that asks for worker
+            // dispatch without repeating it is unambiguous, not conflicting.
+            // Refusing that pair turned every delegation into a permanent
+            // protocol error and kept the attempt out of the dispatchable index
+            // (no executor could ever claim it). Normalize the declaration and
+            // keep the fence for genuine conflicts: an unsupported dispatch mode
+            // or a real queue binding on worker dispatch.
+            // `resolved_dispatch_mode` is the one contract both authorities and
+            // every producer read, so the pair cannot drift apart again.
             dispatch_mode = tofu_contracts::conversation_dispatch::resolved_dispatch_mode(
                 &dispatch_mode,
                 dispatch_worker,

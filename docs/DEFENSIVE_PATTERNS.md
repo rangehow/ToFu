@@ -1352,3 +1352,74 @@ Desktop commands run from scripted Turns through execution host → bridge relay
 | Twins sharing one home directory | Distinct node IDs and credentials; revoking one leaves the other working. |
 | Recreated container on the shared home | Pairs as a re-pair naming its predecessor; confirming replaces it. |
 | Revoked device reconnecting with a copied config | One refused poll ends the link; nothing reappears on the Home. |
+
+## Settled coordination nodes absorb stale worker reports
+
+**Problem:** the effect layer delivers worker reports at least once, so the same
+verdict can arrive twice, after a retraction, or after an owner gate closed. The
+DAG pump applied every report unconditionally, so a re-delivered
+`verification_failed` resurrected a `succeeded` node and re-ran already-verified
+work, a re-delivered `verified_success` rewrote a `cancelled` node and landed a
+commit the owner had withdrawn, and both could overwrite a node parked for an
+`L3` redline decision. A queued redline resolution could likewise rewrite the
+recorded reason of work that had already settled. The coordinator's report to
+the owner then disagreed with what actually landed.
+
+**Decision:** `on_worker_verified_success`, `on_worker_verification_failed`,
+`park_node_for_redline` and `apply_redline_resolution_to_dag` refuse to move a
+node that is already terminal, and the two worker reports also refuse a node
+parked behind a redline decision. The refusal is a typed error and the
+authoritative state is left untouched, so a superseded effect is inert instead
+of authoritative. Terminally settled and owner-gated nodes are absorbing: the
+first outcome decides, and every later report is a nameable no-op.
+
+## Coordination chaos harness
+
+**Problem:** retry storms, duplicate wakes, lost deliveries and non-absorbing
+state were each found by hand, after the fact. The properties that must hold
+under adversarial delivery — exactly-once landing, no vanished queue item,
+bounded retries, idempotent spawns — had no deterministic gate, so a regression
+only showed up as a confused owner.
+
+**Decision:** `packages/tofu-project/tests/coordination_chaos.rs` drives the
+real `dag_pump` and `topology_tracker` entry points in-process with a seeded
+`SplitMix64` stream and an injected clock, and
+`packages/tofu-turn-lifecycle/tests/mailbox_chaos.rs` drives the real mailbox
+`append` through a fault-injecting `MailboxStore`. Both run in
+`make robustness-check`. Concurrency is expressed as interleaved sessions for
+the synchronous DAG functions and as real threads for the mailbox CAS.
+
+The DAG harness injects duplicate and reordered delivery, at-least-once
+duplication of spawn commands, superseded-revision effects still in the queue,
+mid-flight worker cancellation, watchdog stalls and requeues, restart between
+stages, DAG revisions, redline parks and resolutions, stale replays of settled
+reports, and clock jumps in both directions. Invariants are checked after every
+action:
+
+| Invariant | Meaning |
+|---|---|
+| `I1_NO_PANIC` | every production call returns a typed result with a non-empty reason |
+| `I2_SLOT_CEILING` | nodes holding a worker slot never exceed the offered slots |
+| `I3_IDEMPOTENT_SPAWN` | a spawn key derives from (project, revision, node, retry) and never starts two workers |
+| `I4_LANDING_EXACTLY_ONCE` | a verified commit reaches the destination exactly once |
+| `I5_TERMINAL_ABSORBING` | no re-delivered effect revises a settled node |
+| `I6_NO_VANISHING` | every queued item reaches completed or an explicitly named failure |
+| `I7_BOUNDED_RETRY` | retries stay within `max_retries`, and every failure carries a cause |
+| `I8_BOUNDED_WORK` | spawn count is bounded by attempts times revisions for a fixed workload |
+| `I9_WAKE_WITNESSED` | a wake is only emitted for the state it claims |
+| `I10_NO_ORPHAN_RUNNING` | a settled DAG leaves no node holding a slot |
+| `I11_OWNER_GATE_HELD` | a parked node only leaves its gate through an explicit resolution |
+
+The mailbox harness asserts `M1_EXACTLY_ONCE`, `M2_IDEMPOTENT_RECEIPT`,
+`M3_NO_VANISHING` and `M4_TYPED_REFUSAL` while injecting CAS races, an
+acknowledgment lost after commit, and an exhausted retry budget.
+
+Neither harness may pass vacuously: each asserts that the faults it claims to
+inject actually fired (duplicate spawns deduped, parks opened, stale replays
+delivered, retries consumed, conflicts and lost acknowledgments observed). The
+seeds are fixed, so a run reproduces byte-for-byte, and each failure prints the
+violated invariant, the seed, the recent action trace and a replay command.
+Reverse controls run the same seed with an injected defect — one delivery lost
+together with its reclaim record, and one commit applied twice — and assert the
+harness fails naming `I6_NO_VANISHING` and `I4_LANDING_EXACTLY_ONCE`, so a green
+run is evidence rather than an absence.

@@ -76,6 +76,7 @@ pub mod scanner_config_core;
 pub mod shell_find_core;
 pub mod shell_lex;
 pub mod shlex_compat;
+pub mod state_file;
 pub mod toolchains_core;
 pub mod tools_display;
 pub mod topology_tracker;

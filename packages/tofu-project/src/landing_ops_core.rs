@@ -9,26 +9,13 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ProjectError, ProjectResult};
 use crate::radar_queue_core::{
     mq_classify, mq_fingerprint, mq_paths_fingerprint, mq_refusal_paths,
 };
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn unique_suffix() -> String {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{pid}-{seq}-{nanos}")
-}
 
 fn b64_enc(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
@@ -767,56 +754,50 @@ pub fn bl_format_cli_lines(result: &Value) -> Vec<String> {
 //  merge_queue
 // ═══════════════════════════════════════════════════════════════════════════
 
-pub fn mq_read_doc(path: &str) -> ProjectResult<Value> {
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(json!({"version": 1, "records": {}}));
-        }
-        Err(e) => {
-            return Err(ProjectError::runtime(format!(
-                "the merge queue record is unreadable: {e}"
-            )));
-        }
-    };
-    let payload: Value = serde_json::from_str(&raw)
-        .map_err(|e| ProjectError::runtime(format!("the merge queue record is unreadable: {e}")))?;
+/// The merge queue's own empty but valid document.
+pub fn mq_empty_doc() -> Value {
+    json!({"version": 1, "records": {}})
+}
+
+fn mq_parse_doc(bytes: &[u8]) -> Result<Value, String> {
+    let payload: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if !payload.is_object() || !payload.get("records").is_some_and(Value::is_object) {
-        return Err(ProjectError::runtime(
-            "the merge queue record has an unknown shape",
-        ));
+        return Err("the merge queue record has an unknown shape".into());
     }
     Ok(payload)
 }
 
-pub fn mq_atomic_write(path: &str, payload: &Value) -> ProjectResult<()> {
-    let p = Path::new(path);
-    let parent = p
-        .parent()
-        .ok_or_else(|| ProjectError::os("missing parent for merge queue path"))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| ProjectError::os(format!("mkdir {}: {e}", parent.display())))?;
-    let tmp = parent.join(format!(".tmp-queue-{}", unique_suffix()));
-    let bytes = serde_json::to_vec(payload).map_err(|e| ProjectError::value(e.to_string()))?;
-    let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.flush()?;
-        f.sync_all()?;
-        drop(f);
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, p)?;
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
+/// Read the landing intents.
+///
+/// A truncated, zero-length or unparsable document is quarantined as
+/// `tofu-merge-queue.json.corrupt-<ts>`, one structured line is appended to
+/// `tofu-merge-queue.json.recovery.jsonl`, and the intents are served from the
+/// last known good document the queue last published. Only when that copy is
+/// missing as well does the queue report an empty document, which is a valid
+/// state: the driver then reconciles the branches that still exist in Git.
+pub fn mq_read_doc(path: &str) -> ProjectResult<Value> {
+    let loaded = crate::state_file::load_document(
+        Path::new(path),
+        "merge-queue",
+        mq_parse_doc,
+        mq_empty_doc,
+    )
+    .map_err(|e| ProjectError::runtime(format!("the merge queue record is unreadable: {e}")))?;
+    if let Some(recovery) = loaded.recovery {
+        eprintln!(
+            "tofu: recovered the landing queue from {} at {} ({})",
+            recovery.restored.as_str(),
+            recovery.store.display(),
+            recovery.detail
+        );
     }
-    res.map_err(|e| ProjectError::os(format!("atomic queue write failed: {e}")))
+    Ok(loaded.value)
+}
+
+pub fn mq_atomic_write(path: &str, payload: &Value) -> ProjectResult<()> {
+    let bytes = serde_json::to_vec(payload).map_err(|e| ProjectError::value(e.to_string()))?;
+    crate::state_file::write_document(Path::new(path), "merge-queue", &bytes)
+        .map_err(|e| ProjectError::os(format!("atomic queue write failed: {e}")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1113,7 +1094,9 @@ pub fn ln_move_checkout(old: &str, new: &str) -> ProjectResult<Value> {
         let _ = fs::remove_dir_all(new_p);
         return Ok(json!({"status": "missing_admin"}));
     }
-    fs::write(admin.join("gitdir"), format!("{new}/.git\n"))
+    // This file is the worktree registration Git itself reads: a truncated
+    // write here leaves the checkout unusable, so it is published atomically.
+    crate::state_file::write_atomic(&admin.join("gitdir"), format!("{new}/.git\n").as_bytes())
         .map_err(|e| ProjectError::os(format!("write admin gitdir: {e}")))?;
     Ok(json!({"status": "moved"}))
 }

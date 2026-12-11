@@ -61,29 +61,50 @@ fn opt_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn required_usize(payload: &Value, key: &str) -> ProjectResult<usize> {
-    payload
+    let raw = payload
         .get(key)
         .and_then(Value::as_u64)
-        .map(|v| v as usize)
-        .ok_or_else(|| ProjectError::value(format!("missing slot field {key}")))
+        .ok_or_else(|| ProjectError::value(format!("missing slot field {key}")))?;
+    usize::try_from(raw).map_err(|_| {
+        ProjectError::value(format!(
+            "slot field {key} is out of range for this host: {raw}"
+        ))
+    })
 }
 
 fn parse_nodes(payload: &Value, key: &str) -> ProjectResult<BTreeMap<String, DagTaskNode>> {
     let raw = required(payload, key)?;
     let mut nodes = BTreeMap::new();
+    let decode = |value: &Value| -> ProjectResult<DagTaskNode> {
+        serde_json::from_value(value.clone())
+            .map_err(|error| ProjectError::value(format!("invalid DAG node: {error}")))
+    };
+    let insert = |nodes: &mut BTreeMap<String, DagTaskNode>, node: DagTaskNode| {
+        let node_id = node.node_id.clone();
+        if nodes.insert(node_id.clone(), node).is_some() {
+            return Err(ProjectError::value(format!(
+                "duplicate DAG node id '{node_id}' in {key}"
+            )));
+        }
+        Ok(())
+    };
     match raw {
         Value::Array(items) => {
             for item in items {
-                let node: DagTaskNode = serde_json::from_value(item.clone())
-                    .map_err(|error| ProjectError::value(format!("invalid DAG node: {error}")))?;
-                nodes.insert(node.node_id.clone(), node);
+                let node = decode(item)?;
+                insert(&mut nodes, node)?;
             }
         }
         Value::Object(map) => {
-            for value in map.values() {
-                let node: DagTaskNode = serde_json::from_value(value.clone())
-                    .map_err(|error| ProjectError::value(format!("invalid DAG node: {error}")))?;
-                nodes.insert(node.node_id.clone(), node);
+            for (map_key, value) in map {
+                let node = decode(value)?;
+                if map_key != &node.node_id {
+                    return Err(ProjectError::value(format!(
+                        "DAG node in {key} is keyed '{map_key}' but declares node id '{}'",
+                        node.node_id
+                    )));
+                }
+                insert(&mut nodes, node)?;
             }
         }
         _ => return Err(ProjectError::value("nodes must be an object or array")),
@@ -174,12 +195,30 @@ pub fn mark_running(payload: &Value) -> ProjectResult<Value> {
     Ok(json!({ "nodes": nodes_json(&nodes) }))
 }
 
+/// Decode the optional `touched_files_delta` step counter.
+///
+/// The pump keeps a saturating `u32` counter, so an out-of-range or non-integer
+/// delta is a governed rejection here instead of a silent wrap at the RPC
+/// boundary. An absent (or null) field means "no new files touched".
+fn touched_files_delta(payload: &Value) -> ProjectResult<u32> {
+    match payload.get("touched_files_delta") {
+        None | Some(Value::Null) => Ok(0),
+        Some(value) => {
+            let raw = value.as_u64().ok_or_else(|| {
+                ProjectError::value("touched_files_delta must be a non-negative integer")
+            })?;
+            u32::try_from(raw).map_err(|_| {
+                ProjectError::value(format!(
+                    "touched_files_delta {raw} exceeds the u32 step counter range"
+                ))
+            })
+        }
+    }
+}
+
 pub fn step_heartbeat(payload: &Value) -> ProjectResult<Value> {
     let mut nodes = parse_nodes(payload, "nodes")?;
-    let touched = payload
-        .get("touched_files_delta")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
+    let touched = touched_files_delta(payload)?;
     record_worker_step_heartbeat(
         &mut nodes,
         required_str(payload, "node_id")?,

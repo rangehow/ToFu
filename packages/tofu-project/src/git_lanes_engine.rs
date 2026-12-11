@@ -137,9 +137,7 @@ fn stale_err(commit: &str, branch: &str) -> ProjectError {
     ProjectError::runtime(format!("STALE_CHECKOUT:{commit}:{branch}"))
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 fn run_git_cmd(
     git_bin: &str,

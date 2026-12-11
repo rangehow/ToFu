@@ -10,7 +10,6 @@
 use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::json::python_float_repr;
 
@@ -329,9 +328,7 @@ pub fn python_json_dumps(value: &Value, sort_keys: bool) -> String {
     out
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
+pub use tofu_bytes_util::sha256_hex;
 
 /// `document_identity.source_binding_key(source)`.
 pub fn source_binding_key(source: &Value) -> Result<String, BuildError> {

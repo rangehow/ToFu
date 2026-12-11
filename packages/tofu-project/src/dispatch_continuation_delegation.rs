@@ -4,18 +4,13 @@
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::dispatch_core::canonical_compact_json;
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 // ═══════════════════════════════════════════════════════════════════
 //  Delegation (`delegation`)

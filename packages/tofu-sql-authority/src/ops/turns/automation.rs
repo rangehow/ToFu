@@ -42,9 +42,7 @@ fn safe_integer_max() -> i64 {
     })
 }
 
-fn sha256_hex(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 fn chars(text: &str) -> usize {
     text.chars().count()

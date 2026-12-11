@@ -17,14 +17,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = sha256_bytes(data);
-    let mut s = String::with_capacity(64);
-    for byte in digest {
-        s.push_str(&format!("{byte:02x}"));
-    }
-    s
-}
+pub use tofu_bytes_util::sha256_hex;
 
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k = [0u8; 64];

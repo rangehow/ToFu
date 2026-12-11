@@ -30,9 +30,11 @@ use self::templates::{apply_provider_bundle, compile_template_bundle, unreferenc
 
 use crate::auth::AuthContext;
 use crate::routes::fernet::open_bound_secret;
+use crate::routes::providers::MODEL_ROUTING_SECRET_PURPOSE;
+#[cfg(test)]
 use crate::routes::providers::{
     live_probe_remove_if_started_at, live_probe_set, probe_cache_key, probe_cache_path,
-    MODEL_ROUTING_SECRET_PURPOSE, PROBE_SCHEMA_VERSION,
+    PROBE_SCHEMA_VERSION,
 };
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, random_hex, require_owner_id,
@@ -43,7 +45,9 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 

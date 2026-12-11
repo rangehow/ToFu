@@ -123,12 +123,7 @@ pub fn py_int(value: &Value) -> Option<i64> {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use tofu_bytes_util::sha256_hex;
 
 /// `str(value or '')`.
 fn str_or_empty(value: Option<&Value>) -> String {

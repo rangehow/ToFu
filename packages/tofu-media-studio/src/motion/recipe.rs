@@ -37,9 +37,7 @@ static JSON_BLOCK_RE: LazyLock<Regex> =
 static SOURCE_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^S\d+$").expect("valid regex"));
 
-fn truncate_chars(s: &str, limit: usize) -> String {
-    s.chars().take(limit).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 fn compact_all(s: &str) -> String {
     compact_ws(s, usize::MAX)

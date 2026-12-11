@@ -13,6 +13,7 @@ crate-type = ["rlib"]
 
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 regex.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }

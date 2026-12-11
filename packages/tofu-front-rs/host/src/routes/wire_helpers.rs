@@ -6,7 +6,6 @@ use crate::BoxBody;
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -50,11 +49,7 @@ pub(crate) fn random_hex(byte_len: usize) -> Result<String, String> {
     Ok(hex::encode(bytes))
 }
 
-pub(crate) fn sha256_hex(value: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(value);
-    hex::encode(hasher.finalize())
-}
+pub(crate) use tofu_bytes_util::sha256_hex;
 
 /// Pure safe-Rust FIPS 180-4 SHA-1 hex digest (lowercase 40 hex chars).
 /// Used for `project_channel_key` (`sha1(normalized_path)[:16]`), matching

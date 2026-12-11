@@ -2,10 +2,8 @@
 //! durable human continuation, boot continuity, and run recovery planners.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::events::CONTINUITY_EVENT_TYPES;
 use crate::journal::{
@@ -28,16 +26,7 @@ const RETRYABLE_STORAGE_CODES: &[&str] =
 
 const REFUSAL_REASON_CHARS: usize = 300;
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
-}
+use tofu_bytes_util::sha256_hex;
 
 fn compact_json_utf8_len(value: &Value) -> usize {
     serde_json::to_string(value).map_or(0, |s| s.len())

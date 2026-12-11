@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tofu_storage_client::StorageV2Client;
 
 use super::storage_tools::{format_utc_iso8601, storage_err_run, StorageToolContext};
@@ -56,15 +55,7 @@ pub(super) fn now_iso() -> String {
     format_utc_iso8601((now_unix_ms() / 1000) as i64)
 }
 
-pub(super) fn sha256_hex(input: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+pub(super) use tofu_bytes_util::sha256_hex;
 
 pub(super) fn short_id(prefix: &str, seed: &str) -> String {
     let hex = sha256_hex(seed.as_bytes());

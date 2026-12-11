@@ -252,9 +252,7 @@ fn val_f64(v: Option<&Value>) -> f64 {
     }
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 /// Mirror `packages/tofu-core-rs/src/engine/serve/attachment_input.rs`.
 pub(crate) fn attachment_ref(doc: &Map<String, Value>) -> Map<String, Value> {

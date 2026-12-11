@@ -13,7 +13,6 @@
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -124,11 +123,7 @@ fn is_executable_file(p: &Path) -> bool {
     meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
 }
 
-fn sha256_hex(s: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(s.as_bytes());
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  1. portable_sandbox

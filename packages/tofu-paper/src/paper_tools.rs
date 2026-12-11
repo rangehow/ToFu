@@ -145,9 +145,7 @@ pub(crate) fn format_with_commas(n: i64) -> String {
     out
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 fn tool_schema_name(schema: &Value) -> String {
     if let Some(obj) = schema.as_object() {

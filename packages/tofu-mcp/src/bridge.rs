@@ -30,7 +30,6 @@ use crate::queue_policy;
 use crate::result::{with_credential_notice, CallOutput, ToolResult};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -266,12 +265,7 @@ pub struct Bridge {
     me: std::sync::OnceLock<std::sync::Weak<Bridge>>,
 }
 
-fn sha256_hex(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 fn annotation_hint(annotations: &Value, camel: &str, snake: &str) -> bool {
     let value = match annotations.get(camel) {

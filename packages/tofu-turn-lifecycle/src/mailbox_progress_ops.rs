@@ -6,22 +6,13 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::error::RpcError;
 use crate::{continuation, progress, project_domain, text};
 
 const OPEN_STATUSES: &[&str] = &["pending", "in_progress"];
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
+use tofu_bytes_util::sha256_hex;
 
 fn non_bool_i64(v: &Value) -> Option<i64> {
     if v.is_boolean() {
@@ -43,9 +34,7 @@ fn is_void(val: &Value) -> bool {
         .is_some_and(|m| m.len() == 1 && m.get("void").and_then(Value::as_bool) == Some(true))
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 // ── Project Mailbox (`project_messages`) ───────────────────────────────
 

@@ -6,7 +6,6 @@
 //! - `publication`
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::dispatch_core::{
@@ -14,11 +13,7 @@ use crate::dispatch_core::{
 };
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 /// Pure-Rust RFC 3174 SHA-1 (used solely for RFC 4122 UUIDv5 determinism in `command_identity`).
 pub(crate) fn sha1_bytes(data: &[u8]) -> [u8; 20] {

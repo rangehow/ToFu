@@ -25,7 +25,6 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use super::{register as add, OperationSpec, Registry};
 use crate::codec::{self, py_eq};
@@ -76,9 +75,7 @@ fn wall_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn sha256_hex(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 /// `re.fullmatch(pattern, value)` for the schema's ECMA-style patterns.
 fn full_match(pattern: &str, value: &str) -> bool {

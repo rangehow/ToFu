@@ -7,6 +7,7 @@ description = "Resident agent execution core: model rounds, tool effects, settle
 publish = false
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 sha2.workspace = true

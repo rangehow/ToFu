@@ -6,16 +6,11 @@
 //! - `history` & `pending_wakes` (history cursors, provenance, wake routing keys)
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 /// Serialize a JSON value with sorted object keys and compact separators `( ",", ":" )`,
 /// matching Python's `json.dumps(v, sort_keys=True, separators=(',', ':'), ensure_ascii=False)`.

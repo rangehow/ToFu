@@ -308,9 +308,7 @@ fn parse_provider_stream_state(value: Option<&Value>) -> Option<&'static str> {
     }
 }
 
-fn truncate_chars(text: &str, count: usize) -> String {
-    text.chars().take(count).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 /// `make_envelope(kind, detail=..., context='settlement-normalization',
 /// source='turn-verdict', raw=...)` for the kinds normalization emits.

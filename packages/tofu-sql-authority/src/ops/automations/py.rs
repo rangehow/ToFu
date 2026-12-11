@@ -138,9 +138,7 @@ pub fn or_empty(value: &Value) -> Value {
     }
 }
 
-pub fn sha256_hex(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))
-}
+pub use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 /// `f'{owner}:{sha256(tenant)[:32]}:'`.
 pub fn owner_prefix(owner: &Value, tenant: &str) -> String {

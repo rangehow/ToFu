@@ -16,6 +16,7 @@ name = "tofu_server"
 path = "src/lib.rs"
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-contracts = { path = "../tofu-contracts" }
 tofu-front-host = { path = "../tofu-front-rs/host" }
 tofu-paper = { path = "../tofu-paper" }

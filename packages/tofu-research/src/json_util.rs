@@ -386,9 +386,7 @@ pub fn is_hex32(s: &str) -> bool {
 }
 
 /// Truncate a string to at most `max_chars` Unicode scalar values (matching Python `s[:max_chars]`).
-pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+pub use tofu_bytes_util::truncate_chars;
 
 /// Strict JSON parser that rejects duplicate object keys and enforces nesting limit,
 /// matching Python's `decode_observation_json` and `compute_backends._decode_result`.

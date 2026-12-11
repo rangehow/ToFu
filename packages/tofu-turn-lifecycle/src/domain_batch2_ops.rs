@@ -5,20 +5,11 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::error::RpcError;
 use crate::{continuation, restart_session, review_loops, text};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
+use tofu_bytes_util::sha256_hex;
 
 fn non_bool_i64(v: &Value) -> Option<i64> {
     if v.is_boolean() {
@@ -35,9 +26,7 @@ fn opt_bool(p: &Value, key: &str, default: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
-fn truncate_chars(s: &str, limit: usize) -> String {
-    s.chars().take(limit).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 /// Pure-Rust fnmatch-compatible glob matcher (`*`, `?`, `[...]`).
 pub fn fnmatch_glob(name: &str, pattern: &str) -> bool {

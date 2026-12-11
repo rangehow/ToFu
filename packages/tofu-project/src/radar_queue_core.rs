@@ -4,7 +4,6 @@
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -27,11 +26,7 @@ fn safe_name_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[^A-Za-z0-9._-]").expect("safe name"))
 }
 
-fn sha256_hex(text: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(text.as_bytes());
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 pub fn radar_safe(text: &str) -> String {
     let cleaned = safe_name_re().replace_all(text, "_").into_owned();

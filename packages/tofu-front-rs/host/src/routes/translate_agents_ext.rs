@@ -339,12 +339,7 @@ fn chunk_text_for_translation(text: &str, max_chars: usize) -> Vec<(String, &'st
     chunks
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => s[..byte_idx].to_owned(),
-        None => s.to_owned(),
-    }
-}
+use tofu_bytes_util::truncate_chars;
 
 // ── NiuTrans v1 / v2 MT client & config loader ──────────────────────────
 

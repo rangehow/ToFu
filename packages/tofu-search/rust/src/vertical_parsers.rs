@@ -104,12 +104,7 @@ fn normalize_ws(text: &str) -> String {
     pyre::split_whitespace(text).collect::<Vec<_>>().join(" ")
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    text.chars().take(max_chars).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 fn strip_html_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

@@ -104,12 +104,7 @@ fn decode_b64(s: &str) -> ProjectResult<Vec<u8>> {
         .map_err(|e| ProjectError::value(format!("invalid base64: {e}")))
 }
 
-fn truncate_chars(s: &str, max: usize) -> &str {
-    match s.char_indices().nth(max) {
-        Some((idx, _)) => &s[..idx],
-        None => s,
-    }
-}
+use tofu_bytes_util::truncate_chars_str as truncate_chars;
 
 fn landing_err(msg: impl Into<String>) -> ProjectError {
     ProjectError::runtime(format!("LANDING_ERROR:{}", msg.into()))

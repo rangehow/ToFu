@@ -57,9 +57,7 @@ fn matched_col(matched: Option<bool>) -> i64 {
     }
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 fn int_field(map: &Value, key: &str) -> i64 {
     let Some(val) = map.get(key) else {

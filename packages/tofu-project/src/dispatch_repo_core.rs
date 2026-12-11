@@ -11,7 +11,6 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::dispatch_changes_budget::uuidv5_ns;
 use crate::dispatch_core::{
@@ -81,11 +80,7 @@ const REQUEST_ROUTE_FIELDS: &[&str] = &[
     "providerId",
 ];
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 fn check_positive_revision(value: &Value) -> ProjectResult<i64> {
     if value.is_boolean() {

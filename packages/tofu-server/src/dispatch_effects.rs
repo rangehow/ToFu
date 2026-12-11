@@ -20,7 +20,6 @@ use crate::execution_host::{
     ExecutionHostPort, Message, NativeExecutionHost, Role, StartRequest, SteerRequest, TaskIdentity,
 };
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tofu_front_host::project_dispatch_service::{
     DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe,
 };
@@ -31,15 +30,7 @@ use tofu_storage_client::StorageV2Client;
 
 const WORKER_CHECKPOINT_NAMESPACE: &str = "dag.worker_checkpoint.v1";
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use tofu_bytes_util::sha256_hex;
 
 fn wake_steer_command_id(key: &str) -> String {
     format!("wake-steer:{}", &sha256_hex(key.as_bytes())[..24])

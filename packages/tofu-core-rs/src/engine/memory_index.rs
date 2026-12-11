@@ -38,7 +38,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tofu_harness_index::{
     tokenize, HybridDoc, HybridIndex, HybridQuery, IndexScope, MemKv, TemporalBoost,
 };
@@ -131,14 +130,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
+use tofu_bytes_util::sha256_hex;
 
 /// Matches `packages/tofu-front-rs/host/src/routes/user_context.rs::sanitize_scope`.
 fn sanitize_profile_scope(scope: &str) -> String {

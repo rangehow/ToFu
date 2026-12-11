@@ -5,7 +5,6 @@
 //! - `segmented` (head validation, recovery candidates, delta commit planner, migration batch planner)
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 pub use tofu_contracts::project_responsibility::definition as resp_build_definition;
 use tofu_contracts::project_responsibility::{
@@ -16,11 +15,7 @@ use tofu_contracts::project_responsibility::{
 use crate::dispatch_core::{canonical_compact_json, scope_relative};
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 fn is_strict_int(v: &Value) -> Option<i64> {
     if v.is_boolean() {

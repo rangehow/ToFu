@@ -15,7 +15,6 @@ use http::header::{HeaderValue, CONTENT_TYPE};
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::project_dispatch_service::{self, DispatchEffectPort};
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
@@ -23,9 +22,7 @@ use tofu_project::dag_pump::{
     AbortWorkerCommand, CoordinatorWakeSignal, SpawnWorkerCommand, TransitionEffects,
 };
 
-fn sha256_hex(value: &[u8]) -> String {
-    hex::encode(Sha256::digest(value))
-}
+use tofu_bytes_util::sha256_hex;
 
 #[derive(Default)]
 struct DispatchStore {

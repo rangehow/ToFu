@@ -11,6 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+tofu-bytes-util = { path = "../../tofu-bytes-util" }
 bcrypt = "0.17"
 tofu-contracts = { path = "../../tofu-contracts" }
 tofu-business-domains = { path = "../../tofu-business-domains" }

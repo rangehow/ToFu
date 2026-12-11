@@ -17,7 +17,6 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub const MAX_CLEAN_OBJECTIVE_CHARS: usize = 4_000;
 pub const MAX_CONSTRAINTS_COUNT: usize = 32;
@@ -87,11 +86,7 @@ pub enum RouterTurnReceipt {
     },
 }
 
-pub fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
-}
+pub use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 pub fn normalize_exact_project_path(raw: &str) -> Result<String, String> {
     let replaced = raw.trim().replace('\\', "/");

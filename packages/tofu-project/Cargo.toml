@@ -16,6 +16,7 @@ name = "tofu-project-cli"
 path = "src/bin/tofu_project_cli.rs"
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-contracts = { path = "../tofu-contracts" }
 base64.workspace = true
 hex.workspace = true

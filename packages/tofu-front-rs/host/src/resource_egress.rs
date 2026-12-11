@@ -73,7 +73,7 @@ enum Request {
     Mutation(WorkspaceMutationRequest),
     Upload(WorkspaceUploadRequest),
     Execute(WorkspaceExecRequest),
-    Placement(AdviceRequest),
+    Placement(Box<AdviceRequest>),
     Observations(ObservationRequest),
 }
 
@@ -125,6 +125,7 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     }
     if bytes.first() == Some(&PLACEMENT_FRAME) {
         return serde_json::from_slice(&bytes[1..])
+            .map(Box::new)
             .map(Request::Placement)
             .map_err(io::Error::other);
     }
@@ -245,7 +246,7 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
                 stream,
                 ttl,
                 "Home placement advice timed out.",
-                routes.advise_resource_placement(owner, request),
+                routes.advise_resource_placement(owner, *request),
             )
             .await;
         }

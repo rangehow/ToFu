@@ -1,4 +1,4 @@
-//! `operations_pkg/_invocations.py` helpers used by records/events, plus a
+//! `operations_pkg/_invocations` helpers used by records/events, plus a
 //! private port of the worker publication fence they call.
 
 use std::collections::BTreeSet;
@@ -223,7 +223,7 @@ pub fn guard_child_record(session: &Session<'_>, key: &str, incoming: Option<&Va
     Ok(())
 }
 
-// ── private port of operations_pkg/_worker_jobs.py; shared owner: worker_jobs ──
+// ── private port of operations_pkg/_worker_jobs; shared owner: worker_jobs ──
 
 const WORKER_JOB_COLUMNS: &str = "task_id, user_id, tenant_id, task_kind, payload_json, idempotency_key, \
 request_digest, status, priority, available_at_ms, claim_owner, \
@@ -235,7 +235,7 @@ const WORKER_LEASE_MAX_NOW_MS: i64 = 9_223_372_036_854_475_000;
 const WORKER_LEASE_EPOCH_CHARACTERS: usize = 32;
 const WORKER_PROCESS_OWNER_PREFIX: &str = "tofu.worker-process/v1:";
 
-/// private port of `_worker_jobs.py::_starts_tool_effect`; shared owner: worker_jobs
+/// private port of `_worker_jobs::_starts_tool_effect`; shared owner: worker_jobs
 pub fn starts_tool_effect(event: &Value) -> bool {
     if !eq_str(get(event, "type"), "tool_effect") {
         return false;
@@ -248,7 +248,7 @@ pub fn starts_tool_effect(event: &Value) -> bool {
     }
 }
 
-/// private port of `_worker_jobs.py::_lease_authority`; shared owner: worker_jobs
+/// private port of `_worker_jobs::_lease_authority`; shared owner: worker_jobs
 fn lease_authority(session: &Session<'_>) -> OpResult<(String, i64)> {
     let snapshot = session.worker_lease_authority()?;
     let valid = snapshot.epoch.len() == WORKER_LEASE_EPOCH_CHARACTERS
@@ -267,7 +267,7 @@ fn row_int(row: &Row, column: &str) -> OpResult<i64> {
     row.int(column)
 }
 
-/// private port of `_worker_jobs.py::_live_claim`; shared owner: worker_jobs
+/// private port of `_worker_jobs::_live_claim`; shared owner: worker_jobs
 fn live_claim(row: Option<&Row>, worker_id: &str, fence: i64, epoch: &str, now: i64) -> OpResult<bool> {
     let Some(row) = row else { return Ok(false) };
     if python_str_column(row.get("status")) != "running" {
@@ -303,7 +303,7 @@ fn python_str_column(value: &SqlValue) -> String {
     }
 }
 
-/// private port of `_worker_jobs.py::_require_conversation_publication_claim`; shared owner: worker_jobs
+/// private port of `_worker_jobs::_require_conversation_publication_claim`; shared owner: worker_jobs
 #[allow(clippy::too_many_arguments)]
 pub fn require_conversation_publication_claim(
     session: &Session<'_>,
@@ -379,7 +379,7 @@ pub fn require_conversation_publication_claim(
     Ok(())
 }
 
-// ── private port of lib/storage/worker_process.py + lib/process_owner.py; shared owner: worker_jobs ──
+// ── private port of packages/tofu-storage-client/src + packages/tofu-process-identity/src; shared owner: worker_jobs ──
 
 struct WorkerProcess {
     boot: String,

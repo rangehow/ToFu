@@ -1,6 +1,6 @@
-//! Private port of `lib/storage_authority_sql/task_result_field_codec.py`
+//! Private port of `packages/tofu-sql-authority/src`
 //! (`decode_task_result_fields_from_storage`) and of
-//! `operations_pkg/_records.py::{_record_get, _encoded_task_result_document}`
+//! `operations_pkg/_records::{_record_get, _encoded_task_result_document}`
 //! for the `task_results` namespace; shared owner: core (records).
 
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};

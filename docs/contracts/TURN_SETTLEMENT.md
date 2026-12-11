@@ -34,7 +34,7 @@ settles typed on the model that actually answered, and a refused reactive
 overflow retry (`R<n>-REACTIVE-REFUSED`) hands the round to the ordinary
 configured-fallback policy. Neither adopts the empty answer as a successful
 round, and neither attributes the provider's `stop_details` to the requested
-model — `orchestrator/_finalize.py::_settle_unstamped_content_filter` remains
+model — `orchestrator/_finalize::_settle_unstamped_content_filter` remains
 only the backstop for attempts no fallback layer classified. Prior tool
 results and the turn's checkpoint stay intact, so the fallback resumes from
 them rather than re-executing side effects. A content-policy refusal is a
@@ -390,7 +390,7 @@ decision record lives in `docs/PROJECT_COORDINATION.md` ("Dispatch authority
 stop causes").
 
 Admission judges only calls that can execute. Project-dispatch batch admission
-(`tool_dispatch/_pipeline.py`) admits every such call of a response before any
+(`tool_dispatch/_pipeline`) admits every such call of a response before any
 of them runs, so a refusal still precedes all sibling effects. A call that parse
 or its tool contract already rejected never executes: it is not admitted, and
 its existing rejection with the next_action is its result. Problem: admitting
@@ -403,7 +403,7 @@ Specification: the owning crate's test suite.
 The file scope's argument shape is contract-class, not authority. The shared
 `read_files` rule is at-least-one of `path`/`reads` (the canonical tool ignores
 `path` beside `reads`), so the dispatch copy's "exactly one", nonempty batch,
-ordered range and exact entry fields are checked by `project_dispatch/scope.py`
+ordered range and exact entry fields are checked by `project_dispatch/scope`
 `_paths`. `admit_tool` types those refusals as `ToolContractError` (still a
 `ValueError`; for `read_files` with the shared rule's next_action), and batch
 admission turns them into that call's ordinary contract rejection. Path
@@ -812,7 +812,7 @@ the lease), and a live owner's Attempt whose holder explicitly released the
 claim after its handler and heartbeat joined (a newer claim token over its
 immutable entry witness proves it while that holder is alive) are settled by
 durable worker recovery
-(`conversation_sync/worker_recovery.py`): `interrupted`, cause
+(`conversation_sync/worker_recovery`): `interrupted`, cause
 `server_restart`, abort reason `restart_recovery` when a serving process
 records it (`server_shutdown` only while the recovering process stops). A
 storage outage alone never settles a Turn failed. Its
@@ -1329,7 +1329,7 @@ invocation owners run each admitted attempt with one terminal settlement.
 Alternatives rejected:
 changing error taxonomy hides the provider cause; raising inner budgets does
 not repair outer-policy drift; a separate retry loop forks lifecycle ownership.
-Verify `test_upstream_auto_recovery.py` and the real invocation/dispatch/storage
+Verify `test_upstream_auto_recovery` and the real invocation/dispatch/storage
 scenarios in the owning crate's test suite.
 
 Announced model rounds must close before outer recovery or terminal failure.

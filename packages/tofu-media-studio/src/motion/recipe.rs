@@ -1,4 +1,4 @@
-//! Topic -> scenes.json pure-domain helpers (port of `lib/motion_video/_recipe.py`).
+//! Topic -> scenes.json pure-domain helpers (port of `packages/tofu-media-studio/src`).
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -37,9 +37,7 @@ static JSON_BLOCK_RE: LazyLock<Regex> =
 static SOURCE_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^S\d+$").expect("valid regex"));
 
-fn truncate_chars(s: &str, limit: usize) -> String {
-    s.chars().take(limit).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 fn compact_all(s: &str) -> String {
     compact_ws(s, usize::MAX)

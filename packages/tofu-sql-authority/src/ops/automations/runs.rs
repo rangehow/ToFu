@@ -1,8 +1,8 @@
-//! `operations_pkg/_automations.py` (`automation.run.admit`,
+//! `operations_pkg/_automations` (`automation.run.admit`,
 //! `automation.run.advance`, `automation.run.cancel`), with private ports of
-//! `lib/automations/approval.py::validate_approval_progress`,
-//! `transitions.py::request_cancel`, `presentation_index.py` and
-//! `_automation_presentations.py::publish_presentations`.
+//! `packages/tofu-business-domains/src/automations`,
+//! `transitions::request_cancel`, `presentation_index` and
+//! `_automation_presentations::publish_presentations`.
 
 use std::sync::OnceLock;
 
@@ -62,7 +62,7 @@ fn definition_schema() -> &'static Value {
     })
 }
 
-/// `lib/automations/contract.py::RUNTIME[name]`.
+/// `packages/tofu-business-domains/src/automations`.
 pub fn runtime(name: &str) -> Vec<&'static str> {
     definition_schema()["x-runtime"][name]
         .as_array()
@@ -72,7 +72,7 @@ pub fn runtime(name: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// `lib/automations/contract.py::LIMITS[name]`.
+/// `packages/tofu-business-domains/src/automations`.
 pub fn limit(name: &str) -> i64 {
     definition_schema()["x-limits"][name].as_i64().expect("automation limit")
 }
@@ -262,7 +262,7 @@ fn grant_is_least_privilege(raw: &Value, owner: i64, tenant: &str, run: &Value) 
     matches!(check(), Ok(true))
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_automation_projects.py::require_project; shared owner: automations
+// private port of packages/tofu-sql-authority/src; shared owner: automations
 pub fn require_project(session: &Session<'_>, owner: i64, tenant: &str, identity: &Value) -> OpResult<()> {
     if identity.is_null() {
         return Ok(());
@@ -439,7 +439,7 @@ fn dict_get<'v>(map: &'v Value, key: &Value) -> Py<Option<&'v Value>> {
     }
 }
 
-/// `lib/automations/approval.py::digest`.
+/// `packages/tofu-business-domains/src/automations`.
 pub fn approval_digest(value: &Value) -> String {
     sha256_hex(&canonical(value))
 }
@@ -741,7 +741,7 @@ pub fn run_advance(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     Ok(with_value(saved, run))
 }
 
-/// `lib/automations/transitions.py::request_cancel`.
+/// `packages/tofu-business-domains/src/automations`.
 fn request_cancel(run: &Value, reason: &str, now: &Value) -> Py<Value> {
     if !(1..=200).contains(&reason.chars().count()) {
         return value_error("Cancellation requires a bounded reason");

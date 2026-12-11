@@ -2,7 +2,7 @@
 //! write-target filtering, checkout-mutation signal, and readonly/approval verdicts.
 //!
 //! Pure-Rust port of the write-target & readonly-verdict logic in
-//! `lib/project_mod/command_analysis.py`.
+//! `packages/tofu-project/src`.
 
 use regex::Regex;
 use serde_json::Value;

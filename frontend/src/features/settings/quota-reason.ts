@@ -2,7 +2,7 @@
  *
  * A coding plan shows the vendor's own meter or the reason it has none; the
  * reader's reason vocabulary is defined by the backend projection
- * (`lib/provider/plan_quota.py`, `opencode_go_usage.py`). This mapping stays
+ * (`packages/tofu-model-routing/src`, `packages/tofu-model-routing/src`). This mapping stays
  * pure so it is testable without a DOM.
  */
 export type QuotaReasonCopy =

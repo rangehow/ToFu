@@ -198,7 +198,6 @@ fn concretize(path: &str) -> String {
         rest = &rest[start + end + 1..];
     }
     out.push_str(rest);
-    let mut out = out;
     for part in out.clone().match_indices('{').rev() {
         let start = part.0;
         if let Some(end) = out[start..].find('}') {

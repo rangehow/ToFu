@@ -17,7 +17,7 @@
 //!   `Execute`/`Sync`) with typed parameter binding (`NULL`, `BOOL`, `INT8`,
 //!   `FLOAT8`, `TEXT`, `BYTEA`, `JSONB`), text/binary row decoding,
 //!   `CommandComplete` row counts, `ReadyForQuery` transaction state tracking,
-//!   `ErrorResponse` SQLSTATE parsing (matching `adapters/postgres.py`),
+//!   `ErrorResponse` SQLSTATE parsing (matching `adapters/postgres`),
 //!   `NoticeResponse`, `ParameterStatus`, `BackendKeyData`, and `Terminate`.
 //! - Demand-created connection pool (`PgPool`) with deadline-bounded checkout,
 //!   `SET SESSION idle_in_transaction_session_timeout = 5000`, rollback-on-release,
@@ -561,7 +561,7 @@ impl PgError {
     }
 
     /// Map a PostgreSQL error to the stable ToFu `StorageError` taxonomy,
-    /// matching `lib/storage_authority_sql/adapters/postgres.py::_map_postgres_error`.
+    /// matching `packages/tofu-sql-authority/src`.
     pub fn to_storage_error(&self) -> StorageError {
         let state = self.sqlstate();
         if matches!(state, "40001" | "40P01" | "55P03") {
@@ -1867,7 +1867,7 @@ impl ScramClientState {
     }
 }
 
-// ── Demand Connection Pool (mirrors adapters/connection_pool.py + _PgPool) ─
+// ── Demand Connection Pool (mirrors adapters/connection_pool + _PgPool) ─
 
 struct PooledSlot {
     connection: PgConnection,
@@ -1936,7 +1936,7 @@ impl PgPool {
         let timeout = (deadline - now).min(self.config.connect_timeout).max(Duration::from_secs(1));
         let cfg = self.config.clone().with_connect_timeout(timeout);
         let mut conn = PgConnection::connect(&cfg)?;
-        // Match adapters/postgres.py::_PgPool::_configure.
+        // Match adapters/postgres::_PgPool::_configure.
         conn.simple_query("SET SESSION idle_in_transaction_session_timeout = 5000")?;
         Ok(conn)
     }

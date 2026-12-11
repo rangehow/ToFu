@@ -1,4 +1,4 @@
-//! Port of `search/authority.py`: URL-derived source hints for ranking.
+//! Port of `search/authority`: URL-derived source hints for ranking.
 //!
 //! Every function returns `None` when the host is non-ASCII after CPython's
 //! lowercasing. Python then encodes it with the IDNA 2003 codec (nameprep over

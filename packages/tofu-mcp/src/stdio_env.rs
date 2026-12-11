@@ -1,5 +1,5 @@
-//! The exact MCP stdio child environment (`lib/mcp/stdio_environment.py` with
-//! `lib/tools/process_environment.py` and `lib/mcp/client/_vendor.py`'s cache
+//! The exact MCP stdio child environment (`packages/tofu-mcp/src` with
+//! `packages/tofu-core-rs/src/tools_catalog` and `packages/tofu-mcp/src`'s cache
 //! and proxy seams, the Python oracles).
 //!
 //! Order matters and follows the oracle: inherited environment minus ambient

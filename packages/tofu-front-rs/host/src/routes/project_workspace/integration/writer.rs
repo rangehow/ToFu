@@ -247,7 +247,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
             };
         }
         let managed_root = routes.data_dir().join("integration/worktrees");
-        let safe_work = tofu_core_utils::git_benchmark::ic_safe_task(work);
+        let safe_work = tofu_core_utils::git_checkpoint::ic_safe_task(work);
         let made = tokio::task::spawn_blocking(move || {
             create_integration_writer(&root, &managed_root, owner, &safe_work)
         })
@@ -470,7 +470,7 @@ async fn capture_checkpoint(
     path: &str,
     request_id: &str,
 ) -> Result<CheckpointPin, Box<Response<BoxBody>>> {
-    use tofu_core_utils::git_benchmark::{gcp_forbidden_checkpoint_paths, ic_safe_task};
+    use tofu_core_utils::git_checkpoint::{gcp_forbidden_checkpoint_paths, ic_safe_task};
     use tofu_project::error::ProjectError;
 
     let safe_work = ic_safe_task(row["task_id"].as_str().expect("owned work identity"));

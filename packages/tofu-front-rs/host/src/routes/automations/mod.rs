@@ -1,5 +1,5 @@
 //! Native Rust handlers for ALL API v4 automation read & write routes (17/17 = 100%
-//! of `routes/api_v1/automations.py` + `lib/automations/*`):
+//! of `packages/tofu-front-rs/host/src/routes` + `packages/tofu-business-domains/src/automations/*`):
 //! - `GET` / `HEAD` `/api/v4/automations/actions`
 //! - `GET` / `HEAD` / `PUT` `/api/v4/automations/skill-source`
 //! - `GET` / `HEAD` `/api/v4/automations/definitions`

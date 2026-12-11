@@ -1,5 +1,5 @@
 //! Review loops pure state machine, verdict/fact parsing, brief & rework
-//! rendering, and summaries (`lib/conversations/review_loops.py`).
+//! rendering, and summaries (`packages/tofu-front-rs/host/src/routes/conversations.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;

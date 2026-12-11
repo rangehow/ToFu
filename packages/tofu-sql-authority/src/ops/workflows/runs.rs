@@ -1,4 +1,4 @@
-//! Orchestration run headers and events (`operations_pkg/_runs.py`).
+//! Orchestration run headers and events (`operations_pkg/_runs`).
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -19,7 +19,7 @@ use crate::params;
 use crate::payload::{integer, required_text, text_or_empty, Payload};
 use crate::session::{Row, Session, SqlValue};
 
-/// `lib/goal_runs/contract.py::GOAL_RUN_CREATED_BY`.
+/// `packages/tofu-orchestration/src`.
 const GOAL_RUN_CREATED_BY: &str = "chat_goal_mode";
 /// `CONTINUITY_ELECTION_CLOSED_EVENT_TYPES`.
 const CONTINUITY_ELECTION_CLOSED_EVENT_TYPES: [&str; 4] =

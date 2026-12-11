@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeTokenUsage } from './token-usage';
 
-describe('nullable token presentation (billing authority: lib/cost.py)', () => {
+describe('nullable token presentation (billing authority: packages/tofu-core-utils/src/cost_engine.rs)', () => {
   const usage = {
     input_tokens: 60, output_tokens: 200,
     cache_read_input_tokens: 8448, cache_creation_input_tokens: 27392,

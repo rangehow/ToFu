@@ -1,5 +1,5 @@
 //! Native Rust handlers for subscription-adapter management & status routes
-//! (mirrors `routes/api_v1/adapter.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/adapter/status`
 //! - `GET` / `HEAD` `/api/v4/adapter/oauth/status`
 //! - `POST` `/api/v4/adapter/ensure`

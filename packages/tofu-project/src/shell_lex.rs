@@ -1,7 +1,7 @@
 //! Shell word tokenization, pipeline splitting, expansion/shape classification,
 //! privilege/process/runner wrapper parsing, and shell binding substitution.
 //!
-//! Pure-Rust port of the lexical/wrapper core of `lib/project_mod/command_analysis.py`.
+//! Pure-Rust port of the lexical/wrapper core of `packages/tofu-project/src`.
 //! Internal spans `(start, end)` are UTF-8 byte offsets; RPC serialization converts
 //! them to Python character offsets via `shlex_compat::byte_to_char_offset`.
 

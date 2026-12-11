@@ -1,4 +1,4 @@
-//! Layer 2 anchoring, boundary, intra-turn folding & file-access extraction (`_layer2/_anchor.py`).
+//! Layer 2 anchoring, boundary, intra-turn folding & file-access extraction (`_layer2/_anchor`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;

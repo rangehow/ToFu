@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "compute_patrol_v1",
   "title": "Compute liveness patrol: cadence, rules and the files each side publishes",
-  "description": "Authority: docs/COMPUTE_PATROL.md. The off-host patrol (scripts/hope_patrol/patrol.py) publishes publication.json each cycle; the host probe (scripts/hope_patrol/probe.py) publishes observations.json; the Watchdog review intake (lib/router/watchdog/compute_patrol.py) turns publication flags into Watchdog fault signals. Both sides read this file: the patrol from its own package directory, Tofu from contracts/.",
+  "description": "Authority: docs/COMPUTE_PATROL.md. The off-host patrol (external compute-patrol publisher) publishes publication.json each cycle; the host probe (external host probe) publishes observations.json; the Watchdog review intake (packages/tofu-channels-router/src/router/watchdog.rs) turns publication flags into Watchdog fault signals. Both sides read this file: the patrol from its own package directory, Tofu from contracts/.",
   "x-cadenceSeconds": 1800,
   "x-cadenceSource": "Router spec 2026-11-13: one liveness patrol cycle about every 30 minutes.",
   "x-hangRule": {

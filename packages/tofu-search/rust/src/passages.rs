@@ -1,4 +1,4 @@
-//! Port of `tofu_search/passages.py::select_relevant_passages`.
+//! Port of `tofu_search/passages::select_relevant_passages`.
 //!
 //! Offsets are code-point indices into the link-free body, exactly as the
 //! Python oracle slices `str`. Token sets are interned to ids so similarity

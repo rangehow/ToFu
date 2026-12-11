@@ -1,5 +1,5 @@
 //! Declared Model inheritance inside the owner routing aggregate, ported from
-//! `lib/model_routing/offering_metadata.py`.
+//! `packages/tofu-model-routing/src`.
 //!
 //! The v2 Offering schema owns the two-field vocabulary. Legacy unmarked
 //! values remain explicit overrides; fallback budgets never become measured

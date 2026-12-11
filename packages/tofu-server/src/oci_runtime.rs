@@ -252,7 +252,7 @@ fn validate_container(
     spec: &OciServiceSpec,
 ) -> Result<String, OciRuntimeFailure> {
     let labels = &container["Config"]["Labels"];
-    let owned = labels["com.tofu.resources.owner"] == owner.to_string()
+    let owned = labels["com.tofu.resources.owner"] == Value::String(owner.to_string())
         && labels["com.tofu.resources.change"] == change;
     let name = format!("/tofu-{change}");
     let host = &container["HostConfig"];

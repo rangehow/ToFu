@@ -1,5 +1,5 @@
 //! Native Rust handlers for orchestration authoring, definition CRUD, and
-//! runtime start routes (mirrors `routes/api_v1/orchestration_*_routes.py`):
+//! runtime start routes (mirrors `packages/tofu-front-rs/host/src/routes/orchestration_*_routes.py`):
 //! - `POST` `/api/v4/orchestrations` (100% native via `orchestration.definition.create`)
 //! - `PUT` `/api/v4/orchestrations/{orch_id}` (100% native via `orchestration.definition.update`)
 //! - `POST` `/api/v4/orchestrations/validate` (100% native DAG/node/edge validator)

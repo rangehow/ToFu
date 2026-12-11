@@ -137,7 +137,7 @@ pub fn decode_base64_std(input: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Decode raw HTTP bytes into UTF-8 text with BOM/meta/hint/CJK charset fallback.
-/// Matches `tofu_search/fetch/utils.py:_decode_bytes`.
+/// Matches `tofu_search/fetch/utils:_decode_bytes`.
 pub fn decode_html_bytes(raw: &[u8], hint: Option<&str>) -> (String, String) {
     if raw.is_empty() {
         return (String::new(), "utf-8".to_string());
@@ -642,7 +642,7 @@ fn is_valid_js_type(dom: &Dom, id: usize) -> bool {
     )
 }
 
-/// Port of `fetch/html_streaming.py:restore_completed_streams`.
+/// Port of `fetch/html_streaming:restore_completed_streams`.
 pub fn restore_completed_streams(html: &str) -> String {
     if !html.contains("$RC") || !html.contains("<template") || !html.contains("hidden") {
         return html.to_string();
@@ -2199,7 +2199,7 @@ fn make_serp_row(title: &str, snippet: &str, url: &str, source: &str) -> EngineR
     }
 }
 
-/// Pure-Rust port of `search/engines/bing.py:parse_bing_html_text`.
+/// Pure-Rust port of `search/engines/bing:parse_bing_html_text`.
 pub fn parse_yahoo_japan_html(html: &str, max_results: usize) -> Result<Vec<EngineRow>, String> {
     let dom = parse(html);
     let web = dom
@@ -2313,7 +2313,7 @@ fn find_descendant_with_class(dom: &Dom, id: usize, class_name: &str) -> Option<
         .find(|&n| dom.is_element(n) && has_class(dom, n, class_name))
 }
 
-/// Pure-Rust port of `search/engines/ddg.py:parse_ddg_html_text`.
+/// Pure-Rust port of `search/engines/ddg:parse_ddg_html_text`.
 pub fn parse_ddg_html(html: &str, max_results: Option<usize>, source: &str) -> Vec<EngineRow> {
     if html.is_empty() {
         return Vec::new();
@@ -2405,7 +2405,7 @@ fn strip_ago_prefix(s: &str) -> &str {
     s
 }
 
-/// Pure-Rust port of `search/engines/brave.py:_parse_brave`.
+/// Pure-Rust port of `search/engines/brave:_parse_brave`.
 pub fn parse_brave_html(html: &str, max_results: usize) -> Vec<EngineRow> {
     if html.is_empty() || max_results == 0 {
         return Vec::new();

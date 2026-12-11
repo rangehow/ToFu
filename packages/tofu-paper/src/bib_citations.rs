@@ -2,11 +2,11 @@
 //! verification/classification, citation audit, and PDF-URL helpers.
 //!
 //! Replaces pure-domain logic in:
-//!   - `lib/paper/bib.py`
-//!   - `lib/paper/citations.py`
-//!   - `lib/paper/builds/citation_audit.py`
-//!   - `lib/paper/arxiv.py`
-//!   - `lib/paper/pdf_url.py`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -190,7 +190,7 @@ fn slice_chars_end(s: &str, start_byte: usize, max_chars: usize) -> usize {
     s.len()
 }
 
-/// Minimal, bounded BibTeX entry extraction (`lib/paper/bib.py::parse_entries`).
+/// Minimal, bounded BibTeX entry extraction (`packages/tofu-paper/src`).
 pub fn parse_bib_entries(text: &str, max_entries: usize) -> (Vec<BibEntry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut duplicates = Vec::new();
@@ -1215,7 +1215,7 @@ pub fn plan_insert_cite(
     }))
 }
 
-/// Source-level citation/reference audit (`lib/paper/builds/citation_audit.py`).
+/// Source-level citation/reference audit (`packages/tofu-paper/src`).
 pub fn audit_citations_from_texts(
     tex_files: &[(String, String)],
     bib_files: &[(String, String)],
@@ -1594,7 +1594,7 @@ pub fn extract_title_from_abs_html(body: &str) -> String {
     String::new()
 }
 
-// ── Direct PDF URL helpers (`lib/paper/pdf_url.py`) ────────────────────────
+// ── Direct PDF URL helpers (`packages/tofu-paper/src`) ────────────────────────
 
 pub fn looks_like_pdf_url(value: &Value) -> bool {
     let Some(s) = value.as_str() else {

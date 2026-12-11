@@ -1,5 +1,5 @@
 //! `_dump` / `_load` and the lossless projection storage codec
-//! (`operations_pkg/_common.py`, `projection_codec.py`).
+//! (`operations_pkg/_common`, `projection_codec`).
 
 use std::collections::{HashMap, HashSet};
 

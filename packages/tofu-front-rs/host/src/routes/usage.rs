@@ -1,10 +1,10 @@
 //! Native Rust handlers for per-API-key usage analytics reads
-//! (mirrors `routes/api_v1/usage.py` + `lib/usage_tracker.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-core-utils/src/cost_engine.rs`):
 //! - `GET` / `HEAD` `/api/v4/usage` (scope `usage`; `?key_id=` requires `admin`)
 //! - `GET` / `HEAD` `/api/v4/usage/summary` (scope `admin`)
 //!
 //! Dynamic fallthrough invariant:
-//! - Because Python's `lib/usage_tracker.py` buffers proxied API request/token
+//! - Because Python's `packages/tofu-core-utils/src/cost_engine.rs` buffers proxied API request/token
 //!   telemetry in memory for up to 30 seconds before flushing to
 //!   `data/config/usage.json`, these handlers serve directly from
 //!   `data/config/usage.json` whenever no authenticated API request has been

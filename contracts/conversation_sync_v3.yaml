@@ -2334,7 +2334,7 @@ components:
         usageComplete: {type: boolean}
         # Authoritative settled-cost snapshot, folded by the projection
         # authority from the turn's accumulated usage with the single
-        # lib.cost formula. The finish footer / cost popover read this
+        # tofu_core_utils::cost_engine formula. The finish footer / cost popover read this
         # top-level total; apiRounds stays the per-round breakdown ledger.
         cost: {$ref: '#/components/schemas/JsonObject'}
         apiRounds:

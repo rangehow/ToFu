@@ -2,9 +2,9 @@
 //! and one-hop deepen candidate scoring.
 //!
 //! Pure-Rust port of:
-//! - `tofu_search/search/quality.py`
-//! - `tofu_search/search/prefetch_gate.py`
-//! - `tofu_search/search/deepen.py` (pure link harvesting & scoring)
+//! - `tofu_search/search/quality`
+//! - `tofu_search/search/prefetch_gate`
+//! - `tofu_search/search/deepen` (pure link harvesting & scoring)
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -864,7 +864,7 @@ pub fn serp_status_rank(status: &str) -> u8 {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Pre-fetch relevance gate (`search/prefetch_gate.py`)
+//  Pre-fetch relevance gate (`search/prefetch_gate`)
 // ═══════════════════════════════════════════════════════
 
 /// Fail-open lexical overlap check (`prefetch_gate.should_fetch_result`).
@@ -906,7 +906,7 @@ pub fn partition_fetchable(
 }
 
 // ═══════════════════════════════════════════════════════
-//  One-hop deepen link harvesting & scoring (`search/deepen.py`)
+//  One-hop deepen link harvesting & scoring (`search/deepen`)
 // ═══════════════════════════════════════════════════════
 
 /// Harvest `- [anchor](https://url)` lines from `--- Page Links ---` sections

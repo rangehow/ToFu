@@ -1,5 +1,5 @@
 //! Retry, deadline, streaming and publication specifications of the client,
-//! mirrored from `tests/storage/test_storage_v2_client.py` and its neighbours.
+//! mirrored from `packages/tofu-storage-client/tests` and its neighbours.
 
 mod fake_daemon;
 

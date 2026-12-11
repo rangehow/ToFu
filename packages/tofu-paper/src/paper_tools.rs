@@ -1,7 +1,7 @@
 //! Paper tool execution planning, epoch assembly, result budgeting, usage metering,
-//! and runtime task field builders (`tools.py`, `agent_usage.py`, `*_runtime.py`).
+//! and runtime task field builders.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -145,9 +145,7 @@ pub(crate) fn format_with_commas(n: i64) -> String {
     out
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 fn tool_schema_name(schema: &Value) -> String {
     if let Some(obj) = schema.as_object() {
@@ -1859,7 +1857,7 @@ pub fn build_paper_tool_round_done(payload: &Value) -> PaperResult<Value> {
     }))
 }
 
-// ── Agent Usage Metering (`agent_usage.py`) ──────────────────────────────────
+// ── Agent Usage Metering (`agent_usage`) ──────────────────────────────────
 
 const USAGE_TEMPLATE_KEYS: &[(&str, &str)] = &[
     ("version", "str"),
@@ -2555,10 +2553,6 @@ pub fn build_paper_task_fields(payload: &Value) -> PaperResult<Value> {
         ))),
     }
 }
-
-/// Helper: sort `BTreeMap` copy for deterministic tests.
-#[allow(dead_code)]
-fn _btreemap_marker(_: BTreeMap<String, Value>) {}
 
 #[cfg(test)]
 mod tests {

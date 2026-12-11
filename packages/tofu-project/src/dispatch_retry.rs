@@ -11,12 +11,12 @@ use serde_json::{json, Value};
 use tofu_contracts::project_dispatch::tool_free_consultation_profile;
 
 use crate::{
-    deep_retire_part4::{
-        pd_repo_check_binding, pd_repo_check_conversation, pd_repo_check_live_request,
-        pd_repo_check_source_turn,
-    },
     dispatch_core::scope_validate_profile_rules,
-    dispatch_repo_core::{repo_admission_dict, repo_check_batches, repo_evidence_owner_matches},
+    dispatch_repo_core::{
+        pd_repo_check_binding, pd_repo_check_conversation, pd_repo_check_live_request,
+        pd_repo_check_source_turn, repo_admission_dict, repo_check_batches,
+        repo_evidence_owner_matches,
+    },
 };
 
 /// An authenticated chat principal. The caller classifies the principal at

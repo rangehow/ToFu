@@ -545,12 +545,9 @@ pub async fn run_stdio() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::model::PaginatedRequestParams;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    struct MockUpstream {
-        released: Arc<AtomicBool>,
-    }
+    struct MockUpstream;
 
     #[async_trait]
     impl Upstream for MockUpstream {
@@ -601,9 +598,7 @@ mod tests {
     #[tokio::test]
     async fn serves_build_read_and_release_end_to_end() {
         let released = Arc::new(AtomicBool::new(false));
-        let server = OverleafServer::new(Arc::new(MockUpstream {
-            released: Arc::clone(&released),
-        }));
+        let server = OverleafServer::new(Arc::new(MockUpstream));
         let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
         let server_handle = tokio::spawn(async move {
             let service = server.serve(server_transport).await.unwrap();

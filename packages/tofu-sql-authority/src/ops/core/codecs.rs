@@ -1,8 +1,8 @@
 //! Pure codecs and projections the core handlers apply at the storage
-//! boundary: `task_result_field_codec.py`, `task_event_codec.py`,
-//! `lib/task_replay/persistence_projection.py` (usage projection),
-//! `lib/event_envelope.py` (stamp/clock) and
-//! `lib/task_replay/request_inspector_projection.py`.
+//! boundary: `task_result_field_codec`, `task_event_codec`,
+//! `packages/tofu-turn-lifecycle/src` (usage projection),
+//! `packages/tofu-contracts/src/generated_events_v1.rs` (stamp/clock) and
+//! `packages/tofu-turn-lifecycle/src`.
 
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
@@ -14,7 +14,7 @@ use crate::codec;
 use crate::error::{OpResult, StorageError};
 use crate::json;
 
-/// `lib/storage/protocol.py::MAX_FRAME_BYTES`.
+/// `packages/tofu-storage-client/src`.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 fn zlib_level1(source: &[u8]) -> Vec<u8> {
@@ -35,7 +35,7 @@ fn zlib_exact(data: &[u8], expected: usize) -> Result<Vec<u8>, bool> {
     Ok(output)
 }
 
-// ── task_result_field_codec.py ───────────────────────────────────────────
+// ── task_result_field_codec ───────────────────────────────────────────
 
 pub const TASK_RESULT_FIELD_CODEC_KEY: &str = "_tofuTaskResultFieldCodec";
 const TASK_RESULT_FIELD_CODEC_VERSION: i64 = 1;
@@ -208,19 +208,19 @@ pub fn decode_task_result_fields(value: Value, fields: Option<&[&str]>) -> Resul
     })
 }
 
-/// `_records.py::_encoded_task_result_document`.
+/// `_records::_encoded_task_result_document`.
 pub fn encoded_task_result_document(value: &Value) -> OpResult<Vec<u8>> {
     encode_task_result_document(value)
         .map_err(|_| StorageError::protocol("Task result storage encoding is invalid").into())
 }
 
-/// `_records.py::_hydrated_task_result_value`.
+/// `_records::_hydrated_task_result_value`.
 pub fn hydrated_task_result_value(value: Value, fields: Option<&[&str]>) -> OpResult<Value> {
     decode_task_result_fields(value, fields)
         .map_err(|_| StorageError::new("database_integrity", "Stored task result field encoding is invalid").into())
 }
 
-// ── task_event_codec.py ──────────────────────────────────────────────────
+// ── task_event_codec ──────────────────────────────────────────────────
 
 pub const TASK_EVENT_COMPRESSION_MIN_BYTES: usize = 64 * 1024;
 const MAX_DECODED_TASK_EVENT_BYTES: usize = MAX_FRAME_BYTES;
@@ -290,7 +290,7 @@ pub fn decode_task_event_payload(value: &crate::session::SqlValue) -> Result<Vec
     })
 }
 
-// ── persistence_projection.py (usage projection) ─────────────────────────
+// ── persistence_projection (usage projection) ─────────────────────────
 
 const USAGE_TRANSIENT_KEYS: [&str; 3] = ["_wire_fp", "_wire_static", "_wire_routing"];
 const API_ROUND_FIELDS: [&str; 2] = ["apiRounds", "_continueApiRounds"];
@@ -354,7 +354,7 @@ pub fn project_usage_container(container: &Value) -> Option<Value> {
     projected.map(Value::Object)
 }
 
-// ── event_envelope.py ────────────────────────────────────────────────────
+// ── event_envelope ────────────────────────────────────────────────────
 
 const EVENT_FORMAT_VERSION: i64 = 1;
 
@@ -392,7 +392,7 @@ pub fn execution_event_time_ms(payload: &Value, fallback_ms: i64) -> Result<i64,
     Ok(timestamp)
 }
 
-// ── request_inspector_projection.py ──────────────────────────────────────
+// ── request_inspector_projection ──────────────────────────────────────
 
 /// `generated_request_inspector_projection.PROJECTION`.
 pub const REQUEST_INSPECTOR_PROJECTION: &str = "request-inspector/v1";

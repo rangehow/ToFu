@@ -1,4 +1,4 @@
-//! Process-held exclusive project lease (`lib/storage/preflight.py::ProjectLease`).
+//! Process-held exclusive project lease (`packages/tofu-storage-client/src`).
 //!
 //! Shared between the resident `serve` authority and the offline SQLite
 //! maintenance CLI commands (`status`, `preflight`, `backup`, `baseline`,
@@ -157,7 +157,7 @@ fn assert_server_owner_is_parent(data_dir: &Path, expected_parent_pid: Option<i3
 }
 
 /// `ProjectLease`: process-held exclusive OS lock plus atomic auditable stamp
-/// and credential-free diagnostic locator (`lib/storage/preflight.py`).
+/// and credential-free diagnostic locator (`packages/tofu-storage-client/src`).
 pub struct ProjectLease {
     lock: File,
     lease_path: PathBuf,

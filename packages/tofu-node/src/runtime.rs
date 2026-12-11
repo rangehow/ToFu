@@ -1,6 +1,6 @@
 //! Demand-driven execution state, outboxes and negotiated replay deadlines.
 //!
-//! Port of `lib/desktop_agent/_runtime.py`. Every admitted command runs at
+//! Port of `packages/tofu-node/src`. Every admitted command runs at
 //! once on its own thread: there is no worker pool and nothing sized from the
 //! CPU or memory. `execution_slots` is the contract's advisory poll window
 //! (`command_batch`), never an admission permit. Outbox limits describe one

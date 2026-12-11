@@ -1599,7 +1599,7 @@ async fn build_portfolio_state(
         is_first_page = false;
     }
 
-    // Counts use open_items + first_page_closed (mirrors routes/api_v1/router.py).
+    // Counts use open_items + first_page_closed (mirrors packages/tofu-front-rs/host/src/routes).
     let mut proposed = 0usize;
     let mut started = 0usize;
     let mut delivered = 0usize;
@@ -1882,13 +1882,113 @@ fn observed_delegated_action(routes: &NativeRoutes, record: &Map<String, Value>)
             .and_then(Value::as_f64)
             .zip(outcome.get("settledAt").and_then(Value::as_f64))
             .is_some_and(|(ready, settled)| ready >= settled);
-    tofu_core_utils::ops_state::la_observed_restart(
+    observed_restart_outcome(
         &accepted,
         &outcome,
         process_boot_ts(),
         process_boot_id(),
         served,
     )
+}
+
+fn valid_restart_timestamp(v: Option<&Value>) -> Option<f64> {
+    let val = v?;
+    if val.is_boolean() {
+        return None;
+    }
+    let f = val.as_f64()?;
+    f.is_finite().then_some(f)
+}
+
+fn observed_restart_outcome(
+    accepted: &Value,
+    outcome: &Value,
+    boot_ts: f64,
+    boot_id: &str,
+    worker_served_since: bool,
+) -> Value {
+    use tofu_core_utils::pycompat::{py_str, py_truthy};
+
+    let Some(acc) = valid_restart_timestamp(Some(accepted)) else {
+        return Value::Null;
+    };
+    let kind = outcome.get("outcome").and_then(Value::as_str).unwrap_or("");
+    if kind == "refused" {
+        let msg = outcome
+            .get("message")
+            .map(py_str)
+            .unwrap_or_else(|| "None".into());
+        let stage_part = match outcome.get("stage") {
+            Some(v) if py_truthy(v) => format!(" (stage: {})", py_str(v)),
+            _ => String::new(),
+        };
+        return json!({
+            "status": "failed",
+            "code": "restart_refused_by_manager",
+            "detail": format!(
+                "The server manager refused the restart before stopping the server, \
+                 which keeps serving: {msg}{stage_part}"
+            ),
+        });
+    }
+    if kind == "paused" {
+        let msg = outcome
+            .get("message")
+            .map(py_str)
+            .unwrap_or_else(|| "None".into());
+        return json!({
+            "status": "failed",
+            "code": "restart_recovery_paused",
+            "detail": format!(
+                "The old server stopped, but its replacement failed to start repeatedly and the \
+                 server manager paused recovery; an explicit restart is needed: {msg}"
+            ),
+        });
+    }
+    if matches!(kind, "started" | "retrying" | "deferred") {
+        return Value::Null;
+    }
+    let mut unclean = String::new();
+    if let Some(closes) = outcome.get("uncleanCloses").and_then(Value::as_array) {
+        for close in closes {
+            let svc = close
+                .get("service")
+                .map(py_str)
+                .unwrap_or_else(|| "None".into());
+            let det = close
+                .get("detail")
+                .map(py_str)
+                .unwrap_or_else(|| "None".into());
+            unclean.push_str(&format!(
+                " It replaced the {svc} host after an unclean close ({det}); \
+                 the successor recovered it as after a crash."
+            ));
+        }
+    }
+    if boot_ts > acc {
+        return json!({
+            "status": "completed",
+            "code": Value::Null,
+            "detail": format!(
+                "The server restarted: generation {boot_id} booted after the handover.{unclean}"
+            ),
+        });
+    }
+    if kind == "spawned" && worker_served_since {
+        let pid = outcome
+            .get("workerPid")
+            .map(py_str)
+            .unwrap_or_else(|| "None".into());
+        return json!({
+            "status": "completed",
+            "code": Value::Null,
+            "detail": format!(
+                "The server restarted: the manager\u{2019}s replacement worker \
+                 (pid {pid}) serves; this host was kept running.{unclean}"
+            ),
+        });
+    }
+    Value::Null
 }
 
 /// Apply an observed restart settlement to a stored action record.

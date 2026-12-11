@@ -1,5 +1,5 @@
 //! Accepted conversation execution identity and capability policy, ported from
-//! `lib/conversation_sync/execution_identity.py`.
+//! `packages/tofu-conversation-sync/src`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

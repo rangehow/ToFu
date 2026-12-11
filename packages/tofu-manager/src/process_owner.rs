@@ -1,4 +1,4 @@
-//! Kernel-proved process-incarnation exit evidence (`lib/process_owner.py`).
+//! Kernel-proved process-incarnation exit evidence (`packages/tofu-process-identity/src`).
 //!
 //! Responsibility: verify that a reported process incarnation in the local
 //! `(host, boot, pid_namespace)` era has exited according to `/proc/<pid>/stat`,

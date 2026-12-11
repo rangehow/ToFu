@@ -1,4 +1,4 @@
-//! The SQLite backend (`adapters/sqlite.py::SQLiteBackend`): one ordered
+//! The SQLite backend (`adapters/sqlite::SQLiteBackend`): one ordered
 //! physical writer, demand-created query-only readers, caller deadlines,
 //! a per-transaction watchdog and exactly-once command receipts.
 //!

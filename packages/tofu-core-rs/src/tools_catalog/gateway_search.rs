@@ -3,7 +3,7 @@
 //! `normalize_schema_value`, `normalize_unified_execute_payload`,
 //! `normalize_gateway_call`, `normalize_execute_request`).
 //!
-//! Mirrors the search & call-normalization half of `lib/tools/gateway.py`.
+//! Mirrors the search & call-normalization half of `packages/tofu-core-rs/src/tools_catalog`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;

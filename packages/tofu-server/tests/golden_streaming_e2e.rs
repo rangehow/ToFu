@@ -1,11 +1,11 @@
 //! Cross-layer full-stack Rust-to-Frontend Golden E2E contract suite.
 //!
 //! Runs the REAL production execution & projection stack in-process:
-//!   `session::run_with_runtime` + `ProductionToolPort` + `LiveProjection`
-//!   + `StorageV2DurableStore`
-//!   -> REAL `tofu-db` authority (plus `tofu-sql-authority` parity check)
-//!   -> REAL `tofu-front-host` (`NativeRoutes` `/sync` + `/turns/{turnId}`
-//!      + `/tool-results/{roundIndex}` and `ConversationSse` `/events`)
+//! `session::run_with_runtime`, `ProductionToolPort`, `LiveProjection`,
+//! and `StorageV2DurableStore` -> REAL `tofu-db` authority (plus
+//! `tofu-sql-authority` parity check) -> REAL `tofu-front-host`
+//! (`NativeRoutes` `/sync` + `/turns/{turnId}` and
+//! `/tool-results/{roundIndex}` and `ConversationSse` `/events`).
 //!
 //! Covers all 6 real-user streaming & projection scenarios and either updates
 //! (`TOFU_UPDATE_STREAMING_GOLDEN=1`) or drift-checks the committed golden
@@ -831,7 +831,7 @@ impl GoldenNormalizer {
                 format!("127.0.0.1:{GOLDEN_WEB_PORT}"),
             ));
         }
-        exact.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        exact.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
         Self {
             exact_replacements: exact,
             hex32_map: BTreeMap::new(),

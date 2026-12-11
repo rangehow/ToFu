@@ -12,7 +12,7 @@
 //! any regression in the cold path fails CI without a wall-clock assertion,
 //! and every cold-path optimization must ratchet the ceilings downward.
 //! Wall-clock latency per open is environment-specific and stays in the
-//! `scripts/tofudb_perf_compare.py` cold-read phase (measurement, not a gate).
+//! `packages/tofu-xtask/src` cold-read phase (measurement, not a gate).
 
 use std::io;
 use std::path::Path;

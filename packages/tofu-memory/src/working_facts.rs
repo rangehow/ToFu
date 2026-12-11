@@ -2,7 +2,7 @@
 //! freshness status projection, dependency assessment, seal pruning, and consumer
 //! revision-range state machine.
 //!
-//! Pure-Rust owner replacing pure logic in `lib/memory/working_facts/`.
+//! Pure-Rust owner replacing pure logic in `packages/tofu-memory/src/working_facts/`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 

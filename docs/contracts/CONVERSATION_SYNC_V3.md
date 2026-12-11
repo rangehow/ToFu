@@ -262,14 +262,14 @@ recorded reason rather than an empty pane that looks like a slow load. A
 successful snapshot clears that failure. The cold-open probe and its before /
 after numbers live in Git history
 
-Verify `test_conversation_sync_diagnostic_payload.py`,
-`test_conversation_stream_heartbeat.py`, `conversation-sync.test.ts`, and
+Verify `test_conversation_sync_diagnostic_payload`,
+`test_conversation_stream_heartbeat`, `conversation-sync.test.ts`, and
 `conversation-activity.test.ts`, alongside Inspector wire/detail and stream
 ownership tests.
 
 ```text
 generated command DTO
-  → routes/conversation_sync_v3.py
+  → packages/tofu-front-rs/host/src/routes/conversations.rs
   → ConversationTurnCommandService
   → turn lifecycle + semantic storage operation
   → turn/attempt/change rows in one transaction
@@ -432,10 +432,10 @@ common owners.
 | Contract generation | `scripts/` |
 | HTTP/auth adapter | `packages/tofu-front-rs/host/src/routes/` |
 | Command policy | `packages/tofu-conversation-sync/` |
-| Proposed-plan and execution-handoff documents | lib/plan_contract.py |
+| Proposed-plan and execution-handoff documents | packages/tofu-turn-lifecycle/src |
 | Snapshot/replay service | `packages/tofu-conversation-sync/` |
 | Repository protocol | `packages/tofu-conversation-sync/` |
-| Atomic durable operations | `packages/tofu-sql-authority/` (facade over `_turns_{core,read,write,lifecycle,events,branch}.py`) |
+| Atomic durable operations | `packages/tofu-sql-authority/` (`packages/tofu-sql-authority/src/ops/turns/`) |
 | Post-commit wake | `packages/tofu-conversation-sync/` |
 | Browser cursor/SSE/recovery | `frontend/src/core/conversation-sync.ts` |
 | Browser page-wide stream transport | `frontend/src/core/conversation-event-multiplexer.ts` |
@@ -750,8 +750,8 @@ status, command, result preview, and truncation flag. Finished does not imply
 exit success. Queue membership means delivery is not yet confirmed. Model-facing
 content remains unchanged; the browser renders typed evidence instead of its
 notification wrapper. Both queue-list and snapshot readers use the shared pure
-lib/background_command_projection.py projection. Specs include
-`test_background_completion_queue_projection.py` and `test_background_completion_ui.py`.
+packages/tofu-core-rs/src/engine/tools/command_background_wake.rs projection. Specs include
+`test_background_completion_queue_projection` and `test_background_completion_ui`.
 New completion rows have passive `background_receipt` kind and never start a
 Turn individually. Earlier `workflow_step` completion rows remain readable and
 are skipped by ordinary dispatch after an upgrade. Once every command for the
@@ -791,20 +791,20 @@ excess twins stay in the bounded inbox, backed by durable queue rows. Successful
 commit clears only that batch and fences late twins. Missing rows are safe on
 replay; old receipts without queue identity never authorize inferred deletion.
 Provider consumption itself is not transactional: crash before the authority
-commit may still redeliver. Specs: `test_background_delivery_receipt.py`,
-`test_background_delivery_ui.py` and `test_queue_injection_ack.py`.
+commit may still redeliver. Specs: `test_background_delivery_receipt`,
+`test_background_delivery_ui` and `test_queue_injection_ack`.
 
 A pending background completion does not block immediate user insertion: a
 `steer` submission commits its own injection on the live Turn and leaves the
 completion's durable queue row and inbox twin pending. The API boundary is
-covered by `test_conversation_command_inject_mode.py`.
+covered by `test_conversation_command_inject_mode`.
 
 A steer carries text only, so a message's `replyQuotes` travel inside it: each
 quote becomes a Markdown block quote before the content, in both the delivered
 inbox value and the committed injection preview (a queued Turn keeps
 `replyQuotes` on its projection instead). A quoted answer to a question the
 model asked therefore reaches a live turn with its question. Covered by
-`test_conversation_steer_reply_quotes.py`.
+`test_conversation_steer_reply_quotes`.
 
 When hydrating a lane-busy conflict fails with a storage error, preserve the
 typed storage failure and its retry contract at the HTTP boundary (temporary
@@ -826,7 +826,7 @@ whenever the busy Turn itself fits and reads no history older than it.
 Alternatives: a multi-Turn or byte-windowed page needs a page size or byte
 budget that nothing here defines; naming the busy Turn in the `turn_in_progress`
 refusal would remove the walk but changes both authorities' error contract.
-Covered by `test_steer_live_attempt_target.py` on both authorities.
+Covered by `test_steer_live_attempt_target` on both authorities.
 
 A steer command is delivered once per conversation. A resend of a command this
 conversation already holds (an identical retry, or the same command id with
@@ -848,8 +848,8 @@ it); trusting the receipt alone (it outlives its record, and the message would
 be lost); reading the lane's history on every closed window (engines
 predating the literal give no other signal; that reads a long conversation for
 each late steer, so they rely on the live Turn's record). Covered by
-`test_conversation_command_inject_mode.py` and, on both authorities,
-`test_steer_live_attempt_target.py`.
+`test_conversation_command_inject_mode` and, on both authorities,
+`test_steer_live_attempt_target`.
 
 
 The v3 queue-cancel command also accepts pending background completion rows
@@ -858,7 +858,7 @@ and no deleted Turns, and atomically publishes `removedQueueIds` for replay.
 Already-leased delivery conflicts rather than claiming to stop dispatched work.
 After commit, the application removes/fences the process-local inbox twin;
 completed command execution evidence and unrelated queued inputs are preserved.
-Specs: `test_background_completion_cancel.py`.
+Specs: `test_background_completion_cancel`.
 
 Completion publication retries transient storage errors at most three times
 with a frozen payload and owner/conversation/command-derived queue identity.
@@ -1605,7 +1605,7 @@ or non-finite values; transport optimization never silently changes evidence.
 **Decision:** move finite encoding to its existing worker boundary, with joined
 cancellation. **Alternatives rejected:** eager frame pre-encoding retains replay
 backlogs; abandoning a cancelled encoder releases borrowed DTOs too early;
-increasing poll frequency creates more work. Specs: `test_conversation_sync_encoding.py`
+increasing poll frequency creates more work. Specs: `test_conversation_sync_encoding`
 and stream ownership/setup tests. Synthetic encoder microbenchmarks exclude
 storage/proxy/browser time and do not certify production RTT improvement.
 Dynamic responses are still compressed off the serving loop by the profile-aware HTTP compression policy
@@ -1687,7 +1687,7 @@ tracing. On Python 3.12.13, a controlled before/after run scheduled 10,000 → 1
 wake callbacks, with peak traced allocation 2,403,333 → 804 bytes and hint
 publication 82.053 → 35.286 ms. These are instrumented microbenchmark samples,
 not end-to-end conversation latency or storage-capacity acceptance results.
-`test_conversation_sync_wake_budget.py` covers blocked-loop concurrent bursts,
+`test_conversation_sync_wake_budget` covers blocked-loop concurrent bursts,
 token consumption/rearming, timeout, cancellation, and exact close cleanup.
 
 ### Hot-path event storage (2026-09-21)
@@ -1834,7 +1834,7 @@ tool loop erased the only transcript marker of an archived context while
 keeping display-filtered tool rows (a sampled three-hour Turn folded 541 rows,
 kept 96 hidden tool rows and dropped its single receipt). **Decision:** a full
 window evicts the oldest row of the lowest rank in
-lib/turn_activity_timeline.py::_eviction_rank: routine info status/model
+packages/tofu-core-utils/src/turn_timeline.rs: routine info status/model
 beats, then the other display-filtered info rows, then rendered warnings, then
 errors and failed/switched outcomes, and compaction receipts (with the
 `compacting` beat they replace) last. The row/byte bounds and `droppedCount`
@@ -2011,11 +2011,11 @@ so the change ships only as a certified tree and engine pair.
 
 Specs:
 
-- `test_conversation_sync_cursor_identity.py`: real crash restore and reuse,
+- `test_conversation_sync_cursor_identity`: real crash restore and reuse,
   native reconnect, clean restart and a pre-deploy cursor, on both authorities;
-- `test_conversation_sync_lineage.py`: every decision, plus a restart under a
+- `test_conversation_sync_lineage`: every decision, plus a restart under a
   live stream;
-- `test_conversation_change_storage.py`: an AttemptEvent change replaced in the
+- `test_conversation_change_storage`: an AttemptEvent change replaced in the
   same millisecond after a restored durable point resets its cursor (SQL);
 - the native `turn_sync_lineage_tests.rs`, the same replacement included;
 - the `replay lineage` cases in `frontend/src/core/conversation-sync.test.ts`.
@@ -2049,10 +2049,10 @@ the same-read digest makes unnecessary; comparing cursor strings in the
 browser at publication would refuse every page read across a clean restart,
 whose epoch differs although its lineage does not, and break cursor opacity.
 
-Specs: `test_conversation_sync_cursor_identity.py`
+Specs: `test_conversation_sync_cursor_identity`
 (`test_a_history_page_never_answers_a_replica_of_a_replaced_lineage`, real
 restore on both authorities, and the clean-restart guard),
-`test_conversation_sync_lineage.py` (every history decision),
+`test_conversation_sync_lineage` (every history decision),
 `turn_sync_lineage_tests.rs`
 (`a_history_page_names_the_digest_of_the_change_at_its_anchor`) and the
 `replay lineage` history cases in `frontend/src/core/conversation-sync.test.ts`.
@@ -2445,7 +2445,7 @@ whether the catalog carries it, and which modules write server-authored keys.
 `_applySettingsToConv(conv, settings, projection)` lets only `full` snapshot
 settings clear `clearWhenAbsent` keys; `partial` catalog rows and command
 echoes never clear state they do not carry. Private keys remain owned by
-`settings_policy.py` and may not enter the contract. **Rejected:** a generated
+`settings_policy` and may not enter the contract. **Rejected:** a generated
 TypeScript type alone cannot check the retained JavaScript adopter or the
 Python resolver; deriving the vocabulary from the resolver would hide
 server-authored keys; keeping dead keys for compatibility keeps shipping state
@@ -2520,7 +2520,7 @@ unconditional kernel scratch allocation changes SDK contracts; guessing the last
 active project risks foreign writes. Filesystem isolation remains cooperative,
 not an opaque-program sandbox. Narrow tests cover accepted/replayed bindings,
 SDK pass-through, owner/conversation separation, symlink refusal and cache loss:
-`test_automatic_workspace.py`, `test_conversation_commands_v3.py` and the
+`test_automatic_workspace`, `test_conversation_commands_v3` and the
 workspace browser journey.
 
 Resource/lifecycle evidence (2026-10-10, synthetic Linux temporary filesystem):

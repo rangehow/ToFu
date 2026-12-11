@@ -1,4 +1,4 @@
-//! Summary failure validation & classification (`_summary_failure.py`).
+//! Summary failure validation & classification (`_summary_failure`).
 
 use serde_json::{json, Map, Value};
 

@@ -1,10 +1,10 @@
-//! Curated MCP catalog facts (`lib/mcp/registry.py`, the Python oracle):
+//! Curated MCP catalog facts (`packages/tofu-mcp/src`, the Python oracle):
 //! the build edition predicate and the catalog filter it drives.
 //!
 //! The entries come from the binding (`mcp.registry_catalog`, the oracle's
 //! `CATALOG` after `_reload_catalog_if_changed`) rather than a generated copy:
 //! `CATALOG` is not a static literal — installed bundles extend it from their
-//! `mcp_catalog/*.json` at import, and an edit of `registry.py` hot-reloads it
+//! `mcp_catalog/*.json` at import, and an edit of `registry` hot-reloads it
 //! in the running process — so a frozen artifact would drift from both.
 //! The edition is decided here, from the same environment variable the oracle
 //! reads once at import.
@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 /// The environment variable the oracle's `_OPENSOURCE_BUILD` reads.
 pub const OPENSOURCE_BUILD_ENV: &str = "TOFU_OPENSOURCE_BUILD";
 /// The edition when the variable is unset; an opensource export bakes `"1"`
-/// here, like the oracle's `_OPENSOURCE_BUILD` default (export_pkg/_sanitize.py).
+/// here, like the oracle's `_OPENSOURCE_BUILD` default (export_pkg/_sanitize).
 pub const OPENSOURCE_BUILD_DEFAULT: &str = "1";
 
 /// `_OPENSOURCE_BUILD` of a given environment value.
@@ -119,7 +119,7 @@ mod tests {
         for value in ["", "0", "no", "enabled"] {
             assert!(!opensource_build_from(Some(value)), "{value}");
         }
-        // The oracle defaults TOFU_OPENSOURCE_BUILD to "1" (lib/mcp/registry.py).
+        // The oracle defaults TOFU_OPENSOURCE_BUILD to "1" (packages/tofu-mcp/src).
         assert!(opensource_build_from(None));
     }
 }

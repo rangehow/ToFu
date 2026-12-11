@@ -8,7 +8,7 @@
 use std::cmp::Ordering;
 
 use crate::chars;
-use crate::py_tables::{DECIMAL, IGNORECASE_EXTRA};
+use crate::unicode_re_tables::{DECIMAL, IGNORECASE_EXTRA};
 
 /// `re` `\d` for `str` patterns.
 pub fn is_decimal(c: char) -> bool {

@@ -1,4 +1,4 @@
-//! Canonical target and receipt contract (`lib/browser/content_contract.py`).
+//! Canonical target and receipt contract (`packages/tofu-browser/src`).
 
 use serde_json::{json, Value};
 use std::collections::HashSet;

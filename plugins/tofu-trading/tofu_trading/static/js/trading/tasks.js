@@ -99,7 +99,7 @@
           if (!data || stopped) return;
           
           // ★ FIX: Check for error response body (e.g. {error: "Task not found"} OR
-          //   typed envelope dict from routes/trading_simulator.py).
+          //   typed envelope dict from packages/tofu-front-rs/host/src/routes/trading.rs).
           if (data.error && !data.status) {
             var _emsg = (typeof errorEnvelopeMessage === 'function')
               ? (errorEnvelopeMessage(data.error)

@@ -1,5 +1,5 @@
 //! Browser-capture policy, credential redaction, shape inference, and accepted-response diagnostics
-//! (`lib/browser/network_evidence.py`).
+//! (`packages/tofu-browser/src`).
 
 use regex::Regex;
 use serde_json::{json, Map, Value};

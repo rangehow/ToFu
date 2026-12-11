@@ -2,7 +2,6 @@
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -66,11 +65,7 @@ pub fn validate_ext(name: &str) -> CoreUtilsResult<String> {
     Ok(ext.to_string())
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}
+pub use tofu_bytes_util::sha256_hex;
 
 pub fn write_bytes_atomic(dest: &Path, data: &[u8]) -> std::io::Result<()> {
     let parent = dest

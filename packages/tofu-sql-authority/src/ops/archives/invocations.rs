@@ -1,6 +1,6 @@
-//! `operations_pkg/_invocations.py`: immutable child birth evidence in the
+//! `operations_pkg/_invocations`: immutable child birth evidence in the
 //! task-result authority, with a private port of
-//! `operations_pkg/_worker_jobs.py::_require_conversation_publication_claim`
+//! `operations_pkg/_worker_jobs::_require_conversation_publication_claim`
 //! (shared owner: worker_jobs).
 
 use serde_json::{json, Map, Value};

@@ -1,5 +1,5 @@
 //! One `/api/push` socket's outbound lanes: port of `PushClient`
-//! (`lib/agent_core/push.py`).
+//! (`packages/tofu-core-rs/src`).
 //!
 //! - control lane (`enqueue_control`: pongs) is drained first, then the
 //!   correlated RPC lane (`enqueue_rpc`), then the FIFO event backlog;
@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 pub type Stream = (String, String);
 
 /// `TOFU_PUSH_EVENT_QUEUE_CAPACITY` resolution of
-/// `lib/agent_core/push_policy.py::resolve_push_event_queue_capacity`: an
+/// `packages/tofu-core-rs/src`: an
 /// explicit override is clamped to 64..=16384; the default is the envelope
 /// maximum. A `retention` bound on reconstructible transport data.
 pub fn resolve_event_queue_capacity(override_value: Option<&str>) -> usize {

@@ -1,8 +1,8 @@
 //! The Rust request path reproduces Python's sealed wire bytes, URL and
 //! headers for every route case of `tests/fixtures/wire_golden.json`
 //! (generated from `build_body` + `prepare_request` by
-//! `scripts/gen_wire_golden.py`). The full recorded corpus is compared by
-//! `benchmarks/harness_perf/byte_identity.py --rust`.
+//! `packages/tofu-xtask/src`). The full recorded corpus is compared by
+//! `benchmarks/harness_perf/byte_identity --rust`.
 
 use base64::Engine as _;
 use serde_json::{json, Value};

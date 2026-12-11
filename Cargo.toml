@@ -75,6 +75,14 @@ uuid = "1"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+[workspace.lints.clippy]
+# Allow only signature/threshold lints that conflict with HTTP route handler
+# arity and structured RouteError envelopes; keep all correctness, style,
+# performance, dead-code, and MSRV lints enabled.
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"
+
 [profile.release]
 # Parallel codegen without cross-crate LTO keeps local and managed server
 # rebuilds fast (~20-45s instead of 7+ min) while preserving full opt-level=3

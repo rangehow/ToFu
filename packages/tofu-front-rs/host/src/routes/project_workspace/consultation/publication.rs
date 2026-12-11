@@ -166,7 +166,7 @@ async fn submit(ctx: &Dispatch<'_>, input: &Map<String, Value>) -> Result<Value,
         false,
         false,
     );
-    tofu_project::deep_retire_core::pd_svc_validate_publish_precheck(
+    tofu_project::dispatch_core::pd_svc_validate_publish_precheck(
         &view_before,
         &json!(result),
         Some(checkpoint),

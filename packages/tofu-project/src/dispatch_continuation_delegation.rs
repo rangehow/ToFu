@@ -1,24 +1,19 @@
-//! Pure-Rust `lib/project_dispatch/` delegation & continuation state machines:
-//! - `delegation.py`
-//! - `continuation.py`
+//! Pure-Rust project dispatch delegation & continuation state machines:
+//! - `delegation`
+//! - `continuation`
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::dispatch_core::canonical_compact_json;
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 // ═══════════════════════════════════════════════════════════════════
-//  Delegation (`delegation.py`)
+//  Delegation (`delegation`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn del_resolve_model_candidates(
@@ -494,7 +489,7 @@ pub fn del_original_granter(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Continuation (`continuation.py`)
+//  Continuation (`continuation`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub const CONTINUATION_BRIEF_MARK: &str =
@@ -977,6 +972,44 @@ pub fn cont_assemble_proposal_brief(
         None => brief.push_str(&cont_instruction(asks_human)),
     }
     brief.chars().take(4096).collect()
+}
+
+pub fn pd_cont_witness_phase(
+    states: &[Value],
+    withdrawn_reasons: &[String],
+    has_withdrawn_prereq: Option<bool>,
+) -> Value {
+    let withdrawn_set: HashSet<&str> = withdrawn_reasons.iter().map(String::as_str).collect();
+    if states.iter().any(|s| {
+        s.get("status").and_then(Value::as_str) == Some("invalid")
+            && s.get("reason")
+                .and_then(Value::as_str)
+                .map(|r| withdrawn_set.contains(r))
+                .unwrap_or(false)
+    }) {
+        return json!({"phase": "blocked"});
+    }
+    let statuses: HashSet<&str> = states
+        .iter()
+        .filter_map(|s| s.get("status").and_then(Value::as_str))
+        .collect();
+    let has_other = statuses
+        .iter()
+        .any(|s| !matches!(*s, "ready" | "waiting_review" | "waiting_delivery"));
+    if has_other {
+        match has_withdrawn_prereq {
+            None => return json!({"phase": "need_prereq_check"}),
+            Some(true) => return json!({"phase": "blocked"}),
+            Some(false) => {}
+        }
+    }
+    if statuses.iter().all(|s| *s == "ready") {
+        json!({"phase": "ready"})
+    } else if !has_other {
+        json!({"phase": "blocked"})
+    } else {
+        json!({"phase": "unknown"})
+    }
 }
 
 #[cfg(test)]

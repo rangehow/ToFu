@@ -107,8 +107,8 @@ async function readViteAuthoringDigest() {
  * entry's gzip size stays under a ratcheted ceiling so an unbounded bundle
  * regression fails the build rather than slipping through unchecked. This is
  * deliberately lean — a single first-paint guard, not the full budget
- * framework (scripts/frontend_budget.py); that broader suite stays opt-in via
- * its own CI target. The ceiling is overridable via TOFU_BUILD_MAIN_MAX_KIB.
+ * framework; broader budget checks stay opt-in via their own CI target. The
+ * ceiling is overridable via TOFU_BUILD_MAIN_MAX_KIB.
  * 622 (from 620, 2026-11-13): the office world became the default landing, so
  * first paint now carries the lazy world-loader entry and the office-facts
  * client (the office itself stays a lazy chunk). 623 (2026-11-14): cross-tab
@@ -135,7 +135,7 @@ const BUILD_MAIN_MAX_KIB = Math.max(1,
 
 /* Owner decision 2026-11-27: a restart must never be refused because the
  * startup graph crossed this ceiling. Automatic artifact preparation
- * (`serverctl.py prepare-frontend`, used by the in-app restart and the
+ * (`tofu ctl prepare-frontend`, used by the in-app restart and the
  * post-landing refresh) builds with TOFU_FRONTEND_BUDGET_POLICY=report: the
  * complete, validated, canary-passing graph is published and the overage is
  * reported as TOFU_BUNDLE_BUDGET_VIOLATION, while an explicit
@@ -213,7 +213,7 @@ async function runBundleBudget(manifest, artifactDir) {
 /** An explicit Playwright Node, or this process's binary when it really is
  *  Node. Empty means "let Playwright resolve its own driver", the correct
  *  fallback when ``process.execPath`` is a loader wrapper instead of Node. */
-/** Mirrors ``EXIT_CHROMIUM_UNAVAILABLE`` in scripts/frontend_bundle_canary.py. */
+/** Mirrors ``EXIT_CHROMIUM_UNAVAILABLE`` in scripts/frontend_bundle_canary.mjs. */
 const CANARY_EXIT_CHROMIUM_UNAVAILABLE = 69;
 
 /** A missing host prerequisite, reported as one message, not a stack trace. */

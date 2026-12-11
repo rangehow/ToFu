@@ -1,6 +1,6 @@
 //! Process execution: `desktop_run_command` and the streamed command runner
-//! that `project_run_command` shares (port of `lib/desktop_agent/_exec.py`
-//! and its supervisor `lib/paper/builds/process_worker.py`).
+//! that `project_run_command` shares (port of `packages/tofu-node/src`
+//! and its supervisor `packages/tofu-paper/src`).
 //!
 //! Every command runs under a supervisor: this same binary re-executed as
 //! `tofu node __supervise`, in its own session. The node holds the write end
@@ -1632,7 +1632,7 @@ mod tests {
 
     #[test]
     fn literal_simple_command_matches_python() {
-        // Expected values produced by lib/desktop_agent/_exec.py.
+        // Expected values produced by packages/tofu-node/src.
         assert_eq!(literal_simple_command("ls -la"), words(&["ls", "-la"]));
         assert_eq!(literal_simple_command("echo hi"), None);
         assert_eq!(literal_simple_command("a=b ls"), None);

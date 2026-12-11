@@ -1,6 +1,6 @@
 //! Paper build cache, host/desktop document binding, source scanning, proposal
 //! orchestration, SyncTeX normalization, bundle verification, archive path safety,
-//! and process/PDF-validation helpers (`lib/paper/builds/*.py`, `lib/paper/archive.py`).
+//! and process/PDF-validation helpers (`packages/tofu-paper/src/builds/*.py`, `packages/tofu-paper/src`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -173,7 +173,7 @@ fn mtime_ns(path: &Path) -> u128 {
         .unwrap_or(0)
 }
 
-/// Recursive regular non-symlink size (mirrors `cache.py:_size`).
+/// Recursive regular non-symlink size (mirrors `cache:_size`).
 fn dir_size_regular_nosymlink(dir: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
@@ -375,7 +375,7 @@ fn is_tex_suffix(p: &Path) -> bool {
     matches!(path_ext_lower(p).as_str(), ".tex" | ".ltx")
 }
 
-// ── Group 4A: Cache ops (`builds/cache.py`) ───────────────────────────────
+// ── Group 4A: Cache ops (`builds/cache`) ───────────────────────────────
 
 /// Op: `build_cache_validate_paths`
 pub fn build_cache_validate_paths(payload: &Value) -> PaperResult<Value> {
@@ -759,7 +759,7 @@ pub fn build_cache_apply_viewer_op(payload: &Value) -> PaperResult<Value> {
     }))
 }
 
-// ── Group 4B: Service & Identity ops (`builds/service.py`) ────────────────
+// ── Group 4B: Service & Identity ops (`builds/service`) ────────────────
 
 /// Op: `build_identity_hash`
 pub fn build_identity_hash(payload: &Value) -> PaperResult<Value> {
@@ -1372,7 +1372,7 @@ pub fn check_locate_artifacts(payload: &Value) -> PaperResult<Value> {
     Ok(json!({"ready": true, "empty_result": empty}))
 }
 
-// ── Group 4C: Documents & Sources Safety (`builds/documents.py`, `source_*.py`, `imports.py`, `saved_documents.py`) ──
+// ── Group 4C: Documents & Sources Safety (`builds/documents`, `source_*.py`, `imports`, `saved_documents`) ──
 
 fn resolve_safe_document_root_fs(reference: &str) -> PaperResult<PathBuf> {
     if reference.starts_with("remote:") {
@@ -1859,7 +1859,7 @@ pub fn build_saved_document_record(payload: &Value) -> PaperResult<Value> {
     Ok(Value::Object(record))
 }
 
-// ── Group 4D: Proposals (`builds/proposals.py`) ───────────────────────────
+// ── Group 4D: Proposals (`builds/proposals`) ───────────────────────────
 
 /// Op: `normalize_proposal_edits`
 pub fn normalize_proposal_edits(payload: &Value) -> PaperResult<Value> {
@@ -3246,7 +3246,7 @@ pub fn needle_to_line(text: &str, needle: &str) -> Option<usize> {
     }
 }
 
-// ── Group 4F: Archive ops (`lib/paper/archive.py`) ────────────────────────
+// ── Group 4F: Archive ops (`packages/tofu-paper/src`) ────────────────────────
 
 /// Op: `archive_member_parts`
 pub fn archive_member_parts(raw: &str) -> PaperResult<Vec<String>> {
@@ -3308,7 +3308,7 @@ pub fn archive_sanitize_stem(name_hint: &str, archive_name: &str) -> String {
     stem
 }
 
-// ── Group 4G: Process worker, process, PDF validation (`process_worker.py`, `process.py`, `pdf_validation.py`) ──
+// ── Group 4G: Process worker, process, PDF validation (`process_worker`, `process`, `pdf_validation`) ──
 
 /// Op: `parse_process_worker_args`
 pub fn parse_process_worker_args(payload: &Value) -> PaperResult<Value> {

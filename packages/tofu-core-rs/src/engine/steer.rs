@@ -2,23 +2,23 @@
 //! injection at round boundaries with deferred-confirm delivery.
 //!
 //! Replaces, for the engine loop:
-//! - `lib/tasks_pkg/committed_steers.py` (`take_steers` :176, `_pending`,
+//! - `packages/tofu-tasks/src` (`take_steers` :176, `_pending`,
 //!   `_taken`, `_committed_item` :136, `INJECTION_PREVIEW_CHARS`,
 //!   `requeue_committed_steer` :213),
-//! - the steer lane of `lib/tasks_pkg/orchestrator/_swarm_inbox.py::
+//! - the steer lane of `packages/tofu-core-rs/src/engine::
 //!   drain_and_inject_inbox` (:48): every round, before the provider request,
 //!   the round's steers are appended as ONE user-role message whose text is
 //!   the steered texts joined by a blank line; never into an open tool batch
-//!   (`context_composer/injections.py::can_append_injection` :75),
-//! - `lib/storage_authority_sql/operations_pkg/_turns_write.py::
+//!   (`context_composer/injections::can_append_injection` :75),
+//! - `packages/tofu-sql-authority/src::
 //!   _turn_steer_commit` (:719): the record stored on the live Turn and the
 //!   identity-only receipt (JOURNAL 2026-09-07 "长回复立即插入 500": the receipt
 //!   of a 57-round, 1.2 MB Turn exceeded the 64 KiB receipt bound because it
 //!   carried the rebuilt Turn; it now carries only bounded identity).
-//! - `lib/tasks_pkg/inbox_delivery.py::UNVERIFIED_INBOX_DELIVERY`: an injected
+//! - `packages/tofu-tasks/src`: an injected
 //!   steer is not consumed until a verified provider return confirms it.
 //!
-//! `human_guidance.py` (the blocking `ask_human` wait) is a tool-side gate,
+//! `human_guidance` (the blocking `ask_human` wait) is a tool-side gate,
 //! not a round-boundary steer; its answer reaches the model as that tool's
 //! result, so nothing here models it.
 //!
@@ -36,7 +36,7 @@ use serde_json::{json, Map, Value};
 use super::types::{Message, Role};
 use crate::pyjson::{compact, py_prefix};
 
-/// `lib/turn_initiation.py::STEER_BLOCK_PREFIX`.
+/// `packages/tofu-front-rs/host/src/routes/conversations_ext`.
 pub use tofu_contracts::turn_steer::BLOCK_PREFIX as STEER_BLOCK_PREFIX;
 /// `committed_steers.INJECTION_PREVIEW_CHARS`: both storage authorities store
 /// a steer record's preview as `text[:1200]`.
@@ -465,7 +465,7 @@ mod tests {
 
     /// Row "A steer receipt stays within 64 KiB even for a 1.2 MB Turn"
     /// (JOURNAL 2026-09-07 长回复立即插入 500; Sidecar/API spec with a 1.28 MB
-    /// incompressible history in `tests/turn_lifecycle/test_turn_lifecycle.py`).
+    /// incompressible history in `packages/tofu-turn-lifecycle/tests`).
     #[test]
     fn a_steer_receipt_stays_within_64_kib_even_for_a_1_2_mb_turn() {
         let turn_history: String = (0..1_222_866u32)
@@ -536,7 +536,7 @@ mod tests {
         assert!(chosen[0].committed && !chosen[1].committed);
     }
 
-    /// Row "steer queue consumed at round boundaries": `_swarm_inbox.py`
+    /// Row "steer queue consumed at round boundaries": `_swarm_inbox`
     /// appends ONE user-role message joining the texts with "\n\n", never into
     /// an open tool batch, and the steer stays pending until a verified
     /// provider return.

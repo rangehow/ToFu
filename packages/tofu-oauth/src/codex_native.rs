@@ -441,7 +441,7 @@ pub fn codex_native_decide_publication(
     })
 }
 
-/// Pure file-based Codex login reader & validator (`lib/oauth/codex_local_login.py`).
+/// Pure file-based Codex login reader & validator (`packages/tofu-oauth/src`).
 #[allow(clippy::too_many_arguments)]
 pub fn codex_read_file_login(
     expected_account_id: &str,

@@ -1,4 +1,4 @@
-//! Pure-Rust verifier-loop policy and state machine (`loop_policy.py` + `loop_runtime.py`).
+//! Pure-Rust verifier-loop policy and state machine (`loop_policy` + `loop_runtime`).
 
 use serde_json::{json, Map, Value};
 

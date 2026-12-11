@@ -436,7 +436,7 @@ fn load_owned_document(
             let name = document["name"].as_str().ok_or_else(invalid)?;
             text = format!("Attached document: {name:?}\n");
         }
-        text.push_str("\n");
+        text.push('\n');
         text.push_str(chunk["content"].as_str().ok_or_else(invalid)?);
         offset += 1;
         if offset == total {

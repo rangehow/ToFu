@@ -497,7 +497,7 @@ export function createReportEventProjection(ports: ReportEventPorts) {
       case 'error':
         s.status = 'error';
         s.toolRounds?.forEach(finishPaperBatchProgress);
-        // ev.error is a typed error envelope dict from routes/paper.py.
+        // ev.error is a typed error envelope dict from packages/tofu-front-rs/host/src/routes/paper.rs.
         // Display surfaces use the short ``message`` field; keep the full
         // envelope on s._errorEnv for future kind-aware rendering.
         s._errorEnv = (typeof ports.normalizeError === 'function')

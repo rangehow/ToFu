@@ -1,6 +1,6 @@
 //! Native Rust handlers for self-update check and apply
 //! (`GET /api/v4/update/check`, `POST /api/v4/update/apply`,
-//! mirroring `routes/api_v1/update.py` + `lib/self_update/`).
+//! mirroring `packages/tofu-front-rs/host/src/routes` + `lib/self_update/`).
 //!
 //! The check reports the **revision this process loaded** (manager-embedded
 //! compile-time identity, then `TOFU_RUNTIME_SOURCE_REVISION`) against the
@@ -506,7 +506,7 @@ fn current_branch_upstream(repo: &Path) -> Option<(String, String)> {
 /// Resolve the remote/branch the apply path fast-forwards from. Explicit
 /// `TOFU_UPDATE_REMOTE`/`TOFU_UPDATE_BRANCH` win; a partial override still
 /// fills the missing half from the current branch's upstream. Fallback stays
-/// `origin/main`, matching `lib/self_update/_git.py`.
+/// `origin/main`, matching `packages/tofu-core-utils/src`.
 fn resolve_update_upstream(repo: &Path) -> (String, String) {
     let override_remote = env_non_empty("TOFU_UPDATE_REMOTE");
     let override_branch = env_non_empty("TOFU_UPDATE_BRANCH");

@@ -949,7 +949,7 @@ fn decode_utf16_strict(raw: &[u8], little_endian: bool) -> Option<String> {
     String::from_utf16(&u16s).ok()
 }
 
-/// BOM-aware multi-encoding decoder mirroring `lib/doc_parser/_plain.py::_extract_plaintext`.
+/// BOM-aware multi-encoding decoder mirroring `packages/tofu-core-utils/src`.
 pub fn decode_plaintext_bytes(raw: &[u8], limit: usize) -> (String, Vec<String>) {
     let mut warnings: Vec<String> = Vec::new();
     let mut decoded: Option<String> = None;
@@ -1541,7 +1541,7 @@ fn html_multi_nl_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid html multi nl regex"))
 }
 
-/// Pure-Rust HTML text fallback stripper mirroring Python `_TextParser` in `ingest.py`.
+/// Pure-Rust HTML text fallback stripper mirroring Python `_TextParser` in `ingest`.
 pub fn html_fallback_text(html: &str) -> String {
     let bytes = html.as_bytes();
     let len = bytes.len();

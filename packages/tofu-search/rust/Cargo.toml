@@ -16,6 +16,7 @@ default = ["http-runtime"]
 http-runtime = ["dep:tokio", "dep:reqwest", "dep:futures-util"]
 
 [dependencies]
+tofu-bytes-util = { path = "../../tofu-bytes-util" }
 unicode-normalization = "0.1"
 rustc-hash = "2"
 tokio = { workspace = true, optional = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "net"] }

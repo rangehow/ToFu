@@ -3,8 +3,8 @@
 //! `_cred_probe_due`/`_probe_cred_health_async`/`_renew_expired_credential`/
 //! `_newer_credential`/`_credential_renewal`/`_stored_server_config`/
 //! `_auth_failure_detail`/`_credential_followup`/
-//! `_learn_browser_credentials_async` in `lib/mcp/client/_bridge.py`, over
-//! `lib/mcp/health_probe.py` and `lib/mcp/browser_credentials.py`).
+//! `_learn_browser_credentials_async` in `packages/tofu-mcp/src`, over
+//! `packages/tofu-mcp/src` and `packages/tofu-mcp/src`).
 //!
 //! Registry facts (a catalog entry's `health_probe`, `env_specs`,
 //! `read_only_tools`/`endpoint`) are read live through `registry::get_catalog_entry`
@@ -28,7 +28,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
-/// `MCP_CRED_PROBE_INTERVAL` (lib/mcp/types.py): env `TOFU_MCP_CRED_PROBE_INTERVAL`, default 900 s.
+/// `MCP_CRED_PROBE_INTERVAL` (packages/tofu-mcp/src): env `TOFU_MCP_CRED_PROBE_INTERVAL`, default 900 s.
 pub fn mcp_cred_probe_interval() -> i64 {
     static CELL: OnceLock<i64> = OnceLock::new();
     *CELL.get_or_init(|| {
@@ -39,7 +39,7 @@ pub fn mcp_cred_probe_interval() -> i64 {
     })
 }
 
-/// `MCP_CRED_PROBE_TIMEOUT` (lib/mcp/types.py): env
+/// `MCP_CRED_PROBE_TIMEOUT` (packages/tofu-mcp/src): env
 /// `TOFU_MCP_CRED_PROBE_TIMEOUT_SECONDS`, default 30, clamped to 1..=300.
 pub fn mcp_cred_probe_timeout() -> i64 {
     static CELL: OnceLock<i64> = OnceLock::new();

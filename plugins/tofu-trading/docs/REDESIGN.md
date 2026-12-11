@@ -28,7 +28,7 @@
 
 #### ① 采纳闭环是**假的** — 这正是本次需求的核心
 
-`trading_recommendations` 有 `adopted` 列(`_schema_impl.py:92` / `:456`),
+`trading_recommendations` 有 `adopted` 列(`_schema_impl:92` / `:456`),
 但全仓 grep(Python + JS)**零读、零写**。
 
 > 也就是说:系统**从来不知道**你有没有照做。
@@ -36,24 +36,24 @@
 
 #### ② 自我进化循环**数学上不可能学习**
 
-`strategy_evolution.py:156` 定义 `record_decision_outcome`(唯一写入口),
+`strategy_evolution:156` 定义 `record_decision_outcome`(唯一写入口),
 `:17` 导出它 —— **零调用者**。因此 `evaluate_strategy_history` 恒返回
 `'No lessons yet.'`(`:98`)。
 
 > 修正一处审计口误:`trading_strategy_performance` 确有另外两个写入方
-> (`llm_simulator.py:409`、`strategy_data.py:297`)。死的是
+> (`llm_simulator:409`、`strategy_data:297`)。死的是
 > `strategy_evolution` 自己那条路径,不是整张表。结论不变。
 
-连带 `adaptive_decision_engine.py`(958 行)包着两个死学习器,
-`cycle.py:213` 本来就绕过它。**合计约 4,400 行从未跑过的代码。**
+连带 `adaptive_decision_engine`(958 行)包着两个死学习器,
+`cycle:213` 本来就绕过它。**合计约 4,400 行从未跑过的代码。**
 
 #### ③ 单租户 —— 挂上多用户宿主会**互相覆盖持仓**
 
 `user_id` 在整个 `tofu_trading` 包里**零出现**。
 
 ```
-trading_holdings.py:23   SELECT * FROM trading_holdings          -- 无 WHERE
-trading_holdings.py:109  DELETE FROM trading_holdings            -- 清空全表
+trading_holdings:23   SELECT * FROM trading_holdings          -- 无 WHERE
+trading_holdings:109  DELETE FROM trading_holdings            -- 清空全表
 ```
 
 宿主是多租户的(`task_user_id` / `_request_user_id`),插件不是。
@@ -64,10 +64,10 @@ trading_holdings.py:109  DELETE FROM trading_holdings            -- 清空全表
 
 | 状态 | 端点 |
 |---|---|
-| ❌ **域名打错,从未通过** | `fundgz.1702.com`(`info.py:238`)— 真实域名是 `fundgz.1234567.com.cn`(但 §5 实测该真域名**也**不可用) |
-| ❌ 国内不可达 | investing.com RSS ×7(`news_apis.py:285-291`)、Google News RSS(`sources.py:165`) |
+| ❌ **域名打错,从未通过** | `fundgz.1702.com`(`info:238`)— 真实域名是 `fundgz.1234567.com.cn`(但 §5 实测该真域名**也**不可用) |
+| ❌ 国内不可达 | investing.com RSS ×7(`news_apis:285-291`)、Google News RSS(`sources:165`) |
 | ⚠️ **拿的是延迟行情** | `push2delay` 用了 10 处,实时是 `push2` |
-| ⚠️ 抓来的 token 写死 | `ut=fa5fd194…`、`token=D43BF722…`(`info.py:354`) |
+| ⚠️ 抓来的 token 写死 | `ut=fa5fd194…`、`token=D43BF722…`(`info:354`) |
 | ⚠️ 代码以为可用,实测不可靠 | `push2his` K 线(10 处依赖)— 见 §5 |
 
 ### 1.4 前端:第二套设计系统 + 手机上不可用
@@ -83,7 +83,7 @@ trading_holdings.py:109  DELETE FROM trading_holdings            -- 清空全表
 
 ### 1.5 一个当场可见的 bug
 
-`trading_autopilot.py:47-95` 用 `asyncio.to_thread(brain_state)` 包 **async** 处理器
+`trading_autopilot:47-95` 用 `asyncio.to_thread(brain_state)` 包 **async** 处理器
 —— 返回未 await 的协程,**7 个 autopilot 端点全坏**。
 
 ---
@@ -161,9 +161,9 @@ trading_action         建议动作:user_id, symbol, side, amount, reason,
 | **P3** | 删掉 ~4,400 行死学习栈;保留 backtest/strategy 数学 | 先让活的部分对,再清死的 |
 | **P4** | 收益校准:用 P1 攒下的真实采纳数据回测建议质量 | 必须等 P1 攒够数据才有意义 |
 
-**保留**(有真实测试 `test_quant_parity.py:368-401`,T+1 无未来函数是真的):
+**保留**(有真实测试 `test_quant_parity:368-401`,T+1 无未来函数是真的):
 `trading_backtest_engine/`、`trading_strategy_engine/` 的 `risk_metrics` + `portfolio`、
-`trading/` 数据层(修完死端点)、`screening.py`。
+`trading/` 数据层(修完死端点)、`screening`。
 
 **删除**:`strategy_evolution` / `strategy_learner` / `adaptive_decision_engine` /
 `backtest_learner` / `debate`。

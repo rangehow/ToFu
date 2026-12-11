@@ -361,7 +361,7 @@ pub fn validate_management_op(payload: &Value) -> RpcResult<Value> {
     Ok(json!({"ok": true}))
 }
 
-// ── Iterative JSON Bounds (`conditions.py`) ──────────────────────────────────
+// ── Iterative JSON Bounds (`conditions`) ──────────────────────────────────
 
 pub fn check_json_bounds(value: &Value, max_depth: usize, max_nodes: usize) -> RpcResult<()> {
     let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
@@ -599,7 +599,7 @@ pub fn resolve_arguments_op(payload: &Value) -> RpcResult<Value> {
     resolve_arguments(arguments, evidence)
 }
 
-// ── Data-Only Condition Evaluation (`conditions.py`) ─────────────────────────
+// ── Data-Only Condition Evaluation (`conditions`) ─────────────────────────
 
 pub fn evaluate_condition(condition: &Value, evidence: &Value) -> RpcResult<bool> {
     check_json_bounds(condition, DEFAULT_JSON_DEPTH, DEFAULT_JSON_NODES)?;

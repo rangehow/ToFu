@@ -1,4 +1,4 @@
-//! Deck-level creative contract (`lib/slides/_creative_plan.py`).
+//! Deck-level creative contract (`packages/tofu-media-studio/src`).
 
 use std::sync::OnceLock;
 
@@ -192,7 +192,7 @@ fn asset_prompt(title: &str, page: &Map<String, Value>, layout: &str) -> String 
     full.chars().take(1200).collect()
 }
 
-/// Shared `lib/production/contracts.py:normalise_narrative_core` logic.
+/// Shared `packages/tofu-media-studio/src` logic.
 pub fn normalise_narrative_core(
     unit: &mut Map<String, Value>,
     allowed_roles: &[&str],

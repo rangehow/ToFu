@@ -1,7 +1,7 @@
 //! Manifest-declared plugin row operations (`plugin.<namespace>.<operation>`).
 //!
 //! One-to-one port of the legacy `_plugin_dynamic` dispatch
-//! (`operations_pkg/_plugins.py`): the registered manifest is the only
+//! (`operations_pkg/_plugins`): the registered manifest is the only
 //! authority for tables, columns, primary keys, unique indexes and operation
 //! kinds; every action is evaluated against that declaration — plugin code
 //! never supplies an expression. Row/unique-claim physical layout uses

@@ -137,7 +137,7 @@ impl Run {
     }
 
     pub fn execution_id(&self) -> String {
-        let mut raw = self.id[5..].as_bytes().to_vec();
+        let mut raw = self.id.as_bytes()[5..].to_vec();
         raw[12] = b'4';
         let nibble = if raw[16].is_ascii_digit() {
             raw[16] - b'0'

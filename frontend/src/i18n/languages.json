@@ -1,5 +1,5 @@
 {
-  "responsibility": "Single source of truth for selectable UI languages. The picker follows this order. Source locales are authored by developers and share one key set; derived locales are translated from both sources by scripts/translate_i18n_locales.py and completed from the fallback locale at delivery time.",
+  "responsibility": "Single source of truth for selectable UI languages. The picker follows this order. Source locales are authored by developers and share one key set; derived locales are translated from both sources by scripts/gen_i18n_contract.mjs and completed from the fallback locale at delivery time.",
   "default": "zh",
   "fallback": "en",
   "sources": ["zh", "en"],

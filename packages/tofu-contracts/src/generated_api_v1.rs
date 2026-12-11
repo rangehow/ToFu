@@ -6987,38 +6987,6 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "oauth_antigravity_install",
     },
     Operation {
-        method: "GET",
-        path: Some("/api/v4/oauth/opencode"),
-        rule: "/api/v4/oauth/opencode",
-        operation_id: Some("api_v1_oauth_v4_oauth_opencode_status_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_opencode_status",
-    },
-    Operation {
-        method: "POST",
-        path: Some("/api/v4/oauth/opencode/install"),
-        rule: "/api/v4/oauth/opencode/install",
-        operation_id: Some("api_v1_oauth_v4_oauth_opencode_install_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_opencode_install",
-    },
-    Operation {
         method: "POST",
         path: Some("/api/v4/oauth/antigravity/login"),
         rule: "/api/v4/oauth/antigravity/login",
@@ -7129,6 +7097,38 @@ pub static OPERATIONS: &[Operation] = &[
         documented: true,
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_egress_agent_set",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/oauth/opencode"),
+        rule: "/api/v4/oauth/opencode",
+        operation_id: Some("api_v1_oauth_v4_oauth_opencode_status_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
+        handler: "oauth_opencode_status",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/oauth/opencode/install"),
+        rule: "/api/v4/oauth/opencode/install",
+        operation_id: Some("api_v1_oauth_v4_oauth_opencode_install_post"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
+        handler: "oauth_opencode_install",
     },
     Operation {
         method: "POST",
@@ -15358,7 +15358,7 @@ pub struct ChatCompletionResponseUsage {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Typed Tofu agent-run options. See lib/agent_loop/agent_options.py for the canonical field list. Unknown keys are tolerated and round-trip through the server unchanged.
+/// Typed Tofu agent-run options. See packages/tofu-contracts/ and packages/tofu-core-rs/ for the canonical field list. Unknown keys are tolerated and round-trip through the server unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TofuConfig {
     /// Model id (e.g. claude-opus-4-7).
@@ -15502,7 +15502,7 @@ pub struct TofuConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub tool_history: Option<Vec<serde_json::Value>>,
-    /// Capability profile name (lib/agent_core/profiles.py). Supplies cfg defaults that explicit keys override. Empty / "default" = no-op.
+    /// Capability profile name (packages/tofu-core-rs/src/engine/). Supplies cfg defaults that explicit keys override. Empty / "default" = no-op.
     #[serde(rename = "profile", default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     /// Goal mode (virtual-user autonomous loop).

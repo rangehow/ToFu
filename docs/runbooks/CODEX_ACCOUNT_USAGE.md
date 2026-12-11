@@ -73,7 +73,7 @@ Codex exposes two different reset concepts and they must never be conflated:
   account-usage response means the account owns an earned, manually redeemable
   reset credit.
 
-lib/subscription_quota.py projects coarse primary/secondary windows from model
+packages/tofu-front-rs/host/src/routes/providers.rs projects coarse primary/secondary windows from model
 responses AND from the WHAM `/usage` rate-limit body (recorded via
 `record_codex_usage_snapshot`), so the settings card can show usage before any
 model conversation. `packages/tofu-oauth/` separately reads structured

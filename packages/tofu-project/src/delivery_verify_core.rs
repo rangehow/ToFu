@@ -1,19 +1,18 @@
 //! Pure-Rust domain & filesystem helpers for:
-//! - `portable_sandbox.py`
-//! - `git_object_maintenance.py`
-//! - `git_inspection_execution.py`
-//! - `task_spares.py`
-//! - `delivery.py`
-//! - `task_delta_delivery.py`
-//! - `landing_verification.py`
-//! - `verification.py`
-//! - `integration_radar.py`
+//! - `portable_sandbox`
+//! - `git_object_maintenance`
+//! - `git_inspection_execution`
+//! - `task_spares`
+//! - `delivery`
+//! - `task_delta_delivery`
+//! - `landing_verification`
+//! - `verification`
+//! - `integration_radar`
 //!
 //! Zero `unsafe`, zero new crates.
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -124,14 +123,10 @@ fn is_executable_file(p: &Path) -> bool {
     meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
 }
 
-fn sha256_hex(s: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(s.as_bytes());
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  1. portable_sandbox.py
+//  1. portable_sandbox
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn ps_which(binary: &str, path_env: &str) -> Option<String> {
@@ -319,7 +314,7 @@ pub fn ps_wrap_bwrap(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  2. git_object_maintenance.py
+//  2. git_object_maintenance
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn gom_parse_object_counts(stdout: &str) -> Map<String, Value> {
@@ -533,7 +528,7 @@ pub fn gom_due_reason(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  3. git_inspection_execution.py
+//  3. git_inspection_execution
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn gie_in_command_text(
@@ -693,7 +688,7 @@ pub fn gie_rewrite_segments(command: &str, plans: &[Value]) -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  4. task_spares.py
+//  4. task_spares
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn ts_scratch_path(
@@ -883,7 +878,7 @@ pub fn ts_all_spares_oldest_first(local_root: &str, prefix: &str) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  5. delivery.py
+//  5. delivery
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn receipt_of(row: &Value) -> Option<&Map<String, Value>> {
@@ -1293,7 +1288,7 @@ pub fn del_resume_row_plan(row: &Value, before: &Value) -> &'static str {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  6. task_delta_delivery.py
+//  6. task_delta_delivery
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn tdd_retired_placeholder_walk(
@@ -1704,7 +1699,7 @@ pub fn tdd_delivery_commit_message(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  7. landing_verification.py
+//  7. landing_verification
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn lv_bridge_deps(top: &str, root: &str) -> ProjectResult<()> {
@@ -2231,7 +2226,7 @@ pub fn lv_build_base_test_env(environ_map: &Value, target_python: &str) -> Value
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  8. verification.py
+//  8. verification
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn ver_plan_select(selected: &[String], entries: &Value) -> Value {
@@ -2372,7 +2367,7 @@ pub fn ver_format_cli_output(result: &Value, command: &str) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  9. integration_radar.py
+//  9. integration_radar
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn path_within(path: &str, directory: &str) -> bool {

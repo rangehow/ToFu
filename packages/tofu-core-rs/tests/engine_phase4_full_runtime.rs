@@ -156,22 +156,6 @@ impl IsolatedTofuDb {
         )));
         Arc::new(client)
     }
-
-    fn write_storage_config(&self, path: &Path) {
-        let token_hex: String = AUTH_SECRET.iter().map(|b| format!("{b:02x}")).collect();
-        fs::write(
-            path,
-            serde_json::to_string_pretty(&json!({
-                "host": "127.0.0.1",
-                "port": self.port,
-                "owner_user_id": OWNER_ID,
-                "tenant_id": TENANT_ID,
-                "token_hex": token_hex,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    }
 }
 
 impl Drop for IsolatedTofuDb {

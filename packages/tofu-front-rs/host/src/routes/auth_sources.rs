@@ -1,5 +1,5 @@
 //! Native Rust handlers for authenticated-fetch source management
-//! (mirrors `routes/api_v1/auth_sources.py` + `lib/auth_sources.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes/auth_sources.rs`):
 //! - `GET` / `HEAD` `/api/v4/auth-sources`
 //! - `POST` `/api/v4/auth-sources`
 //! - `DELETE` `/api/v4/auth-sources/{domain}`

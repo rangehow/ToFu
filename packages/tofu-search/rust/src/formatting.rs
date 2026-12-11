@@ -2,8 +2,8 @@
 //! pure-Rust citation title similarity and verification verdict evaluation.
 //!
 //! Pure-Rust port of:
-//! - `tofu_search/search/format.py` (`format_search_for_tool_response`)
-//! - `tofu_search/verify/citations.py` (`_normalize_title`, `_title_similarity`,
+//! - `tofu_search/search/format` (`format_search_for_tool_response`)
+//! - `tofu_search/verify/citations` (`_normalize_title`, `_title_similarity`,
 //!   `_surnames`, Tier-1/Tier-2 response evaluators, `summarize`)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -61,7 +61,7 @@ pub struct UnverifiedCandidate {
 }
 
 /// Coverage and diagnostic metadata attached to a search result set
-/// (`format.py::format_search_for_tool_response`).
+/// (`format::format_search_for_tool_response`).
 #[derive(Debug, Clone, Default)]
 pub struct SearchDiagnostics {
     pub reason: String,
@@ -146,7 +146,7 @@ fn dedup_preserve_order(items: &[String]) -> Vec<&str> {
 }
 
 /// Format search results and diagnostics for a model or MCP client
-/// (`search/format.py::format_search_for_tool_response`).
+/// (`search/format::format_search_for_tool_response`).
 pub fn format_search_for_tool_response(
     results: &[SearchCandidate],
     search_diag: Option<&SearchDiagnostics>,
@@ -560,7 +560,7 @@ or searching in a different language."
 }
 
 // ═══════════════════════════════════════════════════════
-//  Citation Verification & Grounding (`verify/citations.py`)
+//  Citation Verification & Grounding (`verify/citations`)
 // ═══════════════════════════════════════════════════════
 
 pub const VERIFIED: &str = "verified";
@@ -574,7 +574,7 @@ const ARXIV_API: &str = "http://export.arxiv.org/api/query";
 const S2_SEARCH: &str = "https://api.semanticscholar.org/graph/v1/paper/search";
 
 /// Lowercase, strip non-`[a-z0-9]` runs to single ASCII spaces, and trim
-/// (`verify/citations.py::_normalize_title`).
+/// (`verify/citations::_normalize_title`).
 pub fn normalize_title(title: &str) -> String {
     if title.is_empty() {
         return String::new();
@@ -688,7 +688,7 @@ pub fn sequence_matcher_ratio(a: &str, b: &str) -> f64 {
     (2.0 * matches as f64) / (la + lb) as f64
 }
 
-/// Normalized title similarity in `[0, 1]` (`verify/citations.py::_title_similarity`).
+/// Normalized title similarity in `[0, 1]` (`verify/citations::_title_similarity`).
 pub fn title_similarity(a: &str, b: &str) -> f64 {
     let na = normalize_title(a);
     let nb = normalize_title(b);
@@ -701,7 +701,7 @@ pub fn title_similarity(a: &str, b: &str) -> f64 {
     sequence_matcher_ratio(&na, &nb)
 }
 
-/// Extract lowercased ASCII surname tokens (`verify/citations.py::_surnames`).
+/// Extract lowercased ASCII surname tokens (`verify/citations::_surnames`).
 pub fn author_surnames(authors: &[String]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for raw in authors {
@@ -769,7 +769,7 @@ impl VerificationVerdict {
     }
 }
 
-/// Aggregate verification summary (`verify/citations.py::summarize`).
+/// Aggregate verification summary (`verify/citations::summarize`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerificationSummary {
     pub total: usize,
@@ -1170,7 +1170,7 @@ pub fn evaluate_s2_title_response(
 }
 
 /// Aggregate verification verdicts into counts + suspicious list
-/// (`verify/citations.py::summarize`).
+/// (`verify/citations::summarize`).
 pub fn summarize_verdicts(verdicts: &[VerificationVerdict]) -> VerificationSummary {
     let mut verified = 0;
     let mut suspicious = 0;

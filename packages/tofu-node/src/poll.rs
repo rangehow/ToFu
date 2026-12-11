@@ -1,6 +1,6 @@
 //! One outbound bridge loop ("link") to one Home: poll, execute, report.
 //!
-//! Port of `lib/desktop_agent/_run.py::run_agent` (bridge v3). Every poll
+//! Port of `packages/tofu-node/src` (bridge v3). Every poll
 //! carries the registration frame (`AgentRegistration` in
 //! contracts/desktop_bridge_v3.schema.json), the acknowledged-prefix outboxes
 //! and receives a validated command batch. A pending node (not yet confirmed
@@ -253,7 +253,7 @@ fn probe_server(url: &str, timeout: Duration) -> Result<(), String> {
 }
 
 /// Probe-first route repair over the attachment's own candidates
-/// (`lib/desktop_agent/_pair.py::resume_attachment`): a credential is never
+/// (`packages/tofu-node/src`): a credential is never
 /// carried to a discovered route.
 fn repair_route(current: &str, candidates: &[String]) -> Option<String> {
     if probe_server(current, Duration::from_secs(3)).is_ok() {

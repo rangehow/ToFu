@@ -1,5 +1,5 @@
 //! Canonical `tofu.model-routing/v2` aggregate normalization and selection parsing,
-//! ported from `lib/model_routing/domain.py`.
+//! ported from `packages/tofu-model-routing/src`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;

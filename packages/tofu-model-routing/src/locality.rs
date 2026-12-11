@@ -1,5 +1,5 @@
 //! Pure serving-locality classification, ported from
-//! `lib/model_routing/serving_locality.py` and `lib/llm_dispatch/discovery/_url.py`.
+//! `packages/tofu-model-routing/src` and `packages/tofu-core-utils/src`.
 
 use std::net::IpAddr;
 

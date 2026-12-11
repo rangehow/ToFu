@@ -1,6 +1,6 @@
 //! Native Rust handlers for API v4 orchestration definition & durable-run routes
-//! (mirrors `routes/api_v1/orchestration_definition_routes.py`,
-//! `orchestration_task_routes.py`, and `orchestration_mutation_routes.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`,
+//! `orchestration_task_routes`, and `orchestration_mutation_routes`):
 //! - `GET` / `HEAD` `/api/v4/orchestrations/authoring-contract`
 //! - `GET` / `HEAD` `/api/v4/orchestrations/builtin/{name}`
 //! - `GET` / `HEAD` `/api/v4/orchestrations`
@@ -592,7 +592,7 @@ fn project_run_layout(run: &mut Map<String, Value>) {
     }
 }
 
-/// Mirror `lib/orchestration/_layout.py:layout_definition` (BFS layering +
+/// Mirror `packages/tofu-orchestration/src` (BFS layering +
 /// 4-sweep Sugiyama barycenter crossing minimization + centered coordinates).
 fn layout_definition(defn: &mut Map<String, Value>) {
     const X_GAP: i64 = 230;

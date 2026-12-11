@@ -107,7 +107,7 @@ pub const RUNTIME_CONTRACT_SECTION_NAMES: &[&str] = &[
     "durableRunContract",
 ];
 
-// ── contract_snapshot_schema (mirroring contract_schema.py) ─────────────
+// ── contract_snapshot_schema (mirroring contract_schema) ─────────────
 
 pub fn contract_snapshot_schema(value: &Value, open_object_paths: &[&[&str]]) -> Value {
     fn project(current: &Value, path: &[String], open_paths: &[&[&str]]) -> Value {
@@ -244,7 +244,7 @@ pub fn definition_write_contract() -> Value {
     })
 }
 
-// ── Definition version (definition_version.py) ──────────────────────────
+// ── Definition version (definition_version) ──────────────────────────
 
 pub fn is_definition_version(val: &Value) -> bool {
     val.as_i64()
@@ -283,7 +283,7 @@ pub fn definition_version_schema(nullable: bool) -> Value {
     }
 }
 
-// ── Inspection wire contract (inspection_wire_contract.py) ──────────────
+// ── Inspection wire contract (inspection_wire_contract) ──────────────
 
 pub fn inspection_contract() -> Value {
     json!({
@@ -370,7 +370,7 @@ pub fn inspection_response_fields(inspection: &Value, include_errors: bool) -> V
     Value::Object(fields)
 }
 
-// ── Definition contract schemas (definition_contract_schema.py) ─────────
+// ── Definition contract schemas (definition_contract_schema) ─────────
 
 pub fn definition_request_schema() -> Value {
     let ctrl_kinds: Vec<&str> = CONTROL_KIND_ORDER.iter().map(|(k, _)| *k).collect();
@@ -837,7 +837,7 @@ pub fn durable_run_read_response_schema() -> Value {
     })
 }
 
-// ── Runtime start wire contracts (runtime_wire_contracts.py) ────────────
+// ── Runtime start wire contracts (runtime_wire_contracts) ────────────
 
 pub fn runtime_start_contract() -> Value {
     json!({
@@ -905,7 +905,7 @@ pub fn project_runtime_start(runtime_id: &str, kind: &str) -> Result<Value, Stri
     }))
 }
 
-// ── Authoring action wire schemas (authoring_action_wire_contracts.py) ──
+// ── Authoring action wire schemas (authoring_action_wire_contracts) ──
 
 pub fn definition_action_response_schema(
     inspection: bool,
@@ -1826,8 +1826,8 @@ pub fn response_required_fields_map(
     })
 }
 
-// ── HTTP endpoint registry & browser policy (http_endpoint_registry.py,
-//    browser_endpoint_policy.py) ─────────────────────────────────────────
+// ── HTTP endpoint registry & browser policy (http_endpoint_registry,
+//    browser_endpoint_policy) ─────────────────────────────────────────
 
 pub fn http_endpoint_registry(replay_query_field: &str) -> Value {
     let compose = compose_request_contract();

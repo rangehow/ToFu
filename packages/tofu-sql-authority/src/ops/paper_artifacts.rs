@@ -1,6 +1,6 @@
-//! `operation_domains/paper_artifacts.py`: owner-scoped retained paper build
+//! `operation_domains/paper_artifacts`: owner-scoped retained paper build
 //! bytes, upload witnesses, read leases and document pins
-//! (`operations_pkg/_paper_artifacts.py`).
+//! (`operations_pkg/_paper_artifacts`).
 //!
 //! Records live in `storage_records` as insertion-ordered orjson TEXT
 //! (`orjson.dumps(value).decode()`), exactly as the Python handlers write them.

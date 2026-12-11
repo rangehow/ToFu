@@ -1,5 +1,5 @@
 //! Explicit owner-authored grant revocation and seen-history preservation,
-//! ported from `lib/model_routing/revocation_history.py`.
+//! ported from `packages/tofu-model-routing/src`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

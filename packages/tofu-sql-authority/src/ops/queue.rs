@@ -1,6 +1,6 @@
-//! `operation_domains/queue.py`: per-conversation durable turn-source queue
-//! and autopilot-marker operations (`operations_pkg/_queue.py`,
-//! `_queue_shared.py`, `lib/turn_source_queue_contract.py`).
+//! `operation_domains/queue`: per-conversation durable turn-source queue
+//! and autopilot-marker operations (`operations_pkg/_queue`,
+//! `_queue_shared`, `packages/tofu-core-utils/src`).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -164,7 +164,7 @@ fn require_owned_conversation(session: &Session<'_>, conv_id: &str, user_id: i64
     Ok(())
 }
 
-/// `renumber_queue_positions` (`operations_pkg/_queue_shared.py`).
+/// `renumber_queue_positions` (`operations_pkg/_queue_shared`).
 fn queue_renumber(session: &Session<'_>, conversation_id: &str, user_id: i64) -> OpResult<()> {
     let rows = session.fetch_all(
         "SELECT id FROM storage_queue_items \
@@ -283,7 +283,7 @@ fn queue_priority(payload: &Payload) -> OpResult<i64> {
     integer(payload, "priority", Some(100), Some(0), Some(1000))
 }
 
-/// `lib/background_command_projection.py::background_command_completion`
+/// `packages/tofu-core-rs/src/engine/tools/command_background_wake.rs`
 /// (with `bounded_completion_preview`).
 fn background_command_completion(payload: &Map<String, Value>) -> Option<Value> {
     let Some(Value::String(command_id)) = payload.get("_backgroundCommand") else { return None };
@@ -697,7 +697,7 @@ fn queue_injection_ack(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 const CONVERSATION_SYNC_EVENT_CONTRACT: &str = "tofu.conversation-sync.event/v1";
 const STORAGE_COMMITTED_EVENTS_CONTRACT: &str = "storage.committed-events/v1";
 
-// private port of lib/storage_authority_sql/operations_pkg/_turns_core.py::_append_conversation_change
+// private port of packages/tofu-sql-authority/src
 // (no attempt reference, no explicit occurred_at); shared owner: turns
 fn append_conversation_change(
     session: &Session<'_>,
@@ -792,7 +792,7 @@ fn queue_injection_ack_capture(
         "turn.upsert",
         json!({"turns": [], "attempts": [], "removedQueueIds": removed}),
     )?;
-    // private port of _turns_core.py::_committed_events_result/_committed_event_notice; shared owner: turns
+    // private port of _turns_core::_committed_events_result/_committed_event_notice; shared owner: turns
     Ok(json!({
         "_storageCommitContract": STORAGE_COMMITTED_EVENTS_CONTRACT,
         "value": result,

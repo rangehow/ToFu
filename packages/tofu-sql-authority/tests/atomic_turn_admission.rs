@@ -500,8 +500,8 @@ fn worker_dispatch_and_turn_birth_commit_or_roll_back_together() {
                 "timer-test-admission",
                 None,
                 &|session| {
-                    let result = (create.handler)(session, &payload)?;
-                    create.after.unwrap()(session, "turn.create_pair", &payload, result)
+                    let result = (create.handler)(session, payload)?;
+                    create.after.unwrap()(session, "turn.create_pair", payload, result)
                 },
                 deadline(),
                 create.receipt_required,

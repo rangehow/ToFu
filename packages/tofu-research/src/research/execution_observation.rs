@@ -1,5 +1,5 @@
 //! Complete producer execution state retained independently of output previews
-//! (ports `lib/research/execution_observation.py`).
+//! (ports `packages/tofu-research/src/research`).
 
 use crate::error::{ResearchError, ResearchResult};
 use serde_json::{json, Map, Value};

@@ -1,5 +1,5 @@
 //! Credential secret envelope decoding and display hints, ported from
-//! `lib/model_routing/credential_envelope.py` and `dispatch_adapter.decode_credential_secret`.
+//! `packages/tofu-model-routing/src` and `dispatch_adapter.decode_credential_secret`.
 
 use serde_json::{Map, Value};
 

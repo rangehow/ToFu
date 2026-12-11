@@ -1090,7 +1090,7 @@ pub fn project_cost_from_verified_rates(
     Some(res)
 }
 
-/// Stateful per-conversation compaction usage accumulator (`_compaction_usage.py`).
+/// Stateful per-conversation compaction usage accumulator (`_compaction_usage`).
 #[derive(Default)]
 pub struct CompactionUsageStore {
     by_conv: HashMap<String, Map<String, Value>>,

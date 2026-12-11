@@ -1,5 +1,5 @@
 //! Host-to-binding calls: the Rust client asks the process that drives it
-//! (the Python binding, `lib/mcp/rust_host.py`) for facts owned elsewhere —
+//! (the Python binding, `packages/tofu-mcp/src`) for facts owned elsewhere —
 //! the shared network authority's route plan (`docs/NETWORK.md`), credential
 //! stores, browser devices — instead of keeping a second copy of that state.
 //!

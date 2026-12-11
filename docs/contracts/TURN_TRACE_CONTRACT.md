@@ -410,8 +410,8 @@ provider 尝试（网关挂起 2,000 s 后回 HTTP 504）、随后的退避和�
 ### 聚合工作预算与观察隔离
 
 问题：一个 921 行 fold 同时读取时钟证据、配对事件、闭合 span 并生成汇总，
-局部修改难以核对丢失事件和重复相关 ID 的处理顺序。决定：`turn_trace.py`
-保留读取、时钟归一、覆盖率、严格分账和持久化入口；`turn_trace_spans.py`
+局部修改难以核对丢失事件和重复相关 ID 的处理顺序。决定：`turn_trace`
+保留读取、时钟归一、覆盖率、严格分账和持久化入口；`turn_trace_spans`
 只把已排序、已归一的事件投影为 span，每种事件有显式处理入口。其发生实例状态
 仅属于一次读取，不引用 Task，不执行工具，不写存储，不形成第二套运行状态。
 预算和 phase 策略由入口显式传入；公开入口和故障注入边界保持不变。
@@ -430,7 +430,7 @@ benchmarks/ (retired to git history) 保留冻结源码对照、106 组完整/�
 5.81 MB 到 5.96 MB。索引随本次读取释放，不改变持久化大小或事件保留策略。
 这只衡量投影 CPU，不包含存储读取、真实工具耗时或整段对话延迟。
 
-`turn_trace_ledger.py` 用每区间两个边界的扫描线，一次排序加固定优先级计数，分账为
+`turn_trace_ledger` 用每区间两个边界的扫描线，一次排序加固定优先级计数，分账为
 `O(n log n)` 时间、`O(n)` 临时内存；随机参考对照和 10,000 span 访问计数测试保证
 结果不变。这个复杂度只覆盖分账器，不宣称完整 fold 的所有历史路径都线性。
 
@@ -468,7 +468,7 @@ fold 按轮次计算的不相交分账行，窗口为本轮 `round_start` 到下
 四个子分账同样在键表内。
 
 结算时事件读取失败就没有 fold 可报：该行只有 `task/conv/status/coverage=partial
-coverageReason=event-read-failed`，不含任何可被求和的数字（`debug/turn_trace_audit.py --logs`
+coverageReason=event-read-failed`，不含任何可被求和的数字（`debug/turn_trace_audit --logs`
 缺必需字段即跳过，不会把整段计为未归因）；同一终态投影重建若读取成功，再记一次
 正常行。读失败本身由读者记一条 WARNING `[TurnTrace] Sidecar event read failed task=<完整 id>
 code=… message='…'`（`describe_storage_failure` 渲染，截断到 400 字符），不再只有错误码。
@@ -482,7 +482,7 @@ provider ingress 的持久化→push 由现有 256 项有界队列隔离。退�
 
 ### 预算表（声明，不是判决）
 
-`_TOOL_BUDGETS_MS` / `_KIND_BUDGETS_MS`（turn_trace.py）声明**有预期的**
+`_TOOL_BUDGETS_MS` / `_KIND_BUDGETS_MS`（turn_trace）声明**有预期的**
 环节上限：`None` = 火焰图不做超预算判决（LLM、用户 run_command 负载、审批
 人的时间、上游限流等待、等待别人负载的租约排队、包裹子代理工作的 Flow step）；这不等于传输层无限等待。模型请求可由
 `TOFU_LLM_IDLE_STREAM_TIMEOUT_S` 的**滚动传输空闲窗口**约束——该窗口**默认关闭（`0`），部署方显式设置为正值才启用**，而不是受请求

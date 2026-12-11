@@ -1,4 +1,4 @@
-//! Bounded pure-Rust PPTX package validator (`lib/slides/pptx_qa.py`).
+//! Bounded pure-Rust PPTX package validator (`packages/tofu-media-studio/src`).
 //!
 //! Zero `unsafe`, bounded ZIP decompression (stored + deflate via `flate2` +
 //! `crc32fast`), and a strict non-entity-expanding namespace-aware XML parser

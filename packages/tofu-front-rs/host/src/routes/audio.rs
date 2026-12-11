@@ -1,5 +1,5 @@
 //! Native Rust handler for `POST /api/v4/audio/transcribe`
-//! (mirrors `routes/api_v1/audio.py` + `lib/transcription.py`).
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-core-utils/src`).
 
 use crate::auth::AuthContext;
 use crate::routes::http_client::{request_bytes, resolve_owner_provider_target};

@@ -1,6 +1,6 @@
 //! Projection of the existing registries into one normalized inventory.
 //!
-//! This is the boundary the design calls `inventory.py`: a *projection*, not a
+//! This is the boundary the design calls `inventory`: a *projection*, not a
 //! second registry. Native nodes come from the desktop node registry, SSH hosts
 //! from the owner's explicit host registrations, model services from model
 //! routing, and the Home's own roots from the local project configuration. The

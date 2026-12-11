@@ -21,7 +21,7 @@
      is <prefix>/trading.html, and a root-absolute "/trading-static/…" would
      resolve against the origin, drop the prefix and 404 — for the stylesheets
      that means a page painted with no CSS at all. Guarded by
-     tests/test_page_asset_paths.py. -->
+     packages/tofu-front-rs/host/tests/. -->
 {{ tofu_plugin_assets() }}
 <link rel="stylesheet" href="trading-static/trading.css">
 <!-- Loaded AFTER trading.css: the page's 3-theme palette (dark/light/tofu),

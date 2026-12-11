@@ -19,7 +19,7 @@ base64 values keyed by their raw-byte SHA-256. There are no archive paths,
 extraction rules or link types. Hashes detect corruption; they do not authenticate
 the sender. Use a trusted transfer channel when this becomes available to users.
 
-lib/conv_ref/portable.py is the checkpoint's
+packages/tofu-business-domains/src/conv_ref is the checkpoint's
 executable format authority. It retains conversation ID, source namespace and
 revision, title, ordered user and assistant string messages, available message
 and Turn IDs, an explicitly supplied project display label, and approved durable

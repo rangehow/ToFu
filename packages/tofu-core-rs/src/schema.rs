@@ -1,8 +1,8 @@
 //! Provider tool-schema projection: the final tool boundary
-//! (`lib/tools/gateway.py::sanitize_wire_tools`), the root-object relaxation
+//! (`packages/tofu-core-rs/src/tools_catalog`), the root-object relaxation
 //! every model receives (`_project_moonshot_root_object`), Kimi's MFJS
 //! applicator rewrites (`_normalize_provider_schema_anyof_types`), its subset
-//! projection and validator (`lib/tools/moonshot_schema.py`) and the strict
+//! projection and validator (`packages/tofu-core-rs/src/tools_catalog`) and the strict
 //! required/properties check (`_required_property_error`).
 //!
 //! A schema Python rejects drops its tool and records an isolation, exactly as
@@ -712,7 +712,7 @@ fn normalize_applicators(schema: &Msg, path: &str) -> R<Msg> {
     Ok(result)
 }
 
-// ── MFJS subset projection (lib/tools/moonshot_schema.py) ─────────────────
+// ── MFJS subset projection (packages/tofu-core-rs/src/tools_catalog) ─────────────────
 
 const MFJS_KEYS: [&str; 11] = [
     "$defs",
@@ -1339,7 +1339,7 @@ fn project_decoded_result_schema(keep: &mut Msg) -> Result<()> {
     }
 }
 
-// Canonical key order (`lib/tools/wire_schema.py`): the same semantics must
+// Canonical key order (`packages/tofu-core-rs/src/tools_catalog`): the same semantics must
 // serialize to the same provider bytes regardless of producer insertion order.
 const TOOL_KEY_ORDER: &[&str] = &[
     "type",

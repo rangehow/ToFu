@@ -1,7 +1,7 @@
 //! Deterministic, seeded pure-Rust procedural VFX overlays on top of framed plates.
 //!
-//! Covers the core non-AI motion vocabulary proven in `zahT3/china` (`v5b.py`,
-//! `v7.py`, `qianli_wash2.py`):
+//! Covers the core non-AI motion vocabulary proven in `zahT3/china` (`v5b`,
+//! `v7`, `qianli_wash2`):
 //! - `sparks`: multi-wave ballistic sparks with air drag, gravity, cooling color
 //!   ramp, sub-frame motion blur, Gaussian bloom and flash (`fx_tiehua`)
 //! - `embers`: gently rising flickering embers (`fx_embers`)

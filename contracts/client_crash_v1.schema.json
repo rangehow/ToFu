@@ -2,9 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "tofu.client-crash/v1",
   "title": "Browser crash capture",
-  "description": "Wire and record authority for browser page crashes (docs/LOGGING.md, 'Browser crash capture'). Two channels feed one typed record kind in the client-report store (lib/client_report_store.py): the unclean-exit report a reloaded tab sends for its previous page instance (frontend/src/core/page-crash-journal.ts), and Chrome's Reporting API crash report (WICG crash-reporting). Classification separates browser-confirmed and suspected renderer crashes from tab discards and session restores; application errors are breadcrumbs, never a classification.",
+  "description": "Wire and record authority for browser page crashes (docs/LOGGING.md, 'Browser crash capture'). Two channels feed one typed record kind in the client-report store (packages/tofu-front-rs/host/src/routes/client_support.rs): the unclean-exit report a reloaded tab sends for its previous page instance (frontend/src/core/page-crash-journal.ts), and Chrome's Reporting API crash report (WICG crash-reporting). Classification separates browser-confirmed and suspected renderer crashes from tab discards and session restores; application errors are breadcrumbs, never a classification.",
   "maxBodyBytes": 1048576,
-  "maxBodyBytesSource": "The client-report intake bound shared by every record kind in the store (routes/api_v1/client_support.py). The browser journal keeps no more than one deliverable report per page instance.",
+  "maxBodyBytesSource": "The client-report intake bound shared by every record kind in the store (packages/tofu-front-rs/host/src/routes/client_support.rs). The browser journal keeps no more than one deliverable report per page instance.",
   "reportingEndpointName": "crash-reporting",
   "crashContextKeys": {
     "pageInstanceId": 64,

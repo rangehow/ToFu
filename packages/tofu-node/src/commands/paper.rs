@@ -1,6 +1,6 @@
 //! Device paper builds (`paper_resolve`, `paper_build`, `paper_build_cancel`):
-//! the port of `lib/desktop_agent/_paper.py` and the device side of
-//! `lib/paper/builds` it uses.
+//! the port of `packages/tofu-node/src` and the device side of
+//! `packages/tofu-paper/src/builds` it uses.
 //!
 //! Commands resolve this node's declared share roots again (`project::resolve`);
 //! no Home path is accepted. The frozen snapshot, latexmk policy, SyncTeX and

@@ -1,5 +1,5 @@
 //! Creator identity and routing-decoration stripping, ported from
-//! `lib/model_catalog/_creator_identity.py` and `_creator_families.py`.
+//! `packages/tofu-model-routing/src` and `_creator_families`.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;

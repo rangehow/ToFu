@@ -341,7 +341,7 @@ impl WorkspaceBridge {
             principal.owner_user_id == Some(offer.link.owner)
                 && super::tenant_id_str(Some(principal)) == offer.link.tenant
                 && principal.key_id == offer.link.credential
-                && &offer.method == method
+                && offer.method == method
         })?;
         let _ = offer;
         offers.remove(id)

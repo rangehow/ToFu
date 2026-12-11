@@ -3,7 +3,7 @@
 benchmarks/ (retired to git history) owns controlled comparisons of the same
 `turn.context.read` operation. It reuses the exact fixtures, complete Turn
 equality and independent history-proof reconstruction from
-`tofudb_context_read.py`. These controls
+`tofudb_context_read`. These controls
 extend the [native context-read measurements](TOFUDB_CONTEXT_READ.md).
 
 ## Problem, decision and alternatives
@@ -81,13 +81,13 @@ capacity-SLO, memory, power-loss or universal physical-engine claim.
 ## Running and verification
 
 ```sh
-python benchmarks/tofudb_context_controls.py --arm sqlite-object \
+python benchmarks/tofudb_context_controls --arm sqlite-object \
   --history 64 --payload-bytes 65536 --count 200 --output /scratch/object.json
-python benchmarks/tofudb_context_controls.py --arm sqlite-json \
+python benchmarks/tofudb_context_controls --arm sqlite-json \
   --history 64 --payload-bytes 65536 --count 200 --output /scratch/json.json
-python benchmarks/tofudb_context_controls.py --arm sqlite-sidecar \
+python benchmarks/tofudb_context_controls --arm sqlite-sidecar \
   --history 64 --payload-bytes 65536 --count 200 --output /scratch/sidecar.json
-python benchmarks/tofudb_context_controls.py --arm native-embedded \
+python benchmarks/tofudb_context_controls --arm native-embedded \
   --binary /pinned/build/tofu-db --history 64 --payload-bytes 65536 \
   --count 200 --output /scratch/native.json
 ```

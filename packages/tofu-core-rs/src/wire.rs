@@ -1,6 +1,6 @@
 //! Provider wire projection: tool preflight, protocol emitters and
-//! sealing (`lib/llm/_sse_core.py::prepare_request`, `lib/tools/gateway.py`
-//! `sanitize_wire_tools`, `lib/llm/{openai,anthropic,responses}_outbound`).
+//! sealing (`packages/tofu-core-rs/src/engine`, `packages/tofu-core-rs/src/tools_catalog`
+//! `sanitize_wire_tools`, `packages/tofu-core-rs/src/engine/{openai,anthropic,responses}_outbound`).
 //!
 //! The sealed payload is the compact insertion-order JSON of the public
 //! fields. Off-wire evidence that Python seals beside it (context lineage,

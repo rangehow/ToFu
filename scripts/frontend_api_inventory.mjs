@@ -2,7 +2,8 @@
  * Responsibility: inventory browser HTTP calls without executing browser code.
  * Entry points: scanApiSources(sources), collectApiSources(root), CLI JSON output.
  * Dependencies: TypeScript parser/binder; live server route validation belongs
- * to tests/frontend/test_frontend_api_contract.py, not this source inventory.
+ * to `packages/tofu-contracts/tests/api_contract.rs` and `packages/tofu-front-rs/host/tests/`,
+ * not this source inventory.
  */
 import fs from 'node:fs';
 import path from 'node:path';

@@ -1,4 +1,4 @@
-//! `operations_pkg/_turns_branch.py`: branch lane create/delete.
+//! `operations_pkg/_turns_branch`: branch lane create/delete.
 
 use serde_json::{json, Value};
 

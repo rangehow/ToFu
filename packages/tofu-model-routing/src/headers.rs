@@ -1,5 +1,5 @@
 //! Outbound provider header sanitization, secrecy classification, and layering,
-//! ported from `lib/provider/provider_headers.py`.
+//! ported from `packages/tofu-model-routing/src`.
 
 use serde_json::{Map, Value};
 

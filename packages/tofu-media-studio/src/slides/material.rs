@@ -1,5 +1,5 @@
 //! Lossless source material evidence card splitter & exact number extractor
-//! (`lib/slides/material.py`).
+//! (`packages/tofu-media-studio/src`).
 
 use std::collections::HashSet;
 use std::sync::OnceLock;

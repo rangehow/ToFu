@@ -14,7 +14,6 @@
 //! - Dynamic proxy fallthrough verification for live-runtime/LLM/render cases.
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -31,11 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 #[path = "support/strict_storage.rs"]
 mod strict_storage;
 
-fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 type PaperArtifactMap = HashMap<(i64, String, String), (Value, Vec<String>)>;
 

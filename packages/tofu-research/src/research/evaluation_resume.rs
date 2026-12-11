@@ -461,7 +461,9 @@ mod tests {
         let retained = settled(first, 4, 7, true);
         // A worker that reopens the plan receives only the missing request.
         let reopened = InitialReview::prepare(&record, policy()).unwrap();
-        let ReviewProgress::Invoke(second) = reopened.progress(&[retained.clone()]).unwrap() else {
+        let ReviewProgress::Invoke(second) =
+            reopened.progress(std::slice::from_ref(&retained)).unwrap()
+        else {
             panic!("missing second primary")
         };
         let mut mocked_requests = Vec::new();

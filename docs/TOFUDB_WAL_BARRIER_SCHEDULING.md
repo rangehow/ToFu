@@ -87,7 +87,7 @@ unchanged.
 
 Alternatives considered: (1) make every read wait for the acknowledgement of
 the snapshot it reads — correct, but a stalled write then blocks every reader
-of every key, which `test_wal_stall_liveness.py` forbids; (2) keep only the
+of every key, which `test_wal_stall_liveness` forbids; (2) keep only the
 newest unacknowledged view instead of a queue — under steady load the newest
 view may never be acknowledged when a read looks, so readers fall arbitrarily
 far behind and lose read-your-writes; (3) publish from the barrier threads
@@ -97,7 +97,7 @@ frontier updates outside those threads (inline appends, rotation); (4) write
 the frame under the writer again — reintroduces the 2026-11-07 renewal
 fencing that group commit removed.
 
-Measurement (2026-11-17, `scripts/tofudb_load_test.py --scales 1,3 --duration
+Measurement (2026-11-17, `packages/tofu-db/tests/bench_suite.rs --scales 1,3 --duration
 120 --seed-scale 0.5`, Normal tier; A = engine at `8683b837b5`, B = this
 change; legs A1 B1 A2 B2 B3 A3, each from its own source export): every leg
 had zero errors and the same completed work (3x events 5,520-5,523 in the calm
@@ -116,7 +116,7 @@ previous engine (the reader saw the erased value) and passes;
 `worker_control::tests::a_watch_answers_only_after_the_wal_acknowledges_the_change_it_reports`,
 `server::tests::stalled_wal_write_never_holds_the_authority_against_renewals_claims_or_reads`
 and, against a built engine, the owning crate's test suite
-(including a SIGKILL during the stall) and `test_wal_stall_liveness.py`.
+(including a SIGKILL during the stall) and `test_wal_stall_liveness`.
 
 ## Background writes do not delay the WAL barrier
 
@@ -135,7 +135,7 @@ guard:
 |---|---|---|
 | WAL emulator (100 KB pwrite + fdatasync, 23/s; 4 off legs, 2 at 31 MB/s, 2 at 104 MB/s of read+write+fsync+rename+60 s-parked-unlink segment traffic, 90 s each) fdatasync p50/p99/max | 0.98 / 3.5 / 74.4 ms (n=8,292) | 0.91 / 1.4 / 6.6 ms at 31 MB/s, 0.93 / 1.7 / 11.7 ms at 104 MB/s |
 | Same, stalls of 1 s or more | 0 | 0 |
-| Certified engine (`f9cddf19`, production tier Normal), `tofudb_load_test.py` 1x for 150 s, 5 arms without and 2 with +100 MB/s segment traffic: `wal_barrier_sync` mean | 0.07-0.12 ms in 3 arms, 1.0 and 5.2 ms in the two arms at 16:26 and 16:29 | 0.10 and 0.12 ms |
+| Certified engine (`f9cddf19`, production tier Normal), `tofudb_load_test` 1x for 150 s, 5 arms without and 2 with +100 MB/s segment traffic: `wal_barrier_sync` mean | 0.07-0.12 ms in 3 arms, 1.0 and 5.2 ms in the two arms at 16:26 and 16:29 | 0.10 and 0.12 ms |
 | Same, operations of 1 s or more | 0, 0, 6 kinds (max 5.7 s), 9 kinds (max 9.6 s), 0 | 0, 0 |
 
 The only stalls came in arms with no added background traffic, and the

@@ -1173,7 +1173,7 @@ async fn route_claimed_events(
                     owner,
                     &router_id,
                     obs_thread,
-                    &[claim.event_id.clone()],
+                    std::slice::from_ref(&claim.event_id),
                     &subscribers,
                 )
                 .await
@@ -1464,7 +1464,7 @@ async fn route_claimed_events(
                     owner,
                     &router_id,
                     &claim.thread,
-                    &[claim.event_id.clone()],
+                    std::slice::from_ref(&claim.event_id),
                     &subs,
                 )
                 .await

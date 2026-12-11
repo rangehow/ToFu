@@ -112,7 +112,7 @@ installed on 2026-10-11, beside a tofu-environments 0.1.0 copy without
 supplies the code. `packages/tofu-server/` declares the
 first-party distributions that import application modules
 (`CHECKOUT_DISTRIBUTIONS`: tofu-environments, tofu-meituan-environments). For
-each one installed in the interpreter, `server.py` puts its member directory
+each one installed in the interpreter, `tofu-server` puts its member directory
 ahead of the installed copy on `sys.path` and describes it with the name,
 version and entry points of the tracked `pyproject.toml`. The directory joins
 the pinned application import roots and the execution plan hashes the same
@@ -142,7 +142,7 @@ project, repository and provider resolvers come from the deployment's identity,
 storage and credential owners, never model arguments or an ambient login.
 The binding uses the existing `EnvironmentService` and `JobService`; it adds no
 journal, submission loop, provider or default resource allocation. A configured
-service contributes only its tool family. Shared schemas live in `schemas.py`.
+service contributes only its tool family. Shared schemas live in `schemas`.
 The `authorize(actor, tool_name, exact_arguments)` policy must consume a one-use
 approved grant for that exact preview; absent policy refuses every external
 write. MCP connection or a valid schema is never authorization. Server shutdown
@@ -537,7 +537,7 @@ have kept its cards with nothing able to consume its result.
 - Counting from `startTime` with a startup allowance: an invented constant.
 
 Verify with `bundles/meituan/environment-provider/tests/`,
-`test_hope_evidence.py` and packages/tofu-environments/tests/test_jobs.py.
+`test_hope_evidence` and packages/tofu-environments/packages/tofu-server/tests.
 
 ### Queues that force a per-worker GPU count
 

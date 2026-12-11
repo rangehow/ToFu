@@ -1,6 +1,6 @@
 //! OpenAPI / JSON-Schema compiler and diagnostic validator for conversation-sync,
-//! ported from `lib/conversation_sync/compiled_validation.py` and
-//! `lib/conversation_sync/validation.py`.
+//! ported from `packages/tofu-conversation-sync/src` and
+//! `packages/tofu-conversation-sync/src`.
 //!
 //! Supports named `$ref` recursion, O(1) tagged `oneOf` dispatch, `anyOf`,
 //! `const`, `enum`, Unicode scalar-value string length bounds, compiled regex

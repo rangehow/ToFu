@@ -1,5 +1,5 @@
 //! Per-login local request usage attribution & aggregation, ported from
-//! `lib/oauth/account_usage.py` with exact `lib/cost.py:observed_usage_totals`
+//! `packages/tofu-oauth/src` with exact `packages/tofu-core-utils/src/cost_engine.rs`
 //! semantics for OpenAI and Anthropic cache-token conventions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -144,7 +144,7 @@ fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
     "openai"
 }
 
-/// Exact port of `lib/cost.py:observed_usage_totals(usage)[0]` (observed total tokens).
+/// Exact port of `packages/tofu-core-utils/src/cost_engine.rs(usage)[0]` (observed total tokens).
 pub fn observed_usage_tokens(usage: Option<&Value>) -> i64 {
     let Some(raw) = usage.and_then(Value::as_object) else {
         return 0;

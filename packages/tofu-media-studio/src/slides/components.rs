@@ -1,5 +1,5 @@
 //! Semantic PPTD components expanded into editable native primitives
-//! (`lib/slides/components.py`).
+//! (`packages/tofu-media-studio/src`).
 
 use std::collections::HashSet;
 use std::sync::OnceLock;

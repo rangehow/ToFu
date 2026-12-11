@@ -1,6 +1,6 @@
-//! `operation_domains/plugins.py`: plugin manifest registration and the
+//! `operation_domains/plugins`: plugin manifest registration and the
 //! manifest-declared `plugin.<namespace>.<operation>` row operations
-//! (`operations_pkg/_plugins.py`, `lib/storage/manifest.py`).
+//! (`operations_pkg/_plugins`, `packages/tofu-storage-client/src`).
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -76,7 +76,7 @@ fn list_or_empty(value: Option<&Value>) -> Option<Vec<Value>> {
     }
 }
 
-/// `lib/storage/manifest.py::validate_manifest`; `None` is a
+/// `packages/tofu-storage-client/src`; `None` is a
 /// `ManifestError`/`TypeError` (one wire failure for every reason).
 fn validate_manifest(value: Option<&Value>) -> Option<Value> {
     let Some(Value::Object(value)) = value else { return None };
@@ -212,7 +212,7 @@ fn validate_manifest(value: Option<&Value>) -> Option<Value> {
     Some(json!({"namespace": namespace, "version": version, "tables": tables, "operations": operations}))
 }
 
-/// `lib/storage/manifest.py::validate_document`; `None` is `ManifestError`.
+/// `packages/tofu-storage-client/src`; `None` is `ManifestError`.
 fn validate_document(table: &Value, value: Option<&Value>) -> Option<Map<String, Value>> {
     let Some(Value::Object(document)) = value else { return None };
     let columns = table["columns"].as_array()?;
@@ -447,7 +447,7 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
     let coverage = tofu_contracts::trading_market_coverage::Dataset::requested(&namespace, &action, payload)
         .map_err(StorageError::protocol)?;
     let replay = tofu_contracts::trading_replay_read::Projection::requested(&namespace, &action, payload)
-        .map_err(|message| crate::error::StorageError::protocol(message))?;
+        .map_err(crate::error::StorageError::protocol)?;
     let table_name = python_str(&table["name"]);
     let primary_key = python_str(&table["primary_key"][0]);
     let mut key = String::new();
@@ -468,7 +468,7 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
                         let document = receipt["document"].as_object_mut().ok_or_else(|| {
                             crate::error::StorageError::protocol("Invalid retained trading replay document")
                         })?;
-                        replay.project(document).map_err(|message| crate::error::StorageError::protocol(message))?;
+                        replay.project(document).map_err(crate::error::StorageError::protocol)?;
                     }
                     Ok(receipt)
                 }

@@ -1,7 +1,7 @@
 //! Native Rust human-approval gate for live lifecycle actions (`stop`, `restart`).
 //!
 //! Shares the exact on-disk JSON store (`<data_dir>/lifecycle_approvals.json`
-//! under `<path>.lock`) with `lib/lifecycle_approval.py` so UI approvals,
+//! under `<path>.lock`) with `packages/tofu-front-rs/host/src/routes/router.rs` so UI approvals,
 //! interactive-terminal confirmations, and `TOFU_LIFECYCLE_GATE_PASSED` /
 //! `TOFU_RESTART_GATE_PASSED` handoffs interoperate seamlessly.
 

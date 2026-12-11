@@ -1,4 +1,4 @@
-//! QEMU TCG discovery, probes, QMP framing, and preflight planning (`rootless_vm/qemu.py`).
+//! QEMU TCG discovery, probes, QMP framing, and preflight planning (`rootless_vm/qemu`).
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;

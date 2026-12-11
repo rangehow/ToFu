@@ -42,7 +42,7 @@ HTTP exclusively. The machine contract is
 
 Problem: directory browsing had separate HTTP/RPC validation, so transport
 selection changed whether malformed paths failed before filesystem access.
-Decision: both adapters use lib/project_contracts/browse.py; the HTTP
+Decision: both adapters use packages/tofu-core-utils/src; the HTTP
 schema derives from that lightweight owner without importing filesystem/tool
 services. Blank/null paths retain the home view; other
 paths admit at most 4096 characters and no NUL. `showHidden` requires a boolean.
@@ -144,7 +144,7 @@ cache or second worker pool exists. **Problem:** synchronous credential storage
 can delay all serving-loop traffic during a handshake. **Decision:** offload
 only finite auth through the existing owned-command boundary. **Alternative
 rejected:** caching permission verdicts weakens revocation; abandoning cancelled
-validation can register a late connection. Verification: `test_push_auth_offloop.py`
+validation can register a late connection. Verification: `test_push_auth_offloop`
 and existing WebSocket auth/ownership/shutdown suites.
 
 ## Project picker budget
@@ -186,8 +186,8 @@ visibility-aware polling, and independent storage readiness remain intact.
 alarms; treating every socket-open notification as healthy can hide a silent
 connection; automatically restarting the server interrupts unrelated work
 without evidence that the process failed. Verification lives in
-`test_frontend_backend_offline_monitor.py`, `test_push_interleaved_latency.py`
-and `test_frontend_push_half_open_reconnect.py`.
+`test_frontend_backend_offline_monitor`, `test_push_interleaved_latency`
+and `test_frontend_push_half_open_reconnect`.
 
 ## Hidden-page traffic
 
@@ -201,7 +201,7 @@ is still current; it cannot roll back the identity of a newly served page.
 Health and heartbeat reads remain in-memory, and failed validation retains the
 last valid identity. Alternatives rejected: a longer poll interval postpones
 the inconsistency; reading the manifest inside each heartbeat restores serving-
-loop filesystem stalls. `test_served_build_identity.py` covers initial coherence,
+loop filesystem stalls. `test_served_build_identity` covers initial coherence,
 no duplicate graph read, validation failure and interleaved old background work.
 
 Direct pages retain the 15-second client-log cadence. Constrained pages use a
@@ -243,9 +243,9 @@ inbound frame is transport proof of life, including an unmatched pong; only a
 matched pong supplies RTT. A retired socket never supplies either. Alternatives
 rejected: awaiting TCP teardown retains the original disconnect deadlock;
 raising watchdog timeouts hides it; accepting old socket callbacks corrupts
-request ownership. `test_push_recovery_lifecycle.py` and the existing half-open,
+request ownership. `test_push_recovery_lifecycle` and the existing half-open,
 latency and generation suites specify these boundaries.
-`test_visual_foreground_recovery.py` closes a native Chromium WebSocket with
+`test_visual_foreground_recovery` closes a native Chromium WebSocket with
 code 1000 and requires a page activation to restore the badge without reload.
 
 **Foreground recovery dependencies.** After current-owner resolution, the
@@ -257,7 +257,7 @@ in either branch are reported independently; only the catalog branch releases
 its lease. Problem: a catalog timeout held a usable conversation connection
 behind the full list read. Rejected: shortening the catalog deadline or forcing
 another snapshot delays recovery or duplicates authority work.
-`test_frontend_resume_revalidate.py` holds the catalog response pending while
+`test_frontend_resume_revalidate` holds the catalog response pending while
 requiring both the initial and subsequent foreground wakes to proceed.
 
 ## Request parsing work
@@ -270,7 +270,7 @@ reach the same handler validation and double-encoded bodies retain their origina
 behavior. The prefix check neither copies nor truncates the body. In a real
 Quart ABBA fixture with identical 2.245 MB requests, 16 requests per leg,
 median latency changed from 15.77/16.47 ms to 9.43/10.37 ms; this measures parsing,
-not the user's network. `test_http_compat_middleware.py` covers both paths.
+not the user's network. `test_http_compat_middleware` covers both paths.
 
 ## Query re-encoding
 

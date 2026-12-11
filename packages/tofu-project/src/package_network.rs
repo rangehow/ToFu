@@ -1,4 +1,4 @@
-//! Pure-Rust port of `lib/project_mod/package_network.py`:
+//! Pure-Rust port of `packages/tofu-project/src`:
 //! config-proven `uv` / `pip` package registry recognizer.
 
 use regex::Regex;

@@ -1,6 +1,6 @@
 //! Native Rust handlers for local knowledge-base read and storage-backed
 //! search/settings/delete routes
-//! (mirrors `routes/api_v1/knowledge.py` + `lib/knowledge/{store,search,repository,ingest}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-knowledge-studio/src/{store,search,repository,ingest}.py`):
 //! - `GET` / `HEAD` `/api/v4/knowledge`
 //! - `GET` / `HEAD` `/api/v4/knowledge/activity`
 //! - `POST` `/api/v4/knowledge/settings` updates retrieval and revokes stored
@@ -46,7 +46,7 @@ const DOCUMENT_CATEGORIES: [&str; 10] = [
 const DOCUMENT_SORTS: [&str; 4] = ["updated_desc", "created_desc", "name_asc", "size_desc"];
 
 /// Exact concatenation of `OFFICE_EXTENSIONS + PLAIN_EXTENSIONS +
-/// PORTABLE_EXTENSIONS + IMAGE_EXTENSIONS` in `lib/knowledge/ingest.py`.
+/// PORTABLE_EXTENSIONS + IMAGE_EXTENSIONS` in `packages/tofu-knowledge-studio/src`.
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     // OFFICE_EXTENSIONS
     ".pdf",
@@ -916,7 +916,7 @@ async fn handle_delete_document(
     }
 }
 
-// ── Lexical Knowledge Search (mirrors lib/knowledge/{store,search}.py) ──
+// ── Lexical Knowledge Search (mirrors packages/tofu-knowledge-studio/src/{store,search}.py) ──
 
 const KNOWLEDGE_MAX_TERM_CHARS: usize = 128;
 const KNOWLEDGE_CANDIDATE_LIMIT: i64 = 80;

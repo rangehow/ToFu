@@ -1,5 +1,5 @@
 //! Supervise one TeX command, its descendants and its output
-//! (`lib/paper/builds/process.py` + `process_worker.py`).
+//! (`packages/tofu-paper/src` + `process_worker`).
 //!
 //! The command runs under the node's process supervisor
 //! (`exec::spawn_supervised_argv`): cancellation, a deadline or an output
@@ -135,10 +135,7 @@ fn pump<R: Read + Send + 'static>(
     keep: Option<u64>,
 ) {
     let mut buffer = [0_u8; 8192];
-    loop {
-        let Ok(count) = pipe.read(&mut buffer) else {
-            break;
-        };
+    while let Ok(count) = pipe.read(&mut buffer) {
         if count == 0 {
             break;
         }

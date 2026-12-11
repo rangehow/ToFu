@@ -1036,7 +1036,7 @@ values:
 > treating a 200 as success.
 
 The enum is the single source of truth in
-lib/error_envelope/__init__.py (`KINDS`); a drift
+packages/tofu-core-utils/src/error.rs (`KINDS`); a drift
 test keeps it honest.
 
 > The envelope's `context` field is a free-form diagnostic tag (not a
@@ -1196,7 +1196,7 @@ Decision: reuse `lib.agent_core.direct_stream` through the shared HTTP resource
 adapter for explicit client catalogs. Alternatives rejected: allowing unknown
 server handlers does not transfer execution authority; adding a second model
 loop duplicates routing, retry and settlement ownership. Verification lives in
-`test_compat_client_tools.py` and `test_chat_stream_direct.py`.
+`test_compat_client_tools` and `test_chat_stream_direct`.
 
 ### 4.2 Anthropic SDK
 
@@ -1237,7 +1237,7 @@ webhooks):
 
 | Language    | Path                  | Notes                              |
 |-------------|-----------------------|-------------------------------------|
-| Python      | clients/python/     | `pip install -e clients/[cli]`. Provides the `tofu` CLI. |
+| Python      | clients/typescript/     | `pip install -e clients/[cli]`. Provides the `tofu` CLI. |
 | TypeScript  | `clients/typescript/` | Works in Node 18+, browsers, Cloudflare Workers, Vercel Edge, Deno, Bun. |
 
 ### 4.5 In-process façade (`import tofu`)
@@ -1317,7 +1317,7 @@ curl -X POST https://your-tofu/api/v4/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": {"creator_id":"anthropic","model_id":"claude-opus-4-7"},
-    "messages": [{"role":"user","content":"Add a logger to lib/foo.py"}],
+    "messages": [{"role":"user","content":"Add a logger to packages/tofu-core-utils/src"}],
     "config": {
       "projectPath": "/abs/path/to/repo",
       "thinkingDepth": "high",

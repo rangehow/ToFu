@@ -1,6 +1,6 @@
 //! Hybrid lexical retrieval scoring, deduplication, and selection.
 //!
-//! Pure-Rust parity port of `lib/knowledge/search.py`.
+//! Pure-Rust parity port of `packages/tofu-knowledge-studio/src`.
 
 use crate::error::StudioResult;
 use crate::knowledge::chunking::py_trim;

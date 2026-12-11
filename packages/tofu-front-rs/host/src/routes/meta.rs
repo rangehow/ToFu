@@ -1,10 +1,10 @@
 //! Native Rust handlers for API v4 bootstrap & auth-mode metadata routes:
-//! - `GET` / `HEAD` `/api/v4/meta` (mirrors `routes/api_v4/bootstrap.py:api_meta`)
+//! - `GET` / `HEAD` `/api/v4/meta` (mirrors `packages/tofu-front-rs/host/src/routes`)
 //! - `GET` / `HEAD` `/api/v4/openapi.json`
-//! - `GET` / `HEAD` `/api/v4/boot` (mirrors `routes/api_v4/bootstrap.py:boot_status`)
-//! - `POST` `/api/v4/boot/retry` (mirrors `routes/api_v4/bootstrap.py:boot_retry`)
-//! - `GET` / `HEAD` `/api/v4/auth/mode` (mirrors `routes/api_v1/auth_mode.py:get_auth_mode`)
-//! - `PUT` `/api/v4/auth/mode` (mirrors `routes/api_v1/auth_mode.py:put_auth_mode`)
+//! - `GET` / `HEAD` `/api/v4/boot` (mirrors `packages/tofu-front-rs/host/src/routes`)
+//! - `POST` `/api/v4/boot/retry` (mirrors `packages/tofu-front-rs/host/src/routes`)
+//! - `GET` / `HEAD` `/api/v4/auth/mode` (mirrors `packages/tofu-front-rs/host/src/routes`)
+//! - `PUT` `/api/v4/auth/mode` (mirrors `packages/tofu-front-rs/host/src/routes`)
 //!
 //! The OpenAPI response and minimum client builds use the same embedded
 //! `contracts/api_v4.yaml`. `schemaVersion` comes
@@ -112,7 +112,7 @@ pub(crate) async fn handle(
 
 fn handle_openapi(method: &Method) -> Response<BoxBody> {
     // OpenAPI tooling requires the raw document without the v4 {data, meta} wrapper
-    // (mirrors `routes/api_v4/bootstrap.py:api_v4_openapi`).
+    // (mirrors `packages/tofu-front-rs/host/src/routes`).
     json_bytes_response(
         method,
         StatusCode::OK,
@@ -129,7 +129,7 @@ fn handle_meta(routes: &NativeRoutes, method: &Method, request_id: &str) -> Resp
         serde_json::to_string(routes.server_build()).unwrap_or_else(|_| "\"0.0.0-dev\"".to_owned());
     let min_desktop = serde_json::to_string(&meta_contract.min_desktop_build)
         .unwrap_or_else(|_| "\"0.0.0\"".to_owned());
-    // Emit the exact `routes/api_v4/bootstrap.py:api_meta` field order so
+    // Emit the exact `packages/tofu-front-rs/host/src/routes` field order so
     // differential black-box suites match byte-for-byte.
     let data_json = format!(
         "{{\"apiMajor\":{},\"schemaVersion\":{},\"serverBuild\":{},\"minDesktopBuild\":{},\"minAndroidBuild\":{}}}",

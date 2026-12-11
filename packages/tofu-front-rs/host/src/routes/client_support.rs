@@ -1,6 +1,6 @@
 //! Native Rust handlers for typed browser crash & Reporting API intake
-//! (mirrors `routes/api_v1/client_support.py:{client_crash_report_post_v1,client_browser_reports_post_v1}`
-//! + `lib/logging_pkg/client_crash.py` + `contracts/client_crash_v1.schema.json`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes:{client_crash_report_post_v1,client_browser_reports_post_v1}`
+//! + `packages/tofu-front-rs/host/src/routes/logs` + `contracts/client_crash_v1.schema.json`):
 //! - `POST` `/api/v4/client/crash-report`
 //! - `POST` `/api/v4/client/browser-reports`
 //!

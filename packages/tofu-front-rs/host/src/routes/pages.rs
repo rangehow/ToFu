@@ -1,7 +1,7 @@
 //! Native Rust HTML shell page rendering (`/`, `/index.html`, `/admin`, `/admin/`,
 //! `/login`, `/login/`, `/signup`, `/signup/`, `/dashboard`, `/dashboard/`,
 //! `/favicon.ico`, `/favicon.svg`) and pre-auth retired API major 426 gate
-//! (`/api/v1/*`, `/api/v3/*`), matching `routes/common.py` and `lib/api_v4.py`
+//! (`/api/v1/*`, `/api/v3/*`), matching `packages/tofu-front-rs/host/src/routes/mod.rs` and `packages/tofu-front-rs/host/src/routes/envelopes.rs`
 //! byte-for-byte.
 
 use crate::auth_mode::AuthMode;
@@ -186,7 +186,7 @@ pub(crate) fn private_index_unauthorized_response(
 
 /// Return RFC 7807 `426 Upgrade Required` for retired API major prefixes
 /// (`/api/v1`, `/api/v1/*`, `/api/v3`, `/api/v3/*`), matching
-/// `lib/api_v4.py:legacy_upgrade_response` byte-for-byte.
+/// `packages/tofu-front-rs/host/src/routes/envelopes.rs` byte-for-byte.
 pub(crate) fn retired_api_major_response(
     method: &Method,
     path: &str,

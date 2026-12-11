@@ -1,11 +1,11 @@
 //! Provider stream parsing, ported from Python's production byte path:
-//! `SSEByteStream` + `SSEFramer` (`lib/llm/_sse_stream.py`, `_sse_framer.py`)
-//! → `SSEAccumulator.feed_event` (`lib/llm/_sse_core.py`, with the Anthropic
+//! `SSEByteStream` + `SSEFramer` (`packages/tofu-core-rs/src/engine`, `_sse_framer`)
+//! → `SSEAccumulator.feed_event` (`packages/tofu-core-rs/src/engine`, with the Anthropic
 //! and Responses translators and in-stream error classification) →
-//! `finalize`, projected with `lib/cost.py` usage normalisation.
+//! `finalize`, projected with `packages/tofu-core-utils/src/cost_engine.rs` usage normalisation.
 //!
 //! Python is the oracle: `tests/fixtures/stream_golden.json` comes from
-//! `scripts/gen_stream_golden.py`. The request body is `{model, max_tokens}`
+//! `packages/tofu-xtask/src`. The request body is `{model, max_tokens}`
 //! (no tools, so tool-name fragments are joined without a toolset oracle).
 //! Python's process-global side effect (`_learn_model_limit`) is returned as
 //! `Raised::learned_limit`. Protocol-private replay sidecars

@@ -59,7 +59,7 @@ impl NativeRoutes {
     }
 
     /// Best-effort push wake + SSE wake after a committed conversation mutation
-    /// (mirrors `lib/conversations/change_notifications.py:notify_conv_changed`).
+    /// (mirrors `packages/tofu-front-rs/host/src/routes/conversations.rs`).
     pub(crate) fn notify_conv_changed(
         &self,
         owner_user_id: i64,
@@ -99,7 +99,7 @@ impl NativeRoutes {
     }
 
     /// Best-effort push wake on the `"project"` channel
-    /// (mirrors `lib/conversations/project_identity.py:project_channel_key` + `push_event`).
+    /// (mirrors `packages/tofu-front-rs/host/src/routes/conversations.rs` + `push_event`).
     pub(crate) fn notify_project_push(
         &self,
         owner_user_id: i64,
@@ -131,7 +131,7 @@ impl NativeRoutes {
     }
 
     /// Best-effort push wake after a committed folder mutation
-    /// (mirrors `routes/api_v1/folders.py:_notify_folders_changed`).
+    /// (mirrors `packages/tofu-front-rs/host/src/routes`).
     pub(crate) fn notify_folders_changed(
         &self,
         owner_user_id: i64,

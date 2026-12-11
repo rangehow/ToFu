@@ -758,7 +758,7 @@ pub async fn send_outbox_text(
     }
 
     let answer_code = answer.get("code").and_then(Value::as_i64).unwrap_or(0);
-    if matches!(resp.status, 200 | 201 | 202) && answer_code == 0 {
+    if matches!(resp.status, 200..=202) && answer_code == 0 {
         let updated_reply = if passive {
             let mut next = reply_ctx.as_object().cloned().unwrap_or_default();
             let prev = next.get("used").and_then(Value::as_i64).unwrap_or(0);

@@ -1,4 +1,4 @@
-//! `operations_pkg/_conversation_portable_import.py`: atomic import of passive
+//! `operations_pkg/_conversation_portable_import`: atomic import of passive
 //! portable chat transcripts and their staged/verified original attachments.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -469,7 +469,7 @@ fn value_float_or_zero(map: &Map<String, Value>, key: &str) -> OpResult<f64> {
     }
 }
 
-/// `lib/media_attachments.py::attachment_ref`.
+/// `packages/tofu-core-rs/src/engine/serve/attachment_input.rs`.
 fn attachment_ref(document: &Map<String, Value>, raw_metadata: &Value) -> OpResult<Value> {
     let empty = Map::new();
     let metadata = raw_metadata.as_object().unwrap_or(&empty);

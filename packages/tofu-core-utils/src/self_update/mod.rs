@@ -62,9 +62,7 @@ pub(crate) fn opt_str_vec(payload: &Value, key: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+pub(crate) use tofu_bytes_util::truncate_chars;
 
 #[cfg(test)]
 pub(crate) fn py_repr_str(s: &str) -> String {

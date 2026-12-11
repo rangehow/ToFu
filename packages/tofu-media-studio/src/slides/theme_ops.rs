@@ -1,4 +1,4 @@
-//! Deck-level theme tokens & restyle validation (`lib/slides/theme_ops.py`).
+//! Deck-level theme tokens & restyle validation (`packages/tofu-media-studio/src`).
 
 use serde_json::{json, Map, Value};
 

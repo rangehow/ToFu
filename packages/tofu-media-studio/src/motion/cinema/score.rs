@@ -1,6 +1,6 @@
 //! Pure-Rust audio stem forensics (`pick`, `strokes`, `notes`, `cuts`, `arc`) and
 //! declarative beat/cut-synced multi-bus score engine (`motion-audio-v2`), inspired
-//! by `zahT3/china/audio/{score_v11.py, v11/{pick,strokes,notes,cuts,arc}.py}`.
+//! by `zahT3/china/audio/{score_v11, v11/{pick,strokes,notes,cuts,arc}.py}`.
 //!
 //! Powered by `rustfft` + native PCM WAV I/O (zero Python dependencies, works offline
 //! in pure Rust even without FFmpeg, and uses FFmpeg when available for non-WAV input

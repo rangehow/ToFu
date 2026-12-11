@@ -1,4 +1,4 @@
-//! Content-free transformation lineage tracking (`lib/llm_sanitize/lineage.py`).
+//! Content-free transformation lineage tracking (`packages/tofu-core-utils/src/llm_sanitize`).
 
 use serde_json::{json, Map, Value};
 

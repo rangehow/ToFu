@@ -1,6 +1,6 @@
 //! Native Rust handlers for provider cell-probe status reads
-//! (mirrors `routes/api_v1/providers.py:probe_provider_cells_status` +
-//! `lib/provider/provider_probe.py:{probe_cache_path,normalize_probe_snapshot,align_probe_snapshot}`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-model-routing/src:{probe_cache_path,normalize_probe_snapshot,align_probe_snapshot}`):
 //! - `GET` / `HEAD` `/api/v4/providers/{provider_id}/probe-cells/status`
 //!
 //! A recently proxied probe may still have an upstream owner. Otherwise,

@@ -235,7 +235,7 @@ receives the batch at its next round boundary, merged with other pending input
 (the router's natural batching under load); an idle target starts one turn; a
 closed steer window queues the batch. A catch-up replay delivers one batch per
 target. Third-party events and owner context use the nonhuman initiator
-`channel` (lib/turn_initiation.py; persisted as `origin.initiator`, refused by
+`channel` (packages/tofu-front-rs/host/src/routes/conversations_ext; persisted as `origin.initiator`, refused by
 `require_human_turn`). Command-chat owner messages are human input whose text
 is byte-identical to the 大象 message (so ROUTER.md R2 forwarding stays
 verbatim), with `origin.channel = {channel, thread, eventIds, title}`. The
@@ -391,7 +391,7 @@ independent async queue (reorders replies and can retry different bytes).
   `scripts/` with `DX_TOFU_OWNER=tofu:<owner>`. SSO tickets
   exist only in the launcher child's environment; the parent passes no ambient
   secrets and nothing enters model context, Tofu storage or argv.
-- **Launcher Node** (`bundles/yourprovider/tofu_yourprovider/dx/runtime.py`): the bridge and its SSO
+- **Launcher Node** (`packages/tofu-channels-router/src/channels`): the bridge and its SSO
   step run exactly one Node, named by one durable setting: `TOFU_NODE` in the
   project `.env`, which every server start loads into its environment (else an
   explicit server-environment `MTSSO_NODE_EXECUTABLE`, else the SSO adapter's
@@ -423,7 +423,7 @@ independent async queue (reorders replies and can retry different bytes).
   state with its own ownership rules, while the verifying parent already
   launches every child); editing the owner's skill launcher (overwritten by
   skill updates).
-- **Login MIS** (`bundles/yourprovider/tofu_yourprovider/dx/login.py`): the account logs in as the MIS
+- **Login MIS** (`packages/tofu-channels-router/src/channels`): the account logs in as the MIS
   the owner entered in Settings, else its bound identity's, else the host's
   shared SSO session account. That MIS selects the launcher child's SSO
   session: the host's shared DataFE session when it belongs to that MIS,
@@ -559,7 +559,7 @@ independent async queue (reorders replies and can retry different bytes).
   browser, another server) still displaces the session, which then stays
   `kicked`, also across a restart, until the owner reconnects once (Settings →
   重新连接, `PUT /api/v4/channels/dx {"enabled": true}`).
-- **Adapter** (`bundles/yourprovider/tofu_yourprovider/dx/adapter.py`): normalization of live pushes and
+- **Adapter** (`packages/tofu-channels-router/src/channels`): normalization of live pushes and
   history rows (server time from the snowflake ID), reconnect catch-up,
   sequential ingest, and the outbox sender port. Provider limits are named in
   the contract (`dxHistoryPageLimit` 100, `dxSessionListLimit` 500; a full
@@ -578,7 +578,7 @@ independent async queue (reorders replies and can retry different bytes).
   following it re-reads the same page). The next cursor is the page's smallest
   message ID, as in the skill's own exporter; `-1` or a page without unseen IDs
   ends the walk.
-- **Supervisor** (`bundles/yourprovider/tofu_yourprovider/dx/supervisor.py`): runs where the
+- **Supervisor** (`packages/tofu-channels-router/src/channels`): runs where the
   scheduled-jobs capability runs, from the scheduler's existing 30 s tick
   (`packages/tofu-scheduler/`) and immediately after a configuration change in
   a hosting process. It starts a session for an enabled account (after
@@ -637,7 +637,7 @@ independent async queue (reorders replies and can retry different bytes).
   in the outbox, and nothing in the state said how to leave it. *Decision:*
   each tick, an enabled account in `needs_login` asks the SSO adapter's
   `session_status` for its login MIS (`login_ready`,
-  `bundles/yourprovider/tofu_yourprovider/dx/login.py`) on its own thread, one recheck per owner at a
+  `packages/tofu-channels-router/src/channels`) on its own thread, one recheck per owner at a
   time. Only `ready` counts: it comes from the acquisition path the launcher
   runs, without its approval step, so the relaunch reuses that session and
   requests nothing. The account then moves to `starting` under an atomic
@@ -749,7 +749,7 @@ independent async queue (reorders replies and can retry different bytes).
   other server's past); copying state between servers (no shared store; a
   second authority); a server registry (the servers never talk to each
   other).
-- **Notification robot** (`bundles/yourprovider/tofu_yourprovider/dx/robot.py`, facts in the overlay's `tofu_yourprovider/dx/facts.json`
+- **Notification robot** (`packages/tofu-channels-router/src/channels`, facts in the overlay's `tofu_yourprovider/dx/facts.json`
   `x-dxRobot` and the contract's `x-providerLimits`). **Problem:** the outbox posted as the
   owner, and 大象 never notifies anyone of their own messages, so receipts
   and answers in the command chat arrived silently. **Decision:** an optional
@@ -1799,7 +1799,7 @@ using them get restricted or banned.
   - A 微信 login answer that names a host outside
     `x-wechat.trustedHostSuffix` is refused, so the token never leaves
     微信's servers.
-- **Lifecycle.** `bots/supervisor.py` converges sessions on the scheduler's
+- **Lifecycle.** `packages/tofu-channels-router/src/channels` converges sessions on the scheduler's
   existing tick and on account changes, as the 大象 and GitHub supervisors
   do. It starts and stops sessions, and restarts one after it exits or when
   its app ID, credential, API base or pending QR key changes. It has no timer, backoff or
@@ -2154,7 +2154,7 @@ it (C13).
 - `packages/tofu-channels-router/src/channels/` — `enqueue`, `approve`, `discard`, `execute`, `confirm_echo`, `kick`.
 - `packages/tofu-channels-router/src/channels/` — attachment admission (`from_tool`, `for_final_answer` for
   the files a router answer links, `admit`), verified bytes at send time (`read_original`);
-  `renditions.py` — preview copies (C10).
+  `renditions` — preview copies (C10).
 - `packages/tofu-channels-router/src/channels/` — owner commands/views shared by HTTP and tools.
 - `packages/tofu-channels-router/src/channels/` — `channel_threads`, `channel_read`, `channel_send`,
   `channel_configure_thread`, `channel_subscribe`, `channel_unsubscribe`,
@@ -2162,17 +2162,17 @@ it (C13).
 - `packages/tofu-channels-router/src/channels/` — router answer → command-chat thread.
 - `packages/tofu-channels-router/src/channels/` — Turn authority, the review ceiling and scope, approval codes,
   draft notices and owner notes (C11); `lib.router.policy.router_tool_ceiling` asks it.
-- `bundles/yourprovider/tofu_yourprovider/dx/` — `bridge.mjs`, `adapter.py` (normalization, catch-up, sender port,
-  media port `download_media`), `login.py`, `supervisor.py`, `probe.py`,
-  `robot.py` (notification robot: token, posts, configuration).
-- `packages/tofu-channels-router/src/channels/` — `client.py` (REST transport, conditional requests,
-  paging, rate limits), `normalize.py`, `adapter.py` (poll worker, sender
-  port), `account.py` (Settings commands, token custody), `supervisor.py`.
-- `packages/tofu-channels-router/src/channels/` — the bot platforms' core (C12): `platform.py` (transport port),
-  `ids.py` (thread keys, event IDs), `session.py` (`BotSession`: sink, pairing, outbox sender),
-  `account.py` (Settings views and commands, credential custody), `supervisor.py`, `http.py`;
+- `bundles/yourprovider/tofu_yourprovider/dx/` — `bridge.mjs`, `adapter` (normalization, catch-up, sender port,
+  media port `download_media`), `login`, `tofu-manager`, `probe`,
+  `robot` (notification robot: token, posts, configuration).
+- `packages/tofu-channels-router/src/channels/` — `client` (REST transport, conditional requests,
+  paging, rate limits), `normalize`, `adapter` (poll worker, sender
+  port), `account` (Settings commands, token custody), `tofu-manager`.
+- `packages/tofu-channels-router/src/channels/` — the bot platforms' core (C12): `platform` (transport port),
+  `ids` (thread keys, event IDs), `session` (`BotSession`: sink, pairing, outbox sender),
+  `account` (Settings views and commands, credential custody), `tofu-manager`, `http`;
   transports `packages/tofu-channels-router/src/channels/`, `packages/tofu-channels-router/src/channels/` (and `probe`),
-  `lib/{transport,login,protocol}.py`.
+  `packages/tofu-channels-router/src/channels/`.
 - HTTP (`packages/tofu-front-rs/host/src/routes/`, served under `/api/v4`; each body
   admits exactly the properties of its contract DTO):
   `GET|PUT /api/v4/channels/dx` (config and status; `PUT` enables/disables,
@@ -2293,7 +2293,7 @@ fake file host (file headers, credential-free redirect, refusals);
 the owning crate's test suite stores originals in a real
 knowledge Sidecar; the owning crate's test suite persists
 the attachments in the real turn authority.
-`packages/tofu-channel-stdio/{normalize,adapter,account}.py` run the real
+`packages/tofu-channels-router/src/channels/` run the real
 GitHub client against a fake REST server (no network): normalization and
 event IDs, `Last-Modified`/`304`, `X-Poll-Interval` as the cadence, catch-up
 after a failed route, watched-thread ETags, rate limits and `needs_login`,
@@ -2314,7 +2314,7 @@ Quote replies (C13):
 - the owning crate's test suite: persists a quote reply
   in the real Turn authority.
 
-Bot platforms (C12): `packages/tofu-channel-stdio/{wecom,qq,wechat}.py` run each
+Bot platforms (C12): `packages/tofu-channels-router/src/channels/platforms.rs` run each
 real transport against the hermetic fakes in the owning crate's test suite
 (WebSocket servers for 企业微信 and the QQ gateway, HTTP fakes of QQ's token
 endpoint and OpenAPI and of iLink; no network): authentication and token

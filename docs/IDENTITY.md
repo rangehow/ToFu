@@ -153,7 +153,7 @@ socket peer**, deliberately ignoring raw `X-Forwarded-For`. A same-host front
 door (nginx/cloudflared, or the Rust Phase 1 host) makes every remote client
 look loopback, which would turn open mode into unauthenticated admin.
 
-Decision: lib/trusted_proxy.py defines one signed peer claim. The front door
+Decision: packages/tofu-front-rs/host/src/auth.rs defines one signed peer claim. The front door
 sends `X-Tofu-Proxy-Peer`, `X-Tofu-Proxy-Peer-Ts` and
 `X-Tofu-Proxy-Peer-Proof`, where the proof is
 `hex(HMAC-SHA256(secret, "peer|timestamp"))`. When
@@ -388,7 +388,7 @@ discovery failure cache alone leaves recovery and renewal re-paying the
 ceiling. Bounds and host measurements live in
 [RESOURCE_CONTROL.md](RESOURCE_CONTROL.md#native-codex-cold-startup-budget).
 
-`codex_local_login.py` reads an access-only snapshot from that native-selected
+`codex_local_login` reads an access-only snapshot from that native-selected
 home, bounded to 1 MiB. Command-confirmed symlink files resolve to their real
 owned regular targets; other-user ownership, writable files, malformed JWT
 expiry and account changes fail closed. An absent Codex command (including the
@@ -505,10 +505,10 @@ but retains the hash tombstone needed by recovery-only identify.
 
 | Change | First files | Required guard |
 |---|---|---|
-| Account fields or allocation | `packages/tofu-business-domains/`, `operations_pkg/_tenant.py` | the owning crate's test suite |
+| Account fields or allocation | `packages/tofu-business-domains/`, `operations_pkg/_tenant` | the owning crate's test suite |
 | Request principal | `packages/tofu-front-rs/host/`, `packages/tofu-front-rs/host/`, `packages/tofu-front-rs/host/src/routes/` | the owning crate's test suite |
-| Credential lifecycle | `packages/tofu-front-rs/host/`, `operations_pkg/_credentials.py` | the owning crate's test suite |
-| Device authentication | lib/bridge_auth.py, `packages/tofu-front-rs/host/src/routes/` | the owning crate's test suite |
+| Credential lifecycle | `packages/tofu-front-rs/host/`, `operations_pkg/_credentials` | the owning crate's test suite |
+| Device authentication | packages/tofu-front-rs/host/src/auth.rs, `packages/tofu-front-rs/host/src/routes/` | the owning crate's test suite |
 
 Any new identity field starts in the machine contract, is carried explicitly
 through `AuthContext` and `PrincipalContext`, and is tested for wrong-owner and

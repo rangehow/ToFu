@@ -1,6 +1,6 @@
 //! Pure-Rust port of the literal shell-state abstract interpreter,
 //! catastrophic-delete guard, and shared delete-target resolver from
-//! `lib/project_mod/command_analysis.py` (lines 3526–6729).
+//! `packages/tofu-project/src` (lines 3526–6729).
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};

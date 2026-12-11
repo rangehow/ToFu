@@ -1,6 +1,6 @@
 //! Codex-style full progress snapshots for `todo_write`.
 //!
-//! Mirrors `lib/tools/todo.py` pure validation, state migration, Amazon Q
+//! Mirrors `packages/tofu-core-rs/src/tools_catalog` pure validation, state migration, Amazon Q
 //! command compatibility translation, rendering, and replay compaction.
 
 use std::collections::HashSet;

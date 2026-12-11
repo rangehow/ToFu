@@ -1,5 +1,5 @@
 //! The execution host's MCP relay owner, wire-compatible with
-//! `lib/runtime/loopback_relay.py` and `lib/mcp/bridge_relay.py` (the Python
+//! `packages/tofu-runtime/src` and `packages/tofu-mcp/src` (the Python
 //! oracles): an unchanged Python `RelayedMCPBridge` in a shard reaches this
 //! owner's bridges.
 //!

@@ -1,5 +1,5 @@
 //! LLM-shaped argument coercion to a tool's input schema
-//! (`lib/mcp/client/_coerce.py`, the Python oracle).
+//! (`packages/tofu-mcp/src`, the Python oracle).
 //!
 //! The oracle's `anyOf`/`oneOf` choice tests object identity (`coerced is not
 //! value`); [`coerce_one`] returns that fact alongside the value.

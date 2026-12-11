@@ -1,10 +1,10 @@
 //! Outbound HTTP through Tofu's shared network authority (`docs/NETWORK.md`).
 //!
 //! The route plan and route health stay with the Python authority
-//! (`lib/proxy.py` `network_route_candidates` / `report_network_route`); this
+//! (`packages/tofu-core-utils/src/network_auth` `network_route_candidates` / `report_network_route`); this
 //! module asks the binding for them (`callback.rs`) and never selects a route
 //! itself. Per request it mirrors `RoutingAsyncTransport.handle_async_request`
-//! (`lib/http_transport/outbound_async.py`): routes are tried once each in plan
+//! (`packages/tofu-core-utils/src`): routes are tried once each in plan
 //! order, only a proven connection-setup failure (reqwest `is_connect`: DNS,
 //! TCP, TLS or proxy CONNECT before any request byte was written) is reported
 //! as a failure and advances to the next route, any delivered response is

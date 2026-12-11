@@ -1,4 +1,4 @@
-//! Instance-bound native checkpoint control (`lib/storage/checkpoint_control.py`).
+//! Instance-bound native checkpoint control (`packages/tofu-storage-client/src`).
 //!
 //! The transport supplies one attempt and its scope/close checks. This port
 //! keeps no database and no retry loop; a stale binding never auto-refreshes

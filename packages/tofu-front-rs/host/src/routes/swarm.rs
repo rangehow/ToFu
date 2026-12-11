@@ -1,6 +1,6 @@
 //! Native Rust handlers for swarm configuration and durable status read routes
-//! (mirrors `routes/api_v1/swarm.py` + `routes/api_v1/agents.py:swarm_status` +
-//! `lib/swarm/{registry,persistence,restart_recovery,integration/_state}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-orchestration/src/{registry,persistence,restart_recovery,integration/_state}.py`):
 //! - `GET` / `HEAD` `/api/v4/swarm/config`
 //! - `GET` / `HEAD` `/api/v4/swarm/status/{task_id}`
 //! - `GET` / `HEAD` `/api/v4/agents/swarm/status/{task_id}` (scope `agents:swarm`
@@ -26,7 +26,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use tofu_storage_client::swarm_archive;
 
-/// Exact ordered role list from `lib/swarm/registry.py:AGENT_ROLES`.
+/// Exact ordered role list from `packages/tofu-orchestration/src`.
 const AGENT_ROLES: [&str; 11] = [
     "researcher",
     "coder",

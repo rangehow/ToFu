@@ -18,7 +18,7 @@
  * still renders its Creator's mark. Keys normalize to lowercase alnum
  * (``Moonshot AI`` → ``moonshotai``). A Creator absent here falls through
  * to pattern detection — never to a wrong glyph. New backend creator
- * families (lib/model_catalog/_creator_families.py) need one row here.
+ * families (packages/tofu-model-routing/src) need one row here.
  */
 export const CREATOR_TO_BRAND: Readonly<Record<string, string>> = Object.freeze({
   openai: 'openai',

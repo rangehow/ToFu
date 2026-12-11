@@ -1,5 +1,5 @@
 //! Conversation application workspace policy, ported from
-//! `lib/conversation_sync/workspace.py`.
+//! `packages/tofu-conversation-sync/src`.
 
 use std::path::Path;
 

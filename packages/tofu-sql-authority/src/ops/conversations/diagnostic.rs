@@ -1,4 +1,4 @@
-//! `operations_pkg/_conversation_diagnostic.py`: read-only, revision-fenced
+//! `operations_pkg/_conversation_diagnostic`: read-only, revision-fenced
 //! conversation diagnostics without projection hydration (SQLite dialect).
 
 use base64::Engine;

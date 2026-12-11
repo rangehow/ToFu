@@ -1,5 +1,5 @@
-//! `operation_domains/project_brain.py`: the transactional Project Brain event
-//! stream and complete projection (`operations_pkg/_project_brain.py`).
+//! `operation_domains/project_brain`: the transactional Project Brain event
+//! stream and complete projection (`operations_pkg/_project_brain`).
 //!
 //! Every command locks one `owner_user_id + normalized project_key` scope,
 //! appends exactly one semantic event, folds the projection in the same

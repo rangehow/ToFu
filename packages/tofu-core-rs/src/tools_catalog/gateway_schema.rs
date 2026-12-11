@@ -2,7 +2,7 @@
 //! projection + Kimi MFJS distribution), wire preflight sanitization,
 //! annotation stripping, and budget-fit ranking.
 //!
-//! Mirrors the schema & wire-preflight half of `lib/tools/gateway.py`.
+//! Mirrors the schema & wire-preflight half of `packages/tofu-core-rs/src/tools_catalog`.
 
 use std::collections::{HashMap, HashSet};
 

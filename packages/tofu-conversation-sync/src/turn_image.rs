@@ -1,5 +1,5 @@
 //! Lazy historical Turn-image validation and owner-scope hashing, ported from
-//! `lib/conversation_sync/turn_images.py`.
+//! `packages/tofu-conversation-sync/src`.
 //!
 //! The storage sidecar returns one owner/revision-fenced encoded payload. This
 //! module enforces the byte budget, verifies base64, sniffs the real image MIME,

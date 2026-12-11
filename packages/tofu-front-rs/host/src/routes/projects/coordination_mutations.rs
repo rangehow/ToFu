@@ -102,9 +102,7 @@ pub(super) fn require_body_path(data: &Map<String, Value>) -> Result<String, Pro
     Ok(raw.to_owned())
 }
 
-pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+pub(super) use tofu_bytes_util::truncate_chars;
 
 pub(super) fn value_as_string(val: Option<&Value>) -> String {
     match val {

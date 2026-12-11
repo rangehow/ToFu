@@ -174,7 +174,7 @@ pub(crate) fn validation_fence(reason: &'static str) -> io::Error {
 struct ConflictReason(&'static str);
 
 /// A command ID whose stored receipt names another request or operation. The
-/// SQL authority refuses with the same text (`receipt_codec.py`); clients tell
+/// SQL authority refuses with the same text (`receipt_codec`); clients tell
 /// an already accepted command from an ordinary conflict by this literal
 /// (`lib.agent_core.storage_errors.is_command_id_reuse`).
 pub(crate) const COMMAND_ID_REUSED: &str = "command_id was reused for a different request";

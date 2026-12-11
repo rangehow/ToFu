@@ -1,5 +1,5 @@
 //! Pure-Rust project tool display & one-line args brief formatting
-//! (`lib/project_mod/tools.py`).
+//! (`packages/tofu-project/src`).
 
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};

@@ -1,4 +1,4 @@
-//! The backend-neutral operation `Session` (`adapters/base.py::Session`)
+//! The backend-neutral operation `Session` (`adapters/base::Session`)
 //! over one rusqlite connection, with Python `sqlite3` value semantics.
 //!
 //! Rows are ordered column maps like `dict(sqlite3.Row)`; parameters bind
@@ -287,7 +287,7 @@ impl Row {
 }
 
 /// Worker-watch publication hints collected inside one transaction
-/// (`worker_control.py::WorkerCommitHints`), published after COMMIT.
+/// (`worker_control::WorkerCommitHints`), published after COMMIT.
 #[derive(Default, Debug)]
 pub struct WorkerHints {
     pub queue_changed: bool,

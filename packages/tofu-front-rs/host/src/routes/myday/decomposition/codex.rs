@@ -1057,15 +1057,15 @@ mod tests {
                 .await,
             Err(StatusCode::SERVICE_UNAVAILABLE)
         );
-        let document = fixture.document.lock().unwrap();
-        assert_eq!(
-            document[ACCOUNT_FIELD][0]["secret_reference"],
-            "oauth_new_generation"
-        );
-        assert!(document[ACCOUNT_FIELD][0]["expires_at"].as_f64().unwrap() > now_seconds());
-        assert_eq!(fixture.revision.load(Ordering::SeqCst), 5);
-
-        drop(document);
+        {
+            let document = fixture.document.lock().unwrap();
+            assert_eq!(
+                document[ACCOUNT_FIELD][0]["secret_reference"],
+                "oauth_new_generation"
+            );
+            assert!(document[ACCOUNT_FIELD][0]["expires_at"].as_f64().unwrap() > now_seconds());
+            assert_eq!(fixture.revision.load(Ordering::SeqCst), 5);
+        }
         {
             let mut document = fixture.document.lock().unwrap();
             document[ACCOUNT_FIELD] = json!([]);

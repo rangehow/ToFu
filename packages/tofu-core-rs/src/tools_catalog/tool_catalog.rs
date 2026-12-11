@@ -423,7 +423,7 @@ pub fn coordinator_catalog(params: &Value) -> ToolsResult<Value> {
     }
 
     // COORDINATOR_TOOL_NAMES is snapshotted right BEFORE list_project_leads,
-    // restart_server, and repair_project (matching original coordinator.py).
+    // restart_server, and repair_project (matching original coordinator).
     let coord_tool_names: Vec<String> = coord_tools
         .iter()
         .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))

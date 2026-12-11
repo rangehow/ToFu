@@ -1,6 +1,6 @@
 //! Terminal-output normalization for PTY-backed run_command streaming.
 //!
-//! Pure-Rust port of `lib/project_mod/ansi_normalize.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};

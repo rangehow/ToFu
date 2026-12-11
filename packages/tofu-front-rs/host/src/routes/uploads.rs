@@ -1,5 +1,5 @@
 //! Native Rust handlers for upload/media-capability & VLM-parse task routes
-//! (mirrors `routes/upload.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/images/models`
 //! - `GET` / `HEAD` `/api/v4/pdf/vlm-tasks`
 //! - `GET` / `HEAD` `/api/v4/pdf/vlm-parse/{task_id}`

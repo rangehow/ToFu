@@ -1,5 +1,5 @@
 //! Schema creation and forward migration replayed from
-//! `contracts/sql_authority_schema_v1.json` (`schema.py::initialize_schema`).
+//! `contracts/sql_authority_schema_v1.json` (`schema::initialize_schema`).
 
 use std::sync::OnceLock;
 

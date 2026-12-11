@@ -46,9 +46,9 @@ unmeasured lifecycle costs. New machinery requires a concrete gap in the common
 owner and an experiment that beats measurement noise without changing results.
 
 The existing `storage_performance_charter_v1.json` and
-`tofudb_charter_assess.py` own numerical acceptance. Their history-scaling,
+`tofudb_charter_assess` own numerical acceptance. Their history-scaling,
 distracted-host and reader/writer-scaling gaps remain visible until matching
-evidence exists. The nightly `check_perf_regression.py` job measures task replay;
+evidence exists. The nightly `check_perf_regression` job measures task replay;
 it is not the native-versus-SQLite certification. Focused comparison-harness
 tests run in the ordinary unit suite. Full native/SQLite, actual-volume and
 process-crash receipts remain explicit verification work; no new background
@@ -293,10 +293,10 @@ nested elapsed totals as a CPU/latency breakdown (double counting). Verification
 the owning crate's test suite. Exact windows and search activation: [ownership and evidence](TOFUDB_PIPELINE_CRITICAL_PATH.md). Example after a benchmark run:
 
 ```sh
-TOFU_DB_REQUEST_PROFILE_EVERY=1 python3 benchmarks/conversation_concurrency.py \
+TOFU_DB_REQUEST_PROFILE_EVERY=1 python3 benchmarks/conversation_concurrency \
   --binary /path/to/tofu-db --native-client embedded --directory /disposable/volume \
   --conversations 128 --rounds 4 --chunk-bytes 8192 --output /tmp/profile.json
-python3 scripts/tofudb_profile_report.py /tmp/profile.json
+cargo run --locked --offline -p tofu-xtask -- /tmp/profile.json
 ```
 
 ## Eliminating preparation rework and embedded conversion
@@ -606,7 +606,7 @@ queue write can commit during preparation and that exact fallback ordering and
 read-fault output match the exclusive reference. This certification is not a
 production latency measurement or a claim that heartbeat latency is solved.
 
-`conversation_concurrency.py` captures storage metrics once at the admission
+`conversation_concurrency` captures storage metrics once at the admission
 barrier and again after streaming/settlement. A running restart resets native
 process counters, so these epochs must be reported separately. Counters cover
 all engines in the process, including the disposable search projection; they
@@ -867,7 +867,7 @@ authority at the network mount:
 
 ```bash
 mkdir -p data/benchmarks/fuse-parent
-python3 scripts/tofudb_perf_compare.py --scale small --engines tofudb \
+python3 packages/tofu-db/tests/bench_suite.rs --scale small --engines tofudb \
   --binary target/certified/tofu-db \
   --authority-dir-parent data/benchmarks/fuse-parent \
   --output data/benchmarks/cold-read-fuse-$(date +%F).json
@@ -917,17 +917,17 @@ on its own.
 
 [`storage_performance_charter_v1.json`](../contracts/storage_performance_charter_v1.json) owns the operation-to-dimension rules. `scripts/` reassesses raw receipts without launching an engine or opening a database: `python3 scripts/ <operation-report.json> ... <paired-report.json> --json-output <new-assessment.json> --markdown-output <new-assessment.md>`. Exit 0 means every gate passes; 1 retains non-pass evidence; 2 refuses malformed input or conflicting output. Existing outputs are never overwritten with different content.
 
-For new operation receipts, explicitly add `--capture-provenance --native-client embedded --charter-witnesses all` to `tofudb_perf_compare.py`; collect all three engines on both actual volumes, at least two independent same-work repeats per volume with reversed engine order. Capture occurs outside timed work. Charter witnesses run after every timed phase and before the closing source/artifact capture, on fresh disposable authorities started from the receipt's pinned executable/library under the same authority parent; each witness authority records its transport, artifact SHA-256 and volume device/filesystem, and the assessor counts it only when those match the receipt's own `native_binary_sha256`, embedded library and `resources.<engine>` volume (otherwise INCOMPARABLE). It reuses native build-info/fingerprints and the certification source inventory, plus measured benchmark, delivery, executor and resource-policy owners. Binary/library bytes, complete start/end source inventories, observed strict/FULL/profile-off policy, host/affinity, work and actual volume devices must agree; requested settings or a supplied `passed` boolean are not proof.
+For new operation receipts, explicitly add `--capture-provenance --native-client embedded --charter-witnesses all` to `tofudb_perf_compare`; collect all three engines on both actual volumes, at least two independent same-work repeats per volume with reversed engine order. Capture occurs outside timed work. Charter witnesses run after every timed phase and before the closing source/artifact capture, on fresh disposable authorities started from the receipt's pinned executable/library under the same authority parent; each witness authority records its transport, artifact SHA-256 and volume device/filesystem, and the assessor counts it only when those match the receipt's own `native_binary_sha256`, embedded library and `resources.<engine>` volume (otherwise INCOMPARABLE). It reuses native build-info/fingerprints and the certification source inventory, plus measured benchmark, delivery, executor and resource-policy owners. Binary/library bytes, complete start/end source inventories, observed strict/FULL/profile-off policy, host/affinity, work and actual volume devices must agree; requested settings or a supplied `passed` boolean are not proof.
 
 The five outcomes are **PASS**, **FAIL**, **INSUFFICIENT**, **INCOMPARABLE**, and **HISTORICAL**. Each dimension retains observations and reasons; no averaging erases an adverse repeat. Stable old evidence remains historical, not a current win or current regression. Missing tails, coverage or provenance remain explicit. History-length scaling, actual-volume locking and process-crash recovery, idle-versus-pressure P99 and writer-versus-reader scaling are judged from those joined witnesses (rules in [Joined charter measurements](#joined-charter-measurements)): a missing witness keeps its clause INSUFFICIENT, a failed native witness leg is a FAIL, and a failed sidecar leg leaves the comparison INSUFFICIENT. The charter sets no numeric no-blow-up budget, so complete distracted-hardware cohorts report their P99 ratio and stay INSUFFICIENT (budget requires owner decision). A policy `unautomated_criteria` entry still keeps its dimension INSUFFICIENT even when numeric subgates pass. Raw SQLite has narrower semantics: the 2× diagnostic excludes incompatible lifecycle boundaries, not lifecycle acceptance. This assessment is neither power-loss certification nor a deployment decision.
 
-Verification: the owning crate's test suite, `test_charter_witnesses.py`, `test_tofudb_footprint_accounting.py` and the conversation provenance/acceptance tests. Correctness tests use synthetic metrics, never wall-clock performance thresholds. A green test suite proves assessment behavior, not that measured product gates passed.
+Verification: the owning crate's test suite, `test_charter_witnesses`, `test_tofudb_footprint_accounting` and the conversation provenance/acceptance tests. Correctness tests use synthetic metrics, never wall-clock performance thresholds. A green test suite proves assessment behavior, not that measured product gates passed.
 
 ## Joined charter measurements
 
 **Problem.** Four win conditions — history-scaled reads flat versus history length, locking and acknowledged recovery on the actual mount, no P99 blow-up on distracted hardware, and reads that do not block the writer — existed only as prose `unautomated_criteria` in the assessor policy. They kept `history_read`, `degraded_fuse`, `distracted_hardware` and `horizontal_reads` INSUFFICIENT whatever the numeric subgates said, and no receipt measured them on its own artifact and volume.
 
-**Decision.** `tofudb_perf_compare.py --charter-witnesses all` writes one witness per clause into the same `tofu.perf_compare.v2` receipt (`charter_witnesses`), measured by `scripts/` on fresh disposable authorities beside the measured ones. Witness parameters (swept lengths, CPU count, reader sweep, workloads) are declared once in the policy contract and read by both the harness and the assessor. Every rule derives from an existing gate — the sidecar measured in the same run, or native's own repeat-measured range — and adds no numeric budget. A witness leg that raises is recorded for that engine only.
+**Decision.** `tofudb_perf_compare --charter-witnesses all` writes one witness per clause into the same `tofu.perf_compare.v2` receipt (`charter_witnesses`), measured by `scripts/` on fresh disposable authorities beside the measured ones. Witness parameters (swept lengths, CPU count, reader sweep, workloads) are declared once in the policy contract and read by both the harness and the assessor. Every rule derives from an existing gate — the sidecar measured in the same run, or native's own repeat-measured range — and adds no numeric budget. A witness leg that raises is recorded for that engine only.
 
 | Clause | Witness | Assessor rule |
 |---|---|---|
@@ -955,10 +955,10 @@ Dimension verdicts from the same assessment: `history_read` **FAIL** (its numeri
 Reproduce (reverse `--engines` for the second repeat; local runs may restrict `--workloads`):
 
 ```bash
-python3 scripts/tofudb_perf_compare.py --scale small --engines tofudb,sqlite,rawsqlite \
+python3 packages/tofu-db/tests/bench_suite.rs --scale small --engines tofudb,sqlite,rawsqlite \
   --native-client embedded --capture-provenance --binary <certified>/tofu-db \
   --authority-dir-parent <volume parent> --charter-witnesses all --output <receipt.json>
-python3 scripts/tofudb_charter_assess.py <receipt.json> ... --json-output <a.json> --markdown-output <a.md>
+cargo run --locked --offline -p tofu-xtask -- <receipt.json> ... --json-output <a.json> --markdown-output <a.md>
 ```
 
 ## What we deliberately do NOT benchmark
@@ -1365,7 +1365,7 @@ A prior out-of-band micro-benchmark (single-row `INSERT` via Python `sqlite3` vs
 
 Problem. The 2026-09-10 baseline left `turn_append` creation/append p99 trailing SQLite's, and the certification contract listed "performance superiority at P99" as uncovered. Decision. Close the tail with runtime feedback instead of operator knobs: dynamic group-commit window (the coalescing window closes immediately once four requests queue), adaptive pack pacing with a self-calibrating EWMA baseline and a 2 ms absolute pain floor (the 10 ms floor never fired on fast mounts), pack quiet-gating (defer ordinary batches while the foreground is hot; 32 MiB pressure or drain overrides), pain-bounded pack batch sizes, 30 s boot grace and crash-safe bounded stop joins for both background drivers, and GC mark traversals that check the stop flag every 4,096 visits. Alternatives considered: barrier pipelining (WAL append of group N+1 overlapping the fsync of group N) — defeated for now: measurement showed the tail is coalescing-window/queue dominated at this scale, not barrier-serialization dominated, and pipelining is a much larger correctness surface; fixed operator pacing rates — defeated: they cap throughput below what each machine can deliver and go stale per mount.
 
-Measured (`tofudb_perf_compare.py`, small scale, FUSE, application client, strict durability): record_put_burst 1.52× faster mean (2473 vs 1627 op/s; p99 2.42 vs 2.09 ms), conversation_create_burst 1.11× faster (p99 1.02 vs 1.66 ms), turn_append_burst 1.01× faster (p99 2.80 vs 3.18 ms); maintenance_reopen 119.6× faster; concurrent_read 2.73× faster. The pre-P1 state on this checkout measured record_put 0.90×, conversation_create 0.48×, turn_append 0.44× slower. Certification-grade repeats (medium scale, 1,000 samples per workload — the certification contract's own tail-sample floor): mean superiority is stable (record_put 1.38–1.88×, turn_append 1.01–1.05×, conversation_create 0.87–1.84×), p99 is competitive with mount-weather variance (7–8 of 12 independent samples favour Tofu-DB; the recurring ~15 ms outliers were traced to concurrent background fsync storms and driven the global quiet-gating of every background write stream — packer, pack adoption, search projection, online GC, online backup — behind one shared mount-aware hotness gate in `fsync_stats`). Remaining known gaps, pre-existing and out of this slice's scope: read-heavy setup-dominated workloads (sidebar_list_page 0.31–0.34×, transcript_bulk_hydration 0.34×) and turn_append_large 0.11× (identical at the pre-P1 baseline; large-value write path).
+Measured (`tofudb_perf_compare`, small scale, FUSE, application client, strict durability): record_put_burst 1.52× faster mean (2473 vs 1627 op/s; p99 2.42 vs 2.09 ms), conversation_create_burst 1.11× faster (p99 1.02 vs 1.66 ms), turn_append_burst 1.01× faster (p99 2.80 vs 3.18 ms); maintenance_reopen 119.6× faster; concurrent_read 2.73× faster. The pre-P1 state on this checkout measured record_put 0.90×, conversation_create 0.48×, turn_append 0.44× slower. Certification-grade repeats (medium scale, 1,000 samples per workload — the certification contract's own tail-sample floor): mean superiority is stable (record_put 1.38–1.88×, turn_append 1.01–1.05×, conversation_create 0.87–1.84×), p99 is competitive with mount-weather variance (7–8 of 12 independent samples favour Tofu-DB; the recurring ~15 ms outliers were traced to concurrent background fsync storms and driven the global quiet-gating of every background write stream — packer, pack adoption, search projection, online GC, online backup — behind one shared mount-aware hotness gate in `fsync_stats`). Remaining known gaps, pre-existing and out of this slice's scope: read-heavy setup-dominated workloads (sidebar_list_page 0.31–0.34×, transcript_bulk_hydration 0.34×) and turn_append_large 0.11× (identical at the pre-P1 baseline; large-value write path).
 
 **Soak wedge root cause (2026-09-21).** A 120-minute medium-scale soak
 wedged the authority permanently at ~6.5 minutes: the 2,048-entry overlay
@@ -1424,7 +1424,7 @@ The acceptance specifications cover early refusal, successive captures that
 observe a newly added source, unreadable sources and all existing identity
 failures. Fixture measurements live in `TESTING_STRATEGY.md`.
 
-Problem. Storage-operation microbenchmarks do not certify interactive capacity. The panel and `tofudb_perf_compare.py` cover at most eight writers; `tofudb_bench.py` covers up to 64 ingestion writers. Settled Turn appends and generic event appends omit the live Attempt/projection/event path.
+Problem. Storage-operation microbenchmarks do not certify interactive capacity. The panel and `tofudb_perf_compare` cover at most eight writers; `tofudb_bench` covers up to 64 ingestion writers. Settled Turn appends and generic event appends omit the live Attempt/projection/event path.
 A completion/recovery pass alone permits a 47-second stream P99; a throughput geometric mean hides losing tails. The old comparison's authority-directory option only relocated TofuDB; SQLite could remain on the system temp volume.
 
 Decision. benchmarks/ (retired to git history) is the paired application-workload
@@ -1441,7 +1441,7 @@ in the separate operation suite because it cannot implement application attempts
 Latency starts at submission for admission, at scheduled provider arrival for stream persistence (including backlog behind preceding events), and at entry to the timed settlement `record_task_event` call for `settle`. That call clock excludes prior scheduling and barrier wait; the separate `settle_scheduled` clock starts at the last scheduled provider arrival. Formal settlement parity uses `settle`. RPC service latency remains a separate diagnostic. Failed/timed-out calls stay in distributions; missing observations fail acceptance. Recovery coverage requires measured running/final restart durations, the full requested peak and running readback, an explicit crash mechanism, and successful integrity verification. Problem: a requested restart may be skipped after partial admission. Decision: require completed phase evidence. Alternative rejected: trusting request flags would certify an unexecuted crash/reopen phase. Reports also retain `phase_ms`: productive work through settlement, recovery readback, executor shutdown, sampler shutdown, verification, final freeze and temporary-authority cleanup. `verification_phase_ms` separates native freeze from offline integrity traversal, or records SQLite's online integrity check. Nested verification timings must not be added again to their parent duration; `wall_seconds` remains the complete run. `restart_ms` is separate from productive load unless the restart intentionally occurs while attempts are running. The resource-observation scope ends after readback, before offline verification and cleanup. A fast streaming percentile cannot hide a slow verification/teardown phase. Older reports without these fields cannot identify such an outlier's cause; retain the observation without inventing an attribution. Initial budgets: admission P99 ≤ 5 s, scheduled stream P99 ≤ 1 s, settlement P99 ≤ 5 s; these are requirements, not claims that the engine currently meets them. Correctness, coverage, absolute latency and per-metric SQLite parity are separate verdicts. No average score offsets a failure. Readiness failures retain startup/productive phase and bounded component details. The CLI saves each failed leg and returns nonzero for incomplete/slow evidence. Unit CI tests verdict behavior, not machine timing. Standalone embedded SIGKILL: *python3 benchmarks/ --binary /path/to/tofu-db --directory /scratch --output /tmp/embedded-recovery.json* (retired to git history) verifies running/final state; it does not upgrade in-process coverage or certify latency. Success cleans temporary state; `--retain-authority` preserves it. Run operator acceptance:
 
 ```bash
-python3 benchmarks/conversation_compare.py --binary /path/to/tofu-db \
+python3 benchmarks/conversation_compare --binary /path/to/tofu-db \
   --directory /path/on/dolphinfs/scratch --output /tmp/conversation-paired.json
 ```
 
@@ -1614,7 +1614,7 @@ cover the same transition boundaries.
 
 Problem: removing admission quotas exposed the cost of one sleeping daemon thread per active watcher. Decision: one lazy process-owned asyncio loop keeps independent timer waits; synchronous storage and polling calls use demand workers with zero idle retention. Independent work starts without a worker/queue ceiling. Stop wakes waits and fences subsequent calls. Cancellation drains physical work; lease release is an awaited cleanup step. Production shutdown joins the runtime before task quiescence and closing HTTP clients, runtime leases or storage; an unsettled join keeps those dependencies live. Alternatives: a larger fixed pool queues independent polls, and cancelling a proxy Future can release a lease while its callback still runs. Per-watcher sleeping threads retain unnecessary idle stacks.
 
-Measurement: 512 simultaneously waiting watchers retain one wait thread and zero blocking workers. With 32 blocked callbacks, a healthy 33rd finishes within two seconds; shutdown remains pending beyond 1.1 seconds until callbacks return, then all callbacks and worker threads retire. Explicit stop and task cancellation retain ownership through a blocked call. These are controlled local lifecycle measurements, not provider throughput, production peak RSS or volume benchmarks. No new durable records, polling backlog or per-watcher OS thread is introduced; coroutine/handle state scales with live durable watcher definitions and retires on completion. The shared loop retires on joined process shutdown. Gates: the owning crate's test suite, `test_timer_live_capacity.py` and the owning crate's test suite.
+Measurement: 512 simultaneously waiting watchers retain one wait thread and zero blocking workers. With 32 blocked callbacks, a healthy 33rd finishes within two seconds; shutdown remains pending beyond 1.1 seconds until callbacks return, then all callbacks and worker threads retire. Explicit stop and task cancellation retain ownership through a blocked call. These are controlled local lifecycle measurements, not provider throughput, production peak RSS or volume benchmarks. No new durable records, polling backlog or per-watcher OS thread is introduced; coroutine/handle state scales with live durable watcher definitions and retires on completion. The shared loop retires on joined process shutdown. Gates: the owning crate's test suite, `test_timer_live_capacity` and the owning crate's test suite.
 
 
 ## Scheduled-task definitions and complete dispatch feeds
@@ -1668,10 +1668,10 @@ idempotency, provenance/corruption refusal, comparison boundaries and exports.
 From the primary checkout:
 
 ```sh
-python3 scripts/db_performance_catalog.py import --owner db-team --version review-20261010 \
+python3 packages/tofu-db/tests/bench_suite.rs import --owner db-team --version review-20261010 \
   --source PATH/TO/tofudb_direct_sqlite_pair_20261008.json  # retired evidence/ artifact; recover from git history
-python3 scripts/db_performance_catalog.py list --owner db-team --version review-20261010
-python3 scripts/db_performance_catalog.py report --owner db-team --version review-20261010 \
+python3 packages/tofu-db/tests/bench_suite.rs list --owner db-team --version review-20261010
+python3 packages/tofu-db/tests/bench_suite.rs report --owner db-team --version review-20261010 \
   --id RUN_SHA256 --baseline sqlite --candidate native
 ```
 
@@ -1699,7 +1699,7 @@ reclaim these operator artifacts deliberately, separately from live user data.
 
 ## Native comparison-card exports
 
-`db_performance_catalog.py report` also emits a `rich.json` payload conforming
+`db_performance_catalog report` also emits a `rich.json` payload conforming
 to `contracts/rich_response_v1.schema.json`. It carries original measured values,
 direction, window aggregation, matching absolute budgets, recorded source/build
 provenance and coverage limits. Failed correctness/coverage/budget gates outrank
@@ -1774,13 +1774,13 @@ from.
 
 ```sh
 # first run: seed the production census, then 1x/3x/5x for 5 minutes each
-python3 scripts/tofudb_load_test.py --root /tmp/tofudb-load --engine "$TOFUDB_BIN"
+python3 packages/tofu-db/tests/bench_suite.rs --root /tmp/tofudb-load --engine "$TOFUDB_BIN"
 # later runs against the same seeded authority (e.g. before/after a fix)
-python3 scripts/tofudb_load_test.py --root /tmp/tofudb-load --reuse-seed --scales 1,5 --duration 300
+python3 packages/tofu-db/tests/bench_suite.rs --root /tmp/tofudb-load --reuse-seed --scales 1,5 --duration 300
 # production medium: a private directory on the dolphinfs mount, outside any checkout
-python3 scripts/tofudb_load_test.py --root /mnt/your-fs --durability normal
+python3 packages/tofu-db/tests/bench_suite.rs --root /mnt/your-fs --durability normal
 # the same mix against the SQL Sidecar (SQLite, synchronous=FULL); needs no engine
-python3 scripts/tofudb_load_test.py --root /mnt/your-fs --backend sqlite
+python3 packages/tofu-db/tests/bench_suite.rs --root /mnt/your-fs --backend sqlite
 ```
 
 The child runs with production's storage RPC deadline
@@ -2052,7 +2052,7 @@ cc -O2 -shared -fPIC -o /tmp/faultfs.so benchmarks/agent_storage/faultfs.c -ldl
 for b in "--backend sqlite" "--backend tofudb --engine $TOFUDB_BIN --durability strict"; do
   R=/dev/shm/sidecar-cmp-$(date +%s); mkdir -p $R
   LD_PRELOAD=/tmp/faultfs.so FAULTFS_ROOT=$R FAULTFS_FSYNC_US=770 FAULTFS_STATS=$R/faultfs.stats \
-    python3 scripts/tofudb_load_test.py --root $R $b --seed-scale 0.2 --scales 1,3,5 --duration 90
+    python3 packages/tofu-db/tests/bench_suite.rs --root $R $b --seed-scale 0.2 --scales 1,3,5 --duration 90
 done
 ```
 
@@ -2247,7 +2247,7 @@ fallback warning now names the SQLite cause instead of only the generic
 both runs. The Sidecar itself now places SQLite's temporary files in the
 host temporary root whatever `TMPDIR`/`SQLITE_TMPDIR` it inherits, and
 refuses a root that cannot serve unlinked files
-([STORAGE.md](STORAGE.md), `test_sqlite_temporary_files.py`).
+([STORAGE.md](STORAGE.md), `test_sqlite_temporary_files`).
 
 **Medium.** benchmarks/ (retired to git history), run twice on the scratch
 directory with production's preload, against local XFS (p50/p99 ms):
@@ -2422,7 +2422,7 @@ production's `LD_PRELOAD`/`LIBBGFS_*`):
 writes") close the Sidecar's write-bound gap end to end?
 
 **Method.** Same harness, host, volume and shape as "The same comparison on
-the real DolphinFS volume" above: `scripts/tofudb_load_test.py --backend
+the real DolphinFS volume" above: `packages/tofu-db/tests/bench_suite.rs --backend
 sqlite --seed-scale 0.2 --scales 1,3,5 --duration 90`, a fresh root per leg,
 production's preload client, and `faultfs` with `FAULTFS_FSYNC_US=0
 FAULTFS_COUNT_IO=1`, which counts calls but injects nothing. The legs ran
@@ -2699,7 +2699,7 @@ Reproduce: the ABAB legs as above with `--duration 60 --scales 1,3,5`.
 on a busy host. Terminal recording at phase stop is a separate outcome from
 natural settlement; completion itself was not split in the pinned harness.
 
-**Method.** `scripts/tofudb_load_test.py --scales 1 --duration 600
+**Method.** `packages/tofu-db/tests/bench_suite.rs --scales 1 --duration 600
 --seed-scale 0.2 --request-profile`, a fresh root per leg in
 `FMG/your-username/tofu-1x-scratch-20261118/` on the production volume
 through production's preload client (removed afterwards; no live root or
@@ -2718,7 +2718,7 @@ not a provider-to-browser or whole-Agent measure. Both ran from one
 `git archive 32892b97b3` export (the commit of the certified engine
 `44455223d8c6`, binary `ef62515fe1c4`) plus the launcher fix below.
 Alternating legs (ABBA after a round boundary), one driver
-(`output/tofudb-1x-completion-20261118/campaign.py`). Validity rule, fixed
+(`output/tofudb-1x-completion-20261118/campaign`). Validity rule, fixed
 before the first leg: exit 0, 1-minute `/proc/loadavg` sampled every 5 s
 never above 64 (about a third of the 180 CPUs), and, from 16:47, no other
 storage load test on the host. A leg started only after load1 < 30 for
@@ -2862,9 +2862,9 @@ uses `payload_types` without a type filter.
 Focused verification (disposable fixtures; no deployment or benchmark):
 
 ```sh
-python3 scripts/remote_cargo.py -C packages/tofu-db test --locked --offline --lib -- \
+cargo run --locked --offline -p tofu-xtask -- -C packages/tofu-db test --locked --offline --lib -- \
   indexed_stream:: selected_stream_blocks_have_counted_physical_adjacency_and_retirement_fallback event_list_ --nocapture
-python3 scripts/remote_cargo.py -C packages/tofu-db \
+cargo run --locked --offline -p tofu-xtask -- -C packages/tofu-db \
   --after-build debug/tofu-db scripts/tofudb_filtered_page_oracle.sh \
   build --locked --offline --bin tofu-db
 ```
@@ -2914,7 +2914,7 @@ E="${SHARED_OUTPUT_ROOT:?set to the registered output root}/tofudb-1x-completion
 R=$(mktemp -d /tmp/tofudb-1x-replay.XXXXXXXX)
 (
   set -eu
-  cp "$E/analyze.py" "$E/legs.jsonl" "$E/exclusions.json" "$R/"
+  cp "$E/analyze" "$E/legs.jsonl" "$E/exclusions.json" "$R/"
   for report in "$E"/*/report.json; do
     leg=$(basename "$(dirname "$report")")
     mkdir "$R/$leg"
@@ -2922,7 +2922,7 @@ R=$(mktemp -d /tmp/tofudb-1x-replay.XXXXXXXX)
     metrics="$E/$leg/metrics-1x.json"
     if [ -f "$metrics" ]; then cp "$metrics" "$R/$leg/"; fi
   done
-  python3 "$R/analyze.py" > "$R/replay.log"
+  python3 "$R/analyze" > "$R/replay.log"
 )
 ```
 
@@ -2944,7 +2944,7 @@ not a global drain bound. Base checkout/export:
 recorded in `91c13e72c14d73a80d9f86d622301984f5af73a5`. The retained
 `tofu-db.pinned` SHA-256 is
 `ef62515fe1c486ca8cc36511ace8254a2ff5b58f1eb048d1d436a16c24afbeff`.
-Do not invoke retained `campaign.py` to replay: it uses the existing
+Do not invoke retained `campaign` to replay: it uses the existing
 ledger, binary and fixed volume root and can launch more legs. A fresh
 DolphinFS campaign would require separate approval, a new driver/output and
 scratch root, and a current interference check.
@@ -2954,7 +2954,7 @@ scratch root, and a current interference check.
 **Problem:** decide where TofuDB loses time on the production-shaped load
 now that the harness keeps the userspace DolphinFS client (H1 above).
 
-**Profile.** `scripts/tofudb_load_test.py --scales 1,5 --duration 150
+**Profile.** `packages/tofu-db/tests/bench_suite.rs --scales 1,5 --duration 150
 --request-profile`, WAL `normal`, real DolphinFS, engine source = shared
 head `4776702ffc` (binary `047be923`). Engine dispatch time by exclusive
 stage, the one leg whose host load stayed below the CPU count (A2, max
@@ -3097,7 +3097,7 @@ and the `wal_barrier_wait` stage per phase.
 Reproduce (from a checkout whose engine source matches the binary):
 
 ```sh
-python3 scripts/tofudb_load_test.py --root /mnt/your-fs \
+python3 packages/tofu-db/tests/bench_suite.rs --root /mnt/your-fs \
   --engine "$TOFUDB_BIN" --scales 1,5 --duration 150 --request-profile --run-id A2
 ```
 
@@ -3180,11 +3180,11 @@ need no tiktoken cache under the private `TMPDIR`: the vocabularies ship with
 the checkout ([context engineering](modules/context_engineering.md)).
 
 ```sh
-python3 scripts/agent_loop_load_test.py --root /mnt/your-fs \
+cargo run --locked --offline -p tofu-xtask -- --root /mnt/your-fs \
   --py-spy "$(command -v py-spy)" --production-metrics before.prom after.prom
 ```
 
-Before a long run, wait until no `scripts/(tofudb|agent_loop)_load_test.py`
+Before a long run, wait until no `scripts/(tofudb|agent_loop)_load_test`
 process runs, from a script file so `pgrep -f` does not match its own command
 line. Delete `ROOT` afterwards.
 
@@ -3326,7 +3326,7 @@ Two independent fresh-authority runs (the second on the final build, after
 restoring `list_values_until`'s own bound for its other readers) agree on the
 direction and the size of the win.
 
-Client-visible wall (`tofudb_key_paths.py --scale medium`, alternating rounds):
+Client-visible wall (`tofudb_key_paths --scale medium`, alternating rounds):
 `turn.list` p50 20.94→17.75 ms and 28.13→24.46 ms (−13…−15 %), while the
 untouched `turn.snapshot` control stayed 0.70→0.72 ms and 1.07→1.08 ms. Host
 load moved unrelated cases by ±3-17 % between rounds, so only the dispatch

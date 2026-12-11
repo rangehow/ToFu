@@ -1,6 +1,5 @@
 //! Small shared primitives: a stop signal, digests, wall clock, jittered backoff.
 
-use sha2::{Digest, Sha256};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,10 +33,7 @@ impl Stop {
     }
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
+pub use tofu_bytes_util::sha256_hex;
 
 pub fn unix_now() -> f64 {
     SystemTime::now()
@@ -54,7 +50,7 @@ pub fn random_unit() -> f64 {
     (u64::from_le_bytes(word) >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Reconnect backoff of `lib/desktop_agent/_runtime.retry_delay`: exponential
+/// Reconnect backoff of `packages/tofu-node/src/_runtime.retry_delay`: exponential
 /// in consecutive failures, capped at 60 s, jittered over its upper half.
 pub fn retry_delay(interval: f64, failures: u32) -> Duration {
     let ceiling = (interval.max(0.001) * 2f64.powi(failures.min(8) as i32)).min(60.0);
@@ -75,9 +71,7 @@ pub fn python_platform() -> &'static str {
 }
 
 /// Truncate to at most `max` characters (Python slicing on code points).
-pub fn truncate_chars(text: &str, max: usize) -> String {
-    text.chars().take(max).collect()
-}
+pub use tofu_bytes_util::truncate_chars;
 
 #[cfg(test)]
 mod tests {

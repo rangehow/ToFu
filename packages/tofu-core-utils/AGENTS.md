@@ -31,10 +31,10 @@ make test-contracts
 
 Every public module is named here; extraction is demand-driven:
 `artifacts`, `cost_engine`, `cost_experiments`, `design_sys`, `error`,
-`experiments`, `git_benchmark`, `json_store`, `key_stats`, `llm_sanitize`,
-`mcp_settings`, `network_auth`, `ops_state`, `pricing`, `provider_endpoint`,
-`pycompat`, `runtime_layout`, `self_update`, `server_config`, `telemetry_traj`, `turn_contracts`,
-`turn_projection`, `turn_timeline`, `untrusted_fence`, `vault_api_utils`.
+`experiments`, `git_checkpoint`, `json_store`, `key_stats`, `llm_sanitize`,
+`mcp_settings`, `network_auth`, `pricing`, `provider_endpoint`,
+`pycompat`, `runtime_layout`, `self_update`, `server_config`, `turn_contracts`,
+`turn_projection`, `untrusted_fence`.
 
 Antigravity CLI account checks moved to `packages/tofu-oauth/src/antigravity.rs`;
 their consumers already depend on `tofu-oauth`. A shared utility with

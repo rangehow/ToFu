@@ -45,7 +45,7 @@ impl RouteStorageError {
         }
     }
 
-    /// Mirror `lib/agent_core/storage_errors.py:http_status_for_storage_error`.
+    /// Mirror `packages/tofu-core-rs/src`.
     pub fn http_status(&self) -> StatusCode {
         match self.code.as_str() {
             "database_not_found" => StatusCode::NOT_FOUND,
@@ -69,7 +69,7 @@ impl RouteStorageError {
         }
     }
 
-    /// Mirror `lib/agent_core/storage_errors.py:is_resource_bound_refusal`.
+    /// Mirror `packages/tofu-core-rs/src`.
     pub fn is_resource_bound_refusal(&self) -> bool {
         self.code == "database_resource_exhausted"
             || (self.code == "database_unavailable"

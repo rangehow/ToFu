@@ -12,7 +12,7 @@ const terminal = (status: unknown): boolean => [
   'done', 'completed', 'failed', 'error', 'aborted', 'cancelled', 'canceled', 'interrupted',
 ].includes(String(status ?? ''));
 
-/* A worker's own chat loop forwards its PHASE values (lib/agent_core/events.py,
+/* A worker's own chat loop forwards its PHASE values (packages/tofu-core-rs/src,
  * chat domain) beside the swarm's words; each is evidence of a running worker. */
 const forwardedChatPhases = [
   'llm_thinking', 'tool_exec', 'waiting_model', 'stream_stalled', 'executor_queued',

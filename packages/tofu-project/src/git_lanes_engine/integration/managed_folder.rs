@@ -3,8 +3,6 @@
 //! retain their Git metadata and publish through the native recovery journal.
 
 use super::{lane_err, lanes_git, linear_checkpoint, project_identity};
-use crate::deep_retire_core::mr_validate_repo_layout;
-use crate::deep_retire_part4::mr_build_manifest;
 use crate::error::{ProjectError, ProjectResult};
 use crate::git_landing_engine::publication::{
     managed_adoption::{self, PreparedAdoption, UnbornRepository},
@@ -17,6 +15,7 @@ use crate::managed_repo_core::{
     ambiguous_payload, anchored_pattern, hidden_candidates, managed_exclude_bytes, outermost,
     plan_content, runtime_path, safe_relative_str, validate_shared_folders, write_exclude,
 };
+use crate::managed_repo_core::{mr_build_manifest, mr_validate_repo_layout};
 use fs2::FileExt;
 use rustix::fs::{linkat, renameat_with, AtFlags, RenameFlags, CWD};
 use serde_json::{json, Value};

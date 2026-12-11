@@ -1,4 +1,4 @@
-//! `turn_search_projection.py::TurnSearchProjectionRuntime`: one background
+//! `turn_search_projection::TurnSearchProjectionRuntime`: one background
 //! worker consuming the authority's transactional dirty set
 //! (`storage_projection_outbox`) and materializing the disposable local
 //! projection. Its failure degrades search only; it never holds or weakens

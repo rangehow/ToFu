@@ -1,6 +1,6 @@
 //! Office facts pure diff engine, watermark advancement, and fact projection builders.
 //!
-//! Ported from `lib/router/office_facts.py`.
+//! Ported from `packages/tofu-channels-router/src/router`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 

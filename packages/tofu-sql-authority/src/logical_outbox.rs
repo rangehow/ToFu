@@ -1,5 +1,5 @@
 //! SQL-transactional logical commit capture and a joined, durable shadow publisher.
-//! Entry points mirror logical_outbox.py; filesystem effects occur only after SQL COMMIT.
+//! Entry points mirror logical_outbox; filesystem effects occur only after SQL COMMIT.
 mod crypto;
 mod shadow;
 

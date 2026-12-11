@@ -1,4 +1,4 @@
-//! Pure-Rust port of `lib/project_mod/git_command_scope.py`:
+//! Pure-Rust port of `packages/tofu-project/src`:
 //! shell cwd-change tracking, literal loop-body cd expansion, Git config helper
 //! inspection, standalone/metadata/tree lease effects, and `git_command_scopes`.
 

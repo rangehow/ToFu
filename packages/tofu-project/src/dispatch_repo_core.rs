@@ -1,17 +1,16 @@
-//! Pure-Rust core logic for `lib/project_dispatch/` service, admission, and repository.
+//! Pure-Rust core logic for project dispatch service, admission, and repository.
 //!
 //! Covers:
-//! - `service.py`: rework verification, bound execution checks, view & result projections
-//! - `admission.py`: task/carrier/config/workspace validation, model/tool occurrence state
+//! - `service`: rework verification, bound execution checks, view & result projections
+//! - `admission`: task/carrier/config/workspace validation, model/tool occurrence state
 //!   machines, interrupted-tool settlement, acknowledgement, watermarks, unconfirmed messages
-//! - `repository.py`: continuation gap diagnosis, batch request derivation, deterministic
+//! - `repository`: continuation gap diagnosis, batch request derivation, deterministic
 //!   identities, stop keys, record/batch semantic verification, update immutability, wake
 //!   predecessor verification, publication & review mutation rules.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::dispatch_changes_budget::uuidv5_ns;
 use crate::dispatch_core::{
@@ -81,11 +80,7 @@ const REQUEST_ROUTE_FIELDS: &[&str] = &[
     "providerId",
 ];
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 fn check_positive_revision(value: &Value) -> ProjectResult<i64> {
     if value.is_boolean() {
@@ -137,7 +132,7 @@ fn py_repr_value(v: &Value) -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Service (`service.py`)
+//  Service (`service`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn svc_validate_bound_exec(
@@ -302,7 +297,7 @@ pub fn svc_check_rework(rework_of: &Value, predecessor: &Value) -> ProjectResult
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Admission (`admission.py`)
+//  Admission (`admission`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn adm_asks_human(profile: &Value) -> bool {
@@ -1205,7 +1200,7 @@ pub fn adm_bind_account_plan(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Repository (`repository.py`)
+//  Repository (`repository`)
 // ═══════════════════════════════════════════════════════════════════
 
 #[allow(clippy::too_many_arguments)]
@@ -2267,6 +2262,178 @@ pub fn repo_request_publication_apply(
         now,
     )
     .map_err(ProjectError::project_dispatch)
+}
+
+pub fn pd_sf_check_candidate_workspace(
+    row: &Value,
+    owner: i64,
+    project: &str,
+    task_id: &str,
+    stored_root: &str,
+) -> ProjectResult<()> {
+    let Some(r) = row.as_object() else {
+        return Err(ProjectError::permission(
+            "Candidate workspace ownership changed",
+        ));
+    };
+    if r.get("user_id").and_then(Value::as_i64) != Some(owner)
+        || r.get("project_root").and_then(Value::as_str) != Some(project)
+        || r.get("task_id").and_then(Value::as_str) != Some(task_id)
+        || r.get("workspace_path").and_then(Value::as_str) != Some(stored_root)
+        || r.get("state").and_then(Value::as_str) == Some("discarded")
+    {
+        return Err(ProjectError::permission(
+            "Candidate workspace ownership changed",
+        ));
+    }
+    Ok(())
+}
+
+pub fn pd_repo_check_conversation(
+    metadata: &Value,
+    normalized_project_path: &str,
+    expected_project: &str,
+    owner_matches: bool,
+) -> ProjectResult<()> {
+    let mobj = metadata.as_object();
+    let settings = mobj
+        .and_then(|m| m.get("settings"))
+        .and_then(Value::as_object);
+    let flag = |m: Option<&Map<String, Value>>, k: &str| {
+        m.and_then(|o| o.get(k))
+            .map(|v| match v {
+                Value::Null => false,
+                Value::Bool(b) => *b,
+                Value::Number(n) => n.as_i64() != Some(0),
+                Value::String(s) => !s.is_empty(),
+                _ => true,
+            })
+            .unwrap_or(false)
+    };
+    if settings.is_none()
+        || normalized_project_path != expected_project
+        || flag(settings, "archived")
+        || flag(settings, "readOnly")
+        || flag(mobj, "archived")
+        || flag(mobj, "readOnly")
+    {
+        return Err(ProjectError::project_dispatch(
+            "Conversation unavailable in owned project",
+        ));
+    }
+    if !owner_matches {
+        return Err(ProjectError::project_dispatch("Conversation owner changed"));
+    }
+    Ok(())
+}
+
+pub fn pd_repo_check_binding(
+    binding: &Value,
+    project: &str,
+    coordinator_id: &str,
+    expected_revision: Option<&Value>,
+) -> ProjectResult<i64> {
+    let Some(b) = binding.as_object() else {
+        return Err(ProjectError::project_dispatch(
+            "Current coordination binding epoch does not authorize dispatch",
+        ));
+    };
+    let rev = b.get("revision").and_then(|v| {
+        if v.is_i64() || v.is_u64() {
+            v.as_i64()
+        } else {
+            None
+        }
+    });
+    let exp_bad = match expected_revision {
+        None | Some(Value::Null) => false,
+        Some(ev) => !(ev.is_i64() || ev.is_u64()) || ev.as_i64() != rev,
+    };
+    if b.get("projectPath").and_then(Value::as_str) != Some(project)
+        || b.get("conversationId").and_then(Value::as_str) != Some(coordinator_id)
+        || b.get("availability").and_then(Value::as_str) != Some("available")
+        || rev.map(|r| r < 1).unwrap_or(true)
+        || exp_bad
+    {
+        return Err(ProjectError::project_dispatch(
+            "Current coordination binding epoch does not authorize dispatch",
+        ));
+    }
+    Ok(rev.unwrap())
+}
+
+pub fn pd_repo_check_live_request(
+    request: &Value,
+    project: &str,
+    check_deadline: bool,
+    now: f64,
+) -> ProjectResult<()> {
+    if request.get("projectPath").and_then(Value::as_str) != Some(project) {
+        return Err(ProjectError::project_dispatch(
+            "Dispatch project must match canonical project exactly",
+        ));
+    }
+    let mode = request
+        .get("profile")
+        .and_then(|p| p.get("mode"))
+        .and_then(Value::as_str);
+    if request.get("coordinatorId") == request.get("recipientId") && mode != Some("coordinator") {
+        return Err(ProjectError::project_dispatch(
+            "Coordinator and recipient must be distinct",
+        ));
+    }
+    if check_deadline {
+        if let Some(deadline) = request
+            .get("budget")
+            .and_then(|b| b.get("deadline"))
+            .and_then(Value::as_f64)
+        {
+            if deadline <= now {
+                return Err(ProjectError::project_dispatch("Dispatch grant expired"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn pd_repo_check_source_turn(
+    source: &Value,
+    turn: &Value,
+    owner_matches: bool,
+    kind: &str,
+) -> Value {
+    let Some(tobj) = turn.as_object() else {
+        return json!({"ok": false, "err_kind": "dispatch", "message": "Authorization source changed or is not human"});
+    };
+    if kind == "steered" {
+        if tobj.get("conversationId") != source.get("conversationId")
+            || tobj.get("turnId") != source.get("turnId")
+            || tobj.get("actor").and_then(Value::as_str) != Some("assistant")
+        {
+            return json!({"ok": false, "err_kind": "dispatch", "message": "Authorization source changed or is not human"});
+        }
+        if !owner_matches {
+            return json!({"ok": false, "err_kind": "dispatch", "message": "Authorization source owner changed"});
+        }
+        return json!({"ok": true});
+    }
+    let proj_rev_ok = tobj
+        .get("projectionRevision")
+        .map(|v| (v.is_i64() || v.is_u64()) && Some(v) == source.get("projectionRevision"))
+        .unwrap_or(false);
+    if tobj.get("conversationId") != source.get("conversationId")
+        || tobj.get("turnId") != source.get("turnId")
+        || !proj_rev_ok
+    {
+        return json!({"ok": false, "err_kind": "dispatch", "message": "Authorization source changed or is not human"});
+    }
+    if tobj.get("actor").and_then(Value::as_str) != Some("human") {
+        return json!({"ok": false, "err_kind": "synthetic", "message": "Authorization source changed or is not human"});
+    }
+    if !owner_matches {
+        return json!({"ok": false, "err_kind": "dispatch", "message": "Authorization source owner changed"});
+    }
+    json!({"ok": true})
 }
 
 #[cfg(test)]

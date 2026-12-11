@@ -3037,7 +3037,7 @@ pub fn tool_project_memory(
             match crate::engine::ledger_runtime::sync_project_memory_from_ledger(
                 ctx.client,
                 ctx.owner_user_id,
-                &ctx.conversation_id,
+                ctx.conversation_id,
                 ctx.frame_id,
                 ws,
             ) {

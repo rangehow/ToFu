@@ -1,4 +1,4 @@
-//! Per-scene author pure-domain helpers (port of `lib/motion_video/_scene_author.py`).
+//! Per-scene author pure-domain helpers (port of `packages/tofu-media-studio/src`).
 
 use std::sync::LazyLock;
 

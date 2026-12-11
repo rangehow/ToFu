@@ -320,5 +320,5 @@ pub fn hold_micro(
     let rounding = f64::from(input_ceiling > 0.0 && (read > 0.0 || write > 0.0));
     let base = input_ceiling + output_ceiling + rounding;
     let held = base + (base * margin).ceil();
-    (held.is_finite() && held > 0.0 && held < i64::MAX as f64).then(|| held as i64)
+    (held.is_finite() && held > 0.0 && held < i64::MAX as f64).then_some(held as i64)
 }

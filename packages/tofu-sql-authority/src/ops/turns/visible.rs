@@ -1,7 +1,7 @@
-//! `operations_pkg/_turns_read.py::_turn_visible_sync` with private ports of
-//! the pure owners it calls: `lib/orchestration/message_compat.py`,
-//! `lib/orchestration/visible_identity.py`, `lib/agent_core/output_settlement.py`,
-//! `lib/agent_verdict/_handoff.py::strip_machine_tokens` and
+//! `operations_pkg/_turns_read::_turn_visible_sync` with private ports of
+//! the pure owners it calls: `packages/tofu-orchestration/src`,
+//! `packages/tofu-orchestration/src`, `packages/tofu-core-rs/src`,
+//! `packages/tofu-core-rs/src/engine` and
 //! `lib/turn_verdict::derive_task_verdict`.
 
 use std::collections::VecDeque;
@@ -25,7 +25,7 @@ use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
 
-// ── visible_identity.py (uuid5 over NAMESPACE_URL) ────────────────────────
+// ── visible_identity (uuid5 over NAMESPACE_URL) ────────────────────────
 
 fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
@@ -93,7 +93,7 @@ fn visible_phase_identity(root_turn_id: &str, attempt_id: &str, index: i64) -> (
     )
 }
 
-// ── message_compat.py ────────────────────────────────────────────────────
+// ── message_compat ────────────────────────────────────────────────────
 
 fn normalize_flow_message(message: &Value) -> OpResult<Obj> {
     let Value::Object(message) = message else { return internal("dict() of a non-mapping message") };
@@ -298,7 +298,7 @@ fn derive_task_verdict(task: &Obj) -> (String, String) {
     verdict("failed", "completion_evidence_missing")
 }
 
-// ── output_settlement.py ─────────────────────────────────────────────────
+// ── output_settlement ─────────────────────────────────────────────────
 
 fn bget<'v>(block: &'v Value, key: &str) -> OpResult<&'v Value> {
     match block {
@@ -621,7 +621,7 @@ fn seal_output_projection(live: &Obj, completion: &Obj) -> OpResult<Obj> {
     Ok(result)
 }
 
-// ── _turns_read.py visible helpers ───────────────────────────────────────
+// ── _turns_read visible helpers ───────────────────────────────────────
 
 fn blank(value: &Value) -> bool {
     py_strip(&text(value)).is_empty()

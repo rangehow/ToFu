@@ -20,7 +20,6 @@ use crate::execution_host::{
     ExecutionHostPort, Message, NativeExecutionHost, Role, StartRequest, SteerRequest, TaskIdentity,
 };
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tofu_front_host::project_dispatch_service::{
     DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe, WorkerProgress,
 };
@@ -31,15 +30,7 @@ use tofu_storage_client::StorageV2Client;
 
 const WORKER_CHECKPOINT_NAMESPACE: &str = "dag.worker_checkpoint.v1";
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use tofu_bytes_util::sha256_hex;
 
 fn wake_steer_command_id(key: &str) -> String {
     format!("wake-steer:{}", &sha256_hex(key.as_bytes())[..24])
@@ -1051,7 +1042,7 @@ impl NativeDispatchEffects {
     ) -> Result<(String, Option<String>), String> {
         match &command.isolation {
             WriteIsolationMode::ReadOnly | WriteIsolationMode::SharedCheckoutDisjoint => {
-                return Ok((project.into(), None));
+                Ok((project.into(), None))
             }
             WriteIsolationMode::IsolatedTaskWorktree { lane_branch } => {
                 if command.write_scopes.is_empty() {
@@ -1828,6 +1819,27 @@ impl DispatchEffectPort for NativeDispatchEffects {
     }
 }
 
+/// Capture the worker's isolated checkout and prove that its result only
+/// touches paths admitted by the frozen node specification.
+pub(crate) fn scoped_checkpoint(task: &StartRequest) -> Result<String, String> {
+    let checkout = task.context["workspace"]
+        .as_str()
+        .ok_or("Missing worker worktree")?;
+    let base = task.context["dagWorktreeBase"]
+        .as_str()
+        .ok_or("Missing worker worktree base")?;
+    let scopes = task.context["writeScopes"]
+        .as_array()
+        .ok_or("Missing worker write scopes")?;
+    let scopes: Vec<&str> = scopes
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()
+        .ok_or("Invalid worker write scopes")?;
+    tofu_project::git_lanes_engine::lanes_scoped_checkpoint(checkout, base, &scopes)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2271,25 +2283,4 @@ mod tests {
 
         server.close();
     }
-}
-
-/// Capture the worker's isolated checkout and prove that its result only
-/// touches paths admitted by the frozen node specification.
-pub(crate) fn scoped_checkpoint(task: &StartRequest) -> Result<String, String> {
-    let checkout = task.context["workspace"]
-        .as_str()
-        .ok_or("Missing worker worktree")?;
-    let base = task.context["dagWorktreeBase"]
-        .as_str()
-        .ok_or("Missing worker worktree base")?;
-    let scopes = task.context["writeScopes"]
-        .as_array()
-        .ok_or("Missing worker write scopes")?;
-    let scopes: Vec<&str> = scopes
-        .iter()
-        .map(Value::as_str)
-        .collect::<Option<_>>()
-        .ok_or("Invalid worker write scopes")?;
-    tofu_project::git_lanes_engine::lanes_scoped_checkpoint(checkout, base, &scopes)
-        .map_err(|error| error.to_string())
 }

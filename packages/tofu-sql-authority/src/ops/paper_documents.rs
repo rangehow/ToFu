@@ -1,6 +1,6 @@
-//! `operation_domains/paper_documents.py`: owned paper source bindings,
+//! `operation_domains/paper_documents`: owned paper source bindings,
 //! build publication fences and reading-state CAS
-//! (`operations_pkg/_paper_documents.py`).
+//! (`operations_pkg/_paper_documents`).
 //!
 //! Records go through the generic record primitive (`_records._record_get` /
 //! `_record_put`): sorted orjson BLOBs with a per-record version.
@@ -43,7 +43,7 @@ fn record_key(key: &str) -> OpResult<()> {
     Ok(())
 }
 
-/// `_get`: private port of `operations_pkg/_records.py::_record_get` for
+/// `_get`: private port of `operations_pkg/_records::_record_get` for
 /// this module's fixed namespaces; shared owner: core.
 fn get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     record_key(key)?;
@@ -57,7 +57,7 @@ fn get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     }
 }
 
-/// `_put`: private port of `operations_pkg/_records.py::_record_put` (no
+/// `_put`: private port of `operations_pkg/_records::_record_put` (no
 /// expected version); shared owner: core.
 fn put(session: &Session<'_>, namespace: &str, key: &str, value: &Value) -> OpResult<()> {
     record_key(key)?;

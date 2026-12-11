@@ -1,8 +1,8 @@
 # Project command snapshots and undo
 
 The historical runtime owners were `packages/tofu-project/` (change observations),
-`snapshot_content.py` (bounded pre-images), `modifications.py` (history and undo
-receipts), and `undo_filesystem.py` (anchored mutations and post-image evidence).
+`snapshot_content` (bounded pre-images), `modifications` (history and undo
+receipts), and `undo_filesystem` (anchored mutations and post-image evidence).
 The persisted `postImage` field follows
 [`project_undo_postimage_v1.schema.json`](../contracts/project_undo_postimage_v1.schema.json).
 
@@ -147,15 +147,15 @@ walks unrelated directories. Globs and other ambiguous target sets retain the
 bounded whole-tree fallback. Both paths share one entry budget.
 In-place editors are parsed by their documented grammar so their operands become
 literal targets: `sed -i`, awk `-i inplace`, and `sd FIND REPLACE FILES...`
-(`_sd_invocation` in `command_analysis.py`). A stdin-only or `-p/--preview` `sd`
+(`_sd_invocation` in `command_analysis`). A stdin-only or `-p/--preview` `sd`
 is a read-only filter; an `sd` option outside its grammar keeps the command opaque.
 
 
-**Post-commit handoff:** stop lane ownership once the requested ticket completes; draining later callers' listeners delays completed edits. Later callers await earlier tickets and their own callback; nested work stays synchronous. History staging is unchanged. Phases `post_commit_wait`/`post_commit_callback` separate waiting from execution; `test_post_commit_file_release.py` proves earlier return while a later listener is held.
+**Post-commit handoff:** stop lane ownership once the requested ticket completes; draining later callers' listeners delays completed edits. Later callers await earlier tickets and their own callback; nested work stays synchronous. History staging is unchanged. Phases `post_commit_wait`/`post_commit_callback` separate waiting from execution; `test_post_commit_file_release` proves earlier return while a later listener is held.
 
-**Lockfile I/O isolation — Problem:** slow filesystem opens held the process-wide lease registry, coupling independent edits. **Decision:** one counter/condition under the existing registry reserves each opening. Open outside registry ownership, then register or close the FD before retiring its reservation; POSIX flock follows registration. Fork waits for pending handoffs and closes inherited FDs in the child without unlocking the parent. Interrupted retirement completes before propagating its error; the at-fork barrier finishes despite callback interruptions because CPython ignores callback errors. Blocked filesystem calls can still delay fork, not unrelated lease admissions. **Alternatives rejected:** removing the fork guard leaks unregistered inherited FDs; moving namespaces breaks running-process cooperation; retaining filesystem I/O under registry serializes independent work. No thread, queue or durable owner registry is added. `test_workspace_lock_io_isolation.py` covers held opens, isolated real forks, interruptions, cancellation, pre/post-mutation registration faults and directory-close failure.
+**Lockfile I/O isolation — Problem:** slow filesystem opens held the process-wide lease registry, coupling independent edits. **Decision:** one counter/condition under the existing registry reserves each opening. Open outside registry ownership, then register or close the FD before retiring its reservation; POSIX flock follows registration. Fork waits for pending handoffs and closes inherited FDs in the child without unlocking the parent. Interrupted retirement completes before propagating its error; the at-fork barrier finishes despite callback interruptions because CPython ignores callback errors. Blocked filesystem calls can still delay fork, not unrelated lease admissions. **Alternatives rejected:** removing the fork guard leaks unregistered inherited FDs; moving namespaces breaks running-process cooperation; retaining filesystem I/O under registry serializes independent work. No thread, queue or durable owner registry is added. `test_workspace_lock_io_isolation` covers held opens, isolated real forks, interruptions, cancellation, pre/post-mutation registration faults and directory-close failure.
 
-Write exclusion is independent of this observation policy. Model tool calls take no workspace lease ([`Git workspace guard`](runbooks/GIT_WORKSPACE_GUARD.md#tool-calls-take-no-workspace-leases-owner-decision-2026-10-28)): one write call holds only the in-process edit mutex of each resolved target (`file_edit_mutex.py`) from preimage read through publication and journal acknowledgement, so two concurrent edits of one file both apply, while shell commands are not coordinated with it. Literal command write targets still feed snapshots and undo history; they no longer request any admission. A read/test verification is never silently promoted to an immutable snapshot or granted extra filesystem authority.
+Write exclusion is independent of this observation policy. Model tool calls take no workspace lease ([`Git workspace guard`](runbooks/GIT_WORKSPACE_GUARD.md#tool-calls-take-no-workspace-leases-owner-decision-2026-10-28)): one write call holds only the in-process edit mutex of each resolved target (`file_edit_mutex`) from preimage read through publication and journal acknowledgement, so two concurrent edits of one file both apply, while shell commands are not coordinated with it. Literal command write targets still feed snapshots and undo history; they no longer request any admission. A read/test verification is never silently promoted to an immutable snapshot or granted extra filesystem authority.
 
 `TOFU_COMMAND_SNAPSHOT_MAX_ENTRIES` counts directories and ignored entries too:
 personal defaults are probe-derived 5,000–20,000, lean fallback is 5,000, and
@@ -303,7 +303,7 @@ coupling.
 
 Decision (owner decision 2026-11-10, taken knowing the trade-offs): remove the
 project-wide admission from the write path; writes to different files never
-wait for each other. `journal_locks.py` owns two kinds of lock:
+wait for each other. `journal_locks` owns two kinds of lock:
 
 - **File locks.** A writer holds the cross-process `flock`
   `<session>/file-locks/<sha256(attributed relpath)>.lock`, behind an
@@ -348,8 +348,8 @@ history (`_RecoveryIdentityConflict` for different evidence). Payload packs
 belong to the one commit or rewrite that wrote them (salted names), so an undo
 reclaiming a removed row's pack can never take another commit's content.
 
-**Portable journal locks — Problem:** `journal_locks.py` and
-`undo_payloads.py` imported `fcntl` at module level, so `lib.desktop_agent`
+**Portable journal locks — Problem:** `journal_locks` and
+`undo_payloads` imported `fcntl` at module level, so `lib.desktop_agent`
 and the packaged Windows server child could not import (`fcntl` is POSIX-only).
 **Decision:** both take every lock through `packages/tofu-project/`
 (`lock(descriptor, shared=, blocking=)`, `unlock`): `flock` on POSIX,
@@ -366,7 +366,7 @@ locks are unlocked explicitly before close because Windows may release a
 closed handle's lock late. **Alternatives rejected:** a no-op lock on Windows
 loses concurrent-writer exclusion; locking offset 0 through the maximum length
 breaks the pack write and the diagnostics read; `msvcrt.locking` has no shared
-mode and locks from the current position. `test_project_file_lock_portable.py`
+mode and locks from the current position. `test_project_file_lock_portable`
 specifies the Windows branch against a fake kernel32; native Windows locking
 is not exercised in CI. The journal still uses other POSIX-only calls at run
 time (`os.pread`/`pwrite`, `dir_fd`, `O_NOFOLLOW`/`O_DIRECTORY`, unlinking an
@@ -422,14 +422,14 @@ into the log, 3.1 s. The gain is not throughput: no write of one file ever
 waits for another file's writer, a fold or an undo (`[journal-busy]` on an
 unrelated file is gone), at the cost of a per-commit constant above.
 
-Executable specs: `test_project_journal_file_locks.py` (stalled writer of one
+Executable specs: `test_project_journal_file_locks` (stalled writer of one
 file does not delay another; same-file writers serialize and busy names the
 file; threads plus a second process commit every record exactly once;
 concurrent folds and undo lose no record; a SIGKILLed writer is recovered while
 a live writer's intent elsewhere is untouched; `writer_active` only for a live
 writer of that path; a legacy index plus log loads identically),
-`test_project_journal_records.py`, `test_project_journal_file_lock_admission.py`
-and `test_project_journal_lock_fork.py`.
+`test_project_journal_records`, `test_project_journal_file_lock_admission`
+and `test_project_journal_lock_fork`.
 
 Internal projections request metadata only. Original contents are materialized
 after conversation/path selection, and undo verifies each selected range before
@@ -442,7 +442,7 @@ artifacts are excluded. Cache capacity and bytes retain their launch-resolved to
 LRU sessions share that total rather than reserving a fixed fraction per root.
 
 Completion diagnostics use `get_task_modification_paths`: exact task/optional conversation, distinct addresses, remaining count bound (200 across roots), recovery before selection (only of intents whose file lock is free); the history read itself takes no lock (see "History reads take no journal admission"). Detached addresses survive tool release without copying historical rows or hydrating content. Cold/invalidated caches still validate the entire JSON authority: projection allocations, not cold I/O, are bounded.
-Moving capture after release or reusing truncated diagnostics for asynchronous presentation was rejected: it loses capture timing or complete/legacy-attributed file changes. Tests: `test_task_modification_paths.py` and `test_project_write_recovery_crashes.py`.
+Moving capture after release or reusing truncated diagnostics for asynchronous presentation was rejected: it loses capture timing or complete/legacy-attributed file changes. Tests: `test_task_modification_paths` and `test_project_write_recovery_crashes`.
 
 Alternatives rejected: deleting history loses undo; raising the old content cache retains hundreds of MB unnecessarily; one payload file/fsync per record slows migration; unconfirmed background writes weaken acknowledgement. Packing uses the existing history cache byte budget or one required value, with no idle worker or retained payload cache.
 Verification: the owning crate's test suite, journal
@@ -484,7 +484,7 @@ budget (hides the convoy behind tuning knobs, and histories outgrow any budget);
 trimming history (durable undo state); keeping journal-derived run cards (cost
 proportional to history per command, and every later command repeated earlier
 commands' changes); dropping recovery from reads (crash evidence must be
-reconciled before history is presented, as `test_project_write_recovery_crashes.py`
+reconciled before history is presented, as `test_project_write_recovery_crashes`
 requires).
 
 Measurement (one run each, local copy of the real 16,787-record journal, one
@@ -495,7 +495,7 @@ and reads rose from 2.0 to 3.7 per second. The after-median of 0.93 s is GIL
 contention from four concurrent full parses, a stress rate far above
 production once run cards stopped reading. Executable specs:
 the owning crate's test suite and the
-recovery-before-listing cases in `test_project_write_recovery_crashes.py`.
+recovery-before-listing cases in `test_project_write_recovery_crashes`.
 
 **Oversized history verdict.** Problem: a history whose decoded rows exceed the
 cache budget is never admitted, yet every cold read walked all rows to weigh
@@ -663,8 +663,8 @@ for a batch that will publish, then publish one transition per physical file
 (see "Per-file journal locks"). Alternatives rejected: looser semantic matching can target
 unrelated code; rollback after an external writer races us can destroy user work;
 a second patch writer would duplicate authority, freshness and undo owners.
-Verify `test_edit_file_atomic_preflight.py`, `test_project_dispatch_scope.py`,
-`test_project_edit_demand.py` and the owning crate's test suite.
+Verify `test_edit_file_atomic_preflight`, `test_project_dispatch_scope`,
+`test_project_edit_demand` and the owning crate's test suite.
 
 ## Direct-write journal failure
 
@@ -710,9 +710,9 @@ This remains an inline exact-preimage journal and materializes complete bytes;
 removing admission quotas does not imply constant memory. Command snapshots and
 namespace transaction policies retain their separate owners/audit targets.
 
-Verification: `test_project_write_intents.py` reopens 137 real pending records
+Verification: `test_project_write_intents` reopens 137 real pending records
 alongside 180 auxiliary entries and classifies applied/unpublished/conflicting
-states without losing evidence. `test_write_recovery_budget.py` covers original
+states without losing evidence. `test_write_recovery_budget` covers original
 and post-image bytes above the retired configured ceiling, exact multibyte undo,
 large base64 evidence and recovery after a lower legacy setting. Crash, symlink,
 inode-retarget, malformed-record and real evidence-I/O failure tests stay
@@ -728,7 +728,7 @@ Non-publication is durably marked `aborted` before reclaiming the identified
 private stage, so interruption during cleanup is itself recoverable. Cleanup
 never removes another inode that reused the stage name.
 
-`journal_locks.py` provides the bounded, thread-reentrant file locks and the
+`journal_locks` provides the bounded, thread-reentrant file locks and the
 rewrite lock (see "Per-file journal locks"). They are acquired before the cache
 lock, which protects memory only, never filesystem I/O. Fork does not transfer
 ownership: descriptor registration is serialized with fork, and the child
@@ -753,7 +753,7 @@ of other files never wait and never consume another live intent. Presentation
 tickets stay unready until the edit mutex is released and write-freshness
 evidence is current; listeners run after the thread's last journal lock is
 released (`journal_locks.after_release`), in per-path, in-process commit order
-(`post_commit.py`), with reentrant notifications following the current change's
+(`post_commit`), with reentrant notifications following the current change's
 complete listener list and no cross-path wait cycles. Failures of these
 projections cannot revoke an already durable undo record.
 
@@ -781,12 +781,12 @@ edits), publishes, then reports and runs the syntax check after release. The
 scoped file handler holds its granted files' locks and refuses only when an
 ownerless (crashed) intent exists.
 
-Executable coverage: `test_project_journal_contention.py` (listener isolation,
+Executable coverage: `test_project_journal_contention` (listener isolation,
 cross-project I/O independence, busy semantics, parallel undo, stale-write
-rejection), `test_project_post_commit_order.py` (corrupt-journal
+rejection), `test_project_post_commit_order` (corrupt-journal
 prevalidation, reentrant notification order, cross-process same-file history
-order), `test_project_journal_cache_budget.py`, `test_project_journal_cache_records.py`,
-`test_project_cache_lock_fork.py` and the specs listed under "Per-file journal
+order), `test_project_journal_cache_budget`, `test_project_journal_cache_records`,
+`test_project_cache_lock_fork` and the specs listed under "Per-file journal
 locks".
 
 Recovery has no private original/post-image, encoded-record or
@@ -877,7 +877,7 @@ recovery-evidence checks retain their owners; count admission grants no write
 authority. Alternatives considered: raising the threshold still drops work;
 separate small calls erase batch-wide preflight and grouping semantics.
 
-`test_project_edit_demand.py` verifies schema admission and actual 64-edit
+`test_project_edit_demand` verifies schema admission and actual 64-edit
 chains with exact undo, a failed 41st atomic preflight with zero publication,
 a late invalid operation followed by successful work, 32 ordered additions
 with one complete undo transition, and a physical failure on the 32nd of 40 files that leaves

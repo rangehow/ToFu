@@ -1,6 +1,6 @@
 //! Format-neutral Markdown table normalization and header inference.
 //!
-//! Pure-Rust parity port of `lib/doc_parser/_tables.py`.
+//! Pure-Rust parity port of `packages/tofu-core-utils/src`.
 
 use crate::knowledge::search::py_casefold;
 use std::collections::{HashMap, HashSet};

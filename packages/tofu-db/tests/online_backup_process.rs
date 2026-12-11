@@ -329,7 +329,7 @@ fn assert_backup_layout(backup_dir: &Path) {
 /// The `system.backup` payload is a fixed-shape contract
 /// (`tofu-db.system-backup.v1`); pin the exact key set plus every field's
 /// documented type. The first group mirrors the scheduler's receipt
-/// validation (lib/scheduler/manager.py: the response is a dict, `ok` is
+/// validation (packages/tofu-scheduler/src: the response is a dict, `ok` is
 /// True, `backup`/`manifest` are nonempty strings, and `bytes` is an
 /// integer >= 0), which is the consumer this RPC exists for.
 fn assert_backup_receipt(payload: &Value, backup_dir: &Path) {
@@ -373,7 +373,7 @@ fn assert_backup_receipt(payload: &Value, backup_dir: &Path) {
         "retention failed after publication"
     );
 
-    // Scheduler receipt shape (lib/scheduler/manager.py).
+    // Scheduler receipt shape (packages/tofu-scheduler/src).
     assert!(payload.is_object());
     assert!(payload["ok"].is_boolean() && payload["ok"] == json!(true));
     for field in ["backup", "manifest"] {

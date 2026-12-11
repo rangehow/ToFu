@@ -7,13 +7,13 @@
 //! [`fallback_max_429_attempts`] and [`model_fallback_receipt`] expose the
 //! budgets and the paid-ledger evidence the loop and the review receipt need.
 //!
-//! Python owners replaced: `lib/tasks_pkg/llm_fallback/` (`_call.py` round
-//! dispatch, `_switch.py` MODEL_FALLBACK stamps and the refused-history
-//! exemption, `_retry.py` empty-stop classification and the 429 budget,
-//! `_refusal.py` refusal retirement), `lib/tasks_pkg/turn_retry.py`
+//! Python owners replaced: `packages/tofu-core-rs/src/engine/` (`_call` round
+//! dispatch, `_switch` MODEL_FALLBACK stamps and the refused-history
+//! exemption, `_retry` empty-stop classification and the 429 budget,
+//! `_refusal` refusal retirement), `packages/tofu-tasks/src`
 //! (whole-turn auto-retry) and
-//! `lib/tasks_pkg/orchestrator/_model_continuation.py` (resume model and the
-//! fallback receipt). `round_retry.py` only retires provisional text before a
+//! `packages/tofu-core-rs/src/engine` (resume model and the
+//! fallback receipt). `round_retry` only retires provisional text before a
 //! retry; the `discard_partial` flag on a decision carries that instruction
 //! to the loop, which owns the actual content epoch.
 
@@ -22,32 +22,32 @@ use tofu_contracts::generated_events_v1::ModelFallbackEvent;
 
 use crate::engine::types::ProviderOutcome;
 
-/// `lib/tasks_pkg/turn_retry.py` `_AUTO_TURN_RETRY_MAX`: whole-turn re-runs.
+/// `packages/tofu-tasks/src` `_AUTO_TURN_RETRY_MAX`: whole-turn re-runs.
 pub const AUTO_TURN_RETRY_MAX: u32 = 3;
-/// `lib/tasks_pkg/turn_retry.py` `_AUTO_TURN_BACKOFF_BASE_S`.
+/// `packages/tofu-tasks/src` `_AUTO_TURN_BACKOFF_BASE_S`.
 pub const AUTO_TURN_BACKOFF_BASE_S: f64 = 3.0;
-/// `lib/tasks_pkg/turn_retry.py` `_AUTO_TURN_BACKOFF_MAX_S`.
+/// `packages/tofu-tasks/src` `_AUTO_TURN_BACKOFF_MAX_S`.
 pub const AUTO_TURN_BACKOFF_MAX_S: f64 = 30.0;
-/// `lib/tasks_pkg/turn_retry.py` `_AUTO_TURN_BACKOFF_JITTER_S`; the host adds
+/// `packages/tofu-tasks/src` `_AUTO_TURN_BACKOFF_JITTER_S`; the host adds
 /// uniform jitter in `[0, JITTER_S)` — this module never draws randomness.
 pub const AUTO_TURN_BACKOFF_JITTER_S: f64 = 1.0;
-/// `lib/tasks_pkg/llm_fallback/_retry.py` `_DEFAULT_FALLBACK_MAX_429_ATTEMPTS`.
+/// `packages/tofu-core-rs/src/engine/fallback.rs` `_DEFAULT_FALLBACK_MAX_429_ATTEMPTS`.
 pub const DEFAULT_FALLBACK_MAX_429_ATTEMPTS: u32 = 3;
-/// `lib/tasks_pkg/llm_fallback/_retry.py` `_HARD_MAX_FALLBACK_429_ATTEMPTS`.
+/// `packages/tofu-core-rs/src/engine/fallback.rs` `_HARD_MAX_FALLBACK_429_ATTEMPTS`.
 pub const HARD_MAX_FALLBACK_429_ATTEMPTS: u32 = 16;
-/// `lib/tasks_pkg/stream_handler/_budget.py` `_EMPTY_STOP_RETRY_MAX`: same-model
+/// `packages/tofu-core-rs/src/stream` `_EMPTY_STOP_RETRY_MAX`: same-model
 /// empty-stop retries before the stop surfaces as `abnormal_stop`.
 pub const EMPTY_STOP_RETRY_MAX: u32 = 2;
-/// `lib/llm/llm_errors.py` `_ERR_BODY_LIMIT`: detail kept from the provider error.
+/// `packages/tofu-core-rs/src/engine` `_ERR_BODY_LIMIT`: detail kept from the provider error.
 pub const ERR_BODY_LIMIT: usize = 4000;
 /// `_switch.stamp_model_switch`: `str(reason or '')[:300]` — 300 chars, not bytes.
 pub const FALLBACK_REASON_CHAR_LIMIT: usize = 300;
-/// `_model_continuation.py`: the refusal's settlement kind and the switch-back kind.
+/// `_model_continuation`: the refusal's settlement kind and the switch-back kind.
 pub const CONTENT_FILTER_KIND: &str = "content_filter";
 pub const PRIMARY_RETRY_KIND: &str = "primary_retry";
 
 /// Error kinds that justify re-running the WHOLE turn
-/// (`turn_retry.py` `_AUTO_RETRY_KINDS`, exact strings).
+/// (`turn_retry` `_AUTO_RETRY_KINDS`, exact strings).
 pub const AUTO_RETRY_KINDS: [&str; 10] = [
     "ratelimit",
     "no_slot",
@@ -763,7 +763,7 @@ mod tests {
 
     /// Easy-to-lose row: "A content-filter or refusal skips same-model
     /// retries, bills `R<n>-REFUSED`, discards partial text and retries once
-    /// on the fallback". Python: test_model_refusal_fallback.py
+    /// on the fallback". Python: test_model_refusal_fallback
     /// ::test_refusal_discards_partial_output_and_answers_on_fallback.
     #[test]
     fn content_filter_skips_same_model_retry_bills_refused_and_discards_partial() {
@@ -938,8 +938,8 @@ mod tests {
 
     /// Easy-to-lose row: "Empty or truncated stop is not a content filter;
     /// 402 and 429 never stamp one". Python:
-    /// test_empty_stop_not_content_filter.py (unit cases + exhausted budget
-    /// surfaces abnormal_stop) and test_model_refusal_fallback.py
+    /// test_empty_stop_not_content_filter (unit cases + exhausted budget
+    /// surfaces abnormal_stop) and test_model_refusal_fallback
     /// ::test_credit_and_rate_limit_stay_out_of_the_refusal_lane.
     #[test]
     fn empty_and_truncated_stop_are_never_content_filter() {
@@ -995,7 +995,7 @@ mod tests {
     /// Same row: 402/429 fall back with their quota/ratelimit kind and no
     /// `-REFUSED` billing, and the primary 402/429 never stamps a refusal.
     /// Python: ::test_credit_and_rate_limit_stay_out_of_the_refusal_lane;
-    /// tests/llm/test_llm_replay_scenarios.py::test_rate_limit_fallback.
+    /// packages/tofu-core-rs/tests
     #[test]
     fn http_402_and_429_fall_back_without_refusal_stamp() {
         for (status, kind) in [(402, "quota"), (429, "ratelimit")] {
@@ -1078,7 +1078,7 @@ mod tests {
     }
 
     /// Easy-to-lose row: "A resumed Attempt runs on the accepted model, not
-    /// the last fallback". Python: test_resume_model_continuation.py
+    /// the last fallback". Python: test_resume_model_continuation
     /// ::test_resume_returns_to_accepted_model_after_a_fallback,
     /// ::test_explicit_model_switch_on_continue_wins,
     /// ::test_refused_and_discarded_charges_never_elect_a_model.
@@ -1170,7 +1170,7 @@ mod tests {
 
     /// `turn_retry.should_auto_retry_turn`: exact kinds, cap 3, opt-out and
     /// recovery blocker veto, backoff 3/6/12 capped at 30 (+host jitter).
-    /// Python: lib/tasks_pkg/turn_retry.py (whole-turn budget named here).
+    /// Python: packages/tofu-tasks/src (whole-turn budget named here).
     #[test]
     fn whole_turn_auto_retry_budget_and_backoff_match_python() {
         assert_eq!(auto_retry_turn("ratelimit", 0, false, false), Some(3.0));

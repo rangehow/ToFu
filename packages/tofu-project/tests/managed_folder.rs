@@ -11,7 +11,7 @@ use tofu_project::error::ProjectError;
 use tofu_project::git_lanes_engine::{
     managed_references, prepare_managed_folder, ManagedFolderOptions,
 };
-use tofu_project::git_ops_w14e::lv_check_revision_prep_rust;
+use tofu_project::landing_verification::lv_check_revision_prep_rust;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 

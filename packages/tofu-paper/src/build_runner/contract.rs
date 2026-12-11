@@ -1,6 +1,6 @@
 //! The paper-build wire authority (`contracts/paper_build_v1.schema.json`),
 //! embedded at build time, and the boundary validation of
-//! `lib/paper/builds/contract.py`.
+//! `packages/tofu-paper/src`.
 //!
 //! `validate` implements the JSON Schema keywords this contract uses and
 //! reports the first failing field in the order Python `jsonschema` visits

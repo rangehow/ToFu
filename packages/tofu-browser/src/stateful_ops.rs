@@ -1,6 +1,6 @@
-//! Stateful & policy utilities: browser timings (`metrics.py`), poll admission HMAC fingerprinting
-//! (`poll_admission.py`), site pacing (`site_pacing.py`), and queue registry/operator-ban rules
-//! (`queue/_operator_ban.py`, `queue/_registry.py`).
+//! Stateful & policy utilities: browser timings (`metrics`), poll admission HMAC fingerprinting
+//! (`poll_admission`), site pacing (`site_pacing`), and queue registry/operator-ban rules
+//! (`queue/_operator_ban`, `queue/_registry`).
 
 use hmac::{Hmac, Mac};
 use serde_json::{json, Map, Value};
@@ -195,7 +195,7 @@ impl PollAdmissionInstance {
 }
 
 // ═══════════════════════════════════════════════════════
-//  3. Site Pacing (`lib/browser/site_pacing.py`)
+//  3. Site Pacing (`packages/tofu-browser/src`)
 // ═══════════════════════════════════════════════════════
 
 const PACING_TTL: f64 = 900.0;
@@ -276,7 +276,7 @@ impl SitePacingState {
 }
 
 // ═══════════════════════════════════════════════════════
-//  4. Queue Operator Ban & Registry Policy (`queue/_operator_ban.py`, `queue/_registry.py`)
+//  4. Queue Operator Ban & Registry Policy (`queue/_operator_ban`, `queue/_registry`)
 // ═══════════════════════════════════════════════════════
 
 const PASSIVE_COMMANDS: &[&str] = &[

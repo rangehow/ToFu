@@ -1,7 +1,7 @@
 //! Broker invalidation/owner-generation state, commit-watch validation,
 //! pending-abort fence helpers, and repository query payload helpers.
-//! Ported from `broker.py`, `delivery_runtime.py`, `pending_abort.py`,
-//! and `repository.py`.
+//! Ported from `broker`, `delivery_runtime`, `pending_abort`,
+//! and `repository`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 

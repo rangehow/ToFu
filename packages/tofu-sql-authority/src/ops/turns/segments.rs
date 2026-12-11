@@ -1,8 +1,8 @@
-//! Private port of `lib/turn_projection_segments.py::projection_with_stable_segments`
-//! and the pure owners it calls (`lib/tasks_pkg/segments/_assemble.py`,
-//! `_serde.py::segments_to_json`, `_types.py`,
-//! `lib/tool_results/tool_round_identity.py`,
-//! `tool_round_replay.py::is_superseded_provider_attempt_round`).
+//! Private port of `packages/tofu-core-utils/src/turn_projection.rs`
+//! and the pure owners it calls (`packages/tofu-tasks/src`,
+//! `_serde::segments_to_json`, `_types`,
+//! `packages/tofu-core-rs/src/tools_catalog`,
+//! `tool_round_replay::is_superseded_provider_attempt_round`).
 //! Copied from `ops/conversations/segments.rs` (shared owner: conversations);
 //! `injected_notes` is `None` at every turn call site.
 
@@ -86,7 +86,7 @@ fn is_type(segment: &Obj, kind: &str) -> bool {
     matches!(segment.get("type"), Some(Value::String(value)) if value == kind)
 }
 
-// ── tool_round_identity.py ───────────────────────────────────────────────
+// ── tool_round_identity ───────────────────────────────────────────────
 
 fn identity_text(value: &Value) -> String {
     let raw = match value {
@@ -449,7 +449,7 @@ fn terminal_segment(kind: &str, text: &str, deliverable: bool, text_first: bool)
     segment
 }
 
-// ── _assemble.py note placement ──────────────────────────────────────────
+// ── _assemble note placement ──────────────────────────────────────────
 
 /// `_note_anchor_threshold`: `-inf < int < +inf`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -685,7 +685,7 @@ fn merge_injected_note_segments(segments: Vec<Obj>, notes: &[Obj]) -> OpResult<V
     })
 }
 
-// ── turn_projection_segments.py ──────────────────────────────────────────
+// ── turn_projection_segments ──────────────────────────────────────────
 
 /// `_preserved_notes(value)`.
 fn preserved_notes(value: &Value) -> OpResult<Vec<Obj>> {

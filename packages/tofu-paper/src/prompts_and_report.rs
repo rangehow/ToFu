@@ -3,14 +3,14 @@
 //! seam joining, report metadata totals, and artifact cache keys.
 //!
 //! Replaces 100% of pure-domain logic in:
-//!   - `lib/paper/prompts.py`
-//!   - `lib/paper/report_engine/_normalize.py`
-//!   - `lib/paper/report_engine/_sections.py`
-//!   - `lib/paper/images/injection.py`
-//!   - `lib/paper/images/titles.py`
-//!   - `lib/paper/length_continuation.py`
-//!   - `lib/paper/report_metadata.py`
-//!   - `lib/paper/report_artifact_keys.py`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -26,7 +26,7 @@ use crate::error::{PaperError, PaperResult};
 pub const REPORT_PROMPT_EN: &str = include_str!("data/report_prompt_en.txt");
 pub const REPORT_PROMPT_ZH: &str = include_str!("data/report_prompt_zh.txt");
 
-// ── Prompts & date anchor (`lib/paper/prompts.py`) ──────────────────────────
+// ── Prompts & date anchor (`packages/tofu-paper/src`) ──────────────────────────
 
 pub fn date_anchor_clause(ui_lang: &str, utc_date_override: Option<&str>) -> String {
     let today = match utc_date_override {
@@ -73,7 +73,7 @@ pub fn length_continuation_prompt(ui_lang: &str) -> &'static str {
     }
 }
 
-// ── Report Markdown normalization (`lib/paper/report_engine/_normalize.py`) ─
+// ── Report Markdown normalization (`packages/tofu-paper/src`) ─
 
 fn re_fence() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -442,7 +442,7 @@ pub fn normalize_report_markdown_with_changes(md: &str) -> (String, Vec<Value>) 
     (out, changes)
 }
 
-// ── Required sections & repair splice (`lib/paper/report_engine/_sections.py`)
+// ── Required sections & repair splice (`packages/tofu-paper/src`)
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequiredSection {
@@ -790,7 +790,7 @@ pub fn insert_repaired_sections(
     Ok((out, repaired))
 }
 
-// ── Image injection (`lib/paper/images/injection.py`) ──────────────────────
+// ── Image injection (`packages/tofu-paper/src`) ──────────────────────
 
 fn re_img_protect() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -1114,7 +1114,7 @@ pub fn inject_images_into_report(
     out
 }
 
-// ── Title recovery (`lib/paper/images/titles.py`) ──────────────────────────
+// ── Title recovery (`packages/tofu-paper/src`) ──────────────────────────
 
 fn re_paper_card_title() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -1222,7 +1222,7 @@ pub fn ensure_title_heading_with_fallback(report_md: &str, fallback_title: &str)
     format!("# {title}\n\n{}", report_md.trim_start())
 }
 
-// ── Length continuation seam joiner (`lib/paper/length_continuation.py`) ───
+// ── Length continuation seam joiner (`packages/tofu-paper/src`) ───
 
 pub fn join_length_continuation(prefix: &str, continuation: &str) -> String {
     let trimmed_end = prefix.trim_end_matches('\n');
@@ -1245,7 +1245,7 @@ pub fn join_length_continuation(prefix: &str, continuation: &str) -> String {
     continuation.to_owned()
 }
 
-// ── Report metadata totals (`lib/paper/report_metadata.py`) ────────────────
+// ── Report metadata totals (`packages/tofu-paper/src`) ────────────────
 
 pub fn recorded_usage_integer(value: Option<&Value>) -> i64 {
     match value {
@@ -1324,7 +1324,7 @@ pub fn merge_report_second_pass(
     Value::Object(metadata.clone())
 }
 
-// ── Report artifact keys (`lib/paper/report_artifact_keys.py`) ─────────────
+// ── Report artifact keys (`packages/tofu-paper/src`) ─────────────
 
 pub fn insight_lang_key(ui_lang: &str) -> String {
     let ul = if ui_lang.is_empty() { "en" } else { ui_lang };

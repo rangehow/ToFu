@@ -774,7 +774,7 @@ fn delivery_denied(origin: &Value) -> bool {
         Some("failed" | "cancelled" | "stopped")
     )
 }
-/// The receipt asks the delivery worker to act (`delivery.py` dispatch).
+/// The receipt asks the delivery worker to act (`delivery` dispatch).
 /// Retained sources are acknowledged; only an explicit startup recovery asks
 /// for them, because their checkout marker can vanish without a commit.
 fn delivery_needs_action(workspace: &Workspace, retained: bool) -> bool {

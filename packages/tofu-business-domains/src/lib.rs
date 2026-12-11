@@ -42,7 +42,7 @@ mod tests {
 
     #[test]
     fn myday_domain_ops() {
-        let mut state = myday::MyDayState::default();
+        let mut state = myday::MyDayState;
         let info = myday::dispatch(&mut state, "myday_contract_info", &json!({})).expect("info");
         assert!(info.get("contract").and_then(Value::as_object).is_some());
 

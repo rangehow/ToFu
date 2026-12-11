@@ -1,4 +1,4 @@
-//! `lib/mcp/updates.py` port: the parts with no Python counterpart to diff
+//! `packages/tofu-mcp/src` port: the parts with no Python counterpart to diff
 //! against at the host boundary (the cache's clock) and Unicode digit values.
 
 use std::time::{Duration, Instant};

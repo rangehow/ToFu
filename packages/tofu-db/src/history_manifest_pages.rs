@@ -148,11 +148,6 @@ impl HistoryManifest {
         Ok(pages)
     }
 
-    pub(crate) fn store(&mut self, blocks: &BlockStore) -> io::Result<BlockId> {
-        let pages = self.encode_pages()?;
-        Self::publish_pages(&pages, blocks)
-    }
-
     /// Stores this manifest, skipping pages whose content address is
     /// already in `present` (the previous manifest's durable page set:
     /// membership proves the block was synced-loose before that

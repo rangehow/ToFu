@@ -1,5 +1,5 @@
 //! Native wire semantics adapted to the backend-neutral application port
-//! (`lib/storage/v2_semantics.py` plus the committed-event envelope check of
+//! (`packages/tofu-storage-client/src` plus the committed-event envelope check of
 //! `StorageV2Client.command`). Rules come from `contracts/storage_v2.json`.
 
 use serde_json::{Map, Value};
@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use crate::contract::contract;
 use crate::error::{StorageError, StorageResult};
 
-/// `^[a-z][a-z0-9_.:-]{0,191}$` (`lib/storage/protocol.py::validate_operation`).
+/// `^[a-z][a-z0-9_.:-]{0,191}$` (`packages/tofu-storage-client/src`).
 pub fn validate_operation(operation: &str) -> StorageResult<()> {
     let bytes = operation.as_bytes();
     let valid = !bytes.is_empty()

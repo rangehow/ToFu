@@ -1,4 +1,4 @@
-//! Token estimation, image dimension probing, overflow parsing & context limits (`_tokens.py`).
+//! Token estimation, image dimension probing, overflow parsing & context limits (`_tokens`).
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;

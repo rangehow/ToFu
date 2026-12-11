@@ -1,5 +1,5 @@
 //! Existing recorded request corpus, without copied transcripts: load the
-//! content-addressed fields and reproduce byte_identity.py's two injections.
+//! content-addressed fields and reproduce byte_identity's two injections.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;

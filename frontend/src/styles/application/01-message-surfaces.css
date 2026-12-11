@@ -23,7 +23,7 @@
  * it on `:root` + applying it on `.message-content` makes all three themes
  * inherit one value. Re-introducing a per-theme measure would recreate the
  * split; change THIS number instead.
- * Guarded per-theme by tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+ * Guarded per-theme by frontend/src/conversation/. */
 :root{ --msg-measure:var(--conversation-reading-measure); }
 .message-content{flex:1;min-width:0;max-width:var(--msg-measure);overflow:hidden;position:relative;contain:layout style}
 .conversation-surface [hidden]{display:none!important}

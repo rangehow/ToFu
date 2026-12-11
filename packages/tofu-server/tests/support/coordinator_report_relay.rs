@@ -210,7 +210,7 @@ fn verify(sqlite: bool, probe: Probe) {
         client
             .command(
                 PUBLISH_OPERATION,
-                serde_json::to_value(&report).unwrap().as_object(),
+                serde_json::to_value(report).unwrap().as_object(),
                 Some(&report.command_id(digest)),
                 None,
             )

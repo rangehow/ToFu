@@ -178,12 +178,7 @@ fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    text.chars().take(max_chars).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 // ═══════════════════════════════════════════════════════
 //  OpenAlex (abstract_inverted_index + work parsing)

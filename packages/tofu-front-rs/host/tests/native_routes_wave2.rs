@@ -6,7 +6,6 @@
 //! & scope isolation, and clean upstream proxy fallthroughs.
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -714,11 +713,7 @@ fn auth_ctx(owner_user_id: i64, account_user_id: &str, scopes: &[&str]) -> AuthC
     .unwrap()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 struct RawHttpReply {
     status: u16,

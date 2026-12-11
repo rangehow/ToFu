@@ -244,45 +244,6 @@ impl ClientTool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timeout_and_cancellation_close_the_receipt() {
-        let cancel = CancelToken::new();
-        let expired = Arc::new(PendingClientTool::default());
-        assert!(matches!(
-            expired.wait(Duration::ZERO, &cancel),
-            ClientToolOutcome::TimedOut
-        ));
-        assert!(!expired.deliver(
-            &cancel,
-            ClientToolReply {
-                content: String::new(),
-                is_error: false
-            }
-        ));
-
-        let pending = Arc::new(PendingClientTool::default());
-        std::thread::scope(|scope| {
-            let result = scope.spawn(|| pending.wait(Duration::from_secs(120), &cancel));
-            assert!(cancel.cancel("user_abort"));
-            assert!(matches!(
-                result.join().unwrap(),
-                ClientToolOutcome::Cancelled
-            ));
-        });
-        assert!(!pending.deliver(
-            &cancel,
-            ClientToolReply {
-                content: String::new(),
-                is_error: false
-            }
-        ));
-    }
-}
-
 /// A headless request owns exactly its declared client tools.
 pub struct ClientOnlyToolPort {
     registry: Arc<super::resident::ActiveTurnRegistry>,
@@ -363,5 +324,44 @@ impl super::ports::ToolPort for ClientOnlyToolPort {
         super::types::ToolRun::RefusedBeforeEntry {
             reason: "The task cannot run that tool outside its declared client handoff.".into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_and_cancellation_close_the_receipt() {
+        let cancel = CancelToken::new();
+        let expired = Arc::new(PendingClientTool::default());
+        assert!(matches!(
+            expired.wait(Duration::ZERO, &cancel),
+            ClientToolOutcome::TimedOut
+        ));
+        assert!(!expired.deliver(
+            &cancel,
+            ClientToolReply {
+                content: String::new(),
+                is_error: false
+            }
+        ));
+
+        let pending = Arc::new(PendingClientTool::default());
+        std::thread::scope(|scope| {
+            let result = scope.spawn(|| pending.wait(Duration::from_secs(120), &cancel));
+            assert!(cancel.cancel("user_abort"));
+            assert!(matches!(
+                result.join().unwrap(),
+                ClientToolOutcome::Cancelled
+            ));
+        });
+        assert!(!pending.deliver(
+            &cancel,
+            ClientToolReply {
+                content: String::new(),
+                is_error: false
+            }
+        ));
     }
 }

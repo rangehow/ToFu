@@ -1,4 +1,4 @@
-//! Research survey/ideation artifacts (`operations_pkg/_artifacts.py`
+//! Research survey/ideation artifacts (`operations_pkg/_artifacts`
 //! `_research_artifact_upsert`, `_research_artifacts_get`,
 //! `_research_directions_list`).
 
@@ -11,7 +11,7 @@ use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::Session;
 
-/// `_papers.py::_research_lang`.
+/// `_papers::_research_lang`.
 fn research_lang(payload: &Payload) -> OpResult<String> {
     let lang = required_text(payload, "lang", 32)?;
     if lang.contains(':') {

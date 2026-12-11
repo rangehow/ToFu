@@ -1,4 +1,4 @@
-//! Summary-call pricing validation & aggregation (`_summary_cost.py`).
+//! Summary-call pricing validation & aggregation (`_summary_cost`).
 
 use serde_json::{json, Map, Value};
 

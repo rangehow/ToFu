@@ -54,7 +54,7 @@ function _debugMsgTokens(msg) {
  *    handler in ui.js (most reliable, includes from→to chars).
  * 2. Content sniff — server-emitted ``messages_snapshot`` does NOT
  *    carry per-message metadata, so we recognize the placeholder
- *    pattern produced by lib/tasks_pkg/compaction.py. */
+ *    pattern produced by packages/tofu-tasks/src. */
 function _debugCompactionInfo(msg) {
   if (!msg) return null;
   if (msg._compactionLayer) {

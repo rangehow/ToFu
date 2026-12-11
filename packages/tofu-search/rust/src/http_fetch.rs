@@ -3526,7 +3526,7 @@ fn decoded_non_empty(bytes: &[u8]) -> bool {
     !bytes.is_empty()
 }
 
-/// Expose metadata for known vertical domains (mirrors `search/vertical/registry.py`).
+/// Expose metadata for known vertical domains (mirrors `search/vertical/registry`).
 pub fn list_vertical_domains() -> Vec<&'static str> {
     vec![
         "academic",

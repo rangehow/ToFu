@@ -11,7 +11,7 @@
 //! Run:
 //!   cargo run --release --example turn_append_bench -- [iterations]
 //!
-//! The script `scripts/tofudb_perf_compare.py --workloads turn_append_burst`
+//! The script `packages/tofu-xtask/src --workloads turn_append_burst`
 //! remains the end-to-end reproduction through the production client stack.
 
 use std::time::Instant;

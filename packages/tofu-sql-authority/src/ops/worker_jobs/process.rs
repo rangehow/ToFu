@@ -1,6 +1,6 @@
-//! `lib/storage/worker_process.py`: process-bound worker identity codec and
+//! `packages/tofu-storage-client/src`: process-bound worker identity codec and
 //! local death evidence (`process_claim_protected`), with
-//! `lib/process_owner.py::{process_owner, _process_stat}` for this process.
+//! `packages/tofu-process-identity/src::{process_owner, _process_stat}` for this process.
 
 use std::sync::OnceLock;
 

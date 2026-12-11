@@ -72,12 +72,12 @@ once, in the core, for every app.
 
 **Problem:** each adapter grew its own share of policy: the 大象 adapter
 chooses robot or owner and falls back on its own
-(`bundles/meituan/tofu_meituan/dx/adapter.py:1117`), runs the catch-up
-(`bundles/meituan/tofu_meituan/dx/adapter.py:1019`); the GitHub adapter ends its session on
+(`bundles/meituan/tofu_meituan/dx/adapter:1117`), runs the catch-up
+(`bundles/meituan/tofu_meituan/dx/adapter:1019`); the GitHub adapter ends its session on
 one failed list read (`packages/tofu-channels-router/src/channels/`); the bot
-platforms resend unknown sends; Feishu (lib/feishu/) has its own
+platforms resend unknown sends; Feishu (packages/tofu-channels-router/src/channels/) has its own
 allowlist, model pipeline, in-memory deduplication
-(lib/feishu/events.py:28) and had its own reconnect backoff (now the
+(packages/tofu-channels-router/src/channels) and had its own reconnect backoff (now the
 shared route circuit, [integrations_api.md](modules/integrations_api.md#feishu-reconnection)). Every new chat app re-decided authority,
 retries and fallbacks, and every lesson (a failed history read that tore down
 a session; a runtime fault shown as "please re-login") was fixed per adapter.
@@ -431,7 +431,7 @@ the same payload through another path).
   an out-of-process adapter receives them in its child environment at spawn.
   They never travel in protocol messages (`InitializeParams.account` is
   non-secret configuration). The reserved `channel.*` entries are never
-  exported (`packages/tofu-front-rs/host/` reserved prefixes, `export_pkg/_lists.py`).
+  exported (`packages/tofu-front-rs/host/` reserved prefixes, `export_pkg/_lists`).
   An adapter sees only its own channel's entries.
 - Sessions are keyed by (owner, channel); the identity is an explicit
   parameter everywhere (`TODO(enterprise)` in C7: the supervisors host only
@@ -464,7 +464,7 @@ in-process shim?
   in-process row at about half a second each, including spawning the child.
   The binding costs nothing measurable against platform round trips.
 - Deployment: adapters run in the execution host (`scheduled_jobs`,
-  lib/server/server_background_services.py), started and reconciled by the
+  packages/tofu-server/src), started and reconciled by the
   scheduler tick. A queued channel item enqueued in the API host or an execution
   shard wakes that host immediately with the `channel_outbox_wake` owner control
   (`contracts/command_control_v1.json`); the maintenance tick remains lifecycle
@@ -761,7 +761,7 @@ Every adapter declares `inbound.quotes`. Conformance:
 
 - `quote_own_send`, `quote_owner_message`, `quote_beyond_records`,
   `quote_from_another_person`, `quote_recalled`, `quote_lookup_failure`;
-- the contract specs in `test_protocol_contract.py`;
+- the contract specs in `test_protocol_contract`;
 - the core specs in the owning crate's test suite.
 
 **Alternatives considered:**
@@ -800,7 +800,7 @@ Every adapter declares `inbound.quotes`. Conformance:
 
 `packages/tofu-channels-router/src/channels/` makes the protocol executable:
 
-- `cases.py`: one function per promise (duplicate delivery, out-of-order,
+- `cases`: one function per promise (duplicate delivery, out-of-order,
   edits, recalls, auth expiry, displacement, rate limits, partial history
   failure, typed degraded/runtime/network health, restart mid-send, unknown
   reconciliation, failed reconciliation reads, a stalled thread holding no
@@ -811,10 +811,10 @@ Every adapter declares `inbound.quotes`. Conformance:
   person's, a recalled one and a failed lookup), written against platform
   verbs and core observations,
   never against one adapter.
-- `reference.py`: a protocol-native adapter over an in-memory platform with
+- `reference`: a protocol-native adapter over an in-memory platform with
   every capability; it runs in-process and as a child over stdio, so its
   failures are core gaps.
-- `harness.py`, `driver_*.py`: today's adapters, unchanged, against the
+- `harness`, channel drivers (`packages/tofu-channels-router/src/channels/`): today's adapters, unchanged, against the
   platform fakes of the channel suite, behind a compatibility shim at three
   seams: ingress (`ChannelEvent` → envelope → `AdapterHost`), the outbox
   sender (intents and receipts) and account status (typed health through
@@ -824,9 +824,9 @@ Every adapter declares `inbound.quotes`. Conformance:
   platform offers nothing to exercise). Expected failures are strict: a case
   that starts passing fails the run until the baseline is updated in the
   same change, so every migration step records what it fixed.
-- `test_protocol_contract.py`: the contract's own consistency and the codecs.
+- `test_protocol_contract`: the contract's own consistency and the codecs.
 
-- `test_protocol_host.py`: the core's endpoint on its own, with a minimal
+- `test_protocol_host`: the core's endpoint on its own, with a minimal
   in-process adapter: echo facts, edits and recalls, deferrals and the
   documented rate-limit window, the catch-up and its typed health.
 
@@ -874,7 +874,7 @@ new knob.
    catch-up moves to the core; recalls become `recall` events; the robot is
    the adapter's `bot` identity and the fallback chain moves to the core.
    Quote copies (`QuotePart.message`, from the decoded quoted row and 大象's
-   preview) and the one-message lookup (`message`) move from `adapter.py`
+   preview) and the one-message lookup (`message`) move from `adapter`
    into the bridge, and robot posts stay registered under their item.
    Accept: every applicable 大象 case passes, and the 大象 tests in
    `packages/tofu-channels-router/` (bridge contract, adapter, robot, shared robot,
@@ -891,7 +891,7 @@ new knob.
    `partial_history_failure`, `degraded_is_typed`, `other_bots`,
    `attachment_degradation`, `self_send_outside_outbox` flip) and the GitHub
    tests pass.
-4. **企业微信, QQ, 微信 together**: `bots/session.py` and `bots/platform.py`
+4. **企业微信, QQ, 微信 together**: `packages/tofu-channels-router/src/channels` and `packages/tofu-channels-router/src/channels`
    become one protocol adapter base for the three transports. Accept: their
    rows pass where applicable (`network_fault_is_typed`, `restart_mid_send`,
    `unknown_reconciliation` for 企业微信/微信, `rate_limited`). QQ's gateway
@@ -978,7 +978,7 @@ does it or does better), **reject**.
 | Behaviour | OpenClaw | Tofu | Verdict |
 |---|---|---|---|
 | Unknown send outcomes | Reconciliation answers sent, not_sent (only when a fresh send is provably safe) or unresolved, and missing or incomplete proof stops recovery; Telegram text retries only on 429 or a provably unstarted request (`openclaw:docs/`, `openclaw:docs/`) | The P4 ladder; a failed read leaves the item unknown and holds only its own thread (`packages/tofu-channels-router/src/channels/`) | **Adapt**: P4's evidence standard, `LookupResult`/`HistoryQuery` semantics, `reconciliation_read_failure` and `stalled_thread_isolation` (both pass) |
-| Another path after a failure | "Failure is not permission to send the same payload through another path" (`openclaw:docs/`, Durable sends) | 大象 reconciles a lost robot answer under the robot (`bundles/meituan/tofu_meituan/dx/robot.py:351`); P7 named only the fallback triggers | **Adopt**: P7 and `x-identities`; `unknown_keeps_its_identity` (pass for 大象) |
+| Another path after a failure | "Failure is not permission to send the same payload through another path" (`openclaw:docs/`, Durable sends) | 大象 reconciles a lost robot answer under the robot (`bundles/meituan/tofu_meituan/dx/robot:351`); P7 named only the fallback triggers | **Adopt**: P7 and `x-identities`; `unknown_keeps_its_identity` (pass for 大象) |
 | Recognizing own sends | A 30-second in-memory window of recent outbound IDs (`openclaw:src/channels/message/outbound-echo.ts:13`) | Durable echo registry, markers and `hostSent`; a displacement window, specified and not yet built (P12) | **Reject** the window: the 2026-11-09 replay came through a catch-up long after 30 s |
 | Durable ingress | The raw event is appended before the transport ack or cursor; transports are ack-gated, awaited-cursor or non-replay; QQ's resume sequence is saved after admission (`openclaw:docs/`, `openclaw:docs/`) | Recorded before routing, checkpoint after ingest (P2, C1); QQ's session and sequence only in memory (`packages/tofu-channels-router/src/channels/`) | **Adapt** in migration step 4: QQ's checkpoint carries them |
 | Replayed side effects | Non-repeatable effects keyed by event ID and effect name (`createIngressEffectOnce`, same durable-ingress page) | Receipts keyed `receipt:<event id>` (`packages/tofu-channels-router/src/channels/`); Turn commands derived from event IDs (C4) | **Keep** |

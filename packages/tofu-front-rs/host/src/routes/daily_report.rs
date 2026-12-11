@@ -1,5 +1,5 @@
 //! Native Rust handlers for API v4 Daily Report read & mutation routes
-//! (mirrors `routes/api_v1/daily_report.py` + `lib/daily_report/{storage,conversations,todos,calendar_overview}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/daily_report/{storage,conversations,todos,calendar_overview}.py`):
 //! - `GET` / `HEAD` `/api/v4/daily-report/conv-count/{date_str}`
 //! - `GET` / `HEAD` `/api/v4/daily-report/{date_str}`
 //! - `GET` / `HEAD` `/api/v4/daily-report/status/{date_str}` (when no recent
@@ -503,7 +503,7 @@ fn is_key_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-/// Mirror `lib/daily_report/storage.py:_without_key_shapes`:
+/// Mirror `packages/tofu-core-utils/src`:
 /// redact `(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}` with a non-reversible fingerprint.
 fn redact_sk_key_shapes_str(input: &str) -> String {
     let bytes = input.as_bytes();

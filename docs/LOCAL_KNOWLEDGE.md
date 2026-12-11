@@ -75,7 +75,7 @@ actual document length, and pipeline OCR supplies no page range; caller text
 budgets and explicitly supplied OCR ranges remain authoritative. Alternatives:
 larger defaults still truncate; loading all images in RAM removes the limit
 without owning its memory cost; removing text/model budgets changes a different
-contract. Verify `test_knowledge_page_demand.py`: every one of 2,049 visual pages
+contract. Verify `test_knowledge_page_demand`: every one of 2,049 visual pages
 survives with all legacy page knobs set to 1; OCR retains page 513, while explicit
 range 2 remains range 2. Native document and spool handles close on every path.
 

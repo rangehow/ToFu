@@ -1,5 +1,5 @@
 {
-  "$comment": "Authoritative streaming-event and push-frame contract (Rust rewrite Phase 0). Edit this file first, then lib/agent_core/events.py (the emission registry); scripts/gen_event_contract.py fails when either side has an event, phase, frame or field the other lacks; tofu-xtask contracts (packages/tofu-xtask) derives frontend/src/api/event-contract.generated.ts and packages/tofu-contracts/src/generated_events_v1.rs from this file. Prose reference: docs/contracts/EVENTS.md.",
+  "$comment": "Authoritative streaming-event and push-frame contract (Rust rewrite Phase 0). Edit this file first; `tofu-xtask contracts` (packages/tofu-xtask) derives frontend/src/api/event-contract.generated.ts and packages/tofu-contracts/src/generated_events_v1.rs from this file. Prose reference: docs/contracts/EVENTS.md.",
   "contract": "tofu.events/v1",
   "eventContractVersion": 1,
   "pushFrameContractVersion": 1,

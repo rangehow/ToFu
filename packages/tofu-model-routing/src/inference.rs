@@ -1,6 +1,6 @@
 //! Declared inference profile validation, metadata import, resolution, and
-//! media fact validation — ported from `lib/model_routing/inference.py` and
-//! `lib/model_info/media_facts.py`.
+//! media fact validation — ported from `packages/tofu-model-routing/src` and
+//! `packages/tofu-core-utils/src/pricing`.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;

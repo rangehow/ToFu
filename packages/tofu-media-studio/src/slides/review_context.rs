@@ -1,4 +1,4 @@
-//! Slide review context projection (`lib/slides/review_context.py`).
+//! Slide review context projection (`packages/tofu-media-studio/src`).
 
 use serde_json::{json, Map, Value};
 

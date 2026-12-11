@@ -1,6 +1,6 @@
 //! Native Rust handlers for Translate & Agent Façade endpoints
-//! (mirrors `routes/api_v1/translate.py`, `routes/_task_routes.py`, and
-//! `routes/api_v1/agents.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`, `packages/tofu-front-rs/host/src/routes`, and
+//! `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/translate/poll/{task_id}`
 //! - `POST` `/api/v4/translate/poll-batch`
 //! - `POST` `/api/v4/translate/abort/{task_id}`
@@ -339,12 +339,7 @@ fn chunk_text_for_translation(text: &str, max_chars: usize) -> Vec<(String, &'st
     chunks
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => s[..byte_idx].to_owned(),
-        None => s.to_owned(),
-    }
-}
+use tofu_bytes_util::truncate_chars;
 
 // ── NiuTrans v1 / v2 MT client & config loader ──────────────────────────
 

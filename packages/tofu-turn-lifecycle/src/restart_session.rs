@@ -1,6 +1,6 @@
-//! Restart resume (`restart_resume.py`), session observation/control
-//! (`session_control.py`, `session_model.py`), and coordinator worker helpers
-//! (`coordinator_workers.py`).
+//! Restart resume (`restart_resume`), session observation/control
+//! (`session_control`, `session_model`), and coordinator worker helpers
+//! (`coordinator_workers`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -29,7 +29,7 @@ const WORKER_TERMINAL: &[&str] = &[
 ];
 const HELD_DELIVERY: &[&str] = &["blocked", "failed", "preserved"];
 
-// ── restart_resume.py ──────────────────────────────────────────────────────
+// ── restart_resume ──────────────────────────────────────────────────────
 
 pub fn unknown_effects_to_review(turn: &Value) -> Vec<Value> {
     let Some(effects) = turn
@@ -444,7 +444,7 @@ pub fn failed_notice_resume_precheck(turn: &Value) -> Value {
     }
 }
 
-// ── session_control.py & session_model.py ──────────────────────────────────
+// ── session_control & session_model ──────────────────────────────────
 
 pub fn turn_view(turn: &Value) -> Value {
     let mut out = Map::new();
@@ -628,7 +628,7 @@ pub fn validate_session_model_request(arguments: &Value) -> Result<Value, RpcErr
     }))
 }
 
-// ── coordinator_workers.py ─────────────────────────────────────────────────
+// ── coordinator_workers ─────────────────────────────────────────────────
 
 pub fn worker_phase(row: &Value) -> &'static str {
     let status = row.get("status").and_then(Value::as_str).unwrap_or("");

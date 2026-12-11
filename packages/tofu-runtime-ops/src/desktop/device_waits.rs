@@ -1,4 +1,4 @@
-//! Pure-Rust core for `lib/desktop/device_waits.py`.
+//! Pure-Rust core for `packages/tofu-front-rs/host/src/desktop_domain`.
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};

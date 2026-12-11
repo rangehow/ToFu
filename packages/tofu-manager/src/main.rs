@@ -1,6 +1,6 @@
 //! `tofu-manager manager`: the Rust lifecycle manager process.
 //!
-//! Configuration is the `supervisor.py` environment (`TOFU_SUPERVISOR_*`).
+//! Configuration is the `supervisor` environment (`TOFU_SUPERVISOR_*`).
 //! SIGTERM/SIGINT reach the accept loop through a self-pipe, so a signal
 //! handler takes no lock. `/reload` re-execs this binary in place, keeping
 //! the resident hosts' manager-control writers open across the exec.

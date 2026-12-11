@@ -2,11 +2,10 @@
 
 use super::*;
 use tofu_contracts::project_dispatch::{segmented_ready, DispatchDocument};
-use tofu_project::deep_retire_part4::{
-    pd_repo_check_conversation, pd_sf_check_candidate_workspace,
-};
 use tofu_project::dispatch_core::canonical_compact_json;
-use tofu_project::dispatch_repo_core::repo_evidence_owner_matches;
+use tofu_project::dispatch_repo_core::{
+    pd_repo_check_conversation, pd_sf_check_candidate_workspace, repo_evidence_owner_matches,
+};
 use tofu_project::dispatch_repo_ext::{seg_key, sf_check_record, sf_next_cursor, sf_parse_cursor};
 use tofu_project::error::ProjectError;
 

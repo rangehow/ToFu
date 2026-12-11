@@ -85,11 +85,11 @@ fn now() -> f64 {
 
 fn active(settlement: &Settlement) -> Option<&WorkspaceMove> {
     match settlement {
-        Settlement::WorkspaceMigration {
-            migration:
-                WorkspaceMigration::Copying { placement, .. }
-                | WorkspaceMigration::Cutover { placement, .. },
-        } => Some(placement),
+        Settlement::WorkspaceMigration { migration } => match migration.as_ref() {
+            WorkspaceMigration::Copying { placement, .. }
+            | WorkspaceMigration::Cutover { placement, .. } => Some(placement),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -148,13 +148,17 @@ async fn plan(
             let (placement, version) = match (original.intent, original.settlement) {
                 (
                     ChangeIntent::MoveWorkspace { .. },
-                    Settlement::WorkspaceMigration {
-                        migration:
-                            WorkspaceMigration::Applied {
-                                placement, version, ..
-                            },
-                    },
-                ) => (placement.reverse(), version),
+                    Settlement::WorkspaceMigration { migration },
+                ) => match *migration {
+                    WorkspaceMigration::Applied {
+                        placement, version, ..
+                    } => (placement.reverse(), version),
+                    _ => {
+                        return Err(Failure::Refused(
+                            "Choose an applied workspace move to roll back.".into(),
+                        ))
+                    }
+                },
                 _ => {
                     return Err(Failure::Refused(
                         "Choose an applied workspace move to roll back.".into(),
@@ -311,42 +315,119 @@ async fn settle(
             })?
         };
         record.settlement = Settlement::WorkspaceMigration {
-            migration: WorkspaceMigration::Copying {
+            migration: Box::new(WorkspaceMigration::Copying {
                 approver: approver.to_owned(),
                 placement,
                 version,
-            },
+            }),
         };
         row_version = write_change(routes, &record, row_version).await?;
     }
 
     let mut verified_here = false;
-    if let Settlement::WorkspaceMigration {
-        migration:
-            WorkspaceMigration::Copying {
-                approver,
-                placement,
-                version,
-            },
-    } = record.settlement.clone()
-    {
-        let (mut config, revision) = load_config(routes, owner).await?;
-        let result = if revision == record.base_revision {
-            config = config_for_move(routes, &record, config).await?;
-            let current = inventory(routes, owner, &config).await?;
-            match placement
-                .revalidate(&current, copy, now())
-                .and_then(|()| placement.apply(&mut config))
-                .and_then(|()| {
-                    let Some(execution) = &record.workspace_execution_review else {
-                        return Ok(());
-                    };
-                    if !execution.matches_workspace_move(&placement) {
-                        return Err("The destination changed since execution was approved.".into());
+    if let Settlement::WorkspaceMigration { migration } = record.settlement.clone() {
+        if let WorkspaceMigration::Copying {
+            approver,
+            placement,
+            version,
+        } = *migration
+        {
+            let (mut config, revision) = load_config(routes, owner).await?;
+            let result = if revision == record.base_revision {
+                config = config_for_move(routes, &record, config).await?;
+                let current = inventory(routes, owner, &config).await?;
+                match placement
+                    .revalidate(&current, copy, now())
+                    .and_then(|()| placement.apply(&mut config))
+                    .and_then(|()| {
+                        let Some(execution) = &record.workspace_execution_review else {
+                            return Ok(());
+                        };
+                        if !execution.matches_workspace_move(&placement) {
+                            return Err(
+                                "The destination changed since execution was approved.".into()
+                            );
+                        }
+                        execution.apply_to(&mut config, now())
+                    }) {
+                    Ok(()) => {
+                        let io = MoveIo::bind(
+                            routes,
+                            owner,
+                            tenant,
+                            &current,
+                            &placement,
+                            Arc::clone(&lease),
+                        )
+                        .await?;
+                        if copy {
+                            io.copy(routes, &version).await
+                        } else {
+                            io.verify_copies(routes, &version).await
+                        }
                     }
-                    execution.apply_to(&mut config, now())
-                }) {
+                    Err(reason) => Err(io::Error::new(io::ErrorKind::InvalidData, reason)),
+                }
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "The resource configuration changed. Review a new move.",
+                ))
+            };
+            let migration = match result {
                 Ok(()) => {
+                    verified_here = true;
+                    WorkspaceMigration::Cutover {
+                        approver,
+                        placement,
+                        version,
+                        config,
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists
+                            | io::ErrorKind::InvalidData
+                            | io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    WorkspaceMigration::Conflict {
+                        approver,
+                        placement,
+                        version,
+                        reason: error.to_string(),
+                    }
+                }
+                Err(error) => return Err(Failure::CopyUnavailable(error.to_string())),
+            };
+            record.settlement = Settlement::WorkspaceMigration {
+                migration: Box::new(migration),
+            };
+            row_version = write_change(routes, &record, row_version).await?;
+        }
+    }
+    if let Settlement::WorkspaceMigration { migration } = record.settlement.clone() {
+        if let WorkspaceMigration::Cutover {
+            approver,
+            placement,
+            version,
+            config,
+        } = *migration
+        {
+            if verified_here {
+                verify_destination(routes, &record).await?;
+            } else {
+                let (current, revision) = load_config(routes, owner).await?;
+                // A changed revision can include our own committed cutover. The
+                // repeat command below can recover its receipt, but its CAS
+                // cannot newly apply at that revision.
+                if revision == record.base_revision {
+                    let current = config_for_move(routes, &record, current).await?;
+                    let current = inventory(routes, owner, &current).await?;
+                    placement
+                        .revalidate(&current, copy, now())
+                        .map_err(Failure::Refused)?;
                     let io = MoveIo::bind(
                         routes,
                         owner,
@@ -356,130 +437,57 @@ async fn settle(
                         Arc::clone(&lease),
                     )
                     .await?;
-                    if copy {
-                        io.copy(routes, &version).await
-                    } else {
-                        io.verify_copies(routes, &version).await
+                    let verified = io.verify_copies(routes, &version).await;
+                    if let Err(error) = verified {
+                        if error.kind() != io::ErrorKind::InvalidData
+                            && error.kind() != io::ErrorKind::InvalidInput
+                        {
+                            return Err(Failure::CopyUnavailable(error.to_string()));
+                        }
+                        record.settlement = Settlement::WorkspaceMigration {
+                            migration: Box::new(WorkspaceMigration::Conflict {
+                                approver,
+                                placement,
+                                version,
+                                reason: error.to_string(),
+                            }),
+                        };
+                        write_change(routes, &record, row_version).await?;
+                        return Ok(record);
                     }
                 }
-                Err(reason) => Err(io::Error::new(io::ErrorKind::InvalidData, reason)),
             }
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "The resource configuration changed. Review a new move.",
-            ))
-        };
-        let migration = match result {
-            Ok(()) => {
-                verified_here = true;
-                WorkspaceMigration::Cutover {
-                    approver,
-                    placement,
-                    version,
-                    config,
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::AlreadyExists
-                        | io::ErrorKind::InvalidData
-                        | io::ErrorKind::InvalidInput
-                ) =>
+            let command = format!("resource-change-apply:{}:{}", record.owner, record.id);
+            let migration = match write_config_command(
+                routes,
+                owner,
+                &config,
+                record.base_revision,
+                command,
+            )
+            .await
             {
-                WorkspaceMigration::Conflict {
+                Ok(revision) => WorkspaceMigration::Applied {
                     approver,
                     placement,
                     version,
-                    reason: error.to_string(),
-                }
-            }
-            Err(error) => return Err(Failure::CopyUnavailable(error.to_string())),
-        };
-        record.settlement = Settlement::WorkspaceMigration { migration };
-        row_version = write_change(routes, &record, row_version).await?;
-    }
-    if let Settlement::WorkspaceMigration {
-        migration:
-            WorkspaceMigration::Cutover {
-                approver,
-                placement,
-                version,
-                config,
-            },
-    } = record.settlement.clone()
-    {
-        if verified_here {
-            verify_destination(routes, &record).await?;
-        } else {
-            let (current, revision) = load_config(routes, owner).await?;
-            // A changed revision can include our own committed cutover. The
-            // repeat command below can recover its receipt, but its CAS
-            // cannot newly apply at that revision.
-            if revision == record.base_revision {
-                let current = config_for_move(routes, &record, current).await?;
-                let current = inventory(routes, owner, &current).await?;
-                placement
-                    .revalidate(&current, copy, now())
-                    .map_err(Failure::Refused)?;
-                let io = MoveIo::bind(
-                    routes,
-                    owner,
-                    tenant,
-                    &current,
-                    &placement,
-                    Arc::clone(&lease),
-                )
-                .await?;
-                let verified = io.verify_copies(routes, &version).await;
-                if let Err(error) = verified {
-                    if error.kind() != io::ErrorKind::InvalidData
-                        && error.kind() != io::ErrorKind::InvalidInput
-                    {
-                        return Err(Failure::CopyUnavailable(error.to_string()));
-                    }
-                    record.settlement = Settlement::WorkspaceMigration {
-                        migration: WorkspaceMigration::Conflict {
-                            approver,
-                            placement,
-                            version,
-                            reason: error.to_string(),
-                        },
-                    };
-                    write_change(routes, &record, row_version).await?;
-                    return Ok(record);
-                }
-            }
+                    revision,
+                },
+                Err(error) if error.code == "database_conflict" => WorkspaceMigration::Conflict {
+                    approver,
+                    placement,
+                    version,
+                    reason:
+                        "The configuration changed before cutover. The workspace copies are preserved."
+                            .into(),
+                },
+                Err(error) => return Err(error.into()),
+            };
+            record.settlement = Settlement::WorkspaceMigration {
+                migration: Box::new(migration),
+            };
+            write_change(routes, &record, row_version).await?;
         }
-        let command = format!("resource-change-apply:{}:{}", record.owner, record.id);
-        let migration = match write_config_command(
-            routes,
-            owner,
-            &config,
-            record.base_revision,
-            command,
-        )
-        .await
-        {
-            Ok(revision) => WorkspaceMigration::Applied {
-                approver,
-                placement,
-                version,
-                revision,
-            },
-            Err(error) if error.code == "database_conflict" => WorkspaceMigration::Conflict {
-                approver,
-                placement,
-                version,
-                reason:
-                    "The configuration changed before cutover. The workspace copies are preserved."
-                        .into(),
-            },
-            Err(error) => return Err(error.into()),
-        };
-        record.settlement = Settlement::WorkspaceMigration { migration };
-        write_change(routes, &record, row_version).await?;
     }
     Ok(record)
 }

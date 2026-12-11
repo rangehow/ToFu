@@ -202,7 +202,7 @@
   (`*/**/*mirror*` refuses a segment containing `mirror` on every host; a
   bare `*` is ignored). The fetch gate, one-hop deepening and search listings
   apply the same rule (`generated_url_blocklist.py`, exported from the host's
-  `lib/search/url_blocklist.py`), so a refused URL never reaches the model as
+  `packages/tofu-search/rust/src/url_blocklist.py`), so a refused URL never reaches the model as
   a listing, snippet or page.
 - Overlay/navigation cleanup matches component class names only: the
   bracketed part of a class token (Tailwind arbitrary values such as

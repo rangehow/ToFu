@@ -1839,7 +1839,8 @@ fn atomic_write_replaces_cleanly_with_no_leftover_temp_files() {
 #[test]
 fn l2_workers_cannot_open_a_human_question() {
     let ws = temp_workspace("l2-gate");
-    for role in [SessionRole::TaskWorkerL2] {
+    {
+        let role = SessionRole::TaskWorkerL2;
         let port =
             ProductionToolPort::new(ws.clone(), 7, "task-l2", None, None).with_session_role(role);
         assert!(!port.tool_schemas.contains_key("ask_human"));

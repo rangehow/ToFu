@@ -4,7 +4,7 @@
 //! production single-event path) over a projection of production dimensions
 //! (~4 MB: tool rounds whose results are mirrored by their render segments,
 //! API rounds, an activity timeline and cumulative text). Event classes follow
-//! `lib/turn_lifecycle.py`: throttled text appends diff only content/thinking;
+//! `packages/tofu-turn-lifecycle/src`: throttled text appends diff only content/thinking;
 //! 3 s structural folds and tool start/result frames diff the stable-segment
 //! projection and set `projection_segments_stable`. Prints per-class decoded
 //! checkpoint bytes, replayed patches, checkpoint writes, WAL bytes and

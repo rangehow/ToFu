@@ -64,15 +64,7 @@ fn regexes() -> &'static AggRegexes {
     })
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    match text.char_indices().nth(max_chars) {
-        Some((idx, _)) => text[..idx].to_string(),
-        None => text.to_string(),
-    }
-}
+use tofu_bytes_util::truncate_chars;
 
 fn value_or_empty_str(val: Option<&Value>) -> String {
     match val {

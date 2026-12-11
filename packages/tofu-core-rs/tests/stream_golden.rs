@@ -1,6 +1,6 @@
 //! The Rust stream parser reproduces Python's `SSEByteStream` →
 //! `SSEAccumulator` → `finalize` projection for every case of
-//! `tests/fixtures/stream_golden.json` (from `scripts/gen_stream_golden.py`).
+//! `tests/fixtures/stream_golden.json` (from `packages/tofu-xtask/src`).
 
 use serde_json::Value;
 

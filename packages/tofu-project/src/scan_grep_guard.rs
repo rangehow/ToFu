@@ -1,6 +1,6 @@
 //! Unbounded recursive-scan guard and filesystem-grep redirect guard.
 //!
-//! Pure-Rust port of `lib/project_mod/command_analysis.py` L7420–7790.
+//! Pure-Rust port of `packages/tofu-project/src` L7420–7790.
 
 use regex::Regex;
 use std::collections::HashMap;

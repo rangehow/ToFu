@@ -1,3 +1,3 @@
-//! Pure-Rust domain operations for `serverctl_pkg/` shared helpers.
+//! Pure-Rust domain operations for `packages/tofu-manager/src/` shared helpers.
 
 pub mod common;

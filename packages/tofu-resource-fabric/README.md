@@ -29,7 +29,7 @@ echo '{}' | ../../target/debug/tofu-fabric self-check
 Every command reads one JSON object and writes one JSON object. A refusal is
 `{"ok":false,"error":{"code","message","reasons"}}` with exit code 2. Run
 `tofu-fabric --help` for the command list. The Home's Python boundary is
-`lib/desktop/fabric.py`; it is a transport, not a second implementation.
+`packages/tofu-front-rs/host/src/desktop_domain`; it is a transport, not a second implementation.
 
 ## Verification
 

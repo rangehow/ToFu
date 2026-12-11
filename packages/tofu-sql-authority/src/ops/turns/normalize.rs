@@ -1,7 +1,7 @@
-//! Private port of `lib/turn_projection_patch.py::normalize_projection_document`
-//! and the pure normalizers it calls (`background_command_projection.py`,
-//! `plan_contract.py`, `model_routing/route_snapshot.py::legacy_route_snapshot`,
-//! `turn_activity_timeline.py::normalize_activity_timeline`).
+//! Private port of `packages/tofu-core-utils/src/turn_projection.rs`
+//! and the pure normalizers it calls (`background_command_projection`,
+//! `plan_contract`, `model_routing/route_snapshot::legacy_route_snapshot`,
+//! `turn_activity_timeline::normalize_activity_timeline`).
 
 use regex::Regex;
 use serde_json::{json, Value};
@@ -697,7 +697,7 @@ fn normalize_rolled_back(value: &Value) -> Option<Vec<Value>> {
     Some(normalized[start..].to_vec())
 }
 
-// ── plan_contract.py ──────────────────────────────────────────────────────
+// ── plan_contract ──────────────────────────────────────────────────────
 
 const MAX_PROPOSED_PLAN_CHARS: usize = 64_000;
 
@@ -791,7 +791,7 @@ fn plan_execution_document(value: &Value) -> Option<Value> {
     }))
 }
 
-// ── background_command_projection.py ─────────────────────────────────────
+// ── background_command_projection ─────────────────────────────────────
 
 /// `bounded_completion_preview` (both fields are bounded at 2000 chars).
 pub fn bounded_completion_preview(metadata: &Obj) -> Obj {
@@ -1036,7 +1036,7 @@ pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
     Ok(public)
 }
 
-// ── turn_activity_timeline.py::normalize_activity_timeline ───────────────
+// ── turn_activity_timeline::normalize_activity_timeline ───────────────
 
 const ACTIVITY_TIMELINE_MAX_ENTRIES: usize = 128;
 const ACTIVITY_TIMELINE_MAX_JSON_BYTES: usize = 96 * 1024;
@@ -1101,7 +1101,7 @@ fn activity_text(value: &Value, limit: usize) -> String {
     chars_prefix(&joined, limit)
 }
 
-/// `bound_text(value, max_chars)` (`log_record_values.py`).
+/// `bound_text(value, max_chars)` (`log_record_values`).
 fn bound_text(text: &str, max_chars: usize) -> String {
     let limit = max_chars.max(128);
     let length = text.chars().count();

@@ -502,8 +502,11 @@ fn finish_chain(
     {
         return protocol("Orchestration role chain settlement differs from its checkpoint");
     }
-    let branches =
-        (requested == "done").then(|| cursor.branch_events(cursor.index + 1).collect::<Vec<_>>()).unwrap_or_default();
+    let branches = if requested == "done" {
+        cursor.branch_events(cursor.index + 1).collect::<Vec<_>>()
+    } else {
+        Default::default()
+    };
     let mut next = Value::Null;
     if handoff {
         let Some(fields) = body["next"].as_object().filter(|fields| fields.len() == 3) else {

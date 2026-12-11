@@ -137,6 +137,7 @@ pub mod translate;
 pub mod translate_agents_ext;
 pub mod turn_review;
 pub mod update;
+pub(crate) mod update_release;
 pub mod uploads;
 pub mod usage;
 pub mod user_context;

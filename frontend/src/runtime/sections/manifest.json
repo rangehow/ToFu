@@ -812,7 +812,9 @@
       "restartBindProgress",
       "restartPreparationProgress",
       "restartDrainProgress",
-      "restartWaitNotice"
+      "restartWaitNotice",
+      "parseRestartManagerProgress",
+      "restartManagerStageProgress"
      ]
     }
    ],

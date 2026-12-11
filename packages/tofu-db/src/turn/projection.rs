@@ -660,6 +660,7 @@ pub(super) fn materialize_turn_at(
         .and_then(Value::as_object_mut)
     {
         fold_projection_initiator(projection);
+        tofu_contracts::turn_steer::normalize_projection_wire_hygiene(projection);
     }
     Ok(document)
 }
@@ -837,6 +838,7 @@ pub(super) fn public_turn(
         .and_then(Value::as_object_mut)
     {
         fold_projection_initiator(projection);
+        tofu_contracts::turn_steer::normalize_projection_wire_hygiene(projection);
     }
     let context_revision = model_context_revision(&document)?;
     document.remove("_modelContextDisplayOffset");

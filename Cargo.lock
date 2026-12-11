@@ -3267,13 +3267,17 @@ name = "tofu-cli"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.2.17",
+ "hex",
  "libc",
  "rustix",
  "rustls",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
+ "tofu-core-utils",
  "tofu-manager",
  "tofu-memory",
+ "ureq",
  "webpki-roots 1.0.12",
 ]
 
@@ -3369,6 +3373,7 @@ dependencies = [
  "base64 0.22.1",
  "crc32fast",
  "flate2",
+ "fs2",
  "gif",
  "hex",
  "hmac",
@@ -3376,14 +3381,18 @@ dependencies = [
  "percent-encoding",
  "png",
  "regex",
+ "ring",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tar",
+ "tempfile",
  "tofu-bytes-util",
  "url",
  "uuid",
+ "zstd",
  "zune-jpeg",
 ]
 

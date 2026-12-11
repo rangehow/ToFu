@@ -1299,7 +1299,17 @@ pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
         .map(String::as_str);
     let path = match raw {
         Some(custom) => expanduser(custom),
-        None => root.join("target/release/tofu-db"),
+        None => {
+            let slotted = root.join("current/bin/tofu-db");
+            let flat_bin = root.join("bin/tofu-db");
+            if slotted.is_file() {
+                slotted
+            } else if flat_bin.is_file() {
+                flat_bin
+            } else {
+                root.join("target/release/tofu-db")
+            }
+        }
     };
     realpath_non_strict(&path)
 }

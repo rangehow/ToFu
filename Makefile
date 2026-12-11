@@ -23,7 +23,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help status deploy deploy-frontend build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
+.PHONY: help status deploy deploy-frontend build-native build-dist desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -51,6 +51,15 @@ build-native: ## Build all production Rust binaries into unified target/release/
 		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
 		-p tofu-node --bin tofu-node
 
+build-dist: ## Build LTO-optimized multicall distribution binaries into target/dist/
+	$(CARGO) build --locked --profile dist \
+		-p tofu-cli --bin tofu \
+		-p tofu-db --bin tofu-db \
+		-p tofu-sql-authority --bin tofu-sql-authority \
+		-p tofu-server --bin tofu-server \
+		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
+		-p tofu-node --bin tofu-node
+
 desktop-bundle: ## Build the native desktop archive (and .deb on Debian/Ubuntu)
 	bash scripts/build_desktop_bundle.sh
 
@@ -66,55 +75,44 @@ check-rust-locks: ## Verify the unified root Cargo.lock offline for the local ho
 	$(CARGO) metadata --locked --offline --filter-platform "$$host" --format-version 1 > /dev/null; \
 	printf 'Verified unified root Cargo.lock for %s\n' "$$host"
 
-# Parallel test-binary runner: compiles once via `cargo test --no-run` and
-# executes every produced test binary concurrently instead of Cargo's serial
-# one-binary-at-a-time loop.
+# Parallel test-binary runner: streams test binaries from `cargo test --no-run`
+# concurrently onto ephemeral RAM tmpfs (keeping `tofu-db::lib` `fastpath::` on
+# real disk) and pipelines feature-isolated `--then` groups without Cargo's
+# serial one-binary-at-a-time loop or hardcoded thread caps.
 RUST_TEST_PARALLEL = $(CARGO) run --quiet --locked --offline -p tofu-xtask -- test-parallel
 
 test: ## Run the fast core workspace tests (CLI, manager, runtime, contracts, fabric)
 	$(RUST_TEST_PARALLEL) -p tofu-cli -p tofu-manager -p tofu-runtime -p tofu-agent-runtime -p tofu-resource-fabric -p tofu-process-identity -p tofu-contracts
 
 test-full: check-rust-locks ## Run ALL crates in the unified Cargo workspace
-	@set -eu; \
-	fixture="$${TOFUDB_CERTIFICATION_BIN:-}"; \
-	if [ -z "$$fixture" ]; then \
-		fixture=$$($(CARGO) run --quiet --locked --offline -p tofu-xtask -- server-test-authority); \
-	fi; \
-	TOFUDB_CERTIFICATION_BIN="$$fixture" $(RUST_TEST_PARALLEL) --workspace --exclude tofu-db --exclude tofu-core-rs --exclude tofu-server; \
-	TOFUDB_CERTIFICATION_BIN="$$fixture" $(RUST_TEST_PARALLEL) -p tofu-db; \
-	$(RUST_TEST_PARALLEL) -p tofu-core-rs --lib --bins; \
-	RUST_TEST_THREADS="$${RUST_TEST_THREADS:-8}" $(RUST_TEST) -p tofu-core-rs --tests; \
-	TOFUDB_CERTIFICATION_BIN="$$fixture" RUST_TEST_THREADS="$${RUST_TEST_THREADS:-8}" $(RUST_TEST) -p tofu-server
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-db --then --workspace --exclude tofu-db
 
-test-native: test-api test-engine test-storage test-project test-contracts test-mcp test-trading test-runtime-ops test-harness-index ## Run the composed native runtime suites
+test-native: ## Run the composed native runtime suites
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-db --then -p tofu-front-host -p tofu-server -p tofu-core-rs -p tofu-sql-authority -p tofu-project -p tofu-contracts -p tofu-mcp -p tofu-trading -p tofu-runtime-ops -p tofu-harness-index
 
 test-trading: ## Verify native historical replay, fees, fills and equity calculations
 	$(RUST_TEST_PARALLEL) -p tofu-trading
 
 test-unit: test ## Alias for fast core workspace tests
 
-test-api: test-api-core test-server ## Test native HTTP, SSE, WebSockets and production composition
+test-api: ## Test native HTTP, SSE, WebSockets and production composition
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-front-host -p tofu-server
 
 test-api-core: ## Run the front-host HTTP/SSE/push/desktop/licensing suite
 	$(RUST_TEST_PARALLEL) -p tofu-front-host
 
 test-server: ## Run the composed server suite
-	@set -eu; \
-	fixture="$${TOFUDB_CERTIFICATION_BIN:-}"; \
-	if [ -z "$$fixture" ]; then \
-		fixture=$$($(CARGO) run --quiet --locked --offline -p tofu-xtask -- server-test-authority); \
-	fi; \
-	TOFUDB_CERTIFICATION_BIN="$$fixture" RUST_TEST_THREADS="$${RUST_TEST_THREADS:-8}" $(RUST_TEST) -p tofu-server
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-server
 
 test-execution-host: ## Run the native task owner suite (hosted in tofu-server)
-	$(RUST_TEST) -p tofu-server --lib execution_host
+	$(RUST_TEST_PARALLEL) -p tofu-server --lib -- execution_host
 	$(RUST_TEST_PARALLEL) -p tofu-server --test native_host --test storage_backed
 
 test-engine: ## Run the resident Rust engine suite
-	$(RUST_TEST_PARALLEL) -p tofu-core-rs --lib --bins
-	RUST_TEST_THREADS="$${RUST_TEST_THREADS:-8}" $(RUST_TEST) -p tofu-core-rs --tests
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs
 
-test-storage: test-tofudb test-sql-authority ## Run both storage authority suites
+test-storage: ## Run both storage authority suites
+	$(RUST_TEST_PARALLEL) -p tofu-db --then -p tofu-sql-authority
 
 test-tofudb: ## Run the native TofuDB suite
 	$(RUST_TEST_PARALLEL) -p tofu-db
@@ -130,30 +128,28 @@ test-contracts: ## Verify generated HTTP and event wire contracts
 
 test-contract-wiring: ## Verify indexed routes resolve through authz, strict storage ops and real storage
 	$(RUST_TEST_PARALLEL) -p tofu-front-host --test contract_registration --test authz_census --test streaming_census
-	$(RUST_TEST) -p tofu-front-host --test native_routes_wave7 audit_endpoint_coverage_inventory
-	$(RUST_TEST) -p tofu-front-host --test native_routes_wave8 audit_wave8_100pct_endpoint_coverage_v4_and_total
-	$(RUST_TEST) -p tofu-server --test storage_backed_route -- core_read_routes_are_storage_wired_on_a_fresh_authority every_v4_get_is_storage_wired_on_a_fresh_authority every_v4_mutation_is_storage_wired_on_a_fresh_authority paper_layout_rejects_malformed_document_id_as_bad_request write_path_roundtrips_are_consistent_on_a_fresh_authority
+	$(RUST_TEST_PARALLEL) -p tofu-front-host --test native_routes_wave7 -- audit_endpoint_coverage_inventory
+	$(RUST_TEST_PARALLEL) -p tofu-front-host --test native_routes_wave8 -- audit_wave8_100pct_endpoint_coverage_v4_and_total
+	$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-server --test storage_backed_route -- core_read_routes_are_storage_wired_on_a_fresh_authority every_v4_get_is_storage_wired_on_a_fresh_authority every_v4_mutation_is_storage_wired_on_a_fresh_authority paper_layout_rejects_malformed_document_id_as_bad_request write_path_roundtrips_are_consistent_on_a_fresh_authority
 
 test-tool-presentation-contract: ## Verify real Rust engine events through LiveProjection into frontend tool-round presentation
-	$(RUST_TEST) -p tofu-core-rs --test engine_loop execute_batch_children_reach_the_live_projection_as_real_rounds
-	$(RUST_TEST) -p tofu-core-rs --lib -- execute_batch_publishes_child_live_events execute_program_publishes_synthetic_parent_and_children readonly_tool_start_and_complete_project_one_preserved_row mutating_settlement_preserves_announced_presentation_fields gateway_child_and_synthetic_program_rows_project_separately
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs --test engine_loop -- execute_batch_children_reach_the_live_projection_as_real_rounds
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs --lib -- execute_batch_publishes_child_live_events execute_program_publishes_synthetic_parent_and_children readonly_tool_start_and_complete_project_one_preserved_row mutating_settlement_preserves_announced_presentation_fields gateway_child_and_synthetic_program_rows_project_separately
 	npx vitest run frontend/src/conversation/presentation/view-model/rust-projection.fixture.test.ts frontend/src/conversation/presentation/view-model/program-blocks.test.ts frontend/src/conversation/presentation/execution-gateway.test.ts
 
 test-mcp: ## Verify the native MCP client and recorded stdio sessions
-	$(RUST_TEST) -p tofu-mcp
+	$(RUST_TEST_PARALLEL) -p tofu-mcp
 
 test-runtime-ops: ## Verify native process, desktop and rootless runtime tools
-	$(RUST_TEST) -p tofu-runtime-ops
+	$(RUST_TEST_PARALLEL) -p tofu-runtime-ops
 
 test-harness-index: ## Verify hybrid search recall, cache parity and latency
-	$(RUST_TEST) -p tofu-harness-index
+	$(RUST_TEST_PARALLEL) -p tofu-harness-index
 
 test-chaos: test-engine-recovery test-storage-recovery ## Exercise real engine and storage process recovery
 
-# Bound concurrent resident-process fixtures by default (caller-overridable)
-# so multi-process suites do not trip test deadlines on many-core hosts.
 test-engine-recovery: ## Exercise the resident engine and its recovery contracts
-	RUST_TEST_THREADS="$${RUST_TEST_THREADS:-8}" $(RUST_TEST) -p tofu-core-rs --test engine_resident_serve --test engine_restart_projection --test engine_storage_v2
+	$(RUST_TEST_PARALLEL) -p tofu-core-rs --test engine_resident_serve --test engine_restart_projection --test engine_storage_v2
 
 test-storage-recovery: ## Verify that an acknowledged write survives abrupt storage exit
 	$(RUST_TEST) -p tofu-db --test online_backup_process restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up

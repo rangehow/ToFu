@@ -17,6 +17,7 @@ tofu-bytes-util = { path = "../tofu-bytes-util" }
 base64.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
+fs2 = "0.4"
 hex.workspace = true
 hmac.workspace = true
 indexmap = { version = "2", features = ["serde"] }
@@ -25,12 +26,16 @@ png = "0.18"
 gif = { version = "=0.14.2", default-features = false, features = ["std"] }
 zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 regex.workspace = true
+ring = "0.17"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 sha2.workspace = true
 subtle = "2"
+tar = "0.4"
+tempfile.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

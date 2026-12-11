@@ -83,6 +83,10 @@ impl LiveProjection {
 }
 
 impl StorageProjection for LiveProjection {
+    fn sync_revision(&self, revision: u64) {
+        self.next_revision.store(revision, Ordering::SeqCst);
+    }
+
     fn prepare(
         &self,
         identity: &StorageIdentity,

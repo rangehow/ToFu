@@ -130,24 +130,28 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     }))
 }
 
+fn looks_like_app_root(dir: &Path) -> bool {
+    (dir.join("Cargo.toml").is_file() && dir.join("packages/tofu-server/Cargo.toml").is_file())
+        || dir.join("release-slot.json").is_file()
+        || dir.join(".tofu-release-state.json").is_file()
+        || dir.join("current/release-slot.json").is_file()
+        || (dir.join("VERSION").is_file() && dir.join("static/vite/manifest.json").is_file())
+}
+
 /// The packaged app keeps the runtime tree beside the executable. macOS puts
 /// that tree in `Tofu.app/Contents/Resources`; Linux and Windows stage it next
 /// to the executable.
 fn default_project_root() -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_PROJECT_PATH") {
         let explicit = PathBuf::from(explicit.trim());
-        if explicit.join("Cargo.toml").is_file()
-            && explicit.join("packages/tofu-server/Cargo.toml").is_file()
-        {
+        if looks_like_app_root(&explicit) {
             return fs::canonicalize(&explicit).unwrap_or(explicit);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for candidate in [dir.to_path_buf(), dir.join("../Resources")] {
-                if candidate.join("Cargo.toml").is_file()
-                    && candidate.join("packages/tofu-server/Cargo.toml").is_file()
-                {
+            for candidate in [dir.to_path_buf(), dir.join(".."), dir.join("../Resources")] {
+                if looks_like_app_root(&candidate) {
                     return fs::canonicalize(&candidate).unwrap_or(candidate);
                 }
             }
@@ -162,8 +166,7 @@ fn default_project_root() -> PathBuf {
 fn find_checkout_upward(start: &Path) -> Option<PathBuf> {
     let mut current = Some(start);
     while let Some(dir) = current {
-        if dir.join("Cargo.toml").is_file() && dir.join("packages/tofu-server/Cargo.toml").is_file()
-        {
+        if looks_like_app_root(dir) {
             return Some(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
         }
         current = dir.parent();
@@ -202,6 +205,8 @@ fn discover_from_project(project: &Path, name: &str, explicit: Option<PathBuf>) 
         return Some(path);
     }
     for relative in [
+        format!("current/bin/{name}"),
+        format!("bin/{name}"),
         format!("target/release/{name}"),
         format!("target/debug/{name}"),
     ] {

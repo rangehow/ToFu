@@ -187,6 +187,12 @@ pub fn resolve_binary_with(
     }
 
     if let Some(root) = project_root {
+        if let Some(found) = check(root.join("current/bin").join(spec.binary), "release-slot") {
+            return Ok(found);
+        }
+        if let Some(found) = check(root.join("bin").join(spec.binary), "release-bin") {
+            return Ok(found);
+        }
         if let Some(found) = check(
             root.join("target/release").join(spec.binary),
             "repo-release",

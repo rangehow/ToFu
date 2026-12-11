@@ -21,7 +21,7 @@ use crate::execution_host::{
 };
 use serde_json::{json, Map, Value};
 use tofu_front_host::project_dispatch_service::{
-    DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe,
+    DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe, WorkerProgress,
 };
 use tofu_project::dag_pump::{AbortWorkerCommand, SpawnWorkerCommand};
 use tofu_project::topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS;
@@ -624,7 +624,8 @@ impl WorkerConversationPort for StorageWorkerConversations {
                             "images": [],
                             "author": {
                                 "actor": "virtual_user",
-                                "origin": {"initiator": "coordinator_wake"},
+                                "text": brief,
+                                "origin": {"blockId": "origin", "initiator": "proactive"},
                             },
                         })
                         .as_object(),
@@ -671,9 +672,10 @@ impl WorkerConversationPort for StorageWorkerConversations {
                         "_msgId": key,
                         "author": {
                             "actor": "virtual_user",
-                            "origin": {"initiator": "coordinator_wake"},
+                            "text": brief,
+                            "origin": {"blockId": "origin", "initiator": "proactive"},
                         },
-                        "origin": {"initiator": "coordinator_wake"},
+                        "origin": {"blockId": "origin", "initiator": "proactive"},
                     },
                     "config": config,
                     "created_at_ms": now_unix_ms(),
@@ -1142,10 +1144,23 @@ impl DispatchEffectPort for NativeDispatchEffects {
         if let Ok(status) = self.host.status(actor, conversation) {
             if status.terminal.is_none() {
                 let idle_ms = now_unix_ms().saturating_sub(status.last_activity_at_ms as i64);
-                if idle_ms > DEFAULT_WORKER_LEASE_TTL_MS {
-                    return Ok(WorkerProbe::Stalled);
+                if idle_ms <= DEFAULT_WORKER_LEASE_TTL_MS {
+                    return Ok(WorkerProbe::Active);
                 }
-                return Ok(WorkerProbe::Active);
+                // In-process idleness only counts published events, not model
+                // generation: a worker that thinks or writes for minutes emits
+                // no event, yet its durable worker-job claim is renewed by
+                // `HeartbeatGuard` every `HEARTBEAT_INTERVAL_MS` independently
+                // of tool steps. Ask that authority before calling a live
+                // attempt stalled; an attempt with no live claim still falls
+                // through to `Stalled` so the watchdog keeps working.
+                let durable = self.conversations.as_ref().and_then(|conversations| {
+                    conversations.durable_worker_probe(owner, conversation).ok()
+                });
+                if matches!(durable, Some(WorkerProbe::Active)) {
+                    return Ok(WorkerProbe::Active);
+                }
+                return Ok(WorkerProbe::Stalled);
             }
         }
         if let Some(endpoint) = self.live_resident_endpoint() {
@@ -1165,6 +1180,24 @@ impl DispatchEffectPort for NativeDispatchEffects {
             .as_ref()
             .ok_or("Dispatch storage unavailable")?
             .durable_worker_probe(owner, conversation)
+    }
+
+    /// The resident owner's only monotone output counter for a live attempt:
+    /// the events it has published. Those advance only when the turn really
+    /// produces output, and stay frozen for a wedged provider stream or an
+    /// infinite tool loop — unlike the durable worker-job claim, which
+    /// `HeartbeatGuard` renews every `HEARTBEAT_INTERVAL_MS` regardless of turn
+    /// progress. The host uses it as forward-progress evidence under
+    /// `WORKER_NO_PROGRESS_BUDGET_MS`.
+    fn worker_progress(&self, owner: i64, conversation: &str) -> Option<WorkerProgress> {
+        let actor = u64::try_from(owner).ok()?;
+        let status = self.host.status(actor, conversation).ok()?;
+        if status.terminal.is_some() {
+            return None;
+        }
+        Some(WorkerProgress {
+            assistant_units: status.published_events as u64,
+        })
     }
 
     fn verify_node(
@@ -1406,7 +1439,8 @@ impl DispatchEffectPort for NativeDispatchEffects {
                                 "text": brief,
                                 "author": {
                                     "actor": "virtual_user",
-                                    "origin": {"initiator": "coordinator_wake"},
+                                    "text": brief,
+                                    "origin": {"blockId": "origin", "initiator": "proactive"},
                                 },
                             }),
                             None,
@@ -1459,7 +1493,8 @@ impl DispatchEffectPort for NativeDispatchEffects {
                         text: brief.to_owned(),
                         author: Some(json!({
                             "actor": "virtual_user",
-                            "origin": {"initiator": "coordinator_wake"},
+                            "text": brief,
+                            "origin": {"blockId": "origin", "initiator": "proactive"},
                         })),
                     });
                 }

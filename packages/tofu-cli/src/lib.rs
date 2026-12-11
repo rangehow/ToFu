@@ -38,6 +38,7 @@ pub mod project_memory;
 pub mod python_wheels;
 pub mod runtime_repair;
 pub mod support_bundle;
+pub mod update;
 
 use crate::ctl::CtlConfig;
 use crate::doctor::DoctorMode;
@@ -49,8 +50,13 @@ use tofu_manager::json::python_pretty;
 pub const BUILTIN_APP_VERSION: &str = env!("TOFU_APP_VERSION");
 
 fn looks_like_tofu_root(dir: &Path) -> bool {
-    dir.join("Cargo.toml").is_file()
-        && (dir.join("packages/tofu-server/Cargo.toml").is_file() || dir.join("VERSION").is_file())
+    (dir.join("Cargo.toml").is_file()
+        && (dir.join("packages/tofu-server/Cargo.toml").is_file() || dir.join("VERSION").is_file()))
+        || dir.join("release-slot.json").is_file()
+        || dir.join(".tofu-release-state.json").is_file()
+        || dir.join("current/release-slot.json").is_file()
+        || dir.join(".tofu-prebuilt").is_file()
+        || (dir.join("VERSION").is_file() && dir.join("static/vite/manifest.json").is_file())
 }
 
 fn find_root_upward(start: &Path) -> Option<PathBuf> {
@@ -222,6 +228,7 @@ Core commands:
   healthcheck          Project checkout audit or live `--runtime` health probe
   bootstrap            Foreground native server launcher with SIGKILL watchdog & status page
   install <ACTION>     Native source installer & bounded execution tooling (source|exec)
+  update [ACTION]      Signed remote release updater, background staging, rollback & key tools (check|apply|stage|rollback|status|keygen|sign|verify)
   project-memory       Manage portable repo-native .tofu/memory/ (status|list|check|export|import|init-agents-link|mcp)
   status-page          Loopback-only bootstrap SSE status page and API configuration form
   version              Print Tofu version and compiled Rust binary inventory
@@ -238,8 +245,23 @@ Dispatched Rust subsystem binaries:
     );
 }
 
+fn invoked_as_manager(argv0: &str) -> bool {
+    let base = Path::new(argv0)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(argv0);
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    stem == "tofu-manager"
+}
+
 /// Top-level `tofu` CLI dispatcher.
 pub fn run(args: &[String]) -> i32 {
+    if args.first().is_some_and(|argv0| invoked_as_manager(argv0)) {
+        return manager_cmd::run(args, &args[1..]);
+    }
     if args
         .first()
         .is_some_and(|argv0| desktop_launcher::invoked_as_desktop(argv0))
@@ -275,6 +297,7 @@ pub fn run(args: &[String]) -> i32 {
         "healthcheck" => healthcheck::run(rest),
         "bootstrap" => bootstrap::run(rest),
         "install" => bootstrap_install::run_cli(rest),
+        "update" => update::run_cli(rest),
         "project-memory" => project_memory::run(rest),
         "repair" => runtime_repair::run_cli(rest),
         "status-page" => bootstrap_status::run_cli(rest),

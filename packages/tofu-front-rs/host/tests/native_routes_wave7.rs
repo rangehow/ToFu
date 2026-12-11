@@ -933,7 +933,9 @@ async fn audit_endpoint_coverage_inventory() {
         "\n=== AUDIT: total_v4={total_v4} | native={native_total} ({native_reads}R, {native_writes}W) | claimed_none={claimed_only_writes} | unmigrated={} ===",
         total_v4 - native_total
     );
-    eprintln!("  Mocked response statuses: {observed_statuses:?}; separately mounted streams: {streamed_reads}; accepted environment refusals: {accepted_unavailable}");
+    eprintln!(
+        "  Mocked response statuses: {observed_statuses:?}; separately mounted streams: {streamed_reads}; accepted environment refusals: {accepted_unavailable}"
+    );
     assert!(
         !audit_store.records.is_poisoned() && !audit_store.resource_receipts.is_poisoned(),
         "Route response counts are invalid after a mock storage panic",
@@ -2247,6 +2249,130 @@ async fn browser_restart_requires_one_approval_and_reports_the_supervisor_result
     supervisor_task.abort();
 }
 
+#[tokio::test]
+async fn update_restart_approval_projects_live_preparation_phase_while_started() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    let tmp = new_temp_dir("restart-preparation-projection");
+    let supervisor = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let supervisor_port = supervisor.local_addr().unwrap().port();
+    let accepted = Arc::new(Mutex::new(None::<Value>));
+    let supervisor_task = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            while let Ok((socket, _)) = supervisor.accept().await {
+                let accepted = Arc::clone(&accepted);
+                tokio::spawn(async move {
+                    let handler = service_fn(
+                        move |request: http::Request<hyper::body::Incoming>| {
+                            let accepted = Arc::clone(&accepted);
+                            async move {
+                                let (parts, body) = request.into_parts();
+                                let (status, response) = if parts.uri.path() == "/restart-deferred"
+                                {
+                                    let bytes = body.collect().await.unwrap().to_bytes();
+                                    let request: Value = serde_json::from_slice(&bytes).unwrap();
+                                    accepted.lock().unwrap().replace(request);
+                                    (202, json!({"ok": true, "accepted": true}))
+                                } else {
+                                    let accepted = accepted.lock().unwrap();
+                                    (
+                                        200,
+                                        json!({"lastRestart": {
+                                            "source": "application-restart",
+                                            "requestedAt": accepted.as_ref().unwrap()["requestedAt"],
+                                            "outcome": "started",
+                                            "preparation": {
+                                                "phase": "compiling",
+                                                "elapsedSeconds": 12,
+                                                "updatedAt": 1700000012.5
+                                            }
+                                        }}),
+                                    )
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(status)
+                                        .body(Full::new(Bytes::from(response.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(socket), handler)
+                        .await;
+                });
+            }
+        }
+    });
+    let routes = NativeRoutes::with_store(Wave7MockStore::new())
+        .with_data_dir(tmp.0.join("data"))
+        .with_project_root(tmp.0.clone())
+        .with_restart_supervisor(supervisor_port);
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_admin".to_owned(),
+        make_principal(1, "key_admin", &["admin"], false),
+    );
+    let gate = Arc::new(AuthGate::with_policy(
+        Arc::new(TestValidator { tokens }),
+        AuthMode::MultiUser,
+        false,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let host = FrontHost::new(Config {
+        listen: address,
+        static_root: tmp.0.clone(),
+        index_file: tmp.0.join("index.html"),
+    })
+    .unwrap()
+    .with_auth(gate)
+    .with_native_routes(routes);
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(listener, host, shutdown_rx));
+    let headers = [
+        ("Cookie", "tofu_session=tofu_live_admin"),
+        ("Content-Type", "application/json"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let restart = "/api/v4/update/restart";
+    let (status, _, pending) = send_raw(address, "POST", restart, &headers, b"{}").await;
+    assert_eq!(status, 202, "{pending}");
+    let id = pending["data"]["pendingApproval"]["id"].as_str().unwrap();
+    let receipt_path = format!("/api/v4/update/lifecycle-approvals/{id}");
+    let payload = json!({"approvalId": id}).to_string();
+    let (status, _, _) = send_raw(
+        address,
+        "POST",
+        &format!("{receipt_path}/decide"),
+        &headers,
+        br#"{"approved":true}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _, _) = send_raw(address, "POST", restart, &headers, payload.as_bytes()).await;
+    assert_eq!(status, 202);
+    let (status, _, outcome) = send_raw(address, "GET", &receipt_path, &headers, b"").await;
+    assert_eq!(status, 200, "{outcome}");
+    assert_eq!(
+        outcome["data"]["record"]["preparation"]["phase"],
+        "compiling"
+    );
+    assert_eq!(
+        outcome["data"]["record"]["preparation"]["elapsedSeconds"],
+        12
+    );
+    assert!(outcome["data"]["record"]["restartFailure"].is_null());
+    let _ = shutdown.send(());
+    let _ = server.await;
+    supervisor_task.abort();
+}
+
 async fn resource_change_request(
     routes: &NativeRoutes,
     method: Method,
@@ -2893,8 +3019,10 @@ async fn colab_authorization_is_owner_bound_and_refreshes_after_api_restart() {
                             "authorization_code" => {
                                 assert_eq!(fields["code"], "google-code");
                                 assert_eq!(fields["code_verifier"].len(), 64);
-                                assert_eq!(fields["redirect_uri"],
-                                    "https://tofu.example/proxy/15000/api/v4/resources/colab/oauth/callback");
+                                assert_eq!(
+                                    fields["redirect_uri"],
+                                    "https://tofu.example/proxy/15000/api/v4/resources/colab/oauth/callback"
+                                );
                                 self.exchanges.fetch_add(1, Ordering::SeqCst);
                                 json!({"access_token":"short-token", "refresh_token":"persistent-refresh", "expires_in":1,
                                     "token_type":"Bearer", "scope":"https://www.googleapis.com/auth/colaboratory"})

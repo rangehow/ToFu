@@ -377,6 +377,14 @@
       "guard": "packages/tofu-db/src/native_goal_actor_handoff_replay_tests.rs"
     },
     {
+      "path": "contracts/release_manifest_v1.schema.json",
+      "guard": "packages/tofu-core-utils/src/self_update/manifest.rs"
+    },
+    {
+      "path": "contracts/release_signing_public_v1.json",
+      "guard": "packages/tofu-core-utils/src/self_update/manifest.rs"
+    },
+    {
       "path": "contracts/native_aggregate_cost_v1.schema.json"
     },
     {

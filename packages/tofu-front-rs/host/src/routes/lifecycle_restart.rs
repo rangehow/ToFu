@@ -162,21 +162,107 @@ pub(super) async fn submit_shutdown(port: u16, project: &Path) -> Submission {
     }
 }
 
-pub(super) async fn project_outcome(routes: &NativeRoutes, record: &mut Value) {
-    let (Some(port), Some(requested_at)) = (
-        routes.restart_supervisor_port(),
-        record["restart_requested_at"].as_f64(),
-    ) else {
-        return;
+fn matches_requested(entry: &Value, requested_at: f64) -> bool {
+    entry["source"] == SOURCE
+        && entry["requestedAt"]
+            .as_f64()
+            .is_some_and(|recorded| (recorded - requested_at).abs() < 0.000_001)
+}
+
+fn is_newer_restart(entry: &Value, requested_at: f64) -> bool {
+    entry.is_object()
+        && entry["requestedAt"]
+            .as_f64()
+            .is_some_and(|recorded| recorded > requested_at + 0.001)
+}
+
+fn apply_live_progress(record: &mut Value, progress: &Value, superseded: bool) {
+    let mut projected = progress.clone();
+    if superseded {
+        if let Some(obj) = projected.as_object_mut() {
+            obj.insert("superseded".to_owned(), Value::Bool(true));
+        }
+    }
+    if let Some(prep) = progress.get("preparation").filter(|v| v.is_object()) {
+        record["preparation"] = prep.clone();
+    }
+    if !superseded
+        && matches!(
+            progress.get("outcome").and_then(Value::as_str),
+            Some("refused" | "cancelled")
+        )
+    {
+        let failure = progress
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                progress
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("The lifecycle manager refused the restart.");
+        record["restartFailure"] = Value::String(failure.to_owned());
+    }
+    record["restartProgress"] = projected;
+}
+
+fn project_last_restart_fallback(last_restart: &Value, superseded: bool) -> Value {
+    let outcome = last_restart
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("started");
+    let stage =
+        last_restart
+            .get("stage")
+            .and_then(Value::as_str)
+            .unwrap_or(if outcome == "spawned" {
+                "starting_worker"
+            } else {
+                "building_server"
+            });
+    let message = last_restart
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let started_at = last_restart
+        .get("startedAt")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let settled_at = last_restart.get("settledAt").and_then(Value::as_f64);
+    let end_s = settled_at.unwrap_or_else(now_seconds);
+    let elapsed_seconds = if started_at > 0.0 {
+        (end_s - started_at).max(0.0) as u64
+    } else {
+        0
     };
-    let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/status"))
-        .expect("loopback manager endpoint");
-    url.query_pairs_mut()
-        .append_pair("projectPath", &routes.project_root().to_string_lossy())
-        .append_pair("probe", "0");
-    let Ok(response) = request_bytes(
+    let mut out = json!({
+        "source": last_restart.get("source").cloned().unwrap_or(Value::Null),
+        "requestedAt": last_restart.get("requestedAt").cloned().unwrap_or(Value::Null),
+        "startedAt": started_at,
+        "updatedAt": settled_at.unwrap_or_else(now_seconds),
+        "settledAt": settled_at,
+        "elapsedSeconds": elapsed_seconds,
+        "outcome": outcome,
+        "stage": stage,
+        "detail": message,
+        "message": message,
+        "workerPid": last_restart.get("workerPid").cloned().unwrap_or(Value::Null),
+    });
+    if let Some(prep) = last_restart.get("preparation").filter(|v| v.is_object()) {
+        out["preparation"] = prep.clone();
+    }
+    if superseded {
+        out["superseded"] = Value::Bool(true);
+    }
+    out
+}
+
+async fn fetch_supervisor_json(url: &str) -> Option<Value> {
+    let response = request_bytes(
         "GET",
-        url.as_str(),
+        url,
         &[],
         None,
         SUPERVISOR_TIMEOUT_SECONDS,
@@ -184,19 +270,91 @@ pub(super) async fn project_outcome(routes: &NativeRoutes, record: &mut Value) {
         SUPERVISOR_RESPONSE_LIMIT,
     )
     .await
-    else {
+    .ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&response.body).ok()
+}
+
+pub(super) async fn project_outcome(routes: &NativeRoutes, record: &mut Value) {
+    let (Some(port), Some(requested_at)) = (
+        routes.restart_supervisor_port(),
+        record["restart_requested_at"].as_f64(),
+    ) else {
         return;
     };
-    let Ok(status) = serde_json::from_slice::<Value>(&response.body) else {
+    let project_path = routes.project_root().to_string_lossy().into_owned();
+
+    // Query the lock-free `/restart-status` endpoint first so live build,
+    // preflight, stop, and spawn stages relay immediately even while the
+    // manager holds its inner lifecycle lock during worker cutover.
+    let mut live_url = url::Url::parse(&format!("http://127.0.0.1:{port}/restart-status"))
+        .expect("loopback manager endpoint");
+    live_url
+        .query_pairs_mut()
+        .append_pair("projectPath", &project_path);
+    if let Some(live_payload) = fetch_supervisor_json(live_url.as_str()).await {
+        let progress = &live_payload["restartProgress"];
+        if progress.is_object() {
+            if matches_requested(progress, requested_at) {
+                apply_live_progress(record, progress, false);
+                return;
+            }
+            if is_newer_restart(progress, requested_at) {
+                apply_live_progress(record, progress, true);
+                return;
+            }
+        }
+    }
+
+    let mut status_url = url::Url::parse(&format!("http://127.0.0.1:{port}/status"))
+        .expect("loopback manager endpoint");
+    status_url
+        .query_pairs_mut()
+        .append_pair("projectPath", &project_path)
+        .append_pair("probe", "0");
+    let Some(status) = fetch_supervisor_json(status_url.as_str()).await else {
         return;
     };
+    let progress = &status["restartProgress"];
+    if progress.is_object() {
+        if matches_requested(progress, requested_at) {
+            apply_live_progress(record, progress, false);
+            return;
+        }
+        if is_newer_restart(progress, requested_at) {
+            apply_live_progress(record, progress, true);
+            return;
+        }
+    }
     let restart = &status["lastRestart"];
-    if restart["source"] == SOURCE
-        && restart["requestedAt"]
-            .as_f64()
-            .is_some_and(|recorded| (recorded - requested_at).abs() < 0.000001)
-        && restart["outcome"] == "refused"
-    {
-        record["restartFailure"] = restart["message"].clone();
+    if matches_requested(restart, requested_at) {
+        let fallback = project_last_restart_fallback(restart, false);
+        apply_live_progress(record, &fallback, false);
+        if restart["outcome"] == "refused" {
+            record["restartFailure"] = restart["message"].clone();
+        } else if restart["outcome"] == "started" {
+            if let Some(preparation) = restart
+                .get("preparation")
+                .filter(|value| value.is_object() && value["phase"].is_string())
+            {
+                record["preparation"] = preparation.clone();
+            } else {
+                let now_ts = now_seconds();
+                let elapsed = restart["startedAt"]
+                    .as_f64()
+                    .map(|started| (now_ts - started).max(0.0) as u64)
+                    .unwrap_or(0);
+                record["preparation"] = json!({
+                    "phase": "checking",
+                    "elapsedSeconds": elapsed,
+                    "updatedAt": now_ts,
+                });
+            }
+        }
+    } else if is_newer_restart(restart, requested_at) {
+        let fallback = project_last_restart_fallback(restart, true);
+        apply_live_progress(record, &fallback, true);
     }
 }

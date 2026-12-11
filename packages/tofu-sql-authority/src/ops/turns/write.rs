@@ -1060,7 +1060,9 @@ pub(super) fn turn_steer_commit_with_report(
         record.insert("previews".into(), Value::Array(vec![Value::Object(preview)]));
         record.insert("deliveryState".into(), json!("pending"));
         if author.is_object() {
-            record.insert("author".into(), author.clone());
+            let mut normalized_author = author.clone();
+            tofu_contracts::turn_steer::normalize_steer_author(&mut normalized_author, &steer_text);
+            record.insert("author".into(), normalized_author);
         }
         if let Some(witness) = report {
             record.insert(tofu_contracts::router_report_notice::STEER_WITNESS_FIELD.into(), json!(witness));
@@ -2108,7 +2110,7 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
                 return fail(
                     "turn_later_turns_unacknowledged",
                     "Later Turns would be discarded; acknowledge exactly which ones.",
-                )
+                );
             }
             Some(ids) => {
                 let mut sorted = ids.clone();
@@ -2605,7 +2607,7 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
                 Some((attempt, revision))
             }
             _ => {
-                return fail("database_invalid_payload", "Guidance scope requires the Attempt and projection revision")
+                return fail("database_invalid_payload", "Guidance scope requires the Attempt and projection revision");
             }
         };
         if scope.is_some_and(|(attempt, _)| row.text("current_attempt_id") != attempt) {

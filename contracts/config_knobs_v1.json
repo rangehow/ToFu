@@ -1107,6 +1107,21 @@
       "owner": "packages/tofu-front-rs/host/src/routes/users.rs",
       "status": "documented"
     },
+    "TOFU_RELEASES_BASE": {
+      "description": "Base URL for Tofu release downloads and manifests (defaults to `https://github.com/rangehow/ToFu/releases`).",
+      "owner": "packages/tofu-core-utils/src/self_update/manifest.rs",
+      "status": "documented"
+    },
+    "TOFU_RELEASE_MANIFEST_URL": {
+      "description": "Explicit signed `release-manifest.json` URL (https://, http://, or file://) checked ahead of default release mirrors by `tofu update`, `install.sh`, `install.ps1`, and `/api/v4/update/*`.",
+      "owner": "packages/tofu-core-utils/src/self_update/manifest.rs",
+      "status": "documented"
+    },
+    "TOFU_RELEASE_PUBLIC_KEYS": {
+      "description": "Comma-separated Ed25519 public keys (64-hex or base64url) added to the built-in release signing trust root (`contracts/release_signing_public_v1.json`) for operator-signed or air-gapped mirrors.",
+      "owner": "packages/tofu-core-utils/src/self_update/manifest.rs",
+      "status": "documented"
+    },
     "TOFU_REMOTE_WORKTREE": {
       "description": "",
       "owner": "packages/tofu-front-rs/host/src/routes/conversations/settings_resolution.rs",
@@ -1435,6 +1450,11 @@
     "TOFU_UPDATE_BRANCH": {
       "description": "Branch the in-app updater checks and fast-forwards from. Unset or empty, a git checkout follows its current branch's upstream (branch.<name>.merge), and main only when HEAD is detached or the branch tracks nothing. Check and apply always use the same resolved branch.",
       "owner": "packages/tofu-front-rs/host/src/routes/update.rs",
+      "status": "documented"
+    },
+    "TOFU_UPDATE_CHANNEL": {
+      "description": "Release channel selected by the signed remote release updater (`stable`, `beta`, or `nightly`); defaults to the saved slot channel or `stable`.",
+      "owner": "packages/tofu-core-utils/src/self_update/manifest.rs",
       "status": "documented"
     },
     "TOFU_UPDATE_REMOTE": {

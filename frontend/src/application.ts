@@ -64,6 +64,7 @@ const projectBrainEntries = new Set([
 const mydayEntries = new Set(['openDailyReport', 'closeDailyReport']);
 const utilityPanelEntries = new Set([
   'openUpdateDialog', 'closeUpdateModal', '_renderSettingsUpdatePill',
+  'restartServer', 'shutdownServer',
   'toggleTimerPanel',
 ]);
 const projectEntries = new Set([

@@ -223,6 +223,7 @@ impl MockPgServer {
                 match listener.accept() {
                     Ok((tcp, _)) => {
                         let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_nodelay(true);
                         let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
                         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
                         s_conns.fetch_add(1, Ordering::SeqCst);

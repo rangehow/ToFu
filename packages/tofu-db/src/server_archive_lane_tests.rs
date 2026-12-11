@@ -478,41 +478,57 @@ mod archive_lane {
             assert!(acknowledged, "{} did not commit on the lane", command.operation);
             eprintln!("{} (response tail at {tail_offset}): prepared commit trace {trace:?}", command.operation);
             assert_eq!(trace.contains(&Operation::Rename), spills, "{}: loose block publication", command.operation);
+            let mut fault_specs: Vec<(usize, Operation, FaultAction)> = Vec::new();
             for (index, operation) in trace.iter().enumerate() {
-                let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::Other)];
+                fault_specs.push((index, *operation, FaultAction::ErrorBefore(io::ErrorKind::Other)));
                 match operation {
-                    Operation::Write => actions.push(FaultAction::ShortWrite(7)),
-                    Operation::SyncData | Operation::SyncAll | Operation::SyncDirectory =>
-                        actions.push(FaultAction::DropSync),
+                    Operation::Write => fault_specs.push((index, *operation, FaultAction::ShortWrite(7))),
+                    Operation::SyncData | Operation::SyncAll | Operation::SyncDirectory => {
+                        fault_specs.push((index, *operation, FaultAction::DropSync));
+                    }
                     _ => {}
                 }
-                for action in actions {
-                    let cell = format!("{} {operation:?}#{index} {action:?}", command.operation);
-                    let (acknowledged, _, durable) = run(&command, Some(FaultRule {
-                        operation_number: index as u64 + 1, action }));
-                    let mut reopened = AuthorityDatabase::open_with_vfs(Path::new("/data"), Arc::new(durable))
-                        .unwrap_or_else(|error| panic!("{cell}: reopen failed: {error}"));
-                    pin_write_path(&mut reopened, true);
-                    let recovered = observe(&mut reopened, tail_offset);
-                    if acknowledged && action != FaultAction::DropSync {
-                        assert_eq!(recovered, after, "{cell}: acknowledged commit lost");
-                    } else {
-                        assert!(recovered == before || recovered == after, "{cell}: torn recovery {recovered}");
-                    }
-                    let retry_answer = match (recovered == before, &replay) {
-                        (true, _) => Some(&expected),
-                        (false, Some(replay)) => Some(replay),
-                        (false, None) => None,
-                    };
-                    if let Some(answer) = retry_answer {
-                        let retried = session.dispatch(&mut reopened, &command, NOW);
-                        assert_eq!(retried.status, 0, "{cell}: {:?}", retried.error_message);
-                        assert_eq!(retried.payload, answer.payload, "{cell}");
-                        assert_eq!(observe(&mut reopened, tail_offset), after, "{cell}");
-                    }
-                    cells += 1;
-                }
             }
+            cells += fault_specs.len();
+            let run_cell = |index: usize, operation: Operation, action: FaultAction| {
+                let cell = format!("{} {operation:?}#{index} {action:?}", command.operation);
+                let (acknowledged, _, durable) = run(&command, Some(FaultRule {
+                    operation_number: index as u64 + 1, action }));
+                let mut reopened = AuthorityDatabase::open_with_vfs(Path::new("/data"), Arc::new(durable))
+                    .unwrap_or_else(|error| panic!("{cell}: reopen failed: {error}"));
+                pin_write_path(&mut reopened, true);
+                let recovered = observe(&mut reopened, tail_offset);
+                if acknowledged && action != FaultAction::DropSync {
+                    assert_eq!(recovered, after, "{cell}: acknowledged commit lost");
+                } else {
+                    assert!(recovered == before || recovered == after, "{cell}: torn recovery {recovered}");
+                }
+                let retry_answer = match (recovered == before, &replay) {
+                    (true, _) => Some(&expected),
+                    (false, Some(replay)) => Some(replay),
+                    (false, None) => None,
+                };
+                if let Some(answer) = retry_answer {
+                    let retried = session.dispatch(&mut reopened, &command, NOW);
+                    assert_eq!(retried.status, 0, "{cell}: {:?}", retried.error_message);
+                    assert_eq!(retried.payload, answer.payload, "{cell}");
+                    assert_eq!(observe(&mut reopened, tail_offset), after, "{cell}");
+                }
+            };
+            let run_cell = &run_cell;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = fault_specs
+                    .into_iter()
+                    .map(|(index, operation, action)| {
+                        scope.spawn(move || run_cell(index, operation, action))
+                    })
+                    .collect();
+                for handle in handles {
+                    if let Err(payload) = handle.join() {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            });
         }
         eprintln!("prepared archive/flush commit fault cells: {cells}");
         assert!(cells > 0);

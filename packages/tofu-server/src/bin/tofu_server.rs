@@ -59,7 +59,84 @@ struct Cli {
     log_file: Option<PathBuf>,
 }
 
+fn multicall_identity(argv0: &str) -> Option<&'static str> {
+    let base = std::path::Path::new(argv0)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(argv0);
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    match stem {
+        "tofu-engine" => Some("tofu-engine"),
+        "tofu-mcp-host" => Some("tofu-mcp-host"),
+        "tofu-project-cli" => Some("tofu-project-cli"),
+        _ => None,
+    }
+}
+
+fn dispatch_multicall() -> Option<ExitCode> {
+    let raw_os: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let argv0 = raw_os
+        .first()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(role) = multicall_identity(&argv0) {
+        return Some(match role {
+            "tofu-engine" => {
+                let args: Vec<String> = raw_os
+                    .iter()
+                    .skip(1)
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect();
+                tofu_core_rs::engine_cli::run_from_args(&args)
+            }
+            "tofu-mcp-host" => tofu_mcp::host_cli::run_from_args(&raw_os[1..]),
+            "tofu-project-cli" => {
+                let args: Vec<String> = raw_os
+                    .iter()
+                    .skip(1)
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect();
+                tofu_project::project_cli::run_from_args(&args)
+            }
+            _ => unreachable!(),
+        });
+    }
+    if raw_os.get(1).and_then(|s| s.to_str()) == Some("multicall") {
+        let role = raw_os.get(2).and_then(|s| s.to_str()).unwrap_or("");
+        return Some(match role {
+            "tofu-engine" | "engine" => {
+                let args: Vec<String> = raw_os
+                    .iter()
+                    .skip(3)
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect();
+                tofu_core_rs::engine_cli::run_from_args(&args)
+            }
+            "tofu-mcp-host" | "mcp-host" => tofu_mcp::host_cli::run_from_args(&raw_os[3..]),
+            "tofu-project-cli" | "project-cli" => {
+                let args: Vec<String> = raw_os
+                    .iter()
+                    .skip(3)
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect();
+                tofu_project::project_cli::run_from_args(&args)
+            }
+            _ => {
+                eprintln!("tofu-server multicall: expected one of engine|mcp-host|project-cli");
+                ExitCode::from(2)
+            }
+        });
+    }
+    None
+}
+
 fn main() -> ExitCode {
+    if let Some(code) = dispatch_multicall() {
+        return code;
+    }
     let mut args = std::env::args().skip(1).peekable();
     if args.next_if(|arg| arg == "probe-storage").is_some() {
         return match probe_storage(args) {

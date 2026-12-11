@@ -15,10 +15,14 @@ name = "tofu"
 path = "src/main.rs"
 
 [dependencies]
+tofu-core-utils = { path = "../tofu-core-utils" }
 tofu-manager = { path = "../tofu-manager" }
 tofu-memory = { path = "../tofu-memory" }
+hex.workspace = true
 serde_json = { workspace = true }
 sha2.workspace = true
+tempfile.workspace = true
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 getrandom = "0.2"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }

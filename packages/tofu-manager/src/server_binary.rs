@@ -42,6 +42,8 @@ pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf
         // development artifacts that any concurrent build may overwrite, so
         // they are only a fallback when no release has been published.
         project.join("data/releases/current/tofu-server"),
+        project.join("current/bin/tofu-server"),
+        project.join("bin/tofu-server"),
         build_root(project).join("current/tofu-server"),
         project.join("target/release/tofu-server"),
         project.join("target/debug/tofu-server"),
@@ -150,6 +152,8 @@ pub fn discover_tofu(project: &Path, source_root: &Path, env: &Env) -> Option<Pa
         return is_executable_file(&candidate).then_some(candidate);
     }
     let mut candidates = vec![
+        project.join("current/bin/tofu"),
+        project.join("bin/tofu"),
         project.join("target/release/tofu"),
         project.join("target/debug/tofu"),
     ];

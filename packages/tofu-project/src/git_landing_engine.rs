@@ -1170,29 +1170,20 @@ fn cl_repo_config_forces_smudge(top: &Path, env: &HashMap<String, String>) -> bo
 }
 
 /// Identify regular-file paths that require Git smudge filtering via one
-/// batched `git check-attr -z` call. Any path with an active `filter`,
-/// `ident`, `working-tree-encoding`, or non-`lf` `eol` attribute (or omitted
-/// from the output) falls back to `git cat-file --filters`.
-fn cl_paths_needing_filters(
+/// batched `git check-attr -z` call (independent of repo-level `core.autocrlf` /
+/// `core.eol`). Any path with an active `filter`, `ident`,
+/// `working-tree-encoding`, or non-`lf` `eol` attribute (or omitted from output)
+/// falls back to `git cat-file --filters`.
+fn cl_check_attr_filtered(
     top: &Path,
-    paths: &[&str],
+    unique: &[&str],
     env: &HashMap<String, String>,
 ) -> HashSet<String> {
-    let mut unique: Vec<&str> = Vec::with_capacity(paths.len());
-    let mut seen: HashSet<&str> = HashSet::with_capacity(paths.len());
-    for &p in paths {
-        if seen.insert(p) {
-            unique.push(p);
-        }
-    }
     if unique.is_empty() {
         return HashSet::new();
     }
-    if cl_repo_config_forces_smudge(top, env) {
-        return unique.into_iter().map(str::to_owned).collect();
-    }
     let mut stdin_buf = Vec::new();
-    for p in &unique {
+    for p in unique {
         stdin_buf.extend_from_slice(p.as_bytes());
         stdin_buf.push(0);
     }
@@ -1212,13 +1203,13 @@ fn cl_paths_needing_filters(
         Some(&stdin_buf),
         false,
     ) else {
-        return unique.into_iter().map(str::to_owned).collect();
+        return unique.iter().map(|s| (*s).to_owned()).collect();
     };
     if out.code != 0 {
-        return unique.into_iter().map(str::to_owned).collect();
+        return unique.iter().map(|s| (*s).to_owned()).collect();
     }
     let Ok(text) = std::str::from_utf8(&out.stdout) else {
-        return unique.into_iter().map(str::to_owned).collect();
+        return unique.iter().map(|s| (*s).to_owned()).collect();
     };
     let mut fields = text.split('\0');
     let mut observed: HashMap<&str, usize> = HashMap::with_capacity(unique.len());
@@ -1236,7 +1227,7 @@ fn cl_paths_needing_filters(
             filtered.insert(path.to_owned());
         }
     }
-    for p in unique {
+    for &p in unique {
         if observed.get(p).copied().unwrap_or(0) != 4 {
             filtered.insert(p.to_owned());
         }
@@ -1325,22 +1316,45 @@ fn cl_smudge_entries_rust(
         let (path, mode, oid) = items[0];
         return Ok(vec![cl_smudged_rust(top, path, mode, oid, env)?]);
     }
-    let regular_paths: Vec<&str> = items
-        .iter()
-        .filter(|(_, mode, _)| *mode != "120000")
-        .map(|(path, _, _)| *path)
-        .collect();
-    let filtered_paths = cl_paths_needing_filters(top, &regular_paths, env);
-    let mut raw_oids: Vec<&str> = Vec::new();
-    let mut filtered_indices: Vec<usize> = Vec::new();
-    for (idx, (path, mode, oid)) in items.iter().enumerate() {
-        if *mode == "120000" || !filtered_paths.contains(*path) {
-            raw_oids.push(*oid);
+    let mut unique_regular: Vec<&str> = Vec::with_capacity(items.len());
+    let mut seen_regular: HashSet<&str> = HashSet::with_capacity(items.len());
+    let mut all_oids: Vec<&str> = Vec::with_capacity(items.len());
+    for &(path, mode, oid) in items {
+        all_oids.push(oid);
+        if mode != "120000" && seen_regular.insert(path) {
+            unique_regular.push(path);
+        }
+    }
+    let (filtered_paths, raw_map) = if unique_regular.is_empty() {
+        (HashSet::new(), cl_cat_file_batch_raw(top, &all_oids, env)?)
+    } else {
+        let (config_forces, attr_filtered, raw_res) = std::thread::scope(|scope| {
+            let h_cfg = scope.spawn(|| cl_repo_config_forces_smudge(top, env));
+            let h_attr = scope.spawn(|| cl_check_attr_filtered(top, &unique_regular, env));
+            let h_raw = scope.spawn(|| cl_cat_file_batch_raw(top, &all_oids, env));
+            (
+                h_cfg.join().unwrap_or(true),
+                h_attr
+                    .join()
+                    .unwrap_or_else(|_| unique_regular.iter().map(|s| (*s).to_owned()).collect()),
+                h_raw
+                    .join()
+                    .unwrap_or_else(|_| Err(landing_err("cat-file worker panicked"))),
+            )
+        });
+        let filtered = if config_forces {
+            unique_regular.into_iter().map(str::to_owned).collect()
         } else {
+            attr_filtered
+        };
+        (filtered, raw_res?)
+    };
+    let mut filtered_indices: Vec<usize> = Vec::new();
+    for (idx, (path, mode, _)) in items.iter().enumerate() {
+        if *mode != "120000" && filtered_paths.contains(*path) {
             filtered_indices.push(idx);
         }
     }
-    let raw_map = cl_cat_file_batch_raw(top, &raw_oids, env)?;
     let mut filtered_results: HashMap<usize, Vec<u8>> =
         HashMap::with_capacity(filtered_indices.len());
     if filtered_indices.len() == 1 {
@@ -1985,15 +1999,102 @@ pub fn cl_revalidate_rust(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let top_p = Path::new(top);
-    let current_branch = cl_git(
-        top_p,
-        &["symbolic-ref", "-q", "HEAD"],
-        env,
-        &[],
-        None,
-        false,
-    )?
-    .stdout_str();
+    let step_paths: Vec<&str> = steps
+        .iter()
+        .filter_map(|s| s.get("path").and_then(Value::as_str))
+        .collect();
+
+    // Run every independent read-only validation query in parallel while
+    // holding IndexLock, then evaluate failures in strict canonical priority.
+    let (branch_res, rev_res, busy_res, unmerged_res, listed_res, preimage_res, untracked_res) =
+        std::thread::scope(|scope| {
+            let h_branch = scope.spawn(|| {
+                cl_git(
+                    top_p,
+                    &["symbolic-ref", "-q", "HEAD"],
+                    env,
+                    &[],
+                    None,
+                    false,
+                )
+            });
+            let h_rev = scope.spawn(|| cl_rev(top_p, branch_ref, env));
+            let h_busy = scope.spawn(|| cl_operations_in_progress(top_p, env));
+            let h_unmerged =
+                scope.spawn(|| cl_git(top_p, &["ls-files", "-u", "-z"], env, &[], None, true));
+            let h_listed = (!step_paths.is_empty()).then(|| {
+                let step_paths = &step_paths;
+                scope.spawn(move || {
+                    let mut args = vec!["ls-files", "-s", "-v", "-z", "--"];
+                    args.extend(step_paths.iter().copied());
+                    cl_git(top_p, &args, env, &[], None, true)
+                })
+            });
+            let h_preimage = scope.spawn(|| -> ProjectResult<bool> {
+                for step in steps {
+                    let path = step.get("path").and_then(Value::as_str).unwrap_or("");
+                    let expected_kind = step
+                        .get("current_kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let expected_fp = step.get("current_fingerprint");
+                    let now = cl_read_current(top, path, false)?;
+                    if now.get("kind").and_then(Value::as_str) != Some(expected_kind)
+                        || now.get("fingerprint") != expected_fp
+                    {
+                        return Ok(false);
+                    }
+                }
+                for (path, obs) in observed {
+                    let expected_kind = obs.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let expected_fp = obs.get("fingerprint");
+                    let now = cl_read_current(top, path, false)?;
+                    if now.get("kind").and_then(Value::as_str) != Some(expected_kind)
+                        || now.get("fingerprint") != expected_fp
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            });
+            let h_untracked =
+                (!roots.is_empty()).then(|| scope.spawn(|| cl_untracked_rust(top_p, roots, env)));
+
+            let branch_res = h_branch
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("symbolic-ref worker panicked")));
+            let rev_res = h_rev
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("rev-parse worker panicked")));
+            let busy_res = h_busy
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("operations-in-progress worker panicked")));
+            let unmerged_res = h_unmerged
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("ls-files -u worker panicked")));
+            let listed_res = h_listed.map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(landing_err("ls-files -s worker panicked")))
+            });
+            let preimage_res = h_preimage
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("preimage check worker panicked")));
+            let untracked_res = h_untracked.map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(landing_err("untracked check worker panicked")))
+            });
+            (
+                branch_res,
+                rev_res,
+                busy_res,
+                unmerged_res,
+                listed_res,
+                preimage_res,
+                untracked_res,
+            )
+        });
+
+    let current_branch = branch_res?.stdout_str();
     if current_branch.trim() != branch_ref {
         return Ok(refused_json(
             "the checkout switched branches during landing",
@@ -2001,10 +2102,10 @@ pub fn cl_revalidate_rust(
             "",
         ));
     }
-    if cl_rev(top_p, branch_ref, env)? != head {
+    if rev_res? != head {
         return Ok(replan_json());
     }
-    let busy = cl_operations_in_progress(top_p, env)?;
+    let busy = busy_res?;
     if !busy.is_empty() {
         return Ok(refused_json(
             &format!("an operation is in progress ({})", busy.join(", ")),
@@ -2012,7 +2113,7 @@ pub fn cl_revalidate_rust(
             "Rerun after it finishes.",
         ));
     }
-    let unmerged = cl_git(top_p, &["ls-files", "-u", "-z"], env, &[], None, true)?.stdout_str();
+    let unmerged = unmerged_res?.stdout_str();
     if !unmerged.is_empty() {
         return Ok(refused_json(
             "the checkout has unresolved merge conflicts",
@@ -2020,14 +2121,8 @@ pub fn cl_revalidate_rust(
             "",
         ));
     }
-    if !steps.is_empty() {
-        let mut args = vec!["ls-files", "-s", "-v", "-z", "--"];
-        let step_paths: Vec<&str> = steps
-            .iter()
-            .filter_map(|s| s.get("path").and_then(Value::as_str))
-            .collect();
-        args.extend(step_paths.iter().copied());
-        let listed = cl_git(top_p, &args, env, &[], None, true)?.stdout_str();
+    if let Some(listed_out) = listed_res {
+        let listed = listed_out?.stdout_str();
         let staged = cl_check_staged(&listed, steps);
         if !staged.is_empty() {
             return Ok(refused_json(
@@ -2037,32 +2132,11 @@ pub fn cl_revalidate_rust(
             ));
         }
     }
-    for step in steps {
-        let path = step.get("path").and_then(Value::as_str).unwrap_or("");
-        let expected_kind = step
-            .get("current_kind")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let expected_fp = step.get("current_fingerprint");
-        let now = cl_read_current(top, path, false)?;
-        if now.get("kind").and_then(Value::as_str) != Some(expected_kind)
-            || now.get("fingerprint") != expected_fp
-        {
-            return Ok(replan_json());
-        }
+    if !preimage_res? {
+        return Ok(replan_json());
     }
-    for (path, obs) in observed {
-        let expected_kind = obs.get("kind").and_then(Value::as_str).unwrap_or("");
-        let expected_fp = obs.get("fingerprint");
-        let now = cl_read_current(top, path, false)?;
-        if now.get("kind").and_then(Value::as_str) != Some(expected_kind)
-            || now.get("fingerprint") != expected_fp
-        {
-            return Ok(replan_json());
-        }
-    }
-    if !roots.is_empty() {
-        let now_untracked = cl_untracked_rust(top_p, roots, env)?;
+    if let Some(now_untracked_res) = untracked_res {
+        let now_untracked = now_untracked_res?;
         let mut expected_untracked: Vec<String> = untracked.to_vec();
         expected_untracked.sort();
         expected_untracked.dedup();
@@ -2240,17 +2314,41 @@ pub fn bl_land_now_preflight_rust(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let top_p = Path::new(top);
-    let branch_ref = cl_git(
-        top_p,
-        &["symbolic-ref", "-q", "HEAD"],
-        env,
-        &[],
-        None,
-        false,
-    )?
-    .stdout_str()
-    .trim()
-    .to_owned();
+    let (branch_res, source_res, common_res) = std::thread::scope(|scope| {
+        let h_branch = scope.spawn(|| {
+            cl_git(
+                top_p,
+                &["symbolic-ref", "-q", "HEAD"],
+                env,
+                &[],
+                None,
+                false,
+            )
+        });
+        let h_source = scope.spawn(|| {
+            cl_git(
+                top_p,
+                &["rev-parse", "--symbolic-full-name", branch],
+                env,
+                &[],
+                None,
+                false,
+            )
+        });
+        let h_common = scope.spawn(|| bl_common_dir(top_p, env));
+        (
+            h_branch
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("symbolic-ref worker panicked"))),
+            h_source
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("rev-parse worker panicked"))),
+            h_common
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("common-dir worker panicked"))),
+        )
+    });
+    let branch_ref = branch_res?.stdout_str().trim().to_owned();
     if !branch_ref.starts_with("refs/heads/") {
         return Ok(refused_json(
             &format!("{top} has no checked-out branch to land on"),
@@ -2258,24 +2356,14 @@ pub fn bl_land_now_preflight_rust(
             "",
         ));
     }
-    let source_ref = cl_git(
-        top_p,
-        &["rev-parse", "--symbolic-full-name", branch],
-        env,
-        &[],
-        None,
-        false,
-    )?
-    .stdout_str()
-    .trim()
-    .to_owned();
+    let source_ref = source_res?.stdout_str().trim().to_owned();
     let is_branch = source_ref.starts_with("refs/heads/");
     let label = if let Some(stripped) = source_ref.strip_prefix("refs/heads/") {
         stripped.to_owned()
     } else {
         truncate_chars(branch, 12).to_owned()
     };
-    let common = bl_common_dir(top_p, env)?;
+    let common = common_res?;
     let worktree = if is_branch {
         wt_worktree_with_branch(&common.to_string_lossy(), &source_ref)?
     } else {
@@ -2300,7 +2388,31 @@ pub fn bl_land_now_validate_rust(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
     let top_p = Path::new(top);
-    let source = cl_rev(top_p, branch, env)?;
+    let (source_res, busy_res, fm_res) = std::thread::scope(|scope| {
+        let h_source = scope.spawn(|| cl_rev(top_p, branch, env));
+        let h_busy = scope.spawn(|| cl_operations_in_progress(top_p, env));
+        let h_fm = scope.spawn(|| {
+            cl_git(
+                top_p,
+                &["config", "--bool", "core.fileMode"],
+                env,
+                &[],
+                None,
+                false,
+            )
+        });
+        (
+            h_source
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("rev-parse worker panicked"))),
+            h_busy
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("operations-in-progress worker panicked"))),
+            h_fm.join()
+                .unwrap_or_else(|_| Err(landing_err("core.fileMode worker panicked"))),
+        )
+    });
+    let source = source_res?;
     if source.is_empty() {
         return Ok(refused_json(
             &format!("'{branch}' does not name a commit"),
@@ -2315,7 +2427,7 @@ pub fn bl_land_now_validate_rust(
             "",
         ));
     }
-    let busy = cl_operations_in_progress(top_p, env)?;
+    let busy = busy_res?;
     if !busy.is_empty() {
         return Ok(refused_json(
             &format!("{top} has an operation in progress ({})", busy.join(", ")),
@@ -2323,15 +2435,7 @@ pub fn bl_land_now_validate_rust(
             "Rerun after it finishes.",
         ));
     }
-    let fm = cl_git(
-        top_p,
-        &["config", "--bool", "core.fileMode"],
-        env,
-        &[],
-        None,
-        false,
-    )?
-    .stdout_str();
+    let fm = fm_res?.stdout_str();
     let file_mode = fm.trim() != "false";
     Ok(json!({
         "status": "ok",
@@ -2348,7 +2452,38 @@ pub fn bl_loop_head_state_rust(
 ) -> ProjectResult<Value> {
     let top_p = Path::new(top);
     let head = cl_rev(top_p, branch_ref, env)?;
-    let already_merged = bl_is_ancestor(top_p, source, &head, env)?;
+    let (ancestor_res, inputs_res, head_tree_res) = std::thread::scope(|scope| {
+        let h_anc = scope.spawn(|| bl_is_ancestor(top_p, source, &head, env));
+        let h_inputs = scope.spawn(|| {
+            cl_git(
+                top_p,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)",
+                    "refs/tofu/inputs/",
+                ],
+                env,
+                &[],
+                None,
+                true,
+            )
+        });
+        let head_tree_spec = format!("{head}^{{tree}}");
+        let h_tree = scope
+            .spawn(move || cl_git(top_p, &["rev-parse", &head_tree_spec], env, &[], None, true));
+        (
+            h_anc
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("merge-base worker panicked"))),
+            h_inputs
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("for-each-ref worker panicked"))),
+            h_tree
+                .join()
+                .unwrap_or_else(|_| Err(landing_err("rev-parse tree worker panicked"))),
+        )
+    });
+    let already_merged = ancestor_res?;
     if already_merged {
         return Ok(json!({
             "status": "already-merged",
@@ -2356,19 +2491,7 @@ pub fn bl_loop_head_state_rust(
         }));
     }
     // Check task-input snapshots in the same round-trip!
-    let inputs_out = cl_git(
-        top_p,
-        &[
-            "for-each-ref",
-            "--format=%(objectname)",
-            "refs/tofu/inputs/",
-        ],
-        env,
-        &[],
-        None,
-        true,
-    )?
-    .stdout_str();
+    let inputs_out = inputs_res?.stdout_str();
     let inputs: HashSet<&str> = inputs_out.split_whitespace().collect();
     if !inputs.is_empty() {
         let range = format!("{branch_ref}..{source}");
@@ -2418,17 +2541,7 @@ pub fn bl_loop_head_state_rust(
             ));
         }
     }
-    let head_tree = cl_git(
-        top_p,
-        &["rev-parse", &format!("{head}^{{tree}}")],
-        env,
-        &[],
-        None,
-        true,
-    )?
-    .stdout_str()
-    .trim()
-    .to_owned();
+    let head_tree = head_tree_res?.stdout_str().trim().to_owned();
     Ok(json!({
         "status": "ok",
         "head": head,

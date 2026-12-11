@@ -269,7 +269,10 @@ impl LifecycleManager {
             return "stopped cleanly".into();
         }
         if observation.is_empty() {
-            mlog!(Info, "worker pid={pid} exited {elapsed:.1}s after SIGTERM; exit status unavailable (not an unreaped child of this Supervisor)");
+            mlog!(
+                Info,
+                "worker pid={pid} exited {elapsed:.1}s after SIGTERM; exit status unavailable (not an unreaped child of this Supervisor)"
+            );
             return "stopped; exit status unavailable".into();
         }
         let outcome = match observation.get("exitCode") {
@@ -283,7 +286,10 @@ impl LifecycleManager {
                 }
             ),
         };
-        mlog!(Warning, "worker pid={pid} exited {elapsed:.1}s after SIGTERM with {outcome}; its graceful shutdown did not complete cleanly");
+        mlog!(
+            Warning,
+            "worker pid={pid} exited {elapsed:.1}s after SIGTERM with {outcome}; its graceful shutdown did not complete cleanly"
+        );
         format!("stopped with {outcome}")
     }
 
@@ -488,7 +494,8 @@ impl LifecycleManager {
             s.state.insert(
                 "lastRestart".into(),
                 json!({"source": source, "outcome": "started", "startedAt": now(),
-                       "requestedAt": requested_at.unwrap_or_else(now), "uncleanCloses": []}),
+                       "requestedAt": requested_at.unwrap_or_else(now), "uncleanCloses": [],
+                       "preparation": {"phase": "checking", "elapsedSeconds": 0, "updatedAt": now()}}),
             );
             if server_args.is_some_and(|args| !args.is_array()) {
                 return self.refuse_restart(
@@ -605,6 +612,7 @@ impl LifecycleManager {
         }
         let operation = format!("manager {source} before shutdown");
         let preparation_started = Instant::now();
+        self.record_restart_preparation("compiling", started);
         let runtime = match crate::runtime_binaries::prepare(
             &self.project,
             &self.source_root,
@@ -623,6 +631,7 @@ impl LifecycleManager {
         let mut preparation_environment = runtime.apply(&composition.environment);
         let server = runtime.server.clone();
         let server_prepared = Instant::now();
+        self.record_restart_preparation("validating", started);
         let mut retention_reason = String::new();
         let engine = preparation::run_frontend_preflight(
             &self.project,
@@ -730,6 +739,7 @@ impl LifecycleManager {
             }
         }
         let probe_prepared = Instant::now();
+        self.record_restart_preparation("frontend", started);
         // Frontend publication goes last, after every other preparation
         // that can refuse the restart: publishing earlier would serve
         // the new bundle against the still-serving old worker for the
@@ -791,14 +801,25 @@ impl LifecycleManager {
             );
         }
         let persisted = Instant::now();
+        Self::set_restart_preparation(&mut s, "prepared", started.elapsed().as_secs());
         mlog!(
             Info,
             "restart preparation: server {:.1}s, storage-engine {:.1}s, resident {:.1}s, storage-probe {:.1}s, frontend {:.1}s, verify {:.1}s, persist {:.1}s",
-            server_prepared.duration_since(preparation_started).as_secs_f64(),
-            engine_prepared.duration_since(server_prepared).as_secs_f64(),
-            resident_prepared.duration_since(engine_prepared).as_secs_f64(),
-            probe_prepared.duration_since(resident_prepared).as_secs_f64(),
-            frontend_prepared.duration_since(probe_prepared).as_secs_f64(),
+            server_prepared
+                .duration_since(preparation_started)
+                .as_secs_f64(),
+            engine_prepared
+                .duration_since(server_prepared)
+                .as_secs_f64(),
+            resident_prepared
+                .duration_since(engine_prepared)
+                .as_secs_f64(),
+            probe_prepared
+                .duration_since(resident_prepared)
+                .as_secs_f64(),
+            frontend_prepared
+                .duration_since(probe_prepared)
+                .as_secs_f64(),
             verified.duration_since(frontend_prepared).as_secs_f64(),
             persisted.duration_since(verified).as_secs_f64(),
         );
@@ -1173,6 +1194,19 @@ impl LifecycleManager {
         };
         let storage_record = self.storage.record();
         let budget = self.worker_resource_budget_snapshot(low.i64_of("pid"));
+        let mut last_restart = s.state.obj_of("lastRestart");
+        if last_restart.str_of("outcome") == "started" {
+            let now_ts = now();
+            let elapsed = last_restart
+                .get("startedAt")
+                .and_then(Value::as_f64)
+                .map(|started_at| (now_ts - started_at).max(0.0) as u64)
+                .unwrap_or(0);
+            if let Some(Value::Object(prep)) = last_restart.get_mut("preparation") {
+                prep.insert("elapsedSeconds".into(), json!(elapsed));
+                prep.insert("updatedAt".into(), json!(now_ts));
+            }
+        }
         let fields = json!({
             "desired": s.state.get("desired"), "observed": observed, "port": self.port(s),
             "health": liveness, "liveness": liveness, "ready": ready,
@@ -1203,7 +1237,7 @@ impl LifecycleManager {
             "workerBytecodeCache": s.state.obj_of("workerBytecodeCache"), "workerRuntime": s.state.obj_of("workerRuntime"),
             "runtimeSuspect": s.state.obj_of("runtimeSuspect"), "lastRecoveredAt": s.state.f64_of("lastRecoveredAt"),
             "lastRecoverySeconds": s.state.get("lastRecoverySeconds"), "nextRetryAt": s.state.f64_of("nextRetryAt"),
-            "lastRestart": s.state.obj_of("lastRestart"), "storageRetention": s.state.obj_of("storageRetention"),
+            "lastRestart": last_restart, "storageRetention": s.state.obj_of("storageRetention"),
             "prewarm": s.state.obj_of("prewarm"),
             "lastError": last_error, "environmentQuarantine": s.state.obj_of("environmentQuarantine"),
             "launchSource": s.state.str_of("launchSource"), "serverArgs": s.state.get("serverArgs").cloned().unwrap_or(json!([])),

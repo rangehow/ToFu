@@ -85,9 +85,9 @@ Tofu 在统一的 **39-crate** 纯 Rust 工作空间内交付完整的存储与�
 
 | 平台 | 启动方式 |
 |---|---|
-| Windows | 从[最新 Release](https://github.com/rangehow/ToFu/releases/latest)下载安装包或通过统一 Rust 工作空间源码构建。 |
-| macOS | 从[最新 Release](https://github.com/rangehow/ToFu/releases/latest)下载 `Tofu-<ver>-macos-arm64.dmg` 或 `Tofu-<ver>-macos-x86_64.dmg`。 |
-| Linux | 在源码目录运行 `bash install.sh`。 |
+| Linux / macOS（一键远程安装） | `curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh \| bash`（Ed25519 签名校验 + 原子版本槽，后续 `tofu update` 一键升级 / `tofu update rollback` 秒级回滚）。 |
+| Windows（PowerShell 一键安装） | `irm https://raw.githubusercontent.com/rangehow/ToFu/main/install.ps1 \| iex`，或从[最新 Release](https://github.com/rangehow/ToFu/releases/latest)下载安装包。 |
+| macOS 桌面端 | 从[最新 Release](https://github.com/rangehow/ToFu/releases/latest)下载 `Tofu-<ver>-macos-arm64.dmg` 或 `Tofu-<ver>-macos-x86_64.dmg`。 |
 | Android | 从 [Android Releases](https://github.com/rangehow/tofu-android/releases/latest/download/tofu-android.apk) 安装 `tofu-android.apk`。 |
 | 源码 / Docker | `git clone https://github.com/rangehow/ToFu.git && cd ToFu && docker compose up -d` |
 

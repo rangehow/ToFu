@@ -20,6 +20,7 @@
 
 use crate::auth::AuthContext;
 use crate::routes::http_client::request_bytes;
+use crate::routes::update_release;
 use crate::routes::{
     now_millis, now_seconds, parse_json_body, random_hex, require_owner_id,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_conflict,
@@ -38,7 +39,7 @@ use std::time::{Duration, Instant};
 use tofu_core_utils::runtime_layout::{
     classify_working_tree_path, WorkingTreeClass, GENERATED_OUTPUT_PREFIXES,
 };
-use tofu_core_utils::self_update::parse_semver;
+use tofu_core_utils::self_update::{parse_semver, ReleaseChannel};
 
 const UPDATE_CACHE_TTL_SECS: f64 = 300.0;
 const DEFAULT_UPDATE_REPO: &str = "rangehow/ToFu";
@@ -208,6 +209,8 @@ fn run_git_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<std::process::Output> {
+    use std::io::Read as _;
+
     let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -217,16 +220,45 @@ fn run_git_with_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+    // Drain stdout and stderr concurrently with `try_wait`: a large `git diff`
+    // (> 64 KiB on Linux) fills the OS pipe buffer and blocks the child forever
+    // if the parent waits for exit before reading the pipes.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => {
+                let stdout = stdout_reader.join().ok()?;
+                let stderr = stderr_reader.join().ok()?;
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return None;
             }
         }
@@ -1316,6 +1348,74 @@ pub(crate) async fn handle(
             };
             let (state, current_identity) = observed;
             let loaded = boot_source_identity();
+            if !state.is_git && update_release::is_signed_release_install(&project_root) {
+                let channel_override = crate::routes::query_param(query, "channel")
+                    .and_then(|raw| ReleaseChannel::parse(&raw));
+                if let Ok(rel) = update_release::check_signed_release(
+                    &project_root,
+                    &version,
+                    &update_repo,
+                    channel_override,
+                    force,
+                )
+                .await
+                {
+                    let prepared = prepared_runtime(&project_root, &state.head, "");
+                    let mut map = Map::new();
+                    map.insert("current".into(), json!(version));
+                    map.insert("latest".into(), json!(rel.version));
+                    map.insert("tag".into(), json!(rel.tag));
+                    map.insert("update_available".into(), json!(rel.update_available));
+                    map.insert("behind_count".into(), json!(0));
+                    map.insert("can_apply".into(), json!(rel.can_apply));
+                    map.insert("needs_restart".into(), json!(false));
+                    map.insert("can_fast_forward".into(), json!(true));
+                    map.insert("running_is_ancestor".into(), json!(true));
+                    map.insert("diverged".into(), json!(false));
+                    map.insert("git_available".into(), json!(false));
+                    map.insert("update_method".into(), json!("tarball"));
+                    map.insert("release_mode".into(), json!("signed_slot"));
+                    map.insert("strategy".into(), json!(rel.strategy));
+                    map.insert("requires_restart".into(), json!(rel.requires_restart));
+                    map.insert("download_bytes".into(), json!(rel.download_bytes));
+                    map.insert("artifact_file".into(), json!(rel.artifact_file));
+                    map.insert("compression".into(), json!(rel.compression));
+                    map.insert("signature_verified".into(), json!(rel.signature_verified));
+                    map.insert("verified_key_id".into(), json!(rel.verified_key_id));
+                    map.insert("manifest_url".into(), json!(rel.manifest_url));
+                    map.insert("channel".into(), json!(rel.channel));
+                    map.insert("platform".into(), json!(rel.platform));
+                    map.insert("rollout_percent".into(), json!(rel.rollout_percent));
+                    map.insert("staged_version".into(), json!(rel.staged_version));
+                    map.insert("previous_version".into(), json!(rel.previous_version));
+                    map.insert("rollback_available".into(), json!(rel.rollback_available));
+                    map.insert("last_rollback".into(), rel.last_rollback);
+                    map.insert("dirty".into(), json!(false));
+                    map.insert("blocking".into(), json!([]));
+                    map.insert("runtime_changes".into(), json!(0));
+                    map.insert("generated_changes".into(), json!(0));
+                    map.insert(
+                        "code_pending".into(),
+                        code_pending_projection(&loaded, &current_identity),
+                    );
+                    map.insert("repo".into(), json!(update_repo));
+                    map.insert("error".into(), Value::Null);
+                    map.insert("error_kind".into(), Value::Null);
+                    map.insert("error_detail".into(), Value::Null);
+                    map.insert("current_commit".into(), json!(""));
+                    map.insert("checkout_commit".into(), json!(""));
+                    map.insert("running_commit".into(), Value::Null);
+                    map.insert("latest_commit".into(), Value::Null);
+                    map.insert("runtime_prepared".into(), prepared);
+                    map.insert("branch".into(), json!(""));
+                    map.insert("upstream".into(), json!(""));
+                    let mut payload = Value::Object(map);
+                    enrich_with_apply_state(routes, &mut payload);
+                    return Some(v4_conditional_read_response(
+                        method, headers, &payload, request_id,
+                    ));
+                }
+            }
             let latest =
                 cached_latest_version(&project_root, &state, &update_repo, repo_override, force)
                     .await;
@@ -1379,11 +1479,25 @@ pub(crate) async fn handle(
                 match parse_json_body(body, headers, true, false, None) {
                     Ok(map) => map,
                     Err(message) => {
-                        return Some(v4_bad_request(method, &message, path, request_id))
+                        return Some(v4_bad_request(method, &message, path, request_id));
                     }
                 }
             };
             let dry_run = obj.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let action = obj
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("apply")
+                .to_owned();
+            let stage_only = obj
+                .get("stage_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let force_rollout = obj.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let channel_override = obj
+                .get("channel")
+                .and_then(Value::as_str)
+                .and_then(ReleaseChannel::parse);
 
             {
                 let guard = update_running_lock()
@@ -1406,15 +1520,18 @@ pub(crate) async fn handle(
                     .await
                     .unwrap_or_else(|_| GitState::default())
             };
-            if !check_state.is_git {
+            let use_signed_release = action == "rollback"
+                || (!check_state.is_git
+                    && update_release::is_signed_release_install(&project_root));
+            if !check_state.is_git && !use_signed_release {
                 return Some(v4_bad_request(
                     method,
-                    "Self-update requires a git checkout",
+                    "Self-update requires a git checkout or packaged release installation",
                     path,
                     request_id,
                 ));
             }
-            if check_state.dirty {
+            if check_state.is_git && !use_signed_release && check_state.dirty {
                 return Some(v4_conflict(
                     method,
                     "Working tree has uncommitted tracked changes; commit or stash before updating",
@@ -1437,12 +1554,13 @@ pub(crate) async fn handle(
             let old_version = routes.server_build().to_owned();
             let started_at = now_seconds();
             let state_path = update_state_path(routes);
+            let method_label = if use_signed_release { "release" } else { "git" };
             let running_state = json!({
                 "task_id": task_id.clone(),
                 "status": "running",
                 "started_at": started_at,
                 "old_version": old_version.clone(),
-                "method": "git",
+                "method": method_label,
                 "dry_run": dry_run,
             });
             {
@@ -1457,40 +1575,142 @@ pub(crate) async fn handle(
             let old_version_bg = old_version;
             let running_bg = boot_source_identity().revision;
             let push_hub_bg = routes.push_hub().cloned();
+            let update_repo_bg = update_repo();
+            let owner_str = owner_id.to_string();
             tokio::spawn(async move {
                 let old_version_for_pull = old_version_bg.clone();
                 let running_for_apply = running_bg.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    if dry_run {
-                        return Ok::<AppliedUpdate, (String, String)>(AppliedUpdate {
+                let (
+                    status_str,
+                    changed,
+                    needs_restart,
+                    hot_reloaded,
+                    staged_only_out,
+                    new_version,
+                    old_commit,
+                    new_commit,
+                    strategy,
+                    verified_key_id,
+                    storage_backup,
+                    detail,
+                    error_text,
+                ) = if use_signed_release {
+                    let release_res = if dry_run {
+                        Ok(update_release::AppliedReleaseOutcome {
                             changed: false,
                             needs_restart: false,
+                            hot_reloaded: false,
+                            staged_only: stage_only,
                             new_version: old_version_for_pull,
-                            old_commit: String::new(),
-                            new_commit: String::new(),
-                            detail: "Dry-run update check complete".to_owned(),
-                        });
-                    }
-                    apply_git_update(&repo_bg, running_for_apply.as_deref())
-                })
-                .await
-                .unwrap_or_else(|error| Err(("Update failed".to_owned(), error.to_string())));
-
-                let (status_str, applied, error_text) = match result {
-                    Ok(applied) => ("done", applied, String::new()),
-                    Err((error, detail)) => (
-                        "error",
-                        AppliedUpdate {
-                            changed: false,
-                            needs_restart: false,
-                            new_version: old_version_bg.clone(),
-                            old_commit: String::new(),
-                            new_commit: String::new(),
+                            strategy: "dry_run".to_owned(),
+                            detail: "Dry-run release update check complete".to_owned(),
+                            verified_key_id: None,
+                            storage_backup: None,
+                        })
+                    } else if action == "rollback" {
+                        let root_for_rb = repo_bg.clone();
+                        tokio::task::spawn_blocking(move || {
+                            update_release::rollback_signed_release(&root_for_rb)
+                        })
+                        .await
+                        .unwrap_or_else(|err| Err(("Rollback failed".to_owned(), err.to_string())))
+                    } else {
+                        update_release::apply_signed_release(
+                            &repo_bg,
+                            &old_version_for_pull,
+                            &update_repo_bg,
+                            channel_override,
+                            force_rollout,
+                            stage_only,
+                            push_hub_bg.as_ref(),
+                            &task_id_bg,
+                            &owner_str,
+                        )
+                        .await
+                    };
+                    match release_res {
+                        Ok(outcome) => (
+                            "done",
+                            outcome.changed,
+                            outcome.needs_restart,
+                            outcome.hot_reloaded,
+                            outcome.staged_only,
+                            outcome.new_version,
+                            String::new(),
+                            String::new(),
+                            outcome.strategy,
+                            outcome.verified_key_id,
+                            outcome.storage_backup,
+                            outcome.detail,
+                            String::new(),
+                        ),
+                        Err((error, detail)) => (
+                            "error",
+                            false,
+                            false,
+                            false,
+                            false,
+                            old_version_bg.clone(),
+                            String::new(),
+                            String::new(),
+                            "failed".to_owned(),
+                            None,
+                            None,
                             detail,
-                        },
-                        error,
-                    ),
+                            error,
+                        ),
+                    }
+                } else {
+                    let result = tokio::task::spawn_blocking(move || {
+                        if dry_run {
+                            return Ok::<AppliedUpdate, (String, String)>(AppliedUpdate {
+                                changed: false,
+                                needs_restart: false,
+                                new_version: old_version_for_pull,
+                                old_commit: String::new(),
+                                new_commit: String::new(),
+                                detail: "Dry-run update check complete".to_owned(),
+                            });
+                        }
+                        apply_git_update(&repo_bg, running_for_apply.as_deref())
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(("Update failed".to_owned(), error.to_string())));
+
+                    match result {
+                        Ok(applied) => (
+                            "done",
+                            applied.changed,
+                            applied.needs_restart,
+                            false,
+                            false,
+                            applied.new_version,
+                            applied.old_commit,
+                            applied.new_commit,
+                            "git".to_owned(),
+                            None,
+                            None,
+                            applied.detail,
+                            String::new(),
+                        ),
+                        Err((error, detail)) => (
+                            "error",
+                            false,
+                            false,
+                            false,
+                            false,
+                            old_version_bg.clone(),
+                            String::new(),
+                            String::new(),
+                            "git".to_owned(),
+                            None,
+                            None,
+                            detail,
+                            error,
+                        ),
+                    }
                 };
+
                 let finished_at = now_seconds();
                 let terminal_state = json!({
                     "task_id": task_id_bg.clone(),
@@ -1498,17 +1718,22 @@ pub(crate) async fn handle(
                     "started_at": started_at,
                     "finished_at": finished_at,
                     "old_version": old_version_bg.clone(),
-                    "new_version": applied.new_version.clone(),
-                    "needs_restart": applied.needs_restart,
-                    "method": "git",
-                    "changed": applied.changed,
-                    "old_commit": applied.old_commit.clone(),
-                    "new_commit": applied.new_commit.clone(),
+                    "new_version": new_version.clone(),
+                    "needs_restart": needs_restart,
+                    "hot_reloaded": hot_reloaded,
+                    "staged_only": staged_only_out,
+                    "method": method_label,
+                    "strategy": strategy.clone(),
+                    "verified_key_id": verified_key_id.clone(),
+                    "storage_backup": storage_backup.clone(),
+                    "changed": changed,
+                    "old_commit": old_commit.clone(),
+                    "new_commit": new_commit.clone(),
                     "running_commit": running_bg.clone(),
                     "deps_changed": false,
                     "deps_installed": false,
                     "error": error_text.clone(),
-                    "detail": applied.detail.clone(),
+                    "detail": detail.clone(),
                 });
                 {
                     let path = state_path_bg.clone();
@@ -1523,26 +1748,25 @@ pub(crate) async fn handle(
                         "taskId": task_id_bg.clone(),
                         "type": "done",
                         "ok": status_str == "done",
-                        "changed": applied.changed,
-                        "needs_restart": applied.needs_restart,
-                        "new_version": applied.new_version,
+                        "changed": changed,
+                        "needs_restart": needs_restart,
+                        "hot_reloaded": hot_reloaded,
+                        "staged_only": staged_only_out,
+                        "strategy": strategy,
+                        "verified_key_id": verified_key_id,
+                        "storage_backup": storage_backup,
+                        "new_version": new_version,
                         "old_version": old_version_bg,
-                        "old_commit": applied.old_commit,
-                        "new_commit": applied.new_commit,
+                        "old_commit": old_commit,
+                        "new_commit": new_commit,
                         "running_commit": running_bg,
                         "deps_changed": false,
                         "deps_installed": false,
                         "error": error_text,
-                        "detail": applied.detail,
+                        "detail": detail,
                     });
                     if let Ok(text) = serde_json::to_string(&frame) {
-                        hub.deliver(
-                            "update",
-                            &task_id_bg,
-                            &owner_id.to_string(),
-                            None,
-                            Arc::from(text),
-                        );
+                        hub.deliver("update", &task_id_bg, &owner_str, None, Arc::from(text));
                     }
                 }
 
@@ -1562,6 +1786,7 @@ pub(crate) async fn handle(
                     "taskId": task_id,
                     "started": true,
                     "dryRun": dry_run,
+                    "method": method_label,
                 }),
                 request_id,
             ))
@@ -2045,5 +2270,26 @@ mod tests {
             "{\"generated\":true}\n",
             "paths the incoming revision does not change keep the live build"
         );
+    }
+
+    #[test]
+    fn run_git_with_timeout_drains_output_larger_than_pipe_buffer() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("large.txt"), "base\n").unwrap();
+        git(repo, &["add", "large.txt"]);
+        git(repo, &["commit", "-q", "-m", "base"]);
+        // Exceed Linux's 64 KiB pipe buffer by 4× so a parent that waits for
+        // exit before reading stdout deadlocks until timeout.
+        let large_body = "x".repeat(256 * 1024) + "\n";
+        std::fs::write(repo.join("large.txt"), &large_body).unwrap();
+        let diff = run_git_with_timeout(repo, &["diff", "HEAD"], Duration::from_secs(5))
+            .expect("large git diff must drain concurrently without deadlocking");
+        assert!(diff.status.success());
+        assert!(diff.stdout.len() > 256 * 1024);
+        let identity = observe_source_identity(repo);
+        assert_eq!(identity.dirty, Some(true));
+        assert!(identity.digest.is_some());
     }
 }

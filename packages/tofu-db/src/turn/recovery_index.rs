@@ -62,10 +62,13 @@ pub(super) fn pending_steer_record(
         "deliveryState": "pending"
     });
     if let Some(author) = author {
-        record
-            .as_object_mut()
-            .unwrap()
-            .insert("author".to_owned(), author.clone());
+        let mut normalized = author.clone();
+        if tofu_contracts::turn_steer::normalize_steer_author(&mut normalized, text) {
+            record
+                .as_object_mut()
+                .unwrap()
+                .insert("author".to_owned(), normalized);
+        }
     }
     record
 }

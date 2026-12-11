@@ -55,6 +55,7 @@ pub mod network_probe;
 pub mod output_clean;
 pub mod package_network;
 pub mod post_edit_checks;
+pub mod project_cli;
 pub mod project_lifecycle;
 pub mod pycache_policy;
 pub mod radar_queue_core;

@@ -1438,6 +1438,69 @@ mod tests {
     }
 
     #[test]
+    fn adapt_turn_read_enforces_wire_hygiene_for_legacy_stored_turns() {
+        let mut turn = json!({
+            "turnId": "t-hygiene",
+            "actor": "assistant",
+            "status": "completed",
+            "projection": {
+                "content": "Coordinator wake body",
+                "text": "Coordinator wake body",
+                "_steerFallback": true,
+                "author": {"actor": "virtual_user", "origin": {"initiator": "coordinator_wake"}},
+                "origin": {"initiator": "coordinator_wake"},
+                "_userSteerInjects": [{
+                    "blockId": "injection:user-steer:cmd-1",
+                    "count": 1,
+                    "deliveryState": "delivered",
+                    "previews": [{"text": "[Worker Settlement Notice]"}],
+                    "author": {"actor": "virtual_user", "origin": {"initiator": "coordinator_wake"}}
+                }],
+                "toolRounds": [{
+                    "toolCallId": "tc-1",
+                    "toolName": "bash",
+                    "status": "rejected",
+                    "_rejected": {"kind": "tool_schema_rejected", "attempted": "x".repeat(320)},
+                    "rejection": {"kind": "tool_schema_rejected", "attempted": "y".repeat(320)}
+                }]
+            }
+        });
+        adapt_turn_read(&mut turn);
+        let proj = &turn["projection"];
+        assert!(proj.get("text").is_none());
+        assert!(proj.get("author").is_none());
+        assert!(proj.get("_steerFallback").is_none());
+        assert_eq!(
+            proj["origin"],
+            json!({"blockId": "origin", "initiator": "proactive"})
+        );
+        assert_eq!(
+            proj["_userSteerInjects"][0]["author"],
+            json!({
+                "actor": "virtual_user",
+                "text": "[Worker Settlement Notice]",
+                "origin": {"blockId": "origin", "initiator": "proactive"}
+            })
+        );
+        assert_eq!(
+            proj["toolRounds"][0]["_rejected"]["attempted"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            256
+        );
+        assert_eq!(
+            proj["toolRounds"][0]["rejection"]["attempted"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            256
+        );
+    }
+
+    #[test]
     fn normalize_public_turn_materializes_terminal_segments_and_preserves_live_turns() {
         let mut settled = json!({
             "turnId": "t1",

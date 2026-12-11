@@ -734,7 +734,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
                 .filter(|s| !s.is_empty())
             {
                 let cid = format!("dag-abort-cancel:{owner}:{task_id}:{now}");
-                let _ = self.client.command(
+                match self.client.command(
                     "worker_job.request_cancel",
                     json!({
                         "task_id": task_id,
@@ -745,8 +745,13 @@ impl WorkerConversationPort for StorageWorkerConversations {
                     .as_object(),
                     Some(&cid),
                     None,
-                );
-                cancelled.push(task_id.to_owned());
+                ) {
+                    Ok(_) => cancelled.push(task_id.to_owned()),
+                    Err(err) => eprintln!(
+                        "tofu-server dispatch effects: worker_job.request_cancel for task {task_id} failed (not counted as cancelled): {}",
+                        err.diagnostic()
+                    ),
+                }
             }
         }
         cancelled
@@ -830,7 +835,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
                 "recordedAtMs": now_unix_ms(),
             }),
         };
-        let _ = self.client.command(
+        if let Err(err) = self.client.command(
             "record.put",
             json!({
                 "namespace": WORKER_CHECKPOINT_NAMESPACE,
@@ -842,7 +847,12 @@ impl WorkerConversationPort for StorageWorkerConversations {
             .as_object(),
             Some(&format!("dag-ckpt:{conversation}:{turn_id}:{existing_ver}")),
             None,
-        );
+        ) {
+            eprintln!(
+                "tofu-server dispatch effects: worker checkpoint record write failed: {}",
+                err.diagnostic()
+            );
+        }
         if let Some(sha) = checkpoint_sha {
             if let Ok(turn) = self.client.query(
                 "turn.get",
@@ -860,7 +870,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
                     turn.get("projection").and_then(Value::as_object).cloned(),
                 ) {
                     proj.insert("checkpointSha".into(), json!(sha));
-                    let _ = self.client.command(
+                    if let Err(err) = self.client.command(
                         "turn.projection.update",
                         json!({
                             "conversation_id": conversation,
@@ -873,7 +883,12 @@ impl WorkerConversationPort for StorageWorkerConversations {
                         .as_object(),
                         Some(&format!("dag-ckpt-proj:{turn_id}:{rev}")),
                         None,
-                    );
+                    ) {
+                        eprintln!(
+                            "tofu-server dispatch effects: checkpoint projection update failed: {}",
+                            err.diagnostic()
+                        );
+                    }
                 }
             }
         }
@@ -1051,7 +1066,7 @@ impl NativeDispatchEffects {
     ) -> Result<(String, Option<String>), String> {
         match &command.isolation {
             WriteIsolationMode::ReadOnly | WriteIsolationMode::SharedCheckoutDisjoint => {
-                return Ok((project.into(), None));
+                Ok((project.into(), None))
             }
             WriteIsolationMode::IsolatedTaskWorktree { lane_branch } => {
                 if command.write_scopes.is_empty() {
@@ -1797,6 +1812,27 @@ impl DispatchEffectPort for NativeDispatchEffects {
     }
 }
 
+/// Capture the worker's isolated checkout and prove that its result only
+/// touches paths admitted by the frozen node specification.
+pub(crate) fn scoped_checkpoint(task: &StartRequest) -> Result<String, String> {
+    let checkout = task.context["workspace"]
+        .as_str()
+        .ok_or("Missing worker worktree")?;
+    let base = task.context["dagWorktreeBase"]
+        .as_str()
+        .ok_or("Missing worker worktree base")?;
+    let scopes = task.context["writeScopes"]
+        .as_array()
+        .ok_or("Missing worker write scopes")?;
+    let scopes: Vec<&str> = scopes
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()
+        .ok_or("Invalid worker write scopes")?;
+    tofu_project::git_lanes_engine::lanes_scoped_checkpoint(checkout, base, &scopes)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2240,25 +2276,4 @@ mod tests {
 
         server.close();
     }
-}
-
-/// Capture the worker's isolated checkout and prove that its result only
-/// touches paths admitted by the frozen node specification.
-pub(crate) fn scoped_checkpoint(task: &StartRequest) -> Result<String, String> {
-    let checkout = task.context["workspace"]
-        .as_str()
-        .ok_or("Missing worker worktree")?;
-    let base = task.context["dagWorktreeBase"]
-        .as_str()
-        .ok_or("Missing worker worktree base")?;
-    let scopes = task.context["writeScopes"]
-        .as_array()
-        .ok_or("Missing worker write scopes")?;
-    let scopes: Vec<&str> = scopes
-        .iter()
-        .map(Value::as_str)
-        .collect::<Option<_>>()
-        .ok_or("Invalid worker write scopes")?;
-    tofu_project::git_lanes_engine::lanes_scoped_checkpoint(checkout, base, &scopes)
-        .map_err(|error| error.to_string())
 }

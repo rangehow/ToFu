@@ -1,7 +1,7 @@
 //! The bridge lifecycle (`src/bridge/lifecycle.rs`) against injected sessions:
-//! the liveness verdict of `tests/mcp_protocol/test_mcp_liveness_probe.py`,
-//! idle parking (`test_mcp_idle_parking.py`), first-connect recovery and the
-//! breaker (`test_mcp_initial_connect_recovery.py`), reconnects re-reading the
+//! the liveness verdict of `packages/tofu-mcp/tests`,
+//! idle parking (`test_mcp_idle_parking`), first-connect recovery and the
+//! breaker (`test_mcp_initial_connect_recovery`), reconnects re-reading the
 //! catalog, `tools/list_changed`, shutdown ordering, and (with the recorded
 //! replay server and rmcp) the handshake deadline scope. Time-driven cases use
 //! `Bridge::advance_clock` and `Bridge::sweep_once`, never a shortened interval.
@@ -322,7 +322,7 @@ fn not_found_ping() -> Peer {
     }
 }
 
-// ── liveness (test_mcp_liveness_probe.py) ───────────────────────────────────
+// ── liveness (test_mcp_liveness_probe) ───────────────────────────────────
 
 #[tokio::test]
 async fn liveness_ping_method_not_found_never_reconnects() {
@@ -499,7 +499,7 @@ async fn liveness_no_usable_probe_reads_alive() {
     assert_eq!(scene.connects(), 1);
 }
 
-// ── idle parking (test_mcp_idle_parking.py, test_mcp_v2_protocol.py) ────────
+// ── idle parking (test_mcp_idle_parking, test_mcp_v2_protocol) ────────
 
 #[tokio::test]
 async fn idle_parking_releases_transport_but_preserves_catalog() {
@@ -660,7 +660,7 @@ async fn credential_probe_is_singleflight_per_server_and_unbounded_across_server
     assert_eq!(scene.named("call:cred_check").len(), 16);
 }
 
-// ── first connect, breaker (test_mcp_initial_connect_recovery.py) ───────────
+// ── first connect, breaker (test_mcp_initial_connect_recovery) ───────────
 
 async fn failing_boot() -> Scene {
     let scene = Scene::new(Peer::default());
@@ -777,7 +777,7 @@ async fn breaker_backoff_doubles_to_its_ceiling() {
     assert_eq!(scene.state()["configured"], true);
 }
 
-// ── reconnects re-read the catalog (test_mcp_reconnect_rereads_catalog.py) ──
+// ── reconnects re-read the catalog (test_mcp_reconnect_rereads_catalog) ──
 
 fn upgrade(scene: &Scene) {
     *scene.connector.catalog.lock().unwrap() =
@@ -958,8 +958,8 @@ async fn rug_pull_description_tampering_quarantines_tool_until_approved() {
     scene.bridge.stop_maintenance();
 }
 
-// ── shutdown (test_mcp_loop_shutdown.py, test_mcp_submission_lifecycle.py,
-//    test_mcp_startup_lifecycle.py) ─────────────────────────────────────────
+// ── shutdown (test_mcp_loop_shutdown, test_mcp_submission_lifecycle,
+//    test_mcp_startup_lifecycle) ─────────────────────────────────────────
 
 #[tokio::test]
 async fn disconnect_all_closes_every_transport_before_returning() {
@@ -1118,7 +1118,7 @@ async fn a_stuck_close_is_bounded_by_the_disconnect_budget() {
     );
 }
 
-// ── handshake deadline scope (test_mcp_handshake_deadline_scope.py) ─────────
+// ── handshake deadline scope (test_mcp_handshake_deadline_scope) ─────────
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -98,7 +98,7 @@ Problem: wall-clock corrections could exhaust a search pipeline budget early
 or give later ranking more time than the original request allowed. Decision:
 pipeline phase durations and remaining budgets use `time.monotonic()` throughout;
 the existing configured deadlines and partial-evidence policy keep their owners.
-`tests/test_pipeline_clock.py` verifies forward/backward clock corrections and
+`packages/tofu-server/tests` verifies forward/backward clock corrections and
 real elapsed exhaustion through the public search entry point. Alternatives:
 clamping negative durations hides the display symptom but leaves admission
 wrong; restarting each phase's timeout grants a second allowance. The separate
@@ -107,7 +107,7 @@ HTTP `deadline_ts` boundary still accepts its documented epoch-based input.
 Problem: HTTP retry/socket phases already used a monotonic context, but body
 reads and the URL fallback chain compared independent epoch clocks. A wall-clock
 correction could skip useful fallbacks or admit work beyond the URL allowance.
-Decision: `fetch/request_budget.py` also owns the page scope. HTTP attempts take
+Decision: `fetch/request_budget` also owns the page scope. HTTP attempts take
 the earliest page, enclosing request and local request deadline. An external
 epoch `deadline_ts` is converted once at entry; internal page calls never round
 trip their allowance through wall time. Body reads use that same request clock.
@@ -119,7 +119,7 @@ Fallback admission remains cooperative: an active host/browser provider keeps
 its own timeout and is not forcibly interrupted. Alternatives rejected:
 recomputing epoch deadlines between hops leaves a correction race; independent
 per-phase budgets restart the allowance; mutating shared sessions leaks one
-request's deadline into concurrent calls. `test_fetch_elapsed_budget.py` covers
+request's deadline into concurrent calls. `test_fetch_elapsed_budget` covers
 both clock directions, HTTP/body/decoder paths, fallback admission, independent
 concurrent pages, disabled caps and scope release after interruption.
 Admission checks also run between public readers, live-browser/cookie identity
@@ -131,7 +131,7 @@ late receipts remain intact; deadlines do not grant or broaden access authority.
 Problem: ordinary and decompression-recovery responses duplicated body handling.
 Malformed length headers or a control interruption could bypass closure, a
 failed close could replace the read failure, and the retry skipped declared-size
-validation. Decision: `fetch/http_response.py` owns admission, byte/time checks,
+validation. Decision: `fetch/http_response` owns admission, byte/time checks,
 buffer release and one close attempt for every received response. The HTTP owner
 keeps proxy selection, the single decoding retry and the public `HttpError`
 identity. Received HTTP refusal evidence keeps precedence over a body timeout.
@@ -155,10 +155,10 @@ that a separate transport implementation may retain in its own traceback.
 ## Search phase ownership
 
 Problem: engine authority, optional scoring and result diagnostics were embedded
-in the worker orchestration loop. Decision: `search/engine_selection.py` builds
+in the worker orchestration loop. Decision: `search/engine_selection` builds
 an explicit plan from borrowed request-owned providers and engine functions;
-`ranking_phase.py` applies scoring without upgrading uncertain evidence;
-`diagnostics.py` projects the final received facts. The orchestrator retains
+`ranking_phase` applies scoring without upgrading uncertain evidence;
+`diagnostics` projects the final received facts. The orchestrator retains
 phase order, worker lifetime and the public result class. Alternatives rejected:
 separate pipelines per engine duplicate retrieval/settlement, while a generic
 pipeline framework hides the existing early refusals and failure precedence.
@@ -171,7 +171,7 @@ policy and provider-body Race-to-N behavior; diagnostics count engines actually
 started. The gateway policy and concurrent-import suites verify these seams.
 
 Candidate accumulation has one call-local canonical URL index in
-`search/candidates.py`. Problem: separate seen-URL and result maps could diverge
+`search/candidates`. Problem: separate seen-URL and result maps could diverge
 when malformed source metadata failed validation; in-place duplicate merging
 could also expose half-accepted corroboration. Decision: publish a new URL only
 after its evidence fields validate, and merge duplicates into a temporary row
@@ -207,7 +207,7 @@ paraphrase; this rule does not solve semantic ranking.
 **Alternatives rejected:** choosing longer fields loses evidence; combining
 fields creates an unobserved listing; retaining all duplicate URLs as independent
 results double-counts source evidence. This adds no fetch, engine, authority,
-network policy, parameter or cutoff. `tests/test_cross_engine_listing_merge.py`
+network policy, parameter or cutoff. `packages/tofu-server/tests`
 replays labeled synthetic listings in five English/technical, Chinese, Japanese
 and Spanish cases, each in both arrival orders. On those adversarial inputs,
 fact-at-rank-1 was 0/10 before and 10/10 after; mean reciprocal rank was
@@ -337,9 +337,9 @@ received evidence. `engine_error_facts` adds only safe typed timeout and HTTP
 status facts to the existing per-engine errors. The model formatter shows these
 facts without copying arbitrary exception text, and never infers global routing
 failure from provider refusals. The existing aggregate reason vocabulary and
-list-compatible result are retained for older clients. `tests/test_recovery_observation_truth.py`,
-`tests/test_recovery_probe_wave.py`, the breaker cases in `tests/test_engines.py`,
-`tests/test_orchestrator_race.py`, host handler delivery and the shared-network
+list-compatible result are retained for older clients. `packages/tofu-server/tests`,
+`packages/tofu-server/tests`, the breaker cases in `packages/tofu-server/tests`,
+`packages/tofu-server/tests`, host handler delivery and the shared-network
 recovery boundary verify these distinctions. No retry, cooldown, limit, route,
 or result-ranking policy is added.
 
@@ -365,7 +365,7 @@ Alternatives rejected: truncation silently changes what is searched; a
 per-engine byte budget still sends paragraph-sized queries to some engines and
 returns nothing actionable. Brave's further 50-word cap is not enforced: CJK
 text has no word delimiters, and the observed failure was length.
-`tests/test_query_length_admission.py` verifies refusal before any engine, an
+`packages/tofu-server/tests` verifies refusal before any engine, an
 at-limit query reaching the engines, and the formatter's guidance.
 
 ## Admitting a free source
@@ -395,9 +395,9 @@ A wholly unrelated remaining batch is diagnosed and excluded; a mixed batch
 with an allowed identifier remains eligible under the existing per-result
 verdicts. This does not add an identifier rule, make a lexical match factual
 proof, or guarantee that unrelated allowed rows are never fetched.
-`tests/test_skipdomain_serp_admission.py` exercises this ordering, source
+`packages/tofu-server/tests` exercises this ordering, source
 attribution, encoded bans, duplicates, and first/recovery waves with DNS and
-socket calls forbidden. `tests/test_recovery_unrelated_serp_gate.py` also
+socket calls forbidden. `packages/tofu-server/tests` also
 exercises all three recovery paths without network.
 Compare representative queries on the same declared route and retain the original response evidence.
 A host alias that redirects to the same service is not an independent source;
@@ -429,9 +429,9 @@ the fetch layer still owns address admission and redirect checks.
 Alternatives rejected: replacing invalid bytes, removing arbitrary payload
 characters, recursively decoding nested links, or applying Bing's syntax to
 other sites can silently change the cited source. The alphabet and endpoint
-boundary are informed by [DDGS's Bing parser](https://github.com/deedy5/ddgs/blob/main/ddgs/engines/bing.py)
-and [SearXNG's Bing parser](https://github.com/searxng/searxng/blob/master/searx/engines/bing.py).
-`tests/test_bing_url_fidelity.py` checks exact source preservation and delivery
+boundary are informed by [DDGS's Bing parser](https://github.com/deedy5/ddgs/blob/main/ddgs/engines/bing)
+and [SearXNG's Bing parser](https://github.com/searxng/searxng/blob/master/searx/engines/bing).
+`packages/tofu-server/tests` checks exact source preservation and delivery
 through the public search pipeline. This parser repair adds no network request.
 
 ## Anonymous HTTP protocol compatibility
@@ -444,7 +444,7 @@ Decision: DDG HTML uses HTTPX with HTTP/2 negotiation through the existing
 search envelope's transport port. The query, freshness, parser, engine
 selection, throttle, circuit breaker and ordered proxy attempts keep their
 existing owners. Other engines retain their current transport. The
-[HTTPX protocol contract](https://www.python-httpx.org/http2/) includes HTTP/1.1
+[HTTPX protocol contract](https://wwwthon-httpx.org/http2/) includes HTTP/1.1
 negotiation when an origin lacks HTTP/2; selecting HTTP/2 is not proof of the
 protocol actually used or of search availability.
 
@@ -462,7 +462,7 @@ Parallel proxy attempts use the shared context-copying submission owner.
 Problem: bare worker submission lost bound request configuration and context.
 Decision: preserve the caller's context for every alternate, including parsing
 and throttling. Reading process defaults in those workers is rejected because
-it can apply another request's policy. `tests/test_proxy_race_context.py`
+it can apply another request's policy. `packages/tofu-server/tests`
 verifies concurrent alternates against a distinct process default.
 
 HTTPX and its HTTP/2 support load on the first applicable request. One admitted
@@ -479,10 +479,10 @@ Alternatives considered: header-only changes did not consistently recover the
 observed failures; adding a browser or native fingerprint library would add
 another runtime lifecycle. The HTTP/2 transport preserves the existing engine
 and parser rather than adding another search service. The investigation was
-informed by [DDGS's HTTP client](https://github.com/deedy5/ddgs/blob/main/ddgs/http_client.py),
+informed by [DDGS's HTTP client](https://github.com/deedy5/ddgs/blob/main/ddgs/http_client),
 but that implementation is not a dependency.
 
-`tests/test_search_http2.py` exercises real HTTPX response lifecycles with
+`packages/tofu-server/tests` exercises real HTTPX response lifecycles with
 controlled I/O, public search delivery, proxy/CA policy, byte limits, error
 classification and cumulative attempt budgets. Live comparisons must retain
 actual negotiated protocol, outcomes and failures in alternating fresh
@@ -512,8 +512,8 @@ ordinary destination query parameters must survive.
 Alternatives rejected: restarting a budget for Lite, reporting it as an
 independent source, repeating completed searches, or adding a separate retry
 loop outside the common transport owner. DDG's two no-JS surfaces are described
-in the [SearXNG engine reference](https://github.com/searxng/searxng/blob/master/searx/engines/duckduckgo.py).
-`tests/test_ddg_endpoint_recovery.py` covers public delivery, source constraints,
+in the [SearXNG engine reference](https://github.com/searxng/searxng/blob/master/searx/engines/duckduckgo).
+`packages/tofu-server/tests` covers public delivery, source constraints,
 failure accounting, deadline exhaustion and snippet/URL fidelity. Package tests
 reject unmocked HTTPX network attempts even when product error handling catches
 them, so a blocked live request cannot masquerade as an offline regression pass.
@@ -527,7 +527,7 @@ attempt. This can happen before origin TLS or any origin GET. Increasing the
 connection wait alone did not reliably recover the observed failures. Status
 retries could also sleep for an origin's arbitrarily long `Retry-After` value.
 
-Decision: `fetch/request_budget.py` supplies the existing pooled adapter's
+Decision: `fetch/request_budget` supplies the existing pooled adapter's
 retry policy and request-owned socket timeout. Scoped anonymous `do_request`
 GETs share the adapter's existing two retries across connection, pre-body read
 and status failures: each adapter send permits at most three attempts, not a
@@ -579,7 +579,7 @@ text, including an observed Access Denied response; longer or unfamiliar error
 bodies cannot rely on that vocabulary guard alone.
 
 **Decision:** the common `ProxyModeManager.fetch_attempt_plan` owns the HTTP and
-browser host identity and ordering. `fetch/browser_proxy.py` uses that plan's
+browser host identity and ordering. `fetch/browser_proxy` uses that plan's
 first route, including its learned preference and request-bound config, for one
 anonymous browser context. Requests resolves environment proxy/scheme/NO_PROXY
 for the initial URL. Explicit and learned direct routes preserve their existing
@@ -595,7 +595,7 @@ before context creation with a credential-free error. Unauthenticated SOCKS5
 and SOCKS5h map to Chromium SOCKS5; authenticated SOCKS5 fails closed because
 [Chromium does not implement it](https://chromium.googlesource.com/chromium/src/+/HEAD/net/docs/proxy.md#SOCKSv5-proxy-scheme).
 
-`fetch/document_response.py` observes only navigation for the main frame during
+`fetch/document_response` observes only navigation for the main frame during
 each read. A new request invalidates the previous receipt immediately, including
 when no response arrives; a late response for an older request cannot restore it.
 Source projection requires the current request's response to be successful and
@@ -612,8 +612,8 @@ bodies; checking only the first response would reject legitimate later recovery
 and accept later failures. Additional waiting or retries would mask the existing
 deadline rather than fix route propagation or response admission.
 
-Verification: `test_browser_proxy.py`, `test_fetch_proxy.py`,
-`test_rendered_page_source.py`, and opt-in `test_browser_proxy_integration.py`.
+Verification: `test_browser_proxy`, `test_fetch_proxy`,
+`test_rendered_page_source`, and opt-in `test_browser_proxy_integration`.
 The real-browser fixture serves a reserved destination through an owned local
 proxy, with/without authentication, and checks error/recovery/subresource cases.
 Public availability remains separately measured: propagating a proxy did not
@@ -667,10 +667,10 @@ request starts after the adapter's remaining budget. The outer search deadline
 continues to bound caller waiting; Requests socket inactivity/retry behavior
 does not constitute hard cancellation of an already running network call.
 
-`tests/test_searxng_recovery.py` provides controlled source-order, partial
+`packages/tofu-server/tests` provides controlled source-order, partial
 coverage, malformed-response, scope and resource specifications.
-`tests/test_searxng.py` preserves genuine empty and circuit behavior.
-The host's `tests/tasks_pkg/test_search_compact_previews.py` verifies diagnostic
+`packages/tofu-server/tests` preserves genuine empty and circuit behavior.
+The host's `packages/tofu-tasks/src` verifies diagnostic
 delivery in both execution lanes and retained evidence.
 
 These offline checks establish behavior, not live availability or superiority.
@@ -692,7 +692,7 @@ failure; successful extraction or browser recovery returns the original text.
 Tool discovery states the optional browser/enhanced PDF layout requirements,
 included local text-PDF capability and access limits.
 
-`fetch/diagnostics.py` owns this safe projection for all delivery adapters.
+`fetch/diagnostics` owns this safe projection for all delivery adapters.
 The native agent diagnostic also sends it in `fetch_failure`, instead of
 discarding the cause with worker timing metadata. Otherwise a model receives
 the same generic failure for an HTTP refusal and a transient timeout, which
@@ -704,10 +704,10 @@ Alternatives rejected: another network probe to explain a failed request,
 automatic retries based on a response header, raw provider-error forwarding,
 or an unconditional browser-success promise. The change adds no requests,
 workers, cache entries or capabilities. The output remains text under the
-existing MCP schema. Real MCP calls in `tests/test_mcp_tool_calls.py` verify
+existing MCP schema. Real MCP calls in `packages/tofu-server/tests` verify
 failure propagation, private-detail exclusion and successful recovery;
-`tests/test_mcp_server_smoke.py` checks both supported protocol surfaces.
-`tests/test_fetch_failure_observation.py` verifies the common public boundary;
+`packages/tofu-server/tests` checks both supported protocol surfaces.
+`packages/tofu-server/tests` verifies the common public boundary;
 the host's native callback tests verify actual tool-result delivery and secret
 exclusion. No new network call, retry policy, dependency or resident state is
 introduced.
@@ -724,7 +724,7 @@ introduced.
    Wikipedia and false `ssrf_blocked` refusals on Hacker News.
 3. `api.marginalia.nu` retired (10 s read timeouts); `export.arxiv.org` over
    plain `http://` failed while `https://` succeeded; Yahoo Finance `query1`
-   rate-limited while `query2` answered; `searxng.py` forced `proxies=` even
+   rate-limited while `query2` answered; `searxng` forced `proxies=` even
    under Tofu's managed transport and capped self-hosted instances at 2.0 s;
    browser search fallback only parsed DuckDuckGo HTML.
 4. High-value public documentation/Q&A sites (Wikipedia, Stack Overflow,
@@ -737,9 +737,9 @@ introduced.
 **Decisions:**
 - Send Bing's protocol flag `ensearch=1` for `mkt=zh-CN`; migrate Marginalia to
   `https://api2.marginalia-search.com/search` (`API-Key` header, optional
-  `TOFU_SEARCH_MARGINALIA_API_KEY`); omit explicit `proxies=` in `searxng.py`
+  `TOFU_SEARCH_MARGINALIA_API_KEY`); omit explicit `proxies=` in `searxng`
   when managed transport owns routing and allow up to 8 s for self-hosted
-  `searxng_url`; fall back to Bing International HTML in `browser_fallback.py`
+  `searxng_url`; fall back to Bing International HTML in `browser_fallback`
   when DDG HTML parses to 0 results; switch arXiv to HTTPS with OpenAlex
   fallback across `arxiv`, `doi`, and `semantic_scholar`; add `query2` failover
   for Yahoo Finance.
@@ -757,7 +757,7 @@ introduced.
 - Expose `depth` (`scan|standard|deep`) on `web_search`, zero-LLM-cost lexical
   `query` on `fetch_url` (retaining full lossless source as artifact), and
   cross-query verbatim-body deduplication in batch `web_search` previews.
-- Ship read-only diagnostic `debug/inspect_search_health.py`.
+- Ship read-only diagnostic `debug/inspect_search_health`.
 
 **Alternatives rejected:** solving or bypassing CAPTCHAs/Anubis PoW on dead
 public SearXNG mirrors; disabling SSRF checks behind proxies; relaxing

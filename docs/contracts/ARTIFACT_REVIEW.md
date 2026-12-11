@@ -179,9 +179,9 @@ Problem: accepting one artifact cannot establish that the answer and all
 intended deliverables have been checked. Decision: an authenticated owner may
 configure a main-lane assistant Turn through GET/POST
 `/api/v4/conversations/{conversation_id}/turns/{turn_id}/review`. The additive
-`Turn*` definitions live in the same wire schema. lib/acceptance/review.py
+`Turn*` definitions live in the same wire schema. packages/tofu-core-utils/src
 owns the shared requirement generations, evidence admission/projection and CAS;
-`turns.py` supplies Turn/output identity. The artifact adapter preserves its
+`turns` supplies Turn/output identity. The artifact adapter preserves its
 existing keys and write identities. There is no second execution state machine.
 
 The owner declares artifact output slots, each with a stable ID, label and an
@@ -324,7 +324,7 @@ service losses, owner correction while a recovered actor request is active,
 preservation of an accepted ledger's inode/mtime and review, replacement of only
 the affected report, and exact five-call cumulative usage/fees. Providers are
 controlled; this does not establish real-model correctness or a two-hour trial.
-`test_turn_review_continuity.py` measures common admission queries and checks
+`test_turn_review_continuity` measures common admission queries and checks
 flat binding, cold readback, retry, and scope rejection on both stores.
 One local three-read probe used a 185-byte compact source descriptor with fixture
 IDs. Each inherited admission made two Attempt, two Turn and one review-record
@@ -335,7 +335,7 @@ observations, excluding provider/tool latency, not throughput or SLO evidence.
 
 Problem: storing requirements in a review panel does not make them model input,
 and compaction or overflow recovery can remove a previously injected snapshot.
-Decision: `context_composer/turn_requirements.py` reacquires one complete
+Decision: `context_composer/turn_requirements` reacquires one complete
 owner-scoped requirement record at common final prompt admission, after forced
 compaction, before reactive retry body construction, and before rebuilding a
 model fallback request. Requirement acquisition failure propagates through the
@@ -376,7 +376,7 @@ the owning crate's test suite and
 the owning crate's test suite.
 
 Delegated invocations carry a frozen, read-only source identity from the common
-child factory in `tasks_pkg/requirement_source.py`. Descendants share the same
+child factory in `tasks_pkg/requirement_source`. Descendants share the same
 source; final admission rechecks the source owner's current Attempt, task and
 Turn before reading requirements. Transient child carriers no longer imply that
 durable owner requirements are absent. Child Turn/Attempt lifecycle fields stay
@@ -467,8 +467,8 @@ from 0 to 256 KiB and 2 MiB, then checks unchanged requirements and bounded
 metadata bytes. One local SQL probe returned 480 metadata JSON bytes at all
 three sizes; complete admission samples took 1.49, 1.46 and 1.67 ms respectively.
 These small warm samples exclude model/tool latency and are not an end-to-end
-SLO. `test_turn_metadata_read.py` verifies SQL/native/default parity and strict
-facade input/result boundaries. `test_turn_metadata_validation.py` verifies
+SLO. `test_turn_metadata_read` verifies SQL/native/default parity and strict
+facade input/result boundaries. `test_turn_metadata_validation` verifies
 malformed/mismatched response refusal and downstream required-context admission. Native metadata fault tests remove each private
 projection source in an uncommitted transaction: metadata still reads while a
 full projection correctly refuses. They also cover malformed legacy JSON,
@@ -511,7 +511,7 @@ quality, real financial cost or two-hour continuity.
 
 Problem: a ROOT subprocess or mocked application startup could miss production
 recovery, authentication and browser resynchronization boundaries. Decision:
-`test_native_production_recovery.py` and `test_visual_production_recovery.py`
+`test_native_production_recovery` and `test_visual_production_recovery`
 exercise those owners without replacing storage, routes or execution. Explicit
 test launch policy supplies the existing checkpoint factory and one crash hold;
 this does not enable automatic/default recovery. Alternatives rejected: direct

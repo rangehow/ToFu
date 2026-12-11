@@ -1,6 +1,6 @@
 # Automatic context injections
 
-Owner: `packages/tofu-core-rs/src/engine/`. Domain map: [context engineering](modules/context_engineering.md). The executable inventory is `registry.py`; this contract describes its current semantics, not a point-in-time audit archive.
+Owner: `packages/tofu-core-rs/src/engine/`. Domain map: [context engineering](modules/context_engineering.md). The executable inventory is `registry`; this contract describes its current semantics, not a point-in-time audit archive.
 
 ## Unified interface
 
@@ -45,7 +45,7 @@ and append only Goal-role guidance and synthetic review/directive events. The
 separate virtual-user reviewer still uses isolated bootstrap inputs. See
 [TASK_EXECUTION_MODES.md](TASK_EXECUTION_MODES.md).
 
-`_policy_prefix.py` owns the static exception: insert after explicit system/developer policy and before dialogue, reuse unchanged bytes, and replace only that engine policy on a genuine profile change. Replace mode with explicit operator policy removes it. Each registered system-placement block owns exactly one dedicated carrier, re-seated in authority order only on a genuine membership/content change; a non-system-role witness never satisfies its reuse. Verified top-level legacy envelopes for `platform_static`, `parallel_execution`, and `delegate_mode` migrate once from mixed user carriers when their producer-recorded hashes match; nested project/memory quotes and all other bytes stay unchanged. Missing/mismatched provenance never promotes content or suppresses fresh native policy; no user/tool XML is interpreted as policy. Old archived requests are never rewritten. This prefix migration/change may invalidate one upstream cache prefix; subsequent unchanged rounds are stable. Static prefix insertion cannot split a tool batch; tail blocks still defer.
+`_policy_prefix` owns the static exception: insert after explicit system/developer policy and before dialogue, reuse unchanged bytes, and replace only that engine policy on a genuine profile change. Replace mode with explicit operator policy removes it. Each registered system-placement block owns exactly one dedicated carrier, re-seated in authority order only on a genuine membership/content change; a non-system-role witness never satisfies its reuse. Verified top-level legacy envelopes for `platform_static`, `parallel_execution`, and `delegate_mode` migrate once from mixed user carriers when their producer-recorded hashes match; nested project/memory quotes and all other bytes stay unchanged. Missing/mismatched provenance never promotes content or suppresses fresh native policy; no user/tool XML is interpreted as policy. Old archived requests are never rewritten. This prefix migration/change may invalidate one upstream cache prefix; subsequent unchanged rounds are stable. Static prefix insertion cannot split a tool batch; tail blocks still defer.
 
 Both snapshots and events enforce closed tool-call/result batches. Snapshots defer; inbox producers check `can_append_injection` **before draining**. Human-steer classification and producer-owned delivery ACK remain unchanged. Appended never means consumed or acknowledged.
 
@@ -99,7 +99,7 @@ Background controls and receipts follow the live executable catalog, not stale r
 
 **Alternatives rejected:** Deleting archived dialogue destroys evidence; treating every empty provider result as a withdrawal confuses failure with policy; relevance from full projected prompts launders references; unconditional control reinsertion widens authority; recovered prose is not a terminal success receipt.
 
-Executable specifications: the owning crate's test suite, `test_context_refresh_failures.py`, `test_full_prompt_integrity.py`, the owning crate's test suite, and the lifecycle/recovery suites named in the owning domain maps.
+Executable specifications: the owning crate's test suite, `test_context_refresh_failures`, `test_full_prompt_integrity`, the owning crate's test suite, and the lifecycle/recovery suites named in the owning domain maps.
 
 **Necessity — Problem:** Retrieval misses were presented as knowledge invalidation; an untracked trusted date caused duplicate clock facts; global work feeds distracted ordinary workers and overlapped planned coordination.
 **Decision:** Keep no-match receipts off the model stream, recognize actual trusted clock bytes, and gate optional project pages with the existing coordinator binding before acquiring a cursor. Suppressed, deferred or truncated pages cannot advance the cursor. Existing scoped inbox and file-overlap delivery remain unchanged.
@@ -257,7 +257,7 @@ proof that a quoted marker had that authority in a request. Missing or evicted
 receipts stay unknown; stale hashes cannot suppress observed drift.
 
 To join a raw archive with its exported evidence, pass this JSON bundle to
-`inspect_context.py --wire` (the same shape works for both comparison inputs):
+`inspect_context --wire` (the same shape works for both comparison inputs):
 
 ```json
 {
@@ -289,12 +289,12 @@ Stage owners are directly discoverable:
 
 | Stages | Owner |
 |---|---|
-| Field projection through canonical messages | `llm/body/_build.py`, `tasks_pkg/wire_messages.py`; range operations in `llm_sanitize/lineage.py` |
+| Field projection through canonical messages | `llm/body/_build`, `tasks_pkg/wire_messages`; range operations in `llm_sanitize/lineage` |
 | Chat / Anthropic / Responses projection | The corresponding `llm/*outbound*` emitter |
-| Immutable request binding | `llm/request.py::seal_request` |
-| Snapshot content reduction | `tasks_pkg/round_evidence.py` (`snapshot_projection` losses do not alter provider evidence) |
-| Export validation and cache-record join | `context_composer/_lineage_inspection.py` |
-| Storage-only source-prefix encoding and replay | `tasks_pkg/snapshot_delta.py` |
+| Immutable request binding | `llm/request::seal_request` |
+| Snapshot content reduction | `tasks_pkg/round_evidence` (`snapshot_projection` losses do not alter provider evidence) |
+| Export validation and cache-record join | `context_composer/_lineage_inspection` |
+| Storage-only source-prefix encoding and replay | `tasks_pkg/snapshot_delta` |
 
 Comparison reuses `wire_fingerprint` for semantic, message-field and region
 evidence. It reports the common message prefix, first changed message/fields

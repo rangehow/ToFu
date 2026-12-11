@@ -1,6 +1,6 @@
 //! Credential owners on an injected session and binding
-//! (`tests/mcp_protocol/test_mcp_cred_health.py`,
-//! `test_mcp_online_docs_catalog.py` bridge cases): the probe carries the
+//! (`packages/tofu-mcp/tests`,
+//! `test_mcp_online_docs_catalog` bridge cases): the probe carries the
 //! oracle's `MCP_CRED_PROBE_TIMEOUT`, the re-probe interval gates the sweep, a
 //! disconnect drops the verdict, and the registry's reviewed reads fold into
 //! the installed catalog only at the catalog endpoint.
@@ -63,7 +63,7 @@ impl Connector for FakeConnector {
     }
 }
 
-/// Answers `mcp.registry_catalog` like `lib/mcp/rust_host.py`.
+/// Answers `mcp.registry_catalog` like `packages/tofu-mcp/src`.
 struct Catalog {
     kdocs_reads: Mutex<Vec<String>>,
 }

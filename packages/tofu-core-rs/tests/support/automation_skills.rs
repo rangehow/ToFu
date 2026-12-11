@@ -306,7 +306,9 @@ for await (const line of createInterface({input:process.stdin})) {
         .iter()
         .take(4)
         .collect::<Vec<_>>()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .zip(["First complete reference.", "Updated complete reference."])
     {
         let request = requests[0];

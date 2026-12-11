@@ -11,7 +11,7 @@
    and lives in the conversation-status strip directly above the composer
    (same in-flow host as the context gauge, inserted before #turnNav).
 
-   Contract: docs/contracts/API_CONTRACT.md §2.19 + routes/api_v1/activity.py. Both
+   Contract: docs/contracts/API_CONTRACT.md §2.19 + packages/tofu-front-rs/host/src/routes. Both
    lists are empty in the steady state — the chip is display:none then
    and the poll backs off to a slow idle cadence.
 

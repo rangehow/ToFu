@@ -236,7 +236,7 @@ fn verify_removal(root: PathBuf, connection: Value, foreign_connection: Value) {
             stored_turn["projection"]["attachments"][0]["attachmentId"],
             id
         );
-        assert_eq!(std::fs::read(&index_source(id)).unwrap(), text.as_bytes());
+        assert_eq!(std::fs::read(index_source(id)).unwrap(), text.as_bytes());
         let downloaded = get_source(source["sourceUrl"].as_str().unwrap());
         assert_eq!(downloaded.split_once("\r\n\r\n").unwrap().1, text);
     }

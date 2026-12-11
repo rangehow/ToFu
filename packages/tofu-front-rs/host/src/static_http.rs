@@ -1,6 +1,6 @@
 //! Conditional (`ETag`, `Last-Modified`, `If-None-Match`, `If-Modified-Since`)
 //! and byte-range (`Accept-Ranges`, `Range`, `If-Range`, `206`, `416`) static
-//! HTTP semantics matching `lib/static_serving.py` and RFC 9110.
+//! HTTP semantics matching `packages/tofu-front-rs/host/src/static_http.rs` and RFC 9110.
 //!
 //! Responsibility: deterministic validator computation (`"<mtime>-<size>-<adler32>"`),
 //! IMF-fixdate formatting/parsing, single byte-range resolution, and streaming
@@ -149,7 +149,7 @@ pub fn adler32(data: &[u8]) -> u32 {
     adler32_finish(adler32_update((1, 0), data))
 }
 
-/// Strong quoted ETag matching `lib/static_serving.py`:
+/// Strong quoted ETag matching `packages/tofu-front-rs/host/src/static_http.rs`:
 /// `"<int(mtime)>-<size>-<adler32>"`.
 pub fn format_etag(mtime_secs: i64, size: u64, checksum: u32) -> String {
     format!("\"{mtime_secs}-{size}-{checksum}\"")
@@ -354,7 +354,7 @@ pub fn if_modified_since_not_modified(headers: &HeaderMap, mtime_secs: i64) -> b
     parse_http_date(raw).is_some_and(|since_secs| mtime_secs <= since_secs)
 }
 
-/// RFC 9110 §13.1.5 and `lib/static_serving.py:if_range_allows`.
+/// RFC 9110 §13.1.5 and `packages/tofu-front-rs/host/src/static_http.rs`.
 ///
 /// Strong comparison only for ETags (weak `W/` ETags never match `If-Range`),
 /// and `mtime_secs <= date_secs` for HTTP-dates. Malformed values fail closed
@@ -398,7 +398,7 @@ fn parse_ascii_u64(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-/// Parse a single `Range: bytes=...` header matching `lib/static_serving.py`
+/// Parse a single `Range: bytes=...` header matching `packages/tofu-front-rs/host/src/static_http.rs`
 /// and RFC 9110 §14.1.2.
 pub fn parse_single_byte_range(raw: &str, total: u64) -> RangeOutcome {
     let trimmed = raw.trim();
@@ -409,7 +409,7 @@ pub fn parse_single_byte_range(raw: &str, total: u64) -> RangeOutcome {
         return RangeOutcome::Ignore;
     }
     let spec = spec.trim();
-    // Multi-range requests fall back to full 200 (mirrors lib/static_serving.py).
+    // Multi-range requests fall back to full 200 (mirrors packages/tofu-front-rs/host/src/static_http.rs).
     if spec.contains(',') {
         return RangeOutcome::Ignore;
     }
@@ -566,7 +566,7 @@ pub(crate) async fn serve_open_file_result(
         return Ok(not_modified_response(&etag, &last_modified, &options));
     }
 
-    // Single byte-range evaluation (RFC 9110 §14.1 & lib/static_serving.py).
+    // Single byte-range evaluation (RFC 9110 §14.1 & packages/tofu-front-rs/host/src/static_http.rs).
     if let Some(range_raw) = request_headers
         .get(RANGE)
         .and_then(|value| value.to_str().ok())

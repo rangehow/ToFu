@@ -5,7 +5,7 @@
 //! Standing invariants preserved (`docs/RUST_REWRITE_EVIDENCE.md`):
 //! - "Tool calls take no workspace lease; per-path mutex for one
 //!   read-modify-write, sorted, reentrant; calls in a round run in parallel"
-//!   (`lib/project_mod/file_edit_mutex.py`).
+//!   (`packages/tofu-project/src`).
 //! - "Atomic writers own the temp descriptor and close it in every path;
 //!   ENOENT during a racing replace on FUSE is not absence".
 
@@ -97,7 +97,7 @@ struct MutexEntry {
     waiters_and_holders: usize,
 }
 
-/// Process-local per-path sorted reentrant mutex (`lib/project_mod/file_edit_mutex.py`).
+/// Process-local per-path sorted reentrant mutex (`packages/tofu-project/src`).
 ///
 /// Entries live only while held or awaited, so idle workspaces consume zero
 /// resident memory. Acquiring multiple paths always sorts and deduplicates them

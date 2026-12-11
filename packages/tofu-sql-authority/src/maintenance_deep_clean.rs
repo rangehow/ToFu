@@ -1,6 +1,6 @@
 //! Native Rust implementation of `tofu-sql-authority deep-clean`
-//! (replaces `scripts/storage_deep_clean.py`, `offline_compaction_archive_maintenance.py`,
-//! `offline_task_result_maintenance.py`, and `offline_maintenance.py`).
+//! (replaces `packages/tofu-xtask/src`, `offline_compaction_archive_maintenance`,
+//! `offline_task_result_maintenance`, and `offline_maintenance`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -816,7 +816,7 @@ fn offline_maintenance_plan(compaction_plan: &Value) -> Value {
     if requires_physical_reclaim {
         if compaction_plan["verified_copy_capacity_ok"].as_bool().unwrap_or(false) {
             mode = "verified_copy";
-            let mut parts = vec!["python3 scripts/storage_deep_clean.py".to_owned(), "--offline".to_owned()];
+            let mut parts = vec!["tofu-sql-authority deep-clean".to_owned(), "--offline".to_owned()];
             if mirror_payload_bytes > 0 {
                 parts.push("--retire-legacy-conversation-mirrors".to_owned());
             }
@@ -831,7 +831,7 @@ fn offline_maintenance_plan(compaction_plan: &Value) -> Value {
         }
     } else if index_work {
         mode = "index_only";
-        command = "python3 scripts/storage_deep_clean.py --offline --no-vacuum --confirm".to_owned();
+        command = "tofu-sql-authority deep-clean --offline --no-vacuum --confirm".to_owned();
     }
 
     json!({
@@ -868,7 +868,7 @@ pub fn analyze(project_root: &Path, ttl_days: f64) -> Result<Value, StorageError
         for artifact in items {
             if let Some(name) = artifact["name"].as_str().map(ToOwned::to_owned) {
                 artifact["retire_command"] =
-                    json!(format!("python3 scripts/storage_deep_clean.py --retire-rollback {name} --confirm"));
+                    json!(format!("tofu-sql-authority deep-clean --retire-rollback {name} --confirm"));
                 excluded.insert(name);
             }
         }
@@ -940,7 +940,7 @@ pub fn analyze(project_root: &Path, ttl_days: f64) -> Result<Value, StorageError
         "table_presence": Value::Object(mirror_presence),
         "mode": if mirror_available { "explicit_offline_semantic_verification" } else { "not_applicable" },
         "command": if mirror_available {
-            "python3 scripts/storage_deep_clean.py --offline --retire-legacy-conversation-mirrors --confirm"
+            "tofu-sql-authority deep-clean --offline --retire-legacy-conversation-mirrors --confirm"
         } else { "" },
         "measured_payload_bytes": 0,
         "measurement_complete": false,

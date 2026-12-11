@@ -1,4 +1,4 @@
-//! Pure-domain engine helpers (port of `lib/motion_video/engine.py` pure sections).
+//! Pure-domain engine helpers (port of `packages/tofu-media-studio/src` pure sections).
 
 use std::collections::HashSet;
 use std::fs::File;

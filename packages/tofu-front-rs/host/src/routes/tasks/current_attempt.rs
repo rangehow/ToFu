@@ -10,7 +10,7 @@ pub(super) enum View {
 }
 
 pub(super) enum Read {
-    Snapshot(DurableSnapshot),
+    Snapshot(Box<DurableSnapshot>),
     Missing,
     Fallback,
 }
@@ -110,7 +110,7 @@ pub(super) async fn read(
         })
         .collect();
     let (retained_count, base_cursor, next_cursor) = read_event_bounds(routes, task_id).await?;
-    Ok(Read::Snapshot(DurableSnapshot {
+    Ok(Read::Snapshot(Box::new(DurableSnapshot {
         task_id: task_id.into(),
         user_id: owner,
         status: status.into(),
@@ -125,5 +125,5 @@ pub(super) async fn read(
         retained_count,
         base_cursor,
         next_cursor,
-    }))
+    })))
 }

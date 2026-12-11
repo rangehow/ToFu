@@ -1,4 +1,4 @@
-//! `turn_projection_cache.py`: bounded reconstructible cache of live Turn
+//! `turn_projection_cache`: bounded reconstructible cache of live Turn
 //! projection write baselines beside one backend.
 //!
 //! The database revision remains the authority: a miss, stale revision,

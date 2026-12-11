@@ -16,7 +16,7 @@
 // ═══════════════════════════════════════════════════════════════════
 
 // Known cache-break reason keys stamped by the backend
-// (lib/tasks_pkg/cache_tracking.detect_cache_break). The human-readable label
+// (packages/tofu-tasks/src/cache_tracking.detect_cache_break). The human-readable label
 // for each resolves at render time via t('finishInfo.cb.<key>') so it follows
 // the current UI language (zh/en). Membership in this Set is the "is this a
 // known flag key?" predicate used by _cacheBreakReason. server_side /
@@ -54,7 +54,7 @@ const _CACHE_CAUSE_PHRASES = [
   //    match BEFORE that short alias can mangle it. The legacy "most likely …
   //    shared cache pool" rows further down are kept only for old persisted
   //    rounds. FULL sentences precede their shorter substrings. Guarded by
-  //    tests/frontend/test_frontend_cache_verdict_render.py, which DERIVES these
+  //    frontend/src, which DERIVES these
   //    strings from the backend fn so any future drift turns the test red. ──
   // ── Inline-built verdicts (detect_cache_break returns these keys DIRECTLY,
   //    not via _resolve_break_cause, so they were previously missing from the
@@ -105,7 +105,7 @@ const _CACHE_CAUSE_PHRASES = [
   ['upstream API key', '上游 API key'],
   ['endpoint', 'endpoint（服务端点）'],
   // ── Byte-identical upstream-miss verdict (2026-07: byte-identical prefix NOT
-  //    read back — see lib/tasks_pkg/cache_tracking/_detect.py). Byte-identity
+  //    read back — see packages/tofu-tasks/src). Byte-identity
   //    proves the miss is NOT a client prefix change THIS round; it does NOT
   //    assert a confident cause (an ordinary gateway miss, a TTL boundary, or
   //    shared-pool contention are all possible). Most misses in this system
@@ -162,7 +162,7 @@ const _CACHE_CAUSE_PHRASES = [
   ['likely cause of the miss', '很可能就是本次未命中的原因'],
   ['changed: ', '改动: '],
   // ── Current cause strings (2026-06-23: stochastic server miss, verified
-  //    by identical-prompt live replay — see lib/tasks_pkg/cache_tracking.py) ──
+  //    by identical-prompt live replay — see packages/tofu-tasks/src) ──
   ['stochastic server-side cache miss (body re-billed; static prefix still cached) — a per-request gateway miss reproduced at <5min gaps with identical input',
    '服务端随机性缓存未命中（正文重新计费，静态前缀仍命中）——网关偶发的单次请求未命中，相同输入在 <5 分钟内复现'],
   ['prefix not reused — stochastic server-side cache miss or TTL expiry (prefix bytes unchanged)',
@@ -214,7 +214,7 @@ const _CACHE_CAUSE_PHRASES = [
 
 /** Resolve a backend cause string to the CURRENT UI language.
  *
- * The backend (lib/tasks_pkg/cache_tracking) emits the cause as free-form
+ * The backend (packages/tofu-tasks/src/cache_tracking) emits the cause as free-form
  * ENGLISH. On an English UI we therefore return it verbatim; on a Chinese UI
  * we substring-rewrite the known English fragments to their Chinese
  * equivalents (_CACHE_CAUSE_PHRASES). The phrase map is the 'zh' side of the
@@ -226,7 +226,7 @@ function _translateCacheCause(s) {
   // pack load leaves _i18nLang undefined and a BARE read throws here — the
   // exact ReferenceError that killed boot in production. 'zh' matches i18n.js's
   // own default, so the guarded path is behaviour-identical when the pack is
-  // present. Enforced by tests/test_i18n_pack_boot_floor.py.
+  // present. Enforced by packages/tofu-server/tests.
   const lang = (typeof _i18nLang !== 'undefined' && _i18nLang) ? _i18nLang : 'zh';
   if (lang !== 'zh') return out;  // English UI: backend string is already English
   for (const [en, zh] of _CACHE_CAUSE_PHRASES) {
@@ -242,7 +242,7 @@ const _CP_WARN_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24
 
 /** Render the human-readable cache-break reason for one round, or ''.
  *
- * Display-only: the backend (lib/tasks_pkg/cache_tracking) is the single
+ * Display-only: the backend (packages/tofu-tasks/src/cache_tracking) is the single
  * source of truth for the CAUSE. For keys that carry a descriptive value
  * (server_side / no_cache_reuse / prefix_mutation) we render that backend
  * cause VERBATIM (translated word-for-word) and do NOT prepend a fixed

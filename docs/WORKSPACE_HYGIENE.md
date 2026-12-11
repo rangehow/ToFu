@@ -32,7 +32,7 @@ runtime data and C/SQL assets consumed by Rust owners:
 - `lib/design_sys/` — design-system bibles;
 - `lib/motion_video/` — motion guide contracts and GSAP vendor asset;
 - `lib/site_packs/`, `lib/skills/`, `lib/repo_map/` — retained pack/skill metadata and license;
-- `lib/storage_authority_sql/` — PostgreSQL `tofu_worker_clock` C extension and SQL control files.
+- `packages/tofu-sql-authority/src/` — PostgreSQL `tofu_worker_clock` C extension and SQL control files.
 
 Do not delete these tracked assets, and do not add Python modules under `lib/`.
 

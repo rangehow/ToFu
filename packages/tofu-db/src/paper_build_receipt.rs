@@ -1,6 +1,6 @@
 //! Bounded receipt validation against the generated public paper-build schema.
 //! This interpreter accepts only the vocabulary certified by the generator;
-//! build-specific success and uniqueness rules match lib/paper/builds/contract.py.
+//! build-specific success and uniqueness rules match packages/tofu-paper/src.
 
 use std::io::{self, Write};
 use std::sync::OnceLock;

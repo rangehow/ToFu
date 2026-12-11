@@ -1,5 +1,5 @@
 //! Pre-request MCP catalog search with conversation-sticky native schemas
-//! (`lib/mcp/tool_search.py`, the Python oracle).
+//! (`packages/tofu-mcp/src`, the Python oracle).
 //!
 //! A content-addressed catalog index (term postings, risk-ordered fallback,
 //! phrase boosts), dependency/bundle expansion, and the per-scope selection
@@ -8,10 +8,10 @@
 //!
 //! Facts other owners keep come through host-to-binding calls
 //! (`callback.rs`): the index LRU capacity
-//! (`tool_search.index_capacity`, `lib/tools/resource_policy.py`) and
+//! (`tool_search.index_capacity`, `packages/tofu-core-rs/src/tools_catalog`) and
 //! the durable conversation wire (`mcp.declarations_get` /
-//! `mcp.declarations_freeze`, `lib/storage/mcp_declarations.py`). Task-only
-//! wires stay bounded process state, validated like `lib/mcp/declarations.py`.
+//! `mcp.declarations_freeze`, `packages/tofu-storage-client/src`). Task-only
+//! wires stay bounded process state, validated like `packages/tofu-mcp/src`.
 //!
 //! Text semantics are CPython's: `casefold`, `lower`, `\w` and `strip` come
 //! from `tofu_search_native::chars` (CPython 3.12 Unicode 15.0 tables).
@@ -36,9 +36,9 @@ pub const MAX_DEPENDENCY_DEPTH: usize = 8;
 pub const STATE_TTL_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 /// `_MAX_INLINE_STATE_KEY_CHARS`.
 const MAX_INLINE_STATE_KEY_CHARS: usize = 256;
-/// `lib/mcp/declarations.py` `MAX_DECLARATION_BYTES`.
+/// `packages/tofu-mcp/src` `MAX_DECLARATION_BYTES`.
 pub const MAX_DECLARATION_BYTES: usize = 256 * 1024;
-/// `lib/mcp/declarations.py` `MAX_DECLARATIONS`.
+/// `packages/tofu-mcp/src` `MAX_DECLARATIONS`.
 pub const MAX_DECLARATIONS: usize = 128;
 
 const READ_ONLY_RISKS: [&str; 4] = ["none", "read", "read-only", "readonly"];
@@ -123,12 +123,7 @@ pub fn py_int(value: &Value) -> Option<i64> {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use tofu_bytes_util::sha256_hex;
 
 /// `str(value or '')`.
 fn str_or_empty(value: Option<&Value>) -> String {
@@ -775,7 +770,7 @@ fn declaration_error(message: &str) -> CallError {
     CallError::Error(format!("MCPDeclarationError: {message}"))
 }
 
-/// `lib/mcp/declarations.py` `validate_definitions`.
+/// `packages/tofu-mcp/src` `validate_definitions`.
 pub fn validate_definitions(definitions: &Value) -> Result<Vec<Value>, CallError> {
     let Some(list) = definitions
         .as_array()

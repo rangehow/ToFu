@@ -151,7 +151,7 @@ fn integer(value: &Value) -> i64 {
     value.as_i64().expect("contract integer")
 }
 
-/// `lib/agent_core/storage_errors.py::ERROR_CODES` (the stable taxonomy) plus
+/// `packages/tofu-core-rs/src` (the stable taxonomy) plus
 /// the tool-result query failures it derives from its contract.
 const STABLE_ERROR_CODES: &[&str] = &[
     "database_not_found",
@@ -284,7 +284,7 @@ fn build() -> Contract {
     private_conversation_setting_keys.insert(text(
         &lifecycle["conversationExecutionWitness"]["configKey"],
     ));
-    // lib/conversation_sync/settings_policy.py private wire slots:
+    // packages/tofu-conversation-sync/src private wire slots:
     // the durable declaration and wire-baseline stores have no public contract field.
     private_conversation_setting_keys.insert("_mcpWireDeclarations".to_owned());
     private_conversation_setting_keys.insert("_toolWireBaseline".to_owned());
@@ -326,113 +326,6 @@ fn build() -> Contract {
 pub fn contract() -> &'static Contract {
     static CONTRACT: OnceLock<Contract> = OnceLock::new();
     CONTRACT.get_or_init(build)
-}
-
-#[cfg(test)]
-#[path = "../../tofu-db/src/generated_worker_control.rs"]
-mod native_worker_control;
-
-#[cfg(test)]
-#[path = "../../tofu-db/src/generated_checkpoint_transport.rs"]
-mod native_checkpoint;
-
-#[cfg(test)]
-mod contract_tests {
-    use super::*;
-    use tofu_contracts::generated_storage_operations::{
-        StorageOperationKind, STORAGE_OPERATIONS as NATIVE_OPERATIONS, STORAGE_SCHEMA_VERSION,
-    };
-    use tofu_contracts::generated_storage_v2 as native_wire;
-
-    #[test]
-    fn storage_wire_derivations_match_the_native_authority() {
-        let contract = contract();
-        assert_eq!(
-            contract.max_commit_notice_keys,
-            native_wire::MAX_COMMIT_NOTICE_KEYS
-        );
-        assert_eq!(
-            contract.max_commit_notice_key_bytes,
-            native_wire::MAX_COMMIT_NOTICE_KEY_BYTES
-        );
-        assert_eq!(
-            contract.committed_events_contract,
-            native_wire::COMMITTED_EVENTS_CONTRACT
-        );
-        assert_eq!(
-            contract.commit_notice_contract,
-            native_wire::COMMIT_NOTICE_CONTRACT
-        );
-        assert_eq!(contract.storage_schema_version, STORAGE_SCHEMA_VERSION);
-        assert_eq!(
-            contract.worker_watch_operation,
-            native_worker_control::WATCH_OPERATION
-        );
-        assert_eq!(
-            parse(WORKER_CONTROL)["format"],
-            native_worker_control::FORMAT
-        );
-        assert_eq!(
-            contract.conversation_watch_operation,
-            native_worker_control::CONVERSATION_WATCH_OPERATION
-        );
-        assert_eq!(
-            parse(CONVERSATION_CONTROL)["format"],
-            native_worker_control::CONVERSATION_FORMAT
-        );
-        assert_eq!(
-            contract.checkpoint_transport_format,
-            native_checkpoint::FORMAT
-        );
-        assert_eq!(
-            contract.checkpoint_capabilities_operation,
-            native_checkpoint::CAPABILITIES
-        );
-        assert_eq!(
-            contract.checkpoint_control_operation,
-            native_checkpoint::CONTROL
-        );
-
-        let checkpoint = parse(CHECKPOINT_CONTROL);
-        let mut operations = BTreeSet::new();
-        for operation in &contract.checkpoint_operations {
-            assert!(operations.insert(operation), "duplicate {operation}");
-            assert_eq!(
-                checkpoint["$defs"][operation]["properties"]["format"]["const"],
-                contract.checkpoint_format,
-                "{operation}"
-            );
-        }
-    }
-
-    #[test]
-    fn application_catalog_matches_native_operation_metadata() {
-        let contract = contract();
-        assert_eq!(contract.operations.len(), NATIVE_OPERATIONS.len() + 3);
-        for native in NATIVE_OPERATIONS {
-            let application = &contract.operations[native.name];
-            let kind = match native.kind {
-                StorageOperationKind::Query => OperationKind::Query,
-                StorageOperationKind::Command => OperationKind::Command,
-                StorageOperationKind::Maintenance => OperationKind::Maintenance,
-            };
-            assert_eq!(application.kind, kind, "{}", native.name);
-            assert_eq!(
-                application.receipt_required, native.receipt_required,
-                "{}",
-                native.name
-            );
-        }
-        assert_eq!(
-            NATIVE_OPERATIONS.len(),
-            parse(STORAGE_OPERATIONS)["operationCount"]
-                .as_u64()
-                .unwrap() as usize
-        );
-        for name in ["system.health", "system.metrics", "system.backup"] {
-            assert!(contract.operations.contains_key(name));
-        }
-    }
 }
 
 /// Owner-scoped native paper build task records.
@@ -656,4 +549,111 @@ fn pack_trading_row_key(prefix: &str, packed: &[u8]) -> Option<String> {
     let key = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(packed));
     // Retained plugin manifest primary key limit.
     (key.len() <= 512).then_some(key)
+}
+
+#[cfg(test)]
+#[path = "../../tofu-db/src/generated_worker_control.rs"]
+mod native_worker_control;
+
+#[cfg(test)]
+#[path = "../../tofu-db/src/generated_checkpoint_transport.rs"]
+mod native_checkpoint;
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use tofu_contracts::generated_storage_operations::{
+        StorageOperationKind, STORAGE_OPERATIONS as NATIVE_OPERATIONS, STORAGE_SCHEMA_VERSION,
+    };
+    use tofu_contracts::generated_storage_v2 as native_wire;
+
+    #[test]
+    fn storage_wire_derivations_match_the_native_authority() {
+        let contract = contract();
+        assert_eq!(
+            contract.max_commit_notice_keys,
+            native_wire::MAX_COMMIT_NOTICE_KEYS
+        );
+        assert_eq!(
+            contract.max_commit_notice_key_bytes,
+            native_wire::MAX_COMMIT_NOTICE_KEY_BYTES
+        );
+        assert_eq!(
+            contract.committed_events_contract,
+            native_wire::COMMITTED_EVENTS_CONTRACT
+        );
+        assert_eq!(
+            contract.commit_notice_contract,
+            native_wire::COMMIT_NOTICE_CONTRACT
+        );
+        assert_eq!(contract.storage_schema_version, STORAGE_SCHEMA_VERSION);
+        assert_eq!(
+            contract.worker_watch_operation,
+            native_worker_control::WATCH_OPERATION
+        );
+        assert_eq!(
+            parse(WORKER_CONTROL)["format"],
+            native_worker_control::FORMAT
+        );
+        assert_eq!(
+            contract.conversation_watch_operation,
+            native_worker_control::CONVERSATION_WATCH_OPERATION
+        );
+        assert_eq!(
+            parse(CONVERSATION_CONTROL)["format"],
+            native_worker_control::CONVERSATION_FORMAT
+        );
+        assert_eq!(
+            contract.checkpoint_transport_format,
+            native_checkpoint::FORMAT
+        );
+        assert_eq!(
+            contract.checkpoint_capabilities_operation,
+            native_checkpoint::CAPABILITIES
+        );
+        assert_eq!(
+            contract.checkpoint_control_operation,
+            native_checkpoint::CONTROL
+        );
+
+        let checkpoint = parse(CHECKPOINT_CONTROL);
+        let mut operations = BTreeSet::new();
+        for operation in &contract.checkpoint_operations {
+            assert!(operations.insert(operation), "duplicate {operation}");
+            assert_eq!(
+                checkpoint["$defs"][operation]["properties"]["format"]["const"],
+                contract.checkpoint_format,
+                "{operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn application_catalog_matches_native_operation_metadata() {
+        let contract = contract();
+        assert_eq!(contract.operations.len(), NATIVE_OPERATIONS.len() + 3);
+        for native in NATIVE_OPERATIONS {
+            let application = &contract.operations[native.name];
+            let kind = match native.kind {
+                StorageOperationKind::Query => OperationKind::Query,
+                StorageOperationKind::Command => OperationKind::Command,
+                StorageOperationKind::Maintenance => OperationKind::Maintenance,
+            };
+            assert_eq!(application.kind, kind, "{}", native.name);
+            assert_eq!(
+                application.receipt_required, native.receipt_required,
+                "{}",
+                native.name
+            );
+        }
+        assert_eq!(
+            NATIVE_OPERATIONS.len(),
+            parse(STORAGE_OPERATIONS)["operationCount"]
+                .as_u64()
+                .unwrap() as usize
+        );
+        for name in ["system.health", "system.metrics", "system.backup"] {
+            assert!(contract.operations.contains_key(name));
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! Pure-Rust workspace binding, managed repository discovery, worktree registry,
 //! verification index, file receipts, delivery acceptance, and stale residue helpers
-//! (`workspace_binding.py`, `managed_repository_discovery.py`, `worktree_registry.py`,
-//!  `verification_index.py`, `receipts.py`, `delivery_acceptance.py`, `stale_residue.py`).
+//! (`workspace_binding`, `managed_repository_discovery`, `worktree_registry`,
+//!  `verification_index`, `receipts`, `delivery_acceptance`, `stale_residue`).
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -17,7 +17,7 @@ use crate::error::{ProjectError, ProjectResult};
 use crate::shlex_compat;
 
 // ═══════════════════════════════════════════════════════
-//  Workspace Binding (`workspace_binding.py`)
+//  Workspace Binding (`workspace_binding`)
 // ═══════════════════════════════════════════════════════
 
 const BINDING_SCHEMA_VERSION: i64 = 1;
@@ -305,7 +305,7 @@ pub fn binding_clear_path_bindings(canonical: &str, root: &str, home: Option<&st
 }
 
 // ═══════════════════════════════════════════════════════
-//  Worktree Registry (`worktree_registry.py`)
+//  Worktree Registry (`worktree_registry`)
 // ═══════════════════════════════════════════════════════
 
 const DOT_GIT: &str = "/.git";
@@ -438,7 +438,7 @@ pub fn wt_worktree_with_branch(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Managed Repository Discovery (`managed_repository_discovery.py`)
+//  Managed Repository Discovery (`managed_repository_discovery`)
 // ═══════════════════════════════════════════════════════
 
 const DISCOVERY_KINDS: &[&str] = &[
@@ -722,7 +722,7 @@ pub fn disc_project_shares(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Verification Index (`verification_index.py`)
+//  Verification Index (`verification_index`)
 // ═══════════════════════════════════════════════════════
 
 const TEST_DIRECTORY: &str = "tests";
@@ -975,7 +975,7 @@ pub fn vi_publish_cache(path: &str, payload: &Value) -> String {
 }
 
 // ═══════════════════════════════════════════════════════
-//  File Receipts (`receipts.py`)
+//  File Receipts (`receipts`)
 // ═══════════════════════════════════════════════════════
 
 fn drive_re() -> &'static Regex {
@@ -1178,7 +1178,7 @@ pub fn receipt_merge_file_changes(groups: &[Vec<Value>]) -> Vec<Value> {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Delivery Acceptance (`delivery_acceptance.py`)
+//  Delivery Acceptance (`delivery_acceptance`)
 // ═══════════════════════════════════════════════════════
 
 pub fn da_command_digest(command: &str) -> String {
@@ -1349,7 +1349,7 @@ pub fn da_project_acceptance(row: &Value, current_command: Option<&str>) -> Valu
 }
 
 // ═══════════════════════════════════════════════════════
-//  Stale Residue Parsers (`stale_residue.py`)
+//  Stale Residue Parsers (`stale_residue`)
 // ═══════════════════════════════════════════════════════
 
 pub fn sr_parse_head_entry(stdout: &str, path: &str) -> Option<Value> {

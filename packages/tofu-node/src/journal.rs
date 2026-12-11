@@ -1,6 +1,6 @@
 //! Node call journal: a side-effecting command id runs at most once on this node.
 //!
-//! Port of `lib/desktop_agent/_journal.py`, on the same directory
+//! Port of `packages/tofu-node/src`, on the same directory
 //! (`<config path without extension>.calls`) and record format. Before a
 //! command whose tier is not read/control starts, the node writes `started`
 //! for its id; on completion it writes the outcome (Codex/egress retain only a

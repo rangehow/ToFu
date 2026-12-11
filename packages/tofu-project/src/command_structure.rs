@@ -1,7 +1,7 @@
 //! Pure, bounded shell structure parser, control-flow grouper, and command-text
 //! rewrite region extractor.
 //!
-//! Pure-Rust port of `lib/project_mod/command_structure.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 //! All offsets and ranges are Unicode scalar (Python `str` character) indices.
 
 use serde::{Deserialize, Serialize};
@@ -310,7 +310,7 @@ enum Closer {
 // Mirror Python's shared reference to Heredoc via pool indices during lexing,
 // of each `script()` / `_nested_script()`!
 // Wait: because heredocs opened inside a substitution close at the ENCLOSING line's
-// newline (lines 992-994 of command_structure.py), keeping a single `heredoc_pool: Vec<Heredoc>`
+// newline (lines 992-994 of command_structure), keeping a single `heredoc_pool: Vec<Heredoc>`
 // across the whole parse (or returning pool indices then patching them after lexing)
 // handles cross-substitution heredocs 100% identically to Python's object references!
 

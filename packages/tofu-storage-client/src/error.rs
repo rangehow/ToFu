@@ -1,4 +1,4 @@
-//! The stable storage failure taxonomy (`lib/agent_core/storage_errors.py`).
+//! The stable storage failure taxonomy (`packages/tofu-core-rs/src`).
 
 use std::fmt;
 
@@ -119,7 +119,7 @@ impl std::error::Error for StorageError {}
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
-/// Availability-class retries escalate from this base (`v2_client.py`
+/// Availability-class retries escalate from this base (`v2_client`
 /// `_AVAILABILITY_BACKOFF_BASE_S`); load shedding uses it as its first hint.
 pub(crate) const AVAILABILITY_BACKOFF_BASE_MS: u64 = 500;
 

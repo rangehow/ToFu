@@ -1,4 +1,4 @@
-//! Lead deliverables projection (`lib/conversations/lead_deliverables.py`).
+//! Lead deliverables projection (`packages/tofu-front-rs/host/src/routes/conversations.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;

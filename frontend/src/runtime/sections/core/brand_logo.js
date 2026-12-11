@@ -23,7 +23,7 @@
    So: do NOT reintroduce a skin list, a Settings picker, or a localStorage
    preference here. Judging brand art still requires seeing it in place — but
    the way to do that is to swap the shipped asset behind a bumped LOGO_VER
-   on a branch, not to ship a wardrobe to users. tests/mcp_protocol/test_brand_mascot_single.py
+   on a branch, not to ship a wardrobe to users. packages/tofu-mcp/tests
    holds this as a ratchet: the module must resolve exactly one URL.
 
    Every render site MUST go through brandLogoImgAttrs() (or, for the two
@@ -38,7 +38,7 @@
 (function () {
   /* Bump on every change to the mascot art (defeats the 24h icon cache).
    * index.html's two static tags carry this same token — keep them in sync;
-   * tests/mcp_protocol/test_brand_mascot_single.py asserts they match. */
+   * packages/tofu-mcp/tests asserts they match. */
   var LOGO_VER = '20260729a';
 
   /* The one shipped mascot. */

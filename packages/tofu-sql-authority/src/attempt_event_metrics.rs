@@ -1,5 +1,5 @@
 //! Process-lifetime attempt-event write counters
-//! (`operations_pkg/_turns_core.py::_attempt_event_metrics`), reported as
+//! (`operations_pkg/_turns_core::_attempt_event_metrics`), reported as
 //! `system.metrics.attempt_events`. Like Python, observations are process
 //! counters: a rolled-back transaction still counted its attempted write.
 

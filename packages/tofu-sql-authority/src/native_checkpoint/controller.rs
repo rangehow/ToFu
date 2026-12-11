@@ -1,6 +1,6 @@
 //! Synchronous C ABI v3 controller with active-call condvar teardown barrier,
 //! thread-local reentrancy refusal, and `extern "C"` callback trampolines
-//! (`lib/storage_authority_sql/native_checkpoint.py`).
+//! (`packages/tofu-sql-authority/src`).
 
 use std::cell::RefCell;
 use std::ffi::c_void;

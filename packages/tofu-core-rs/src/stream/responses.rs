@@ -1,6 +1,6 @@
-//! `lib/llm/responses_outbound/_sse.py` `ResponsesSSETranslator`: Responses
+//! `packages/tofu-core-rs/src/engine` `ResponsesSSETranslator`: Responses
 //! API events → OpenAI chat chunks, including readable reasoning
-//! (`_reasoning.py`), tool callers, multi-agent attribution and the
+//! (`_reasoning`), tool callers, multi-agent attribution and the
 //! `program_output` follow-up marker. The opaque replay sidecar
 //! (`response_items`, encrypted reasoning) is not projected.
 

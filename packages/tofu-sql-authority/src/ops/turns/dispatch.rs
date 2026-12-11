@@ -1,7 +1,7 @@
-//! `operations_pkg/_worker_dispatch.py::_turn_attempt_dispatch_worker` with
+//! `operations_pkg/_worker_dispatch::_turn_attempt_dispatch_worker` with
 //! private ports of `_worker_jobs._worker_job_enqueue{,_owned}`,
 //! `_job_row`/`_job_document` (shared owner: worker_jobs) and
-//! `lib/identity.py::PrincipalContext` (shared owner: identity).
+//! `packages/tofu-front-rs/host/src/auth.rs` (shared owner: identity).
 
 use std::collections::BTreeSet;
 
@@ -23,7 +23,7 @@ const MAX_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
 const RESERVED_TASK_KINDS: &[&str] = &["automation-clock", "automation-run", "automation-event"];
 const WORKER_JOB_COLUMNS: &str = "task_id, user_id, tenant_id, task_kind, payload_json, idempotency_key, request_digest, status, priority, available_at_ms, claim_owner, lease_deadline_ms, lease_authority_epoch, fencing_token, attempt_no, heartbeat_at_ms, cancel_sequence, wake_sequence, cancel_requested_at_ms, cancel_reason, replay_cursor, result_ref, error_json, created_at_ms, updated_at_ms, terminal_at_ms";
 
-// ── lib/identity.py::PrincipalContext ────────────────────────────────────
+// ── packages/tofu-front-rs/host/src/auth.rs ────────────────────────────────────
 
 struct Principal {
     kind: String,
@@ -147,7 +147,7 @@ fn parse_dispatch_principal(raw: &Value, owner: i64) -> OpResult<Principal> {
     Ok(principal)
 }
 
-// ── _worker_jobs.py (private copies) ─────────────────────────────────────
+// ── _worker_jobs (private copies) ─────────────────────────────────────
 
 fn column_str(value: &SqlValue) -> String {
     match value {
@@ -294,7 +294,7 @@ fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     Ok(json!({"created": true, "job": job_document(&created)?}))
 }
 
-// ── _worker_dispatch.py ──────────────────────────────────────────────────
+// ── _worker_dispatch ──────────────────────────────────────────────────
 
 /// `_turn_attempt_dispatch_worker`.
 pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

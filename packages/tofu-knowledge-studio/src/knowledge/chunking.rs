@@ -1,6 +1,6 @@
 //! Structure-aware document chunking for the local knowledge base.
 //!
-//! Pure-Rust parity port of `lib/knowledge/chunking.py`.
+//! Pure-Rust parity port of `packages/tofu-knowledge-studio/src`.
 
 use crate::error::StudioResult;
 use crate::util::char_suffix;

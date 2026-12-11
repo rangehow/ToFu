@@ -1,4 +1,4 @@
-//! Paper library (bookshelf) operations (`operations_pkg/_papers.py`).
+//! Paper library (bookshelf) operations (`operations_pkg/_papers`).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

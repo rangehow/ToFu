@@ -7,12 +7,12 @@ requires_tools: [produce_research, produce_slides, run_command, read_files]
 # End-to-End Research, Paper, Simulated Review & Slides Pipeline
 
 Authority: `docs/DOCUMENT_PIPELINE.md` and `docs/MECHANISM_ARCHITECTURE.md` in
-the Tofu repository. Code: `lib/longform/documents/` and
-`scripts/document_pipeline.py`.
+the Tofu repository. Code: `packages/tofu-research/src/research/`,
+`packages/tofu-paper/`, and `packages/tofu-media-studio/`.
 
 ## Prerequisites
 
-- Tofu repository root (`TOFU`, holding `scripts/document_pipeline.py`) and the
+- Tofu repository root (`TOFU`) and the
   running Tofu server (`http://127.0.0.1:15000/v1/chat/completions`).
 - TeX Live (`latexmk`, `pdflatex`, `pgfplots`, `natbib`) and poppler
   (`pdftotext`, `pdffonts`, `pdfimages`, `pdftoppm`).
@@ -26,13 +26,8 @@ the Tofu repository. Code: `lib/longform/documents/` and
 
 Run `produce_research` (via `search_tools("produce_research")` + `execute_tools`)
 to harvest papers, map open gaps, and score novel hypotheses, then initialize
-the paper directory deterministically:
-
-```bash
-cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py from-research \
-  <research_output.json> --out <paper_dir> --venue acl --paper-type long \
-  --writer-model deepseek-v4.1-flash-1017 --judge-model gpt-5.5
-```
+the paper directory deterministically through the native paper/research pipeline
+(`packages/tofu-research/src/research/` + `packages/tofu-paper/`):
 
 This creates validated `direction.json` (`tofu.research-direction/v1`),
 canonical author-year `references.bib`, `survey.md`, and `document_brief.json`
@@ -42,31 +37,23 @@ canonical author-year `references.bib`, `survey.md`, and `document_brief.json`
 
 Record verified experiment measurements in `<paper_dir>/results/summary.json`
 and/or numeric CSVs (`results/*.csv`), then compile publication-grade
-pure-vector TikZ/pgfplots figures (+ 200-DPI PNG previews & PDF font/vector QA):
-
-```bash
-cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py generate-figures <paper_dir>
-```
+pure-vector TikZ/pgfplots figures (+ 200-DPI PNG previews & PDF font/vector QA)
+using the paper build tools (`packages/tofu-paper/`).
 
 Register each figure (`label`, `file`, `caption`, `supports`) and each sourced
 fact in `<paper_dir>/dossier.json`.
 
 ### 3. CCF-A Venue Verification (`venues` / `check-venue`)
 
-```bash
-cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py venues
-cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py check-venue <edition>
-```
+Verify venue template pins and conformance via the paper build venue registry in
+`packages/tofu-paper/` (`venues` / `check-venue` checks).
 
 ### 4. 11-Stage Paper Writing, Monotonic Revision & Delivery (`run`)
 
-For a fresh paper from `dossier.json` (or an existing LaTeX draft with
-`--draft main.tex`):
-
-```bash
-cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py run <paper_dir> \
-  [--draft main.tex] --writer-model deepseek-v4.1-flash-1017
-```
+Run the 11-stage paper writing, monotonic revision, and delivery graph
+(`packages/tofu-research/src/research/` and `packages/tofu-paper/`) from
+`<paper_dir>/dossier.json` (or an existing LaTeX draft `main.tex`), specifying
+distinct writer and judge models:
 
 Key protections active for small and frontier writers alike:
 - `draft.latex-syntax` catches unescaped `%`/`_` and unbalanced braces/environments before compile, with instant per-section micro-repair (`draft-fix:*` / `revise-fix:*`).
@@ -83,12 +70,8 @@ Exit codes: `0` delivered (`<paper_dir>/delivered/`); `2` stage gate refused
 
 Run a 3-specialist Program Committee (Technical Soundness & Experiments,
 Novelty & Positioning, Clarity & Visual Presentation inspecting rendered PDF
-page PNGs) + Senior Area Chair meta-review across top frontier models:
-
-```bash
-cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py simulate-review \
-  <paper_dir> --venue "ACL 2026" --models gpt-5.5,gpt-6.1-sol
-```
+page PNGs) + Senior Area Chair meta-review across top frontier models through
+the review stage in `packages/tofu-research/src/research/`.
 
 Writes `simulated_pc_review.json` and `simulated_pc_review.md` with consensus
 decision, per-reviewer scores, fatal flaws, and prioritized revision actions.
@@ -97,12 +80,7 @@ decision, per-reviewer scores, fatal flaws, and prioritized revision actions.
 
 Convert the delivered paper and rendered figure PNGs into verbatim evidence
 cards and build a native editable conference PPTX (`conference_talk.pptx`) via
-ToFu's slide engine:
-
-```bash
-cd "$TOFU" && .venv/bin/python3 scripts/document_pipeline.py slides <paper_dir> \
-  --lang en --max-pages 10 --style academic
-```
+ToFu's slide tool (`produce_slides`, backed by `packages/tofu-media-studio/`).
 
 ### Diagnostics
 

@@ -250,7 +250,7 @@ function _composerImageStillPending(image) {
 }
 /**
  * Client-side image pre-shrink. Downscales only when the image exceeds the
- * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in routes/upload.py, delivered via
+ * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in packages/tofu-front-rs/host/src/routes, delivered via
  * /api/server-config as runtimeScope._uploadShrinkPolicy). An image already
  * within the cap is sent as its exact source bytes: a canvas re-encode at the
  * same dimensions would add a lossy generation (and PNG screenshots would be
@@ -265,7 +265,7 @@ function _composerImageStillPending(image) {
  */
 function compressImage(file, userMaxWidth) {
   // ── Resolve policy from server, with safe fallbacks that match the backend
-  //    defaults in routes/upload.py. If the /api/server-config request hasn't
+  //    defaults in packages/tofu-front-rs/host/src/routes. If the /api/server-config request hasn't
   //    returned yet, these fallbacks keep us consistent instead of guessing. ──
   const policy = (typeof window !== 'undefined' && runtimeScope._uploadShrinkPolicy) || {};
   const SRV_MAX_PX    = policy.max_long_side_px  || 2048;   // MAX_UPLOAD_LONG_SIDE_PX

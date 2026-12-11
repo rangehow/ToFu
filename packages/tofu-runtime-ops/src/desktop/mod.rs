@@ -1,4 +1,4 @@
-//! Pure-Rust domain operations for `lib/desktop/`.
+//! Pure-Rust domain operations for `packages/tofu-front-rs/host/src/desktop_domain/`.
 
 pub mod adapter;
 pub mod bridge;

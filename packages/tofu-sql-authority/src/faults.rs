@@ -1,4 +1,4 @@
-//! Explicit fault points for isolated certification processes (`faults.py`).
+//! Explicit fault points for isolated certification processes (`faults`).
 //! Disabled unless `TOFU_STORAGE_ENABLE_FAULT_INJECTION=1`; each point named
 //! in `TOFU_STORAGE_FAULT_ONCE` raises exactly once per process.
 

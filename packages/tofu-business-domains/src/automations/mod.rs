@@ -1,4 +1,4 @@
-//! Pure-Rust Automations domain (`lib/automations/**`).
+//! Pure-Rust Automations domain (`packages/tofu-business-domains/src/automations/**`).
 //!
 //! Embeds the 4 canonical automation contracts directly (`automation_v1.schema.json`,
 //! `automation_storage_v1.schema.json`, `automation_actions_v1.json`,

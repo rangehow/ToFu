@@ -348,7 +348,7 @@ function _reflowToolbar() {
    * composer at ~1178px under an 820px message column, i.e. an input box
    * visibly wider than the text it belongs to. Measured desync in every
    * roomy state before this changed; guarded by the composer-alignment
-   * assertion in tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+   * assertion in packages/tofu-turn-lifecycle/tests. */
   let readingFloor = 820;
   const chatInner = document.querySelector('.chat-inner');
   if (chatInner) {
@@ -408,7 +408,7 @@ if (document.fonts && document.fonts.ready) {
  * every pixel beyond measure+avatar+gap up to a cap, and squeezes below its
  * 232px floor before the text measure may drop under its 700px floor. The
  * constants mirror the .chat-inner grant comment in 01-shell-navigation.css
- * and the derived floor in tests/turn_lifecycle/test_turn_ctx_rail_geometry.py. */
+ * and the derived floor in packages/tofu-turn-lifecycle/tests. */
 const _RAIL_MIN_PANE = 1056;
 const _RAIL_GAP = 24;
 const _RAIL_CAP = 480;
@@ -827,7 +827,7 @@ function captureActiveConversationSettings() {
   conv.codeExecEnabled = !!codeExecEnabled;
   conv.browserEnabled = !!browserEnabled;
   /* Device tools are the Home's decision (Devices page: Home ceiling ∩ device switch;
-   * lib/conv_config/_resolve.py), never a per-conversation browser switch. */
+   * packages/tofu-front-rs/host/src/routes/conversations.rs), never a per-conversation browser switch. */
   conv.memoryEnabled = !!memoryEnabled;
   conv.schedulerEnabled = !!schedulerEnabled;
   conv.autopilotEnabled = !!autopilotEnabled;

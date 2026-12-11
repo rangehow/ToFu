@@ -71,7 +71,7 @@
   --conversation-leading-prose:1.65;
   --conversation-leading-compact:1.5;
   /* Shared measure for shell, composer, prose and rails; the reading contract
-     keeps it within 700–800px (tests/visual/test_visual_conversation_reading.py). */
+     keeps it within 700–800px (frontend/src/conversation/). */
   --conversation-reading-measure:800px;
   /* Mixed chronology: shared process row, label column and evidence inset.
      Content order stays in the Surface; these tokens only set reading geometry. */

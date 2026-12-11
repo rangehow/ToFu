@@ -1,7 +1,7 @@
 //! Pure conflict resolution math for append-only files, same-place insertions,
 //! and agreeing edits during serialized project landings.
 //!
-//! Pure-Rust port of `lib/project_mod/insertion_conflicts.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 
 use std::collections::{BTreeMap, HashMap};
 

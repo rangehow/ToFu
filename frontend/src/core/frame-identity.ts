@@ -4,7 +4,7 @@
  * Responsibility: compare an explicitly supplied authenticated local owner
  * with a frame owner, and narrow unknown push payloads to the declared
  * contract (`ContractedPushFrame`, generated from the PushFrameSpec registry
- * in lib/agent_core/events.py). Entry points: `frameBelongsToOwner`,
+ * in packages/tofu-core-rs/src). Entry points: `frameBelongsToOwner`,
  * `isContractedPushFrame`, `narrowConvCatalogFrame`,
  * `narrowFoldersChangedFrame`, `narrowModelRoutingChangedFrame`.
  * Dependencies: the generated event contract

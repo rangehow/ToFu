@@ -1,5 +1,5 @@
 //! The retired progressive MCP wrappers' search and call helpers
-//! (`lib/mcp/progressive.py`, the Python oracle): `search_mcp_tools` ranks
+//! (`packages/tofu-mcp/src`, the Python oracle): `search_mcp_tools` ranks
 //! enabled definitions and returns bounded schema-rich JSON;
 //! `call_mcp_read_tool` / `call_mcp_write_tool` check the tool's read-only
 //! class before calling it. MCP tools are search-only now; these remain for

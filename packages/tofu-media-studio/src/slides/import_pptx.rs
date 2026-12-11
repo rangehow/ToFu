@@ -1,4 +1,4 @@
-//! Pure-Rust PPTX → PPTD importer & geometry inspector (`lib/slides/import_pptx.py`).
+//! Pure-Rust PPTX → PPTD importer & geometry inspector (`packages/tofu-media-studio/src`).
 //!
 //! Reads OOXML packages directly via `super::ooxml` (bounded ZIP + strict XML,
 //! zero `python-pptx` / `lxml`), extracts theme palette/fonts, text boxes with

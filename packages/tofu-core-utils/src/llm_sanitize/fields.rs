@@ -1,4 +1,4 @@
-//! API field filtering helpers (`lib/llm_sanitize/_fields.py`).
+//! API field filtering helpers (`packages/tofu-core-utils/src/llm_sanitize`).
 
 use std::collections::BTreeSet;
 

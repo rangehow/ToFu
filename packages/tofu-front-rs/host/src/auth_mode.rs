@@ -1,5 +1,5 @@
-//! Auth mode and open-mode peer policy, ported from `lib/auth_mode.py` and
-//! `routes/api_v1/auth.py`.
+//! Auth mode and open-mode peer policy, ported from `packages/tofu-front-rs/host/src/auth_mode.rs` and
+//! `packages/tofu-front-rs/host/src/routes`.
 //!
 //! The gate must follow the running application's mode, not a host-local
 //! default: `open` synthesizes a local-admin principal for loopback peers,
@@ -18,7 +18,7 @@ pub enum AuthMode {
     MultiUser,
 }
 
-/// Resolved auth-mode state, matching `lib/auth_mode.py:AuthModeState`.
+/// Resolved auth-mode state, matching `packages/tofu-front-rs/host/src/auth_mode.rs`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuthModeState {
     pub mode: AuthMode,
@@ -52,7 +52,7 @@ impl AuthMode {
         Self::current_state().mode
     }
 
-    /// Resolve the full auth-mode state (`lib/auth_mode.py:_resolve`).
+    /// Resolve the full auth-mode state (`packages/tofu-front-rs/host/src/auth_mode.rs`).
     pub fn current_state() -> AuthModeState {
         if let Ok(value) = std::env::var("TOFU_AUTH_MODE") {
             if let Some(mode) = Self::parse(&value) {
@@ -115,7 +115,7 @@ fn dir_is_populated(path: &std::path::Path) -> bool {
         .is_some()
 }
 
-/// Mirror `runtime_path_policy.py:resolve_runtime_base` + `lib/runtime/runtime_paths.py:data_root`.
+/// Mirror `runtime_path_policy:resolve_runtime_base` + `packages/tofu-runtime/src`.
 /// The one runtime data root: `TOFU_DATA_DIR`, then the populated in-tree
 /// `data/`, then the XDG per-user root. Shared with the composition binary so
 /// the instance lock, auth-mode document and storage connection agree.
@@ -150,12 +150,12 @@ pub fn data_dir() -> PathBuf {
     xdg_base.join("Tofu").join("data")
 }
 
-/// Mirror `lib/config_dir.py:CONFIG_DIR`.
+/// Mirror `packages/tofu-core-utils/src`.
 pub(crate) fn config_dir() -> PathBuf {
     data_dir().join("config")
 }
 
-/// Mirror `runtime_path_policy.py:resolve_runtime_base` + `lib/config_dir.py:CONFIG_DIR`.
+/// Mirror `runtime_path_policy:resolve_runtime_base` + `packages/tofu-core-utils/src`.
 pub(crate) fn auth_config_path() -> PathBuf {
     config_dir().join("auth.json")
 }

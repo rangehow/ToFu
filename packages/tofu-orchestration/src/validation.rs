@@ -30,7 +30,7 @@ fn sorted_valid_scopes() -> Vec<&'static str> {
     v
 }
 
-// ── Subflow validation (_subflow_contract.py) ───────────────────────────
+// ── Subflow validation (_subflow_contract) ───────────────────────────
 
 pub fn report_nested_verdict(
     verdict: &Value,
@@ -196,7 +196,7 @@ pub fn validate_subflow_node_impl(
     }
 }
 
-// ── Node validation (_node_validation.py) ───────────────────────────────
+// ── Node validation (_node_validation) ───────────────────────────────
 
 pub struct NodeValidationResult {
     pub ids: BTreeSet<String>,
@@ -462,7 +462,7 @@ pub fn validate_nodes_impl(
     }
 }
 
-// ── Edge validation (_edge_validation.py) ───────────────────────────────
+// ── Edge validation (_edge_validation) ───────────────────────────────
 
 pub fn validate_edges_impl(
     edges: &[Value],
@@ -553,7 +553,7 @@ pub fn validate_edges_impl(
     }
 }
 
-// ── Topology diagnostics (_topology_diagnostics.py) ─────────────────────
+// ── Topology diagnostics (_topology_diagnostics) ─────────────────────
 
 pub fn parallel_verdict_channel_issues(
     nodes: &[Value],
@@ -693,7 +693,7 @@ parallel region.",
     issues
 }
 
-// ── Whole-definition validator (_validate.py) ───────────────────────────
+// ── Whole-definition validator (_validate) ───────────────────────────
 
 fn build_verdict(errors: Vec<Diagnostic>, warnings: Vec<Diagnostic>) -> Value {
     let ok = errors.is_empty();
@@ -1063,7 +1063,7 @@ pub fn chat_projection_for_flow(definition: &Value) -> &'static str {
     "flow"
 }
 
-// ── Definition inspection & preparation (definition_inspection.py) ──────
+// ── Definition inspection & preparation (definition_inspection) ──────
 
 pub fn inspect_definition(definition: &Value, include_plan: bool) -> Value {
     let verdict = validate_definition(definition, 0, &BTreeSet::new());
@@ -1123,7 +1123,7 @@ pub fn prepare_definition(definition: &Value, include_plan: bool) -> (Option<Val
     (canonical, inspection)
 }
 
-// ── Standalone subflow contract helpers (_subflow_contract.py) ──────────
+// ── Standalone subflow contract helpers (_subflow_contract) ──────────
 
 pub fn validate_subflow_node_header(
     where_label: &str,

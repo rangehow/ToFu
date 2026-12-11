@@ -1,4 +1,4 @@
-//! `operations_pkg/_model_context.py::read_model_context` (`turn.context.read`).
+//! `operations_pkg/_model_context::read_model_context` (`turn.context.read`).
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

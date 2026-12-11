@@ -16,7 +16,7 @@ system are two completely separate decision systems that share almost no logic.
 ## Root Cause 1: Different Decision Systems
 
 ### Backtest Engine (75% win-rate)
-- **Location:** `lib/trading_backtest_engine/strategies.py` — `StrategyMixin` class
+- **Location:** `plugins/tofu-trading/src` — `StrategyMixin` class
 - **Decision method:** 7 hardcoded quantitative strategies:
   - `_strategy_signal_driven()` — uses RSI/MACD/EMA thresholds
   - `_strategy_dca()` — mechanical dollar-cost averaging
@@ -31,8 +31,8 @@ system are two completely separate decision systems that share almost no logic.
   Kelly sizing — all with fixed numeric thresholds
 
 ### Live Trading (41% win-rate)
-- **Location:** `lib/trading_autopilot/cycle.py` → `run_autopilot_cycle()`
-  and `lib/trading/brain/pipeline.py` → `run_brain_analysis()`
+- **Location:** `plugins/tofu-trading/src` → `run_autopilot_cycle()`
+  and `plugins/tofu-trading/src` → `run_brain_analysis()`
 - **Decision method:** LLM mega-prompt containing:
   - Holdings context, cash, fees
   - Intelligence crawl results (news, macro, policy)
@@ -55,19 +55,19 @@ The 75% number tells us nothing about how Strategy Y will perform.
 ## Root Cause 2: Perfect vs Imperfect Data
 
 ### Backtest
-- `BacktestEngine.run()` in `engine.py` receives complete `nav_data: dict[str, list[dict]]`
+- `BacktestEngine.run()` in `engine` receives complete `nav_data: dict[str, list[dict]]`
   with gap-free daily NAV series
 - `compute_signal_snapshot()` always has sufficient history for all indicators
   (14-day RSI, 26-day MACD, 20-day Bollinger)
-- Intel-aware backtest (`intel_backtest.py`) uses time-locked DB queries but
+- Intel-aware backtest (`intel_backtest`) uses time-locked DB queries but
   still operates on complete, verified historical data
 
 ### Live Trading
-- `_gather_context()` in `cycle.py` calls `get_latest_price()` which can fail
+- `_gather_context()` in `cycle` calls `get_latest_price()` which can fail
   (stale cache, market closed, API timeout)
 - NAV data may be from yesterday if fetched after market close
 - Intelligence crawl may fail partially — some categories may have no data
-- Market data (`lib/trading/market.py`) may timeout on indices/sectors
+- Market data (`plugins/tofu-trading/src`) may timeout on indices/sectors
 
 ### Impact
 When the backtest runs signal_driven strategy, it always has perfect data to
@@ -92,7 +92,7 @@ Each uses its own:
 The backtest engine can't run "what the LLM would have decided" because
 there's no way to serialize the LLM's decision logic into backtest strategy code.
 
-**Exception:** `lib/trading/llm_simulator.py` (the Simulator tab) DOES use
+**Exception:** `plugins/tofu-trading/src` (the Simulator tab) DOES use
 LLM-based decisions during simulation. Its results would be a more accurate
 predictor of live performance than the backtest engine results.
 
@@ -101,14 +101,14 @@ predictor of live performance than the backtest engine results.
 ## Root Cause 4: No Feedback Loop
 
 ### What exists
-- `lib/trading_autopilot/backtest_learner.py` — analyzes backtest decisions
+- `plugins/tofu-trading/src` — analyzes backtest decisions
   to find strategy × regime effectiveness, creates learning reports
-- `lib/trading_autopilot/strategy_learner.py` — tracks live strategy outcomes
-- `lib/trading_autopilot/outcome.py` — tracks recommendation accuracy
+- `plugins/tofu-trading/src` — tracks live strategy outcomes
+- `plugins/tofu-trading/src` — tracks recommendation accuracy
 
 ### What's missing
 1. **Backtest engine never reads learning data** — `StrategyMixin` strategies
-   use hardcoded thresholds (`buy_threshold=8`, `strong_buy=20` in `config.py`)
+   use hardcoded thresholds (`buy_threshold=8`, `strong_buy=20` in `config`)
    that never change based on live outcomes
 2. **LLM prompt includes learning context but doesn't enforce it** — the learning
    report is injected into the mega-prompt as text, but the LLM may ignore it
@@ -120,13 +120,13 @@ predictor of live performance than the backtest engine results.
 ## Actionable Recommendations
 
 ### Immediate (this session)
-1. ✅ Create `lib/trading/strategy_interface.py` — unified strategy Protocol
+1. ✅ Create `plugins/tofu-trading/src` — unified strategy Protocol
    that both backtest and live systems can implement
 2. ✅ Document this diagnostic for the team
 
 ### Short-term
 3. **Use LLM Simulator results instead of backtest engine** for performance
-   expectations. The simulator (`lib/trading/llm_simulator.py`) uses actual
+   expectations. The simulator (`plugins/tofu-trading/src`) uses actual
    LLM decisions, making its results more comparable to live performance.
 4. **Add hard risk enforcement after LLM decisions** — parse LLM output,
    then apply `StopLossManager` / `DrawdownProtector` rules from
@@ -136,9 +136,9 @@ predictor of live performance than the backtest engine results.
 ### Medium-term
 5. **Create an LLM-backtest strategy** — implement a `StrategyMixin` method
    that replays historical decisions through an LLM (expensive but accurate).
-   Use the same approach as `llm_simulator.py` but within the backtest engine.
-6. **Close the feedback loop** — have `backtest_learner.py` output directly
-   update `config.py` thresholds (with approval gate) instead of just
+   Use the same approach as `llm_simulator` but within the backtest engine.
+6. **Close the feedback loop** — have `backtest_learner` output directly
+   update `config` thresholds (with approval gate) instead of just
    generating text reports.
 
 ---
@@ -147,16 +147,16 @@ predictor of live performance than the backtest engine results.
 
 | Component | File | Key Function |
 |---|---|---|
-| Backtest strategies | `lib/trading_backtest_engine/strategies.py` | `StrategyMixin._strategy_signal_driven()` |
-| Backtest engine | `lib/trading_backtest_engine/engine.py` | `BacktestEngine.run()` |
-| Backtest config (thresholds) | `lib/trading_backtest_engine/config.py` | `BUY_THRESHOLD`, `STRONG_BUY_THRESHOLD` |
-| Live autopilot cycle | `lib/trading_autopilot/cycle.py` | `run_autopilot_cycle()` |
-| Live brain pipeline | `lib/trading/brain/pipeline.py` | `run_brain_analysis()` |
-| Adaptive engine | `lib/trading_autopilot/adaptive_decision_engine.py` | `AdaptiveDecisionEngine.make_decision()` |
-| LLM simulator | `lib/trading/llm_simulator.py` | `LLMSimulator.simulate()` |
-| Signal computation | `lib/trading_signals.py` | `compute_signal_snapshot()` |
-| Risk management | `lib/trading_risk.py` | `StopLossManager`, `DrawdownProtector` |
-| Backtest learning | `lib/trading_autopilot/backtest_learner.py` | `analyze_backtest_decisions()` |
-| Strategy learning | `lib/trading_autopilot/strategy_learner.py` | `build_learning_prompt_section()` |
-| Outcome tracking | `lib/trading_autopilot/outcome.py` | `track_recommendation_outcomes()` |
-| Unified strategy interface | `lib/trading/strategy_interface.py` | `TradingStrategy` Protocol (**NEW**) |
+| Backtest strategies | `plugins/tofu-trading/src` | `StrategyMixin._strategy_signal_driven()` |
+| Backtest engine | `plugins/tofu-trading/src` | `BacktestEngine.run()` |
+| Backtest config (thresholds) | `plugins/tofu-trading/src` | `BUY_THRESHOLD`, `STRONG_BUY_THRESHOLD` |
+| Live autopilot cycle | `plugins/tofu-trading/src` | `run_autopilot_cycle()` |
+| Live brain pipeline | `plugins/tofu-trading/src` | `run_brain_analysis()` |
+| Adaptive engine | `plugins/tofu-trading/src` | `AdaptiveDecisionEngine.make_decision()` |
+| LLM simulator | `plugins/tofu-trading/src` | `LLMSimulator.simulate()` |
+| Signal computation | `packages/tofu-core-utils/src` | `compute_signal_snapshot()` |
+| Risk management | `packages/tofu-core-utils/src` | `StopLossManager`, `DrawdownProtector` |
+| Backtest learning | `plugins/tofu-trading/src` | `analyze_backtest_decisions()` |
+| Strategy learning | `plugins/tofu-trading/src` | `build_learning_prompt_section()` |
+| Outcome tracking | `plugins/tofu-trading/src` | `track_recommendation_outcomes()` |
+| Unified strategy interface | `plugins/tofu-trading/src` | `TradingStrategy` Protocol (**NEW**) |

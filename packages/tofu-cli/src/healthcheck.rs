@@ -1,4 +1,4 @@
-//! Native Rust `tofu healthcheck` command replacing `healthcheck.py`.
+//! Native Rust `tofu healthcheck` command replacing `healthcheck`.
 //!
 //! Supports two modes:
 //! - `--runtime [--port N] [--wait SEC] [--require-browser] [--json]`:
@@ -461,7 +461,7 @@ fn probe_browser_runtime(ambient: &Env) -> (bool, String, Option<String>) {
             None,
         );
     };
-    if !(widths[0] > 0.0) {
+    if widths[0].partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return (
             false,
             "Chromium launches but renders NO text (zero fonts) — screenshots will come back blank-but-styled. Install fontconfig + a font family into the env (conda install -c conda-forge fontconfig font-ttf-dejavu-sans-mono)".to_owned(),

@@ -984,13 +984,13 @@ pub(super) async fn handle_update_memory(
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let (filepath, scope, mut target, retained_frontmatter, revision) =
             match locate_flat_memory(&data_dir, &project_path, &id_clean) {
-                LocatedMemory::Flat {
-                    filepath,
-                    scope,
-                    record,
-                    retained_frontmatter,
-                    revision,
-                } => (filepath, scope, record, retained_frontmatter, revision),
+                LocatedMemory::Flat(flat) => (
+                    flat.filepath,
+                    flat.scope,
+                    flat.record,
+                    flat.retained_frontmatter,
+                    flat.revision,
+                ),
                 LocatedMemory::Package { .. } => {
                     return UpdateOutcome::BadRequest(package_guard_message(&id_clean, "update"));
                 }
@@ -1105,12 +1105,13 @@ pub(super) async fn handle_delete_memory(
     let Ok(outcome) = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         match locate_flat_memory(&data_dir, &project_path, &id_clean) {
-            LocatedMemory::Flat {
-                filepath,
-                scope,
-                revision,
-                ..
-            } => {
+            LocatedMemory::Flat(flat) => {
+                let LocatedFlatMemory {
+                    filepath,
+                    scope,
+                    revision,
+                    ..
+                } = *flat;
                 if !flat_memory_revision_is_current(&filepath, &revision) {
                     return DeleteOutcome::RevisionConflict;
                 }
@@ -1246,13 +1247,13 @@ pub(super) async fn handle_toggle_memory(
             locate_flat_memory(&data_dir, &project_path, &id_clean)
         };
         let (filepath, scope, mut target, retained_frontmatter, revision) = match located {
-            LocatedMemory::Flat {
-                filepath,
-                scope,
-                record,
-                retained_frontmatter,
-                revision,
-            } => (filepath, scope, record, retained_frontmatter, revision),
+            LocatedMemory::Flat(flat) => (
+                flat.filepath,
+                flat.scope,
+                flat.record,
+                flat.retained_frontmatter,
+                flat.revision,
+            ),
             LocatedMemory::Package { directory, scope } => {
                 return match skills::toggle_memory_skill_package(
                     &data_dir,
@@ -1475,13 +1476,14 @@ pub(super) async fn handle_merge_memories(
                 sid,
                 FlatMemoryLookup::MergeSource,
             ) {
-                LocatedMemory::Flat {
-                    filepath,
-                    scope,
-                    record,
-                    mut retained_frontmatter,
-                    revision,
-                } => {
+                LocatedMemory::Flat(flat) => {
+                    let LocatedFlatMemory {
+                        filepath,
+                        scope,
+                        record,
+                        mut retained_frontmatter,
+                        revision,
+                    } = *flat;
                     sensitive |= record.get("sensitive").and_then(Value::as_bool) == Some(true);
                     for key in ["requires_bins", "requires_env"] {
                         if let Some(value) = record.get(key).filter(|v| json_is_truthy(Some(v))) {

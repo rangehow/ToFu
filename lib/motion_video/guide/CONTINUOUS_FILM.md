@@ -13,13 +13,8 @@ available; do not enable plugins or change policy without authorization.
 Copy `lib/motion_video/guide/continuous/index.html` and `continuity.json` into a
 new project directory. The original 12-second starter carries the same seed
 through three editorial beats. Its GSAP runtime is the same pinned, verified
-scene-local dependency used by normal scene authors. Stage it from the Tofu
-checkout before opening/checking the copied project:
-
-```python
-from lib.motion_video._runtime_assets import ensure_gsap
-assert ensure_gsap('/absolute/path/to/film'), 'GSAP staging failed'
-```
+scene-local dependency staged automatically by `packages/tofu-media-studio/`
+when checking or rendering a motion-video project.
 
 Do not edit the shipped starter in place or add network/CDN fallbacks. Fonts and
 other media must likewise be local and render-ready; production typography
@@ -41,7 +36,7 @@ The HTML itself has no autoplay: the renderer seeks its paused timeline.
    accumulate physics state, use wall-clock timers, or trigger irreversible
    `.call()` DOM mutations. Randomness, if needed, must be seeded/precomputed.
 4. **Declare `continuity.json` next to `index.html`.** The executable validator
-   lives in `lib/motion_video/_continuity.py:validate_continuity_plan`.
+   lives in `packages/tofu-media-studio/`.
 5. **Run `motion_video_check(project_dir=...)`.** Existing CLI gates still apply.
    Successful static checks then sample every declared carried boundary in a
    real browser. Inspect the returned contact-sheet paths with the image tools.

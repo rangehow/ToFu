@@ -1,7 +1,7 @@
 //! Post-install optional component detection, first-launch marker, and installer.
 //!
-//! Replaces the non-UI core of `desktop/post_install.py` and aligns Chromium
-//! binary detection with `chromium_env.py` (checking both full builds and
+//! Replaces the non-UI core of `desktop/post_install` and aligns Chromium
+//! binary detection with `chromium_env` (checking both full builds and
 //! headless shells across Playwright's managed registry and system PATH).
 
 use crate::config;

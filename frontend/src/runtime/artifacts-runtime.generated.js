@@ -16,7 +16,7 @@ if (typeof _safeClipboardWrite !== 'function') throw new Error('artifacts runtim
 /* ===== migrated source: artifacts.js ===== */
 /* artifacts.js — Retained right-side panel bridge for published artifacts.
  *
- * Backend: lib/artifacts/* persists each artifact to the chat_artifacts
+ * Backend: packages/tofu-core-utils/src/artifacts/* persists each artifact to the chat_artifacts
  * table.  Producers (write_file post-hook + inline scanner) call
  * create_artifact + emit a metadata-only "artifact" SSE event.  This
  * module:
@@ -32,7 +32,7 @@ if (typeof _safeClipboardWrite !== 'function') throw new Error('artifacts runtim
  *        svg      → script-blocked document iframe
  *        file     → typed inert metadata + server-authorized download controls
  *
- * Security invariants — see lib/artifacts/__init__.py and routes/artifacts.py.
+ * Security invariants — see packages/tofu-core-utils/src/artifacts and packages/tofu-front-rs/host/src/routes/artifacts.rs.
  *   • NEVER innerHTML model HTML into the main document.
  *   • Iframe must NOT have allow-scripts unless the user explicitly opts in
  *     (and we then drop allow-same-origin to keep the spec-safe combo).

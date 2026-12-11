@@ -18,3 +18,8 @@ zeroize = "1"
 
 [lints.rust]
 unsafe_code = "deny"
+
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

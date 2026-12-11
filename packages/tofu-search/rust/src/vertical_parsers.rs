@@ -57,7 +57,7 @@ pub struct ParsedVerticalRecord {
     pub items: Vec<VerticalItem>,
 }
 
-/// One parsed arXiv Atom `<entry>` (`vertical/arxiv.py::_parse_entry`).
+/// One parsed arXiv Atom `<entry>` (`vertical/arxiv::_parse_entry`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ArxivEntry {
     pub arxiv_id: String,
@@ -72,7 +72,7 @@ pub struct ArxivEntry {
     pub abs_url: String,
 }
 
-/// One normalized Semantic Scholar paper record (`vertical/semantic_scholar.py`).
+/// One normalized Semantic Scholar paper record (`vertical/semantic_scholar`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct S2Paper {
     pub title: String,
@@ -83,7 +83,7 @@ pub struct S2Paper {
     pub snippet: String,
 }
 
-/// One normalized Hugging Face Daily Papers record (`vertical/hf_papers.py`).
+/// One normalized Hugging Face Daily Papers record (`vertical/hf_papers`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HfPaper {
     pub id: String,
@@ -93,7 +93,7 @@ pub struct HfPaper {
     pub url: String,
 }
 
-/// Result of parsing a SearXNG JSON response (`engines/searxng.py::_searxng_parse_json`).
+/// Result of parsing a SearXNG JSON response (`engines/searxng::_searxng_parse_json`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearxngParsed {
     pub rows: Vec<EngineRow>,
@@ -104,12 +104,7 @@ fn normalize_ws(text: &str) -> String {
     pyre::split_whitespace(text).collect::<Vec<_>>().join(" ")
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    text.chars().take(max_chars).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 fn strip_html_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -134,7 +129,7 @@ fn json_str<'a>(val: &'a JsonValue, key: &str) -> &'a str {
 }
 
 // ═══════════════════════════════════════════════════════
-//  arXiv Atom XML (`vertical/arxiv.py`)
+//  arXiv Atom XML (`vertical/arxiv`)
 // ═══════════════════════════════════════════════════════
 
 fn split_xml_entries(xml: &str) -> Vec<&str> {
@@ -260,7 +255,7 @@ fn extract_arxiv_id_from_abs_url(raw_id: &str) -> String {
 }
 
 /// Parse an arXiv Atom XML feed into normalized paper entries
-/// (`vertical/arxiv.py::_parse_entry` / `search_by_query`).
+/// (`vertical/arxiv::_parse_entry` / `search_by_query`).
 pub fn parse_arxiv_atom_entries(xml_text: &str) -> Result<Vec<ArxivEntry>, String> {
     let lower = xml_text.to_ascii_lowercase();
     if !lower.contains("<feed") {
@@ -351,7 +346,7 @@ pub fn parse_arxiv_atom_entries(xml_text: &str) -> Result<Vec<ArxivEntry>, Strin
     Ok(entries)
 }
 
-/// Format a single arXiv entry into markdown matching `vertical/arxiv.py::search`.
+/// Format a single arXiv entry into markdown matching `vertical/arxiv::search`.
 pub fn format_arxiv_paper_markdown(entry: &ArxivEntry, identifier: &str) -> String {
     let mut parts = vec![
         format!("## {}", entry.title),
@@ -381,7 +376,7 @@ pub fn format_arxiv_paper_markdown(entry: &ArxivEntry, identifier: &str) -> Stri
 }
 
 // ═══════════════════════════════════════════════════════
-//  Semantic Scholar JSON (`vertical/semantic_scholar.py`)
+//  Semantic Scholar JSON (`vertical/semantic_scholar`)
 // ═══════════════════════════════════════════════════════
 
 /// Parse Semantic Scholar `paper/search` or `citations` JSON payload.
@@ -440,7 +435,7 @@ pub fn parse_semantic_scholar_response(
     Ok(out)
 }
 
-/// Format Semantic Scholar papers into markdown matching `vertical/semantic_scholar.py`.
+/// Format Semantic Scholar papers into markdown matching `vertical/semantic_scholar`.
 pub fn format_semantic_scholar_markdown(target: &str, mode: &str, papers: &[S2Paper]) -> String {
     let heading = if mode == "citations" {
         format!("## Papers citing \"{target}\" (Semantic Scholar)")
@@ -460,10 +455,10 @@ pub fn format_semantic_scholar_markdown(target: &str, mode: &str, papers: &[S2Pa
 }
 
 // ═══════════════════════════════════════════════════════
-//  GitHub / crates.io / Stack Overflow (`vertical/github.py`)
+//  GitHub / crates.io / Stack Overflow (`vertical/github`)
 // ═══════════════════════════════════════════════════════
 
-/// Parse a GitHub `/repos/{owner}/{repo}` JSON payload (`vertical/github.py::search`).
+/// Parse a GitHub `/repos/{owner}/{repo}` JSON payload (`vertical/github::search`).
 pub fn parse_github_repo(
     json_text: &str,
     identifier: &str,
@@ -536,7 +531,7 @@ pub fn parse_github_repo(
     })
 }
 
-/// Parse GitHub `/search/repositories` JSON payload (`vertical/github.py::_search_code_free_text`).
+/// Parse GitHub `/search/repositories` JSON payload (`vertical/github::_search_code_free_text`).
 pub fn parse_github_search_repos(
     json_text: &str,
     max_results: usize,
@@ -570,7 +565,7 @@ pub fn parse_github_search_repos(
     Ok(out)
 }
 
-/// Parse crates.io `/api/v1/crates/{name}` JSON payload (`vertical/github.py::_search_crate`).
+/// Parse crates.io `/api/v1/crates/{name}` JSON payload (`vertical/github::_search_crate`).
 pub fn parse_crates_io_crate(
     json_text: &str,
     crate_name: &str,
@@ -628,7 +623,7 @@ pub fn parse_crates_io_crate(
     })
 }
 
-/// Parse Stack Overflow `/2.3/search/advanced` JSON payload (`vertical/github.py`).
+/// Parse Stack Overflow `/2.3/search/advanced` JSON payload (`vertical/github`).
 pub fn parse_stackoverflow_search(
     json_text: &str,
     max_results: usize,
@@ -661,7 +656,7 @@ pub fn parse_stackoverflow_search(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Hugging Face Papers JSON (`vertical/hf_papers.py`)
+//  Hugging Face Papers JSON (`vertical/hf_papers`)
 // ═══════════════════════════════════════════════════════
 
 /// Parse Hugging Face `/api/papers/search` or `/api/daily_papers` JSON array.
@@ -707,7 +702,7 @@ pub fn parse_hf_papers(
     Ok(papers)
 }
 
-/// Format Hugging Face papers into markdown (`vertical/hf_papers.py`).
+/// Format Hugging Face papers into markdown (`vertical/hf_papers`).
 pub fn format_hf_papers_markdown(heading: &str, papers: &[HfPaper]) -> String {
     let mut parts = vec![heading.to_string(), String::new()];
     for p in papers {
@@ -725,7 +720,7 @@ pub fn format_hf_papers_markdown(heading: &str, papers: &[HfPaper]) -> String {
 //  CrossRef DOI, PyPI, npm, NVD CVE, IPInfo (`vertical/*.py`)
 // ═══════════════════════════════════════════════════════
 
-/// Parse CrossRef `/works/{doi}` JSON payload (`vertical/doi.py`).
+/// Parse CrossRef `/works/{doi}` JSON payload (`vertical/doi`).
 pub fn parse_crossref_doi(
     json_text: &str,
     identifier: &str,
@@ -800,7 +795,7 @@ pub fn parse_crossref_doi(
     })
 }
 
-/// Parse PyPI `/pypi/{pkg}/json` payload (`vertical/pypi.py`).
+/// Parse PyPI `/pypi/{pkg}/json` payload (`vertical/pypi`).
 pub fn parse_pypi_json(json_text: &str, identifier: &str) -> Result<ParsedVerticalRecord, String> {
     let root = json_lite::parse(json_text)?;
     let info = root
@@ -852,13 +847,13 @@ pub fn parse_pypi_json(json_text: &str, identifier: &str) -> Result<ParsedVertic
     })
 }
 
-/// Normalize an npm repository URL (`vertical/npm.py::_clean_repo_url`).
+/// Normalize an npm repository URL (`vertical/npm::_clean_repo_url`).
 pub fn clean_npm_repo_url(repo_url: &str) -> String {
     let clean = repo_url.replace("git+", "").replace("git://", "https://");
     clean.strip_suffix(".git").unwrap_or(&clean).to_string()
 }
 
-/// Parse npm registry JSON payload (`vertical/npm.py`).
+/// Parse npm registry JSON payload (`vertical/npm`).
 pub fn parse_npm_json(json_text: &str, identifier: &str) -> Result<ParsedVerticalRecord, String> {
     let data = json_lite::parse(json_text)?;
     let name = data.get_str("name").unwrap_or(identifier);
@@ -919,7 +914,7 @@ pub fn parse_npm_json(json_text: &str, identifier: &str) -> Result<ParsedVertica
     })
 }
 
-/// Parse NVD CVE 2.0 JSON payload (`vertical/cve.py`).
+/// Parse NVD CVE 2.0 JSON payload (`vertical/cve`).
 pub fn parse_nvd_cve_json(
     json_text: &str,
     identifier: &str,
@@ -1000,7 +995,7 @@ pub fn parse_nvd_cve_json(
     }))
 }
 
-/// Parse ipinfo.io JSON payload (`vertical/ip.py`).
+/// Parse ipinfo.io JSON payload (`vertical/ip`).
 pub fn parse_ipinfo_json(
     json_text: &str,
     identifier: &str,
@@ -1064,7 +1059,7 @@ fn valid_searx_url(url: &str) -> bool {
     pyurl::hostname(&parsed.netloc).is_some_and(|h| !h.is_empty())
 }
 
-/// Parse SearXNG JSON search response (`engines/searxng.py::_searxng_parse_json`).
+/// Parse SearXNG JSON search response (`engines/searxng::_searxng_parse_json`).
 pub fn parse_searxng_json(json_text: &str, max_results: usize) -> Result<SearxngParsed, String> {
     parse_web_result_envelope(json_text, max_results, "SearXNG")
 }
@@ -1156,7 +1151,7 @@ fn parse_web_result_envelope(
     Ok(SearxngParsed { rows, warnings })
 }
 
-/// Parse Marginalia v2 JSON API response (`engines/marginalia.py::_parse_marginalia`).
+/// Parse Marginalia v2 JSON API response (`engines/marginalia::_parse_marginalia`).
 pub fn parse_marginalia_json(
     json_text: &str,
     max_results: usize,
@@ -1185,7 +1180,7 @@ pub fn parse_marginalia_json(
     Ok(rows)
 }
 
-/// Parse DuckDuckGo Instant Answer JSON API response (`engines/ddg.py::_build_ddg_api_parser`).
+/// Parse DuckDuckGo Instant Answer JSON API response (`engines/ddg::_build_ddg_api_parser`).
 pub fn parse_ddg_instant_answer_json(
     json_text: &str,
     query: &str,
@@ -1300,7 +1295,7 @@ fn decode_base64url_strict(payload: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Unwrap Bing `/ck/a?...&u=a1<base64url>` redirect URL (`engines/bing.py::_bing_decode_url`).
+/// Unwrap Bing `/ck/a?...&u=a1<base64url>` redirect URL (`engines/bing::_bing_decode_url`).
 pub fn decode_bing_redirect_url(raw_url: &str) -> Option<String> {
     let parsed = pyurl::urlsplit(raw_url, "").ok()?;
     let host = pyurl::hostname(&parsed.netloc).unwrap_or_default();
@@ -1339,7 +1334,7 @@ pub fn decode_bing_redirect_url(raw_url: &str) -> Option<String> {
     }
 }
 
-/// Unwrap DuckDuckGo `/l/?uddg=...` redirect URL (`engines/ddg.py::_result_url`).
+/// Unwrap DuckDuckGo `/l/?uddg=...` redirect URL (`engines/ddg::_result_url`).
 pub fn unwrap_ddg_url(raw_url: &str) -> Option<String> {
     let mut url = if raw_url.starts_with("//") {
         format!("https:{raw_url}")
@@ -1374,7 +1369,7 @@ pub fn unwrap_ddg_url(raw_url: &str) -> Option<String> {
     }
 }
 
-// ── Gateway JSON parser (`engines/gateway.py::_parse_gateway_payload`) ──
+// ── Gateway JSON parser (`engines/gateway::_parse_gateway_payload`) ──
 
 fn safe_gateway_msg(val: Option<&JsonValue>, api_key: &str) -> String {
     let raw = match val {
@@ -1484,7 +1479,7 @@ fn clean_gateway_body(text: &str) -> String {
     pyre::strip(&nfc).to_string()
 }
 
-/// Parse a universal-search v1 gateway JSON payload (`engines/gateway.py::_parse_gateway_payload`).
+/// Parse a universal-search v1 gateway JSON payload (`engines/gateway::_parse_gateway_payload`).
 ///
 /// Returns `Ok(None)` on rate-limit code 1029, `Err(msg)` on malformed/error envelopes
 /// (with `api_key` redacted), or `Ok(Some(rows))` on success.

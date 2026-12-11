@@ -1,4 +1,4 @@
-//! Private ports of `operations_pkg/_queue.py::{acknowledge_background_command_receipt,
+//! Private ports of `operations_pkg/_queue::{acknowledge_background_command_receipt,
 //! retire_background_command_receipts, _validated_background_delivery_ids}`
 //! (shared owner: queue). The final removal is the queue domain's registered
 //! `queue.injection.ack` handler, which Python calls directly

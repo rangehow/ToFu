@@ -1,6 +1,6 @@
 //! Pure-Rust undo payload pack validation/compaction/reading/orphan-scanning
-//! (`undo_payloads.py`) and write-intent schema validation + RFC 7693 BLAKE2b-256
-//! classification (`write_intents.py`).
+//! (`undo_payloads`) and write-intent schema validation + RFC 7693 BLAKE2b-256
+//! classification (`write_intents`).
 //!
 //! Zero `unsafe`, zero new crates.
 

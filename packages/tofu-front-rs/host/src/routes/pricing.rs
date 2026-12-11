@@ -1,6 +1,6 @@
 //! Native Rust handlers for pricing data & single cost-engine calculations
-//! (mirrors `routes/common.py:{pricing_data,pricing_refresh}`, `lib/pricing/*`,
-//! and `lib/cost.py:compute_cost`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes/mod.rs:{pricing_data,pricing_refresh}`, `packages/tofu-core-utils/src/pricing/*`,
+//! and `packages/tofu-core-utils/src/cost_engine.rs`):
 //! - `GET` / `HEAD` `/api/v4/pricing`
 //! - `GET` / `HEAD` `/api/v4/pricing/data`
 //! - `POST` `/api/v4/pricing/refresh`
@@ -56,7 +56,7 @@ fn default_pricing_data() -> Map<String, Value> {
 }
 
 /// Load persisted `pricing_cache/pricing` merged over defaults
-/// (mirrors `lib/pricing/_refresh.py:get_pricing_data`).
+/// (mirrors `packages/tofu-core-utils/src/pricing`).
 pub(crate) async fn load_pricing_data(routes: &NativeRoutes) -> Map<String, Value> {
     let mut out = default_pricing_data();
     let mut payload = Map::new();
@@ -125,7 +125,7 @@ pub(crate) async fn handle(
     }
 }
 
-// ── Rate card & cost engine (lib/pricing/_provider.py + lib/cost.py) ──
+// ── Rate card & cost engine (packages/tofu-core-utils/src/pricing + packages/tofu-core-utils/src/cost_engine.rs) ──
 
 fn strip_dated_suffix(model_id: &str) -> &str {
     if let Some((prefix, suffix)) = model_id.rsplit_once('-') {
@@ -304,7 +304,7 @@ fn normalize_pricing(model_id: &str, info: Option<&Map<String, Value>>) -> Map<S
     row
 }
 
-/// Mirror `lib/pricing/_provider.py:build_rate_card`.
+/// Mirror `packages/tofu-core-utils/src/pricing`.
 pub(crate) fn build_rate_card() -> Value {
     let tables = pricing_tables();
     let model_table = tables.get("model_pricing").and_then(Value::as_object);
@@ -733,7 +733,7 @@ fn cache_write_1h_tokens(usage: &Map<String, Value>, cache_write: i64) -> i64 {
     n.unwrap_or(0).clamp(0, cache_write.max(0))
 }
 
-/// Mirror `lib/cost.py:compute_cost`. Returns `None` when nothing to charge.
+/// Mirror `packages/tofu-core-utils/src/cost_engine.rs`. Returns `None` when nothing to charge.
 pub(crate) fn compute_cost(
     usage: &Map<String, Value>,
     model_id: &str,

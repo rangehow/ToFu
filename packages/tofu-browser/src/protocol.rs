@@ -1,4 +1,4 @@
-//! Browser Bridge protocol version and strict capability negotiation (`lib/browser/protocol.py`).
+//! Browser Bridge protocol version and strict capability negotiation (`packages/tofu-browser/src`).
 
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

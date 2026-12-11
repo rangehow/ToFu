@@ -1,7 +1,7 @@
 //! 3-mode optical-flow clip retimer (`drop_frame`, `even_speed`, `fill_gaps`)
 //! with built-in automatic post-retime cadence self-verification.
 //!
-//! Pure-Rust port of `zahT3/china/gen/{retime.py, evenspeed.py, fillgaps.py}`:
+//! Pure-Rust port of `zahT3/china/gen/{retime, evenspeed, fillgaps}`:
 //! - `drop_frame`: removes 30->24 fps periodic drop-frame judder via virtual 30fps
 //!   timestamps and bidirectional optical flow resampling at uniform 1.25 steps.
 //! - `even_speed`: measures motion inside a rigid ROI band `[y0, y1, x0, x1]` and

@@ -1,4 +1,4 @@
-//! Wave 2 pure-Rust ops for `_layer2/_compact.py`, `_manual.py`, and `_tokens.py`.
+//! Wave 2 pure-Rust ops for `_layer2/_compact`, `_manual`, and `_tokens`.
 
 use serde_json::{json, Map, Value};
 
@@ -57,7 +57,7 @@ fn format_py_round0(v: f64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// _layer2/_compact.py (7 ops)
+// _layer2/_compact (7 ops)
 // ---------------------------------------------------------------------------
 
 /// Initialize Layer-2 compaction context, deferring if an execution batch is open.
@@ -766,7 +766,7 @@ pub fn compact_done_event_payload(payload: &Value) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// _manual.py (4 ops)
+// _manual (4 ops)
 // ---------------------------------------------------------------------------
 
 /// Pure rebuild for `apply_manual_compaction`, with optional summary stats stamping.
@@ -1165,7 +1165,7 @@ pub fn manual_finalize_result(payload: &Value) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// _tokens.py (3 ops)
+// _tokens (3 ops)
 // ---------------------------------------------------------------------------
 
 /// Cooldown or trigger-threshold evaluation for `_should_force_compact`.

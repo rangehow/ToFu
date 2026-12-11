@@ -32,7 +32,7 @@ function apiUrl(path) {
  * (`@media(max-width:768px){ … OVERFLOW CONTAINMENT … }`) and the tablet-drawer
  * predicate (`@media(max-width:768px),(max-width:1024px) and (pointer:coarse)`).
  * If you change a number here, change it there too (guarded by
- * tests/agent_core/test_breakpoint_coordination.py).
+ * packages/tofu-core-rs/tests).
  *
  * `mobile` (768px, width-only) governs the phone compact layout + bottom sheet.
  * `tablet` (1024px, PAIRED WITH pointer:coarse) governs the portrait-tablet /
@@ -157,7 +157,7 @@ let fetchEnabled = true,
   searchMode = "multi",
   /* Two-tier capability dial (chat/studio). The ONE user-facing toolbar
    * control; setChatMode() expands it into the atomic tool flags above
-   * (mirrors the backend lib/tasks_pkg/chat_mode). 'studio' ⟺ a project is
+   * (mirrors the backend packages/tofu-tasks/src/chat_mode). 'studio' ⟺ a project is
    * attached, so the derived state stays truthful. Default 'chat' matches the
    * everyday all-rounder + DEFAULT_CHAT_MODE on the backend. (The old lean
    * 'air' tier merged into 'chat'; legacy air/pro normalise forward.) */
@@ -165,11 +165,11 @@ let fetchEnabled = true,
   /* Plan Mode — orthogonal read-only planning toggle (Codex plan.md
    * analogue). Composes with the chatMode dial instead of being a third
    * tier: planning WITH a project's read-only tools attached is the primary
-   * case. Backend authority: lib/tasks_pkg/plan_mode.py (assembly wire
+   * case. Backend authority: packages/tofu-tasks/src (assembly wire
    * filter + dispatch rejection lane + prompt contract). */
   planMode = false,
   /* Delegate Mode — the root agent only orchestrates; spawn_agents workers do
-   * all tool work. Backend authority: lib/tasks_pkg/delegate_mode.py. */
+   * all tool work. Backend authority: packages/tofu-tasks/src. */
   delegateMode = false,
   /* Per-conversation disabled tool rules (exact tool names, mcp__<server>__*,
    * or namespace:<ns>). Enforced authoritatively on backend with soft wire
@@ -235,7 +235,7 @@ function generateId() {
 /* Client-side stable message id (Step 1 of unified chatInner rendering).
  *
  * The server backfills every persisted message with a UUID `_msgId` via
- * lib/tasks_pkg/manager.py:_assign_message_ids.  But a freshly created
+ * packages/tofu-tasks/src.  But a freshly created
  * client-side message (optimistic user push, streaming assistant
  * placeholder, image-gen result, …) is rendered into the DOM *before*
  * persistence — so the DOM has no stable handle for it yet.

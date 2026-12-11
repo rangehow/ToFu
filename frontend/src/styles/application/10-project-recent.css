@@ -28,7 +28,7 @@
    to 48px and dropped the absolute clear button ~8px below the input's true middle
    (and its padding:10px 12px killed the 32px right padding that clears the button).
    Mirrors the .mp-add-row .mp-path-input pattern. Guarded by
-   tests/search/test_recent_search_tofu_specificity.py. */
+   frontend/src/. */
 .recent-search .recent-search-input {
   flex: 1; min-width: 0;
   padding: var(--space-1) var(--space-8) var(--space-1) var(--space-3);

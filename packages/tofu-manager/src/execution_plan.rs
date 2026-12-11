@@ -1,4 +1,4 @@
-//! Execution generation plan source-drift predicate (`serverctl_pkg/execution_plan.py`).
+//! Execution generation plan source-drift predicate (`packages/tofu-manager/src`).
 //!
 //! Responsibility: determine whether two prepared execution plans differ only
 //! in executable source identity (`sourceSha256`, `sourceFiles`) while sharing

@@ -2,7 +2,7 @@
 
 use super::*;
 
-// ── Chat queue read & delete routes (mirrors routes/chat_queue.py) ────
+// ── Chat queue read & delete routes (mirrors packages/tofu-front-rs/host/src/routes) ────
 
 fn project_queue_preview(rows: &[Value]) -> Vec<Value> {
     rows.iter()

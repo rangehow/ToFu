@@ -1,6 +1,6 @@
 //! Node links: one outbound bridge loop per joined server, plus the packaged
 //! app's optional local link to its own server
-//! (`lib/desktop_agent/links.py::NodeLinks`).
+//! (`packages/tofu-node/src`).
 //!
 //! Every link shares one permission set. A remote link gets status, route
 //! repair over its attachment's own candidates and its own browser relay
@@ -400,7 +400,7 @@ impl NodeLinks {
 }
 
 /// Parse one `tofu-node` `Link status (<label>): <Status>` log line into
-/// `(label, status_json)` (matching `lib/desktop_agent/links.py::_parse_rust_status_line`).
+/// `(label, status_json)` (matching `packages/tofu-node/src`).
 pub fn parse_status_line(line: &str) -> Option<(String, Value)> {
     let marker = "Link status (";
     let start = line.find(marker)? + marker.len();
@@ -455,7 +455,7 @@ fn extract_quoted(raw: &str) -> Option<String> {
 }
 
 /// Build UI-facing status rows for the optional local link and every joined server
-/// (matching `lib/desktop_agent/links.py::RustNodeLinks.statuses`).
+/// (matching `packages/tofu-node/src`).
 pub fn build_status_rows(
     local_url: Option<&str>,
     running: bool,

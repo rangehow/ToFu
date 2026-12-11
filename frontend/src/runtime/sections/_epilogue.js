@@ -426,9 +426,9 @@ export function setRuntimeService(name, value) {
  * member once here, after all sections have evaluated; browser/node
  * built-ins win (`in` skip). setRuntimeService() re-publishes so late
  * feature-owner registrations keep the invariant. Section-based jsdom
- * tests are structurally blind to this seam (tests/_runtime_sections.py
+ * tests are structurally blind to this seam (packages/tofu-server/tests
  * rebinds runtimeScope to window in the test view) — the honest check is
- * the real-bundle suite: tests/frontend/test_frontend_runtime_scope_global_bridge.py. */
+ * the real-bundle suite: frontend/src. */
 const _globalPublishTarget = /** @type {Record<string, unknown>} */ (globalThis);
 /* Mutable state used by retained classic-script probes/tests must stay live
  * across the ESM boundary.  Publishing a getter's current value would leave

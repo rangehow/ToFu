@@ -903,10 +903,7 @@ mod tests {
         assert_eq!(estimate_text_tokens("abcd"), 1);
         assert_eq!(estimate_text_tokens("abcdefgh"), 2);
         // 16 CJK chars at 1.5 tokens/char.
-        assert_eq!(
-            estimate_text_tokens(&"你好世界这是一段中文文本用于估算"),
-            24
-        );
+        assert_eq!(estimate_text_tokens("你好世界这是一段中文文本用于估算"), 24);
         let dense_cost = estimate_text_tokens(&dense);
         assert!(
             dense_cost >= dense.len() as u64 / 2,

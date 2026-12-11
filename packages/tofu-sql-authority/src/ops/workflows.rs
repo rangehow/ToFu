@@ -1,6 +1,6 @@
-//! `operation_domains/workflows.py`: orchestration definitions, runs and
-//! events, GoalRuns and swarm sessions (`operations_pkg/_runs.py`,
-//! `operations_pkg/_orchestration_definitions.py`).
+//! `operation_domains/workflows`: orchestration definitions, runs and
+//! events, GoalRuns and swarm sessions (`operations_pkg/_runs`,
+//! `operations_pkg/_orchestration_definitions`).
 
 mod definitions;
 mod goal;
@@ -63,7 +63,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "swarm.resumable.list", OperationSpec::query(swarm::resumable_list));
 }
 
-/// `lib/orchestration/run_status.py::VALID_RUN_STATUSES`.
+/// `packages/tofu-orchestration/src`.
 const RUN_STATUSES: [&str; 6] = ["pending", "running", "paused", "done", "error", "aborted"];
 /// `TERMINAL_RUN_STATUSES`; Python binds them in frozenset order, which only
 /// feeds `NOT IN (...)`.

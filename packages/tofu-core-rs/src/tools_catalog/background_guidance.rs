@@ -1,6 +1,6 @@
 //! Background-command guidance projection from the live executable catalog.
 //!
-//! Mirrors `lib/tools/background_guidance.py` byte-for-byte.
+//! Mirrors `packages/tofu-core-rs/src/tools_catalog` byte-for-byte.
 
 use std::collections::HashSet;
 

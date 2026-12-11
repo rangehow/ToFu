@@ -1,5 +1,5 @@
 //! Strict `TOFU_STORAGE_NATIVE_CHECKPOINT` JSON admission and validation
-//! (`lib/storage_authority_sql/native_checkpoint_config.py`).
+//! (`packages/tofu-sql-authority/src`).
 
 use std::path::{Path, PathBuf};
 

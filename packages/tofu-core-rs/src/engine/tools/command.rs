@@ -3,7 +3,7 @@
 //! - Own session & process group (`setsid()` in `pre_exec`)
 //! - `oom_score_adj=1000` (and nice 19) written in `pre_exec` on Linux while
 //!   leaving the parent server process's OOM score and priority untouched
-//! - Scrubbed child environment (`lib/tools/process_environment.py`) stripping
+//! - Scrubbed child environment (`packages/tofu-core-rs/src/tools_catalog`) stripping
 //!   ambient credentials and server-private storage handles
 //! - Orthogonal reporting of `timed_out`, `cancelled`, `exit_code`, `signal`,
 //!   and `error_kind` independently
@@ -349,7 +349,7 @@ fn automatic_handoff_due(spawned_at: Option<Instant>, now: Instant) -> bool {
 }
 
 /// Exact sensitive variable names withheld from child processes
-/// (`lib/tools/process_environment.py::_SENSITIVE_ENV_EXACT`).
+/// (`packages/tofu-core-rs/src/tools_catalog`).
 const SENSITIVE_ENV_EXACT: [&str; 7] = [
     "AWS_ACCESS_KEY_ID",
     "DATABASE_URL",
@@ -361,7 +361,7 @@ const SENSITIVE_ENV_EXACT: [&str; 7] = [
 ];
 
 /// Server-private storage handles withheld from every child Tofu starts
-/// (`lib/tools/process_environment.py::_SERVER_PRIVATE_STORAGE_ENV`).
+/// (`packages/tofu-core-rs/src/tools_catalog`).
 const SERVER_PRIVATE_STORAGE_ENV: [&str; 6] = [
     "TOFU_STORAGE_CONNECTION_FILE",
     "TOFU_STORAGE_PARENT_PID",
@@ -371,7 +371,7 @@ const SERVER_PRIVATE_STORAGE_ENV: [&str; 6] = [
     "TOFU_STORAGE_TOKEN",
 ];
 
-/// Sensitive variable suffixes (`lib/tools/process_environment.py::_SENSITIVE_ENV_SUFFIX_RE`).
+/// Sensitive variable suffixes (`packages/tofu-core-rs/src/tools_catalog`).
 const SENSITIVE_ENV_SUFFIXES: [&str; 13] = [
     "API_KEY",
     "API_KEYS",
@@ -410,7 +410,7 @@ pub fn is_sensitive_env_name(name: &str) -> bool {
 }
 
 /// Build the scrubbed child environment from the current process environment,
-/// matching `lib/tools/process_environment.py::inherited_child_environment`.
+/// matching `packages/tofu-core-rs/src/tools_catalog`.
 pub fn scrubbed_child_environment() -> BTreeMap<String, String> {
     let mut env = scrub_environment(std::env::vars());
     for (k, v) in tofu_project::git_lanes_engine::shared_build_cache_env() {
@@ -1002,7 +1002,9 @@ pub fn verify_project_integration_gate(
     registered: Option<&super::project_checkers::ProjectCheckers<'_>>,
     cancel: &CancelToken,
 ) -> tofu_project::error::ProjectResult<()> {
-    use tofu_core_utils::git_benchmark::{gcp_forbidden_checkpoint_paths, gcp_semantic_gate_paths};
+    use tofu_core_utils::git_checkpoint::{
+        gcp_forbidden_checkpoint_paths, gcp_semantic_gate_paths,
+    };
     use tofu_project::error::ProjectError;
 
     if !gcp_forbidden_checkpoint_paths(retained_paths, false).is_empty() {

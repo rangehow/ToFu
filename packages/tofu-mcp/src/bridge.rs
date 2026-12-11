@@ -1,4 +1,4 @@
-//! The MCP bridge call path (`lib/mcp/client/_bridge.py` `MCPBridge`, the
+//! The MCP bridge call path (`packages/tofu-mcp/src` `MCPBridge`, the
 //! Python oracle): catalog indexing, and `call_tool` with every gate the
 //! oracle runs before and after the SDK request.
 //!
@@ -30,7 +30,6 @@ use crate::queue_policy;
 use crate::result::{with_credential_notice, CallOutput, ToolResult};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,7 +39,7 @@ mod automation_read;
 
 /// `MCP_DEGRADED_TIMEOUT_STREAK` default (the oracle's contract value).
 pub const MCP_DEGRADED_TIMEOUT_STREAK: u32 = 3;
-/// `TOOL_WAIT_COMPLETION_ALLOWANCE_MS` (lib/tools/execution_deadlines.py).
+/// `TOOL_WAIT_COMPLETION_ALLOWANCE_MS` (packages/tofu-core-rs/src/tools_catalog).
 pub const TOOL_WAIT_COMPLETION_ALLOWANCE_MS: f64 = 60_000.0;
 const WAIT_PARAMETERS: [&str; 3] = ["timeout_seconds", "wait_s", "timeout_sec"];
 
@@ -266,12 +265,7 @@ pub struct Bridge {
     me: std::sync::OnceLock<std::sync::Weak<Bridge>>,
 }
 
-fn sha256_hex(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 fn annotation_hint(annotations: &Value, camel: &str, snake: &str) -> bool {
     let value = match annotations.get(camel) {

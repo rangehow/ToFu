@@ -1,5 +1,5 @@
 //! Pure-Rust `cp` argv parsing and shell-segment splice planning
-//! (`lib/project_mod/copy_engine.py`).
+//! (`packages/tofu-project/src`).
 
 use regex::Regex;
 use serde::Serialize;

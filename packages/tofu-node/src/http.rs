@@ -478,38 +478,6 @@ pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_proxy_matches_suffixes_ports_and_cidrs() {
-        let list = "localhost,127.0.0.1,.internal.example.com,10.0.0.0/8,example.org:8443";
-        assert!(bypassed("localhost", None, list));
-        assert!(bypassed("a.internal.example.com", None, list));
-        assert!(bypassed("internal.example.com", None, list));
-        assert!(!bypassed("notexample_corp.com", None, list));
-        assert!(bypassed("10.2.3.4", None, list));
-        assert!(!bypassed("11.2.3.4", None, list));
-        assert!(bypassed("example.org", Some(8443), list));
-        assert!(!bypassed("example.org", Some(443), list));
-        assert!(bypassed("anything", None, "*"));
-        assert!(!bypassed("anything", None, ""));
-    }
-
-    #[test]
-    fn hosts_are_split_from_urls() {
-        assert_eq!(
-            split_host("http://h.example:8080/p?q"),
-            ("http".into(), "h.example".into(), Some(8080))
-        );
-        assert_eq!(
-            split_host("https://[::1]:9/x"),
-            ("https".into(), "::1".into(), Some(9))
-        );
-    }
-}
-
 #[cfg(unix)]
 pub(crate) fn get_workspace_stream(url: &str, credential: &str) -> Result<ureq::Response, String> {
     let response = agent_for(url)
@@ -557,5 +525,37 @@ pub(crate) fn put_paired_stream(
         Ok(())
     } else {
         Err(refused.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_proxy_matches_suffixes_ports_and_cidrs() {
+        let list = "localhost,127.0.0.1,.internal.example.com,10.0.0.0/8,example.org:8443";
+        assert!(bypassed("localhost", None, list));
+        assert!(bypassed("a.internal.example.com", None, list));
+        assert!(bypassed("internal.example.com", None, list));
+        assert!(!bypassed("notexample_corp.com", None, list));
+        assert!(bypassed("10.2.3.4", None, list));
+        assert!(!bypassed("11.2.3.4", None, list));
+        assert!(bypassed("example.org", Some(8443), list));
+        assert!(!bypassed("example.org", Some(443), list));
+        assert!(bypassed("anything", None, "*"));
+        assert!(!bypassed("anything", None, ""));
+    }
+
+    #[test]
+    fn hosts_are_split_from_urls() {
+        assert_eq!(
+            split_host("http://h.example:8080/p?q"),
+            ("http".into(), "h.example".into(), Some(8080))
+        );
+        assert_eq!(
+            split_host("https://[::1]:9/x"),
+            ("https".into(), "::1".into(), Some(9))
+        );
     }
 }

@@ -13,6 +13,7 @@ crate-type = ["rlib"]
 
 
 [dependencies]
+tofu-bytes-util = { path = "../tofu-bytes-util" }
 base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 flate2.workspace = true

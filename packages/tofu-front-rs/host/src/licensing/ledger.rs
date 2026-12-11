@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 
 use crate::licensing::model::{AccessDecision, CommercialFeature, CommercialTier, LicenseStatus};
@@ -153,14 +152,7 @@ pub struct StudioCertificate {
     pub certificate_sha256: String,
 }
 
-fn sha256_hex(input: &str) -> String {
-    let d = digest(&SHA256, input.as_bytes());
-    let mut out = String::with_capacity(64);
-    for b in d.as_ref() {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 fn sanitize_title(raw: &str) -> String {
     let cleaned: String = raw

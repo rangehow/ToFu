@@ -1,5 +1,5 @@
 //! Discovered, local, and managed provider bundle builders & resource mutations,
-//! ported from `discovered_provider.py`, `local_provider.py`, and `managed_provider.py`.
+//! ported from `discovered_provider`, `local_provider`, and `managed_provider`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

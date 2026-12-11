@@ -3,7 +3,6 @@
 
 use serde_json::Value;
 use sha1::{Digest as Sha1Digest, Sha1};
-use sha2::Sha256;
 
 /// Python `str.splitlines` boundaries, including the Unicode separators.
 pub fn is_line_boundary(c: char) -> bool {
@@ -150,11 +149,7 @@ pub fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex_lower(&hasher.finalize())
-}
+pub use tofu_bytes_util::sha256_hex;
 
 fn push_py_json_string(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');

@@ -1,7 +1,7 @@
 //! Stable-segment normalization applied before client projection patches.
 //!
 //! Responsibility: mirror the application/Sidecar patch-target contract
-//! (`lib/turn_projection_segments.py::projection_with_stable_segments`) at the
+//! (`packages/tofu-core-utils/src/turn_projection.rs`) at the
 //! one boundary where the authority applies an authenticated producer patch:
 //! producers diff against the stable-segment read, so the locked storage
 //! document must cross the same normalization before the delta is applied —

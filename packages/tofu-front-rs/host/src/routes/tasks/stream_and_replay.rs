@@ -208,7 +208,7 @@ pub(super) async fn handle_task_events(
                     headers,
                     request_id,
                     requested_cursor,
-                    TaskEventSnapshot::Native(snapshot),
+                    TaskEventSnapshot::Native(*snapshot),
                 )
                 .await;
             }
@@ -643,7 +643,7 @@ pub(in crate::routes) async fn handle_task_stream(
         )
         .await
         {
-            Ok(current_attempt::Read::Snapshot(snapshot)) => native_snapshot = Some(snapshot),
+            Ok(current_attempt::Read::Snapshot(snapshot)) => native_snapshot = Some(*snapshot),
             Ok(current_attempt::Read::Missing) => {
                 return Some(v4_not_found(method, "Task not found", path, request_id));
             }

@@ -1,7 +1,7 @@
 //! Browser relay: a loopback broker through which a signed-in Tofu page
 //! carries this node's polls (and a pairing redeem) past an SSO edge.
 //!
-//! Port of `lib/desktop_agent/_browser_relay.py`; the page side is
+//! Port of `packages/tofu-node/src`; the page side is
 //! `frontend/src/features/devices/relay.ts`. The node binds the first free
 //! port of 127.0.0.1:15180–15189; the page discovers it (`GET /v1/status`),
 //! long-polls one job (`GET /v1/take`), sends it to the Home with its own

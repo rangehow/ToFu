@@ -1,7 +1,7 @@
 //! Gitignore suggestion registry, `.gitignore` parser, depth-1 directory probe,
 //! bounded eviction, footer formatting, and accept-block validation.
 //!
-//! Pure-Rust port of `lib/project_mod/gitignore_suggest.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};

@@ -1,6 +1,6 @@
 {
   "format": "tofu.task-event-delivery/v1",
-  "owner": "lib/tasks_pkg/event_delivery.py",
+  "owner": "packages/tofu-turn-lifecycle/src/",
   "admission": "managed-root-executor-after-physical-worker-entry",
   "authority": "configured-storage-backend-only",
   "ordering": "one-fifo-per-task-with-fair-ready-lanes",
@@ -38,7 +38,7 @@
   "otherCompositions": "birth-adopters-flow-and-child-publication-ports-retain-own-durability-boundaries",
   "restart": "recover-from-selected-authority-committed-frontier-never-treat-memory-admission-as-durable",
   "metrics": "tofu_task_event_delivery_*",
-  "guard": "tests/tasks_pkg/test_task_event_delivery.py",
+  "guard": "packages/tofu-xtask/src/storage_and_replay.rs",
   "compositionHandoff": "drain-before-retarget-and-disable-root-lane-for-carrier",
   "progressBatch": {
     "maxFrames": 500,
@@ -51,7 +51,7 @@
   },
   "structuralBatch": {
     "command": "turn.event.record_batch",
-    "producer": "lib/turn_lifecycle.py::record_task_events",
+    "producer": "packages/tofu-turn-lifecycle/src/record_task_events",
     "maxEvents": 500,
     "maxWireBytes": 62914560,
     "bounds": "the-existing-storage-event-rpc-composition-bound-shared-with-event-append-batch-rows-counted-across-entries-and-their-progress-prefixes",
@@ -65,7 +65,7 @@
     "capability": "an-authority-without-the-command-falls-back-to-the-per-event-path",
     "delivery": "a-pump-claims-an-already-queued-prefix-of-one-batch-scope-within-the-existing-rpc-row-bound-publishes-that-committed-prefix-before-later-batches-and-retries-exactly-the-frozen-run"
   },
-  "generator": "scripts/gen_task_event_delivery_contract.py",
+  "generator": "packages/tofu-xtask/src/storage_and_replay.rs",
   "performanceProfile": {
     "format": "tofu.task-event-delivery-profile/v1",
     "environment": "TOFU_EVENT_DELIVERY_PROFILE_EVERY",

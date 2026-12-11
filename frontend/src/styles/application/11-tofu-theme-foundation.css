@@ -371,7 +371,7 @@
    字号与自己的悬停编排。这条合并规则就是「两处不再漂移」的机制本身——
    2026-07-29 之前它们各写一套,结果侧栏停在旧工艺(::after 渐变方块 o)、欢迎屏
    已走 owner 方案 A(真字母 o),同一品牌出现两套字标。守卫:
-   tests/frontend/test_brand_wordmark_parity.py 钉死「两处解析出的字形/色/字距必须相等」。
+   frontend/src/ 钉死「两处解析出的字形/色/字距必须相等」。
    色彩纪律:字身走 --brand-ink(深陶土),比墨黑暖一度、与吉祥物奶油-琥珀同族;
    不用主题 accent #C1794B(会与链接/按钮撞色,显不出品牌)。 */
 [data-theme="tofu"] .sidebar-header h1 .sidebar-brand,

@@ -2873,8 +2873,8 @@ impl SessionTransport for SqlSession {
             && owned_settled_projection_edit(self.owner, payload);
         let live_guidance = (operation == "turn.projection.update"
             && attended_live_guidance(self.owner, payload))
-        .then(
-            || match (self.managed_live_guidance, self.coordinator_live_guidance) {
+        .then_some(
+            match (self.managed_live_guidance, self.coordinator_live_guidance) {
                 (true, _) => Some(SQLITE_MANAGED_SCOPE),
                 (false, true) => Some(SQLITE_COORDINATOR_SCOPE),
                 _ => None,
@@ -3071,83 +3071,71 @@ impl SessionTransport for SqlSession {
             || discovery_review
             || cached_discovery
             || survey_map
-        {
-            Some("command")
-        } else if self.turn_event_owner_scope
-            && operation == "turn.attempt.create"
-            && payload
-                .get("dispatch_principal")
-                .is_some_and(Value::is_object)
-            && match payload.get("operation").and_then(Value::as_str) {
-                Some("regenerate") => true,
-                Some("continue" | "checkpoint_resume") => {
-                    ordinary_checkpoint_attempt(self.owner, payload)
-                        || coordinator_checkpoint_attempt(self.owner, payload)
-                }
-                Some("answer_guidance") => {
-                    (managed_late_guidance || coordinator_checkpoint_attempt(self.owner, payload))
-                        && payload
-                            .get("resume_anchor")
-                            .is_none_or(|anchor| anchor.is_null() || anchor.is_object())
-                        && payload
-                            .get("config")
-                            .and_then(|config| config.get("_humanGuidanceAnswer"))
-                            .is_some_and(Value::is_object)
-                }
-                _ => false,
-            }
-        {
-            Some("command")
-        } else if operation == "knowledge.settings.patch"
-            && match payload.get("visual_enrichment") {
-                None => payload.get("enabled").is_some_and(Value::is_boolean),
-                Some(Value::Bool(_)) => payload.get("enabled").is_none_or(Value::is_boolean),
-                _ => false,
-            }
-        {
-            Some("command")
-        } else if operation == "knowledge.asset.claim" && payload.len() == 1 {
-            Some("command")
-        } else if operation == "knowledge.asset.update"
-            && payload
-                .get("expected_claim_updated_at")
-                .and_then(Value::as_f64)
-                .is_some_and(|timestamp| timestamp.is_finite() && timestamp > 0.0)
-        {
-            Some("command")
-        } else if operation == "knowledge.document.replace"
-            && payload
-                .get("expected_updated_at")
-                .is_some_and(Value::is_number)
-        {
-            Some("command")
-        } else if operation == "knowledge.document.patch"
-            && payload.get("expected_sha256").is_some_and(Value::is_string)
-            && matches!(
-                (
-                    payload.get("expected_scope").and_then(Value::as_str),
-                    payload
-                        .get("updates")
-                        .and_then(|updates| updates.get("scope"))
-                        .and_then(Value::as_str),
-                ),
-                (Some(_), Some("library" | "shared")) | (Some("shared"), Some("attachment"))
-            )
+            || (self.turn_event_owner_scope
+                && operation == "turn.attempt.create"
+                && payload
+                    .get("dispatch_principal")
+                    .is_some_and(Value::is_object)
+                && match payload.get("operation").and_then(Value::as_str) {
+                    Some("regenerate") => true,
+                    Some("continue" | "checkpoint_resume") => {
+                        ordinary_checkpoint_attempt(self.owner, payload)
+                            || coordinator_checkpoint_attempt(self.owner, payload)
+                    }
+                    Some("answer_guidance") => {
+                        (managed_late_guidance
+                            || coordinator_checkpoint_attempt(self.owner, payload))
+                            && payload
+                                .get("resume_anchor")
+                                .is_none_or(|anchor| anchor.is_null() || anchor.is_object())
+                            && payload
+                                .get("config")
+                                .and_then(|config| config.get("_humanGuidanceAnswer"))
+                                .is_some_and(Value::is_object)
+                    }
+                    _ => false,
+                })
+            || (operation == "knowledge.settings.patch"
+                && match payload.get("visual_enrichment") {
+                    None => payload.get("enabled").is_some_and(Value::is_boolean),
+                    Some(Value::Bool(_)) => payload.get("enabled").is_none_or(Value::is_boolean),
+                    _ => false,
+                })
+            || (operation == "knowledge.asset.claim" && payload.len() == 1)
+            || (operation == "knowledge.asset.update"
+                && payload
+                    .get("expected_claim_updated_at")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|timestamp| timestamp.is_finite() && timestamp > 0.0))
+            || (operation == "knowledge.document.replace"
+                && payload
+                    .get("expected_updated_at")
+                    .is_some_and(Value::is_number))
+            || (operation == "knowledge.document.patch"
+                && payload.get("expected_sha256").is_some_and(Value::is_string)
+                && matches!(
+                    (
+                        payload.get("expected_scope").and_then(Value::as_str),
+                        payload
+                            .get("updates")
+                            .and_then(|updates| updates.get("scope"))
+                            .and_then(Value::as_str),
+                    ),
+                    (Some(_), Some("library" | "shared")) | (Some("shared"), Some("attachment"))
+                ))
         {
             Some("command")
         } else if chat_stop_kind.is_some() {
             chat_stop_kind
-        } else if (streaming_chat_checkpoint || streaming_chat_delta) && self.chat_stream_checkpoint
-        {
-            Some("command")
-        } else if free_agent_checkpoint && self.free_agent_checkpoint {
-            Some("command")
-        } else if client_tool_checkpoint || client_tool_events {
-            Some("command")
-        } else if blocking_chat_checkpoint
-            && !streaming_chat_checkpoint
-            && !free_agent_checkpoint
-            && self.blocking_chat_completion
+        } else if ((streaming_chat_checkpoint || streaming_chat_delta)
+            && self.chat_stream_checkpoint)
+            || (free_agent_checkpoint && self.free_agent_checkpoint)
+            || client_tool_checkpoint
+            || client_tool_events
+            || (blocking_chat_checkpoint
+                && !streaming_chat_checkpoint
+                && !free_agent_checkpoint
+                && self.blocking_chat_completion)
         {
             Some("command")
         } else if blocking_chat_replay || blocking_chat_event_read || client_tool_replay_page {

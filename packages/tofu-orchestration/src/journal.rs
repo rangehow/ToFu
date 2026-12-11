@@ -1,6 +1,6 @@
 //! Pure-Rust canonical execution journal fingerprinting, tuple identity
 //! framing, invocation locator checks, and prepared-agent validation
-//! (`lib/orchestration/execution_journal.py`).
+//! (`packages/tofu-orchestration/src`).
 
 use std::collections::BTreeMap;
 
@@ -139,7 +139,7 @@ pub fn validate_prepared_agent_entry(key: &str, event: &Value) -> Result<(), Str
     Ok(())
 }
 
-/// Pure-Rust port of `invocation_recovery.py::completion_binding`.
+/// Pure-Rust port of `invocation_recovery::completion_binding`.
 pub fn completion_binding(event: &Value) -> Result<Option<Value>, String> {
     let Some(ev_obj) = event.as_object() else {
         return Ok(None);
@@ -222,7 +222,7 @@ pub fn completion_binding(event: &Value) -> Result<Option<Value>, String> {
     Ok(Some(binding_val.clone()))
 }
 
-/// Pure-Rust port of `execution_journal.py::inspect_journal` segment splitting.
+/// Pure-Rust port of `execution_journal::inspect_journal` segment splitting.
 pub fn split_journal_segments(events: &[Value]) -> Result<Vec<Vec<Value>>, String> {
     let starts: Vec<usize> = events
         .iter()
@@ -261,7 +261,7 @@ pub fn split_journal_segments(events: &[Value]) -> Result<Vec<Vec<Value>>, Strin
     Ok(segments)
 }
 
-/// Pure-Rust port of `execution_journal.py::_read_segment` event-stream state machine.
+/// Pure-Rust port of `execution_journal::_read_segment` event-stream state machine.
 pub fn read_journal_segment(
     events: &[Value],
     definition: &Value,
@@ -528,7 +528,7 @@ pub fn read_journal_segment(
     }))
 }
 
-/// Pure-Rust port of `recovery_account.py` frontier dominance selection.
+/// Pure-Rust port of `recovery_account` frontier dominance selection.
 pub fn select_recovery_account_frontier(
     snapshots: &[Value],
     whole_index: Option<usize>,

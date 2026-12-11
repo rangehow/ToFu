@@ -1,8 +1,8 @@
 //! SQLite callbacks for native checkpoint rows, accepted-attempt handoff,
 //! whole Goal transactions (13 nested IO operations), and logical outbox capture
-//! (`native_checkpoint_rows.py`, `native_checkpoint_handoff.py`,
-//! `native_checkpoint_goal.py`, `native_checkpoint_goal_reads.py`,
-//! `native_checkpoint_outbox.py`).
+//! (`native_checkpoint_rows`, `native_checkpoint_handoff`,
+//! `native_checkpoint_goal`, `native_checkpoint_goal_reads`,
+//! `native_checkpoint_outbox`).
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
@@ -426,7 +426,7 @@ pub fn dispatch(core: &ControllerCore, request: &Value, deadline: Instant) -> Re
     }
 }
 
-// ── Accepted-attempt handoff (`native_checkpoint_handoff.py`) ───────────────
+// ── Accepted-attempt handoff (`native_checkpoint_handoff`) ───────────────
 
 fn handoff_attempt(
     session: &Session<'_>,

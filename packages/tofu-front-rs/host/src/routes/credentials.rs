@@ -1,6 +1,6 @@
 //! Native Rust handlers for API key / bearer credential management and
-//! caller identity introspection (mirrors `routes/api_v1/keys.py` +
-//! `lib/api_keys/_crud.py`):
+//! caller identity introspection (mirrors `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-front-rs/host/src/auth.rs`):
 //! - `GET` / `HEAD` `/api/v4/keys/whoami`
 //! - `GET` / `HEAD` `/api/v4/keys`
 //! - `POST` `/api/v4/keys` (CSPRNG `tofu_live_`/`tofu_admin_` token minting +
@@ -11,7 +11,7 @@
 //!
 //! Intentionally kept proxied to Python:
 //! - `/api/v4/credentials*` (the separate Fernet-encrypted local machine-secret
-//!   vault in `lib/credentials_vault.py`, not bearer API keys).
+//!   vault in `packages/tofu-front-rs/host/src/routes/credentials.rs`, not bearer API keys).
 
 use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES, PERSONAL_USER_ID};
 use crate::routes::fernet::{
@@ -52,7 +52,7 @@ const KEY_UPDATE_FIELDS: [&str; 7] = [
     "scopes",
 ];
 
-/// Mirror `lib/api_keys/_crud.py`: `prefix = plaintext[:len('tofu_xxxx_') + 6]`.
+/// Mirror `packages/tofu-front-rs/host/src/auth.rs`: `prefix = plaintext[:len('tofu_xxxx_') + 6]`.
 const TOKEN_PREFIX_DISPLAY_LEN: usize = 16;
 
 fn match_key_id_path(path: &str) -> Option<String> {
@@ -188,7 +188,7 @@ fn is_managed_vault_name(name: &str) -> bool {
         return true;
     }
     if let Some(rest) = normalized.strip_prefix("skill.") {
-        // Matches `lib/skills/automation/source_records.py:is_managed_source_credential`
+        // Matches `packages/tofu-knowledge-studio/src/skills`
         // (`^[0-9a-f]{24}_[0-9a-f]{32}$`).
         if let Some((prefix, suffix)) = rest.split_once('_') {
             if prefix.len() == 24

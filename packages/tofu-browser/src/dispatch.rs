@@ -1,7 +1,7 @@
-//! Strict dispatch argument translation, error envelopes, and client routing (`lib/browser/dispatch.py`).
+//! Strict dispatch argument translation, error envelopes, and client routing (`packages/tofu-browser/src`).
 
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
@@ -323,9 +323,6 @@ pub fn dispatch_error_spec(kind: &str) -> Value {
         }),
     }
 }
-
-#[allow(dead_code)]
-fn _keep_map_import(_: &Map<String, Value>) {}
 
 #[cfg(test)]
 mod tests {

@@ -92,7 +92,6 @@ fn compute_executable_digest() -> Option<String> {
     Some(hex::encode(digest.finish().as_ref()))
 }
 
-#[allow(dead_code)]
 pub(crate) fn warm_executable_digest() {
     let _ = EXECUTABLE_DIGEST.get_or_init(compute_executable_digest);
 }

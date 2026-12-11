@@ -1,6 +1,6 @@
 //! Native `tofu ctl prepare-frontend` artifact preflight.
 //!
-//! This is the surface the retired `serverctl.py` shim forwarded to; the
+//! This is the surface the retired `tofu ctl` shim forwarded to; the
 //! manager now execs `tofu ctl prepare-frontend` directly.
 //!
 //! The command owns orchestration, deadlines, the frontend build lock and the

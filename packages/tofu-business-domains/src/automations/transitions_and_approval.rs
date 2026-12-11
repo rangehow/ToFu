@@ -81,7 +81,7 @@ pub fn canonical_digest_op(payload: &Value) -> RpcResult<Value> {
     Ok(json!({"canonical": canon, "digest": dig}))
 }
 
-// ── Approvals (`approval.py`) ────────────────────────────────────────────────
+// ── Approvals (`approval`) ────────────────────────────────────────────────
 
 fn compute_approval_request_digest(payload: &Map<String, Value>) -> RpcResult<String> {
     let mut m = payload.clone();
@@ -445,7 +445,7 @@ pub fn validate_approval_progress_op(payload: &Value) -> RpcResult<Value> {
     Ok(json!({"ok": true}))
 }
 
-// ── Trigger & Occurrence/Step Transitions (`transitions.py`) ─────────────────
+// ── Trigger & Occurrence/Step Transitions (`transitions`) ─────────────────
 
 pub fn validate_trigger(trigger: &Value) -> RpcResult<()> {
     check_json_bounds(trigger, DEFAULT_JSON_DEPTH, DEFAULT_JSON_NODES)?;
@@ -1311,7 +1311,7 @@ pub fn request_cancel_op(payload: &Value) -> RpcResult<Value> {
     do_request_cancel(run, reason, now)
 }
 
-// ── Repository & Management Views (`repository.py`, `management.py`) ─────────
+// ── Repository & Management Views (`repository`, `management`) ─────────
 
 pub fn repo_prefix_op(payload: &Value) -> RpcResult<Value> {
     let owner_id = payload

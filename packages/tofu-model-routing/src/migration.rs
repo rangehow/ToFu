@@ -1,5 +1,5 @@
 //! One-way legacy provider/catalog migration planning and validation, ported from
-//! `lib/model_routing/migration.py`.
+//! `packages/tofu-model-routing/src`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;

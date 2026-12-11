@@ -1,4 +1,4 @@
-//! The application-facing storage.v2 client (`lib/storage/v2_client.py`).
+//! The application-facing storage.v2 client (`packages/tofu-storage-client/src`).
 //!
 //! RPCs borrow demand-created authenticated sessions from [`SessionPool`];
 //! replay-safety classification, backoff and deadlines are the Python
@@ -944,7 +944,7 @@ impl StorageV2Client {
     /// `wait_while_alive = false` keeps the attempt bound even when the client
     /// has a runtime recovery witness: the Python boundary sets it for calls
     /// made on an asyncio event-loop thread, where parking on storage would
-    /// stall the loop (`v2_client.py::_waits_while_alive`).
+    /// stall the loop (`v2_client::_waits_while_alive`).
     pub fn query_with_wait(
         &self,
         operation: &str,

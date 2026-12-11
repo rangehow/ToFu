@@ -1,8 +1,8 @@
 //! Single-source tool contracts, JSON Schema validation, clamping, display-text
 //! shortening, execution deadlines, and effect-recovery policy.
 //!
-//! Mirrors `lib/tools/contracts.py`, `lib/tools/effect_recovery.py`, and
-//! `lib/tools/execution_deadlines.py`.
+//! Mirrors `packages/tofu-core-rs/src/tools_catalog`, `packages/tofu-core-rs/src/tools_catalog`, and
+//! `packages/tofu-core-rs/src/tools_catalog`.
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -361,7 +361,7 @@ pub fn argument_alternatives_rule(tool_name: &str) -> Option<ArgumentAlternative
 
 /// Return the declaration tables the Python transport mirrors as module constants.
 ///
-/// The tables live once here; `lib/tools/contracts.py` fetches them at import
+/// The tables live once here; `packages/tofu-core-rs/src/tools_catalog` fetches them at import
 /// instead of maintaining a second copy that can drift.
 pub fn contract_tables() -> Value {
     let mut retired = Map::new();
@@ -1458,7 +1458,7 @@ pub fn clamp_tool_arguments_from_documents(
     clamp_arguments_to_schema(value, schema, &truncatable, &clamp_exempt)
 }
 
-/// Pure effect-recovery policy (`lib/tools/effect_recovery.py`).
+/// Pure effect-recovery policy (`packages/tofu-core-rs/src/tools_catalog`).
 pub fn effect_recovery_policy(documents: &Value, tool_name: &str) -> &'static str {
     let Some(document) = documents
         .as_object()
@@ -1482,7 +1482,7 @@ pub fn effect_recovery_policy(documents: &Value, tool_name: &str) -> &'static st
     "reconcile"
 }
 
-/// Bounded-wait deadline derivation (`lib/tools/execution_deadlines.py`).
+/// Bounded-wait deadline derivation (`packages/tofu-core-rs/src/tools_catalog`).
 pub fn declared_wait_seconds(
     tool_schema: &Value,
     arguments: Option<&Map<String, Value>>,

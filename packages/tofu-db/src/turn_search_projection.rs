@@ -3148,6 +3148,10 @@ impl OpenTurnSearchProjection {
 #[cfg(test)]
 mod tests;
 
+// Public runtime owns capacity admission and retryable deferred opening.
+pub(crate) use crate::turn_search_runtime::PublishedSearchView;
+pub use crate::turn_search_runtime::TurnSearchProjection;
+
 #[cfg(test)]
 mod shutdown_checkpoint_tests {
     use std::io;
@@ -3170,7 +3174,3 @@ mod shutdown_checkpoint_tests {
         assert!(projection.owner_indexing(7, 11).unwrap());
     }
 }
-
-// Public runtime owns capacity admission and retryable deferred opening.
-pub(crate) use crate::turn_search_runtime::PublishedSearchView;
-pub use crate::turn_search_runtime::TurnSearchProjection;

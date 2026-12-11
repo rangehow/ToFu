@@ -28,8 +28,8 @@ Apply environment changes at the next normal restart.
 
 File-index namespaces hash the canonical sessions root. Their atomic blob
 publication, freshness limits, write invalidation and complete result behavior
-remain owned by `tree_index.py`; which files an index lists is Git's view of
-the work tree (`tree_index_coverage.py`, decision record in
+remain owned by `tree_index`; which files an index lists is Git's view of
+the work tree (`tree_index_coverage`, decision record in
 [tools_execution.md](modules/tools_execution.md#the-file-index-lists-what-git-lists)). This reduces persistence/reload and synchronous
 invalidation I/O used by file tools and index-backed command paths. The optional
 content cache below owns file bytes separately. Neither redirects arbitrary
@@ -161,7 +161,7 @@ front's measured rules already answer the same question.
 **Problem.** A project may contain terabytes of data, dependencies and Git
 history. Copying it before a command can cost more than the work. A second
 writable tree also needs explicit publication and recovery authority. The old
-`content_shadow.py` was not connected to production search; it tried to fill
+`content_shadow` was not connected to production search; it tried to fill
 an entire index, required completeness and trusted second-resolution metadata.
 
 **Decision.** Indexed `grep` uses the same search engine over a mixture of local
@@ -238,7 +238,7 @@ live shared checkout or its data to enable these caches.
 
 ## Measurement and verification
 
-`python3 benchmarks/index_fastpath.py --source <network-directory> --local
+`python3 benchmarks/index_fastpath --source <network-directory> --local
 <non-temporary-local-directory>` creates only disposable owned directories.
 It alternates nine pairs after equal warmup, executes the same production
 serializer/loader and verifies all paths, sizes and mtimes after every read.
@@ -254,7 +254,7 @@ remains even with a local blob. Each run verified all 20 roundtrips.
 This is an index-storage observation, not end-to-end command or transaction
 latency. Automatic selection remains measurement-gated on each deployment.
 
-`benchmarks/project_content_fastpath.py --source-parent <network-directory>
+`benchmarks/project_content_fastpath --source-parent <network-directory>
 --cache-parent <local-directory>` measures complete indexed search, including
 both freshness passes, path rewriting and joined validation carriers. It
 creates disposable fixtures, records copy cost separately, alternates nine

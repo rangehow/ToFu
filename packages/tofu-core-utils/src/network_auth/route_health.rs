@@ -12,7 +12,7 @@ use url::Url;
 use super::route_specs::RouteSpec;
 use super::{is_subscription_host, origin_key, rank_route_ids};
 
-// Existing network_routes.py recovery policy. Cache bounds apply only to
+// Existing network_routes recovery policy. Cache bounds apply only to
 // observations. Probe admission has no hardware-based concurrency limits.
 const HEALTH_CACHE_ORIGINS: usize = 64;
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);

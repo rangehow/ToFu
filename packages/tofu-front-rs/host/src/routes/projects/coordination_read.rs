@@ -231,7 +231,7 @@ pub(super) async fn handle_coordination(
 }
 
 pub(super) fn report_head_key(owner: i64, project: &str) -> String {
-    // Matches `coordinator_reports.py`: `_digest(project)` hashes
+    // Matches `coordinator_reports`: `_digest(project)` hashes
     // `json.dumps(project, sort_keys=True, separators=(',', ':'), ensure_ascii=False)`.
     let encoded = serde_json::to_string(project).unwrap_or_else(|_| "\"\"".to_owned());
     format!("{owner}:{}", sha256_hex(encoded.as_bytes()))

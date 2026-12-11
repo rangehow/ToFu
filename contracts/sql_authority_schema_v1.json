@@ -1,7 +1,7 @@
 {
  "format": "tofu.sql-authority-schema.v1",
- "generatedBy": "scripts/gen_sql_authority_schema.py",
- "source": "lib/storage_authority_sql/schema.py",
+ "generatedBy": "packages/tofu-xtask/src/storage_operations.rs",
+ "source": "packages/tofu-sql-authority/src/schema.rs",
  "schemaVersion": 73,
  "tables": [
   "\n    CREATE TABLE IF NOT EXISTS storage_meta (\n        meta_key TEXT PRIMARY KEY,\n        meta_value TEXT NOT NULL\n    )\n    ",

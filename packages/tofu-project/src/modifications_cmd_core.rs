@@ -1,6 +1,6 @@
 //! Pure-Rust journal index/log parsing, span location, undo target validation,
 //! command environment sanitization, `/proc` stdin detection, and journal lock
-//! helpers for `modifications.py`, `run_command.py`, and `journal_locks.py`.
+//! helpers for `modifications`, `run_command`, and `journal_locks`.
 //!
 //! Zero `unsafe`, zero new crates.
 
@@ -88,7 +88,7 @@ pub fn md5_hex(data: &[u8]) -> String {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  modifications.py helpers
+//  modifications helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn is_valid_record_name(name: &str) -> bool {
@@ -961,7 +961,7 @@ pub fn mc_redo_result_shape(task_id: &str, result: &Value) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  run_command.py helpers
+//  run_command helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn rc_is_child_reading_stdin(
@@ -1219,7 +1219,7 @@ pub fn rc_find_project_venv(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  journal_locks.py helpers
+//  journal_locks helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub fn jl_path_key(path: &str) -> String {

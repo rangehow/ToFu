@@ -1,6 +1,6 @@
 //! Native Rust handlers for user profile, identity introspection, admin user
 //! reads/updates/key-minting, and owner-scoped UI language mirror routes
-//! (mirrors `routes/api_v1/users.py` + `lib/ui_language_settings.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-core-utils/src`):
 //! - `GET` / `HEAD` `/api/v4/users/me`
 //! - `GET` / `HEAD` `/api/v4/users/me/ui-language`
 //! - `POST` `/api/v4/users/me/ui-language`

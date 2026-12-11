@@ -29,7 +29,7 @@ fn entity_id_re() -> &'static Regex {
     })
 }
 
-// ── Action Contracts (`registry.py`) ─────────────────────────────────────────
+// ── Action Contracts (`registry`) ─────────────────────────────────────────
 
 fn check_schema_meta_safety(schema: &Value) -> RpcResult<()> {
     if !schema.is_object() {
@@ -327,7 +327,7 @@ pub fn builtin_actions_op(_payload: &Value) -> RpcResult<Value> {
     )?))
 }
 
-// ── Definition Compilation (`definitions.py`) ────────────────────────────────
+// ── Definition Compilation (`definitions`) ────────────────────────────────
 
 fn collect_sources<'a>(value: &'a Value, out: &mut Vec<&'a Value>) -> RpcResult<()> {
     match value {
@@ -703,7 +703,7 @@ pub fn prepare_definition_op(payload: &Value) -> RpcResult<Value> {
     }))
 }
 
-// ── Publication Bindings (`publication.py`) ──────────────────────────────────
+// ── Publication Bindings (`publication`) ──────────────────────────────────
 
 pub fn publication_validate_op(payload: &Value) -> RpcResult<Value> {
     let record = payload.get("record").unwrap_or(&Value::Null);
@@ -996,7 +996,7 @@ pub fn clock_job_id_op(payload: &Value) -> RpcResult<Value> {
     )))
 }
 
-// ── Events & Delivery Cursors (`events.py`) ──────────────────────────────────
+// ── Events & Delivery Cursors (`events`) ──────────────────────────────────
 
 fn build_subscription_prefixes(owner: i64, context: &Value) -> RpcResult<Vec<String>> {
     let root = storage_schema();
@@ -1347,7 +1347,7 @@ pub fn validate_delivery_advance_op(payload: &Value) -> RpcResult<Value> {
     Ok(json!({"ok": true}))
 }
 
-// ── Task-Start Presentation (`presentation.py`, `presentation_index.py`) ─────
+// ── Task-Start Presentation (`presentation`, `presentation_index`) ─────
 
 fn show_time_action_doc() -> RpcResult<&'static Value> {
     static S: OnceLock<Option<Value>> = OnceLock::new();
@@ -1666,7 +1666,7 @@ pub fn completed_presentations_op(payload: &Value) -> RpcResult<Value> {
     Ok(Value::Array(out))
 }
 
-// ── Owned Projects (`projects.py`) ───────────────────────────────────────────
+// ── Owned Projects (`projects`) ───────────────────────────────────────────
 
 pub fn project_id_for_root(root: &str) -> String {
     format!("project_{}", sha256_hex(root.as_bytes()))

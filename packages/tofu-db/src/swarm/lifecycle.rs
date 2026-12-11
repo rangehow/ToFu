@@ -1,6 +1,6 @@
 //! Exact-run Swarm lifecycle: durable run receipts, writer-epoch fences and
-//! exact teardown, mirroring the SQL authority (`_runs.py`,
-//! `_swarm_admission.py`, `_swarm_teardown.py`) so both backends settle
+//! exact teardown, mirroring the SQL authority (`_runs`,
+//! `_swarm_admission`, `_swarm_teardown`) so both backends settle
 //! identically. A run receipt is tenant-global keyed by the SHA-256 of its run
 //! id (the SQL `swarm_run_lifecycle.run_identity` BLOB primary key); reads stay
 //! owner fenced. A per-swarm-key index supports the legacy "key requires exact
@@ -14,7 +14,7 @@ use crate::generated_tofudb_ir::{
 };
 
 /// Application record namespaces shared verbatim with the SQL authority
-/// (`lib/swarm/message_contract.NAMESPACE`, `persistence_contract`).
+/// (`packages/tofu-orchestration/src/message_contract.NAMESPACE`, `persistence_contract`).
 const MAILBOX_NAMESPACE: &str = "swarm.run_messages.v1";
 const RUN_RESULT_NAMESPACE: &str = "swarm.run_results.v1";
 const RUN_RESULT_FORMAT: &str = "tofu.swarm-run-result/v1";
@@ -682,7 +682,7 @@ pub(super) fn delete_exact(
 }
 
 /// Restart causes that make an interrupted predecessor resumable
-/// (`lib/swarm/restart_recovery._RESTART_REASONS`).
+/// (`packages/tofu-orchestration/src/restart_recovery._RESTART_REASONS`).
 const RESTART_REASONS: &[&str] = &[
     "server_restart",
     "server_shutdown",

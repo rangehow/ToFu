@@ -1,7 +1,7 @@
-//! Diagnostic reads (`diagnostic.py`), repository/catalog payload validation
-//! (`repository.py`, `catalog.py`), passive project conversation pagination
-//! (`coordinator_conversations.py`), usage snapshot keys (`usage_snapshot.py`),
-//! and compaction policy checks (`compaction_policy.py`).
+//! Diagnostic reads (`diagnostic`), repository/catalog payload validation
+//! (`repository`, `catalog`), passive project conversation pagination
+//! (`coordinator_conversations`), usage snapshot keys (`usage_snapshot`),
+//! and compaction policy checks (`compaction_policy`).
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Map, Value};
@@ -57,7 +57,7 @@ pub fn validate_conversation_id(conversation_id: &Value) -> Result<String, RpcEr
     }
 }
 
-/// Validate and normalize `diagnostic.py::diagnostic_payload`.
+/// Validate and normalize `diagnostic::diagnostic_payload`.
 #[allow(clippy::too_many_arguments)]
 pub fn diagnostic_payload(
     conversation_id: &Value,
@@ -152,7 +152,7 @@ pub fn diagnostic_payload(
     Ok(Value::Object(result))
 }
 
-/// Mirror `diagnostic.py::terminalize_restored_projection`.
+/// Mirror `diagnostic::terminalize_restored_projection`.
 pub fn terminalize_restored_projection(value: &mut Value) {
     match value {
         Value::Array(items) => {
@@ -200,7 +200,7 @@ pub fn terminalize_restored_projection(value: &mut Value) {
     }
 }
 
-/// Validate `repository.py::_message_page_start`.
+/// Validate `repository::_message_page_start`.
 pub fn validate_message_page_start(
     document: &Value,
     message_count: i64,
@@ -228,7 +228,7 @@ pub fn validate_message_page_start(
     Ok(start)
 }
 
-/// Validate `repository.py::_turn_usage_payload`.
+/// Validate `repository::_turn_usage_payload`.
 pub fn validate_turn_usage_payload(
     conversation_id: &Value,
     user_id: &Value,
@@ -260,7 +260,7 @@ pub fn validate_turn_usage_payload(
     }))
 }
 
-/// Validate `repository.py::_turn_usage_projection`.
+/// Validate `repository::_turn_usage_projection`.
 pub fn validate_turn_usage_projection(result: &Value) -> Result<(), RpcError> {
     let bad = || RpcError::runtime("conversation turn usage projection is malformed");
     let obj = result.as_object().ok_or_else(bad)?;
@@ -294,7 +294,7 @@ pub fn validate_turn_usage_projection(result: &Value) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// Validate `repository.py::ConversationRepository.list` payload.
+/// Validate `repository::ConversationRepository.list` payload.
 #[allow(clippy::too_many_arguments)]
 pub fn build_list_payload(
     user_id: &Value,
@@ -391,7 +391,7 @@ pub fn build_list_payload(
     Ok(Value::Object(payload))
 }
 
-/// Validate `repository.py::list_catalog_page` and `catalog.py::_page_query_key`.
+/// Validate `repository::list_catalog_page` and `catalog::_page_query_key`.
 pub fn validate_catalog_page_args(
     user_id: &Value,
     limit: &Value,
@@ -465,7 +465,7 @@ pub fn validate_catalog_page_args(
     }))
 }
 
-/// Validate `catalog.py::_query_key`.
+/// Validate `catalog::_query_key`.
 pub fn validate_catalog_query_key(
     user_id: &Value,
     limit: &Value,
@@ -504,13 +504,13 @@ pub fn validate_catalog_query_key(
     }))
 }
 
-/// Scope key for `coordinator_conversations.py`.
+/// Scope key for `coordinator_conversations`.
 pub fn project_conv_scope_key(owner: i64, project: &str) -> String {
     let raw = py_json_dumps(&json!([owner, project]), false, true, true);
     sha256_hex(raw.as_bytes())
 }
 
-/// Decode cursor for `coordinator_conversations.py::_decode_cursor`.
+/// Decode cursor for `coordinator_conversations::_decode_cursor`.
 pub fn project_conv_decode_cursor(
     cursor: Option<&str>,
     scope: &str,
@@ -553,7 +553,7 @@ pub fn project_conv_encode_cursor(scope: &str, updated_at: i64, id: &str) -> Str
     URL_SAFE_NO_PAD.encode(raw.as_bytes())
 }
 
-/// Project one page of metadata rows for `coordinator_conversations.py::conversation_page`.
+/// Project one page of metadata rows for `coordinator_conversations::conversation_page`.
 #[allow(clippy::too_many_arguments)]
 pub fn project_conv_build_page(
     owner: i64,
@@ -683,7 +683,7 @@ pub fn project_conv_build_page(
     }))
 }
 
-/// Key and row validation for `compaction_policy.py`.
+/// Key and row validation for `compaction_policy`.
 pub fn scheduled_compaction_key(conv_id: &str, user_id: i64) -> String {
     format!("{user_id}:{}", sha256_hex(conv_id.as_bytes()))
 }

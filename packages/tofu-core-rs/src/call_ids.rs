@@ -1,4 +1,4 @@
-//! Tool-call correlation IDs on the wire (`lib/llm/tool_call_ids.py`): the
+//! Tool-call correlation IDs on the wire (`packages/tofu-core-rs/src/engine`): the
 //! contract one request must satisfy and the deterministic respelling of
 //! every ID it rejects. The prototype applies the one map to the canonical
 //! messages before protocol translation; each Python emitter reads exactly

@@ -1,4 +1,4 @@
-//! Pure-Rust PostgreSQL storage backend (`adapters/postgres.py::PostgresBackend`),
+//! Pure-Rust PostgreSQL storage backend (`adapters/postgres::PostgresBackend`),
 //! SQLite→PostgreSQL SQL dialect translation, one-shot external schema migration,
 //! and cutover quiescence probing.
 
@@ -444,7 +444,7 @@ fn run_operation<T>(operation: impl FnOnce() -> OpResult<T>) -> OpResult<T> {
 
 impl PgBackend {
     /// Start the PostgreSQL backend: durability preflight, schema validation/migration,
-    /// and isolated read/write demand pools (`adapters/postgres.py::PostgresBackend.start`).
+    /// and isolated read/write demand pools (`adapters/postgres::PostgresBackend.start`).
     pub fn start(config: PgBackendConfig) -> Result<Self, StorageError> {
         std::fs::create_dir_all(&config.data_dir)
             .map_err(|_| StorageError::retryable("database_unavailable", "PostgreSQL data dir is unavailable", 100))?;
@@ -947,7 +947,7 @@ pub fn inspect_external_postgres_integrity(dsn: &str) -> Result<Value, StorageEr
     Ok(report)
 }
 
-/// `lib/storage_authority_sql/migrate.py::migrate_external_postgres`.
+/// `packages/tofu-sql-authority/src`.
 pub fn migrate_external_postgres(dsn: &str) -> Result<i64, StorageError> {
     let cfg = PgConfig::parse_dsn(dsn)
         .map_err(|e| e.to_storage_error())?
@@ -988,7 +988,7 @@ pub fn migrate_external_postgres(dsn: &str) -> Result<i64, StorageError> {
     migrate_result
 }
 
-/// `scripts/activate_sqlite_cutover.py::_pg_quiescence` over pure-Rust PG wire v3.
+/// `packages/tofu-xtask/src` over pure-Rust PG wire v3.
 pub fn pg_quiescence(dsn: &str) -> Result<Value, StorageError> {
     let cfg = PgConfig::parse_dsn(dsn)
         .map_err(|e| e.to_storage_error())?

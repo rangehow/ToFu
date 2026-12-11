@@ -1091,7 +1091,7 @@ pub fn node_runtime_defaults() -> Value {
     })
 }
 
-// ── Node authoring params (_defaults.py) ────────────────────────────────
+// ── Node authoring params (_defaults) ────────────────────────────────
 
 pub fn node_authoring_params(
     node_type: &str,
@@ -1247,7 +1247,7 @@ pub fn field_spec_registry_schema(registry_names: &[String]) -> Value {
     })
 }
 
-// ── FieldSpec validation (field_spec_validation.py) ─────────────────────
+// ── FieldSpec validation (field_spec_validation) ─────────────────────
 
 #[allow(clippy::too_many_arguments)]
 pub fn validate_field_specs(
@@ -1567,7 +1567,7 @@ pub fn validate_control_params(
     );
 }
 
-// ── Field value canonicalization (field_values.py) ──────────────────────
+// ── Field value canonicalization (field_values) ──────────────────────
 
 pub fn field_value_contract() -> Value {
     json!({
@@ -1682,7 +1682,7 @@ pub fn canonicalize_definition_field_values(definition: &Value) -> Value {
     Value::Object(snapshot)
 }
 
-// ── Builtin definitions (_builtin_definitions.py) ───────────────────────
+// ── Builtin definitions (_builtin_definitions) ───────────────────────
 
 pub fn build_blank_definition(name: &str) -> Value {
     json!({
@@ -1881,7 +1881,7 @@ pub fn build_adversarial_definition(
     defn
 }
 
-// ── Composer prompt & catalogue (composer_prompt.py) ────────────────────
+// ── Composer prompt & catalogue (composer_prompt) ────────────────────
 
 fn role_help(role: &str) -> &'static str {
     match role {

@@ -1,21 +1,16 @@
-//! Pure-Rust `lib/project_dispatch/` core domain modules:
-//! - `acceptance.py` (numbered acceptance checks, verdicts, counts)
-//! - `accounting.py` (conserved physical model/tool occurrence ledger & folding)
-//! - `scope.py` (canonical project-relative paths, profile validation, tool arg path extraction)
-//! - `dependencies.py` (prerequisite DAG validation, reachability, status reduction)
-//! - `history.py` & `pending_wakes.py` (history cursors, provenance, wake routing keys)
+//! Pure-Rust project dispatch core domain modules:
+//! - `acceptance` (numbered acceptance checks, verdicts, counts)
+//! - `accounting` (conserved physical model/tool occurrence ledger & folding)
+//! - `scope` (canonical project-relative paths, profile validation, tool arg path extraction)
+//! - `dependencies` (prerequisite DAG validation, reachability, status reduction)
+//! - `history` & `pending_wakes` (history cursors, provenance, wake routing keys)
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::{ProjectError, ProjectResult};
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+use tofu_bytes_util::sha256_hex;
 
 /// Serialize a JSON value with sorted object keys and compact separators `( ",", ":" )`,
 /// matching Python's `json.dumps(v, sort_keys=True, separators=(',', ':'), ensure_ascii=False)`.
@@ -101,7 +96,7 @@ fn is_strict_int(v: &Value) -> Option<i64> {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Acceptance (`acceptance.py`)
+//  Acceptance (`acceptance`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn acc_own_checks(arguments: &Value) -> ProjectResult<Vec<String>> {
@@ -247,7 +242,7 @@ pub fn acc_counts(checks_len: usize, results: &[Value]) -> Value {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Accounting (`accounting.py`)
+//  Accounting (`accounting`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn acct_record_model_event(
@@ -661,7 +656,7 @@ pub fn acct_holder_consumption(holder: &Value) -> (i64, i64, bool) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Scope (`scope.py`)
+//  Scope (`scope`)
 // ═══════════════════════════════════════════════════════════════════
 
 const RUNTIME_TREES: &[&str] = &["data", "logs", "uploads"];
@@ -1130,7 +1125,7 @@ pub fn scope_file_target_check(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  Dependencies (`dependencies.py`)
+//  Dependencies (`dependencies`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn dep_check_graph(assignments: &[Value], limit: usize, selected: bool) -> ProjectResult<()> {
@@ -1267,7 +1262,7 @@ pub fn dep_reachable(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  History & Pending Wakes (`history.py`, `pending_wakes.py`)
+//  History & Pending Wakes (`history`, `pending_wakes`)
 // ═══════════════════════════════════════════════════════════════════
 
 pub fn hist_parse_cursor(cursor: &Value, prefix: &str) -> ProjectResult<Value> {
@@ -1425,6 +1420,171 @@ pub fn wake_written_entries(changes: &[Value]) -> Option<Vec<String>> {
 
 pub fn wake_key(owner: i64, project: &str) -> String {
     format!("{owner}:{}", sha256_hex(project.as_bytes()))
+}
+
+pub fn pd_svc_validate_publish_precheck(
+    view: &Value,
+    result_revision: &Value,
+    expected_checkpoint_sha: Option<&str>,
+) -> ProjectResult<bool> {
+    let execution = view.get("execution").filter(|v| !v.is_null());
+    let exec_ok = execution
+        .map(|e| {
+            e.get("status").and_then(Value::as_str) == Some("completed")
+                && e.get("resultRevision") == Some(result_revision)
+                && !e
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+        })
+        .unwrap_or(false);
+    if !exec_ok {
+        return Err(ProjectError::value(
+            "Publication requires the exact current completed executor result",
+        ));
+    }
+    let delivery = view.get("delivery").filter(|v| !v.is_null());
+    let del_ok = delivery
+        .zip(expected_checkpoint_sha.filter(|s| !s.is_empty()))
+        .map(|(d, sha)| d.get("checkpointSha").and_then(Value::as_str) == Some(sha))
+        .unwrap_or(false);
+    if !del_ok {
+        return Err(ProjectError::value(
+            "Publication checkpoint differs from the exact reviewed workspace",
+        ));
+    }
+    Ok(true)
+}
+
+pub fn pd_svc_check_review_precheck(result: &Value, result_revision: &Value) -> ProjectResult<()> {
+    let res = result.as_object();
+    if res.is_none()
+        || res.and_then(|r| r.get("status")).and_then(Value::as_str) != Some("completed")
+        || res.and_then(|r| r.get("resultRevision")) != Some(result_revision)
+    {
+        return Err(ProjectError::value(
+            "Review requires the current completed execution result",
+        ));
+    }
+    Ok(())
+}
+
+pub fn pd_hist_legacy_page(
+    assignments: &[Value],
+    prefix: &str,
+    after: &str,
+    reverse: bool,
+    page_rows: usize,
+) -> Vec<Value> {
+    let mut indexed: Vec<(String, Value)> = assignments
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| (format!("{prefix}{:020}", idx + 1), row.clone()))
+        .filter(|(k, _)| {
+            if after.is_empty() {
+                true
+            } else if reverse {
+                k.as_str() < after
+            } else {
+                k.as_str() > after
+            }
+        })
+        .collect();
+    if reverse {
+        indexed.sort_by(|a, b| b.0.cmp(&a.0));
+    } else {
+        indexed.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    indexed
+        .into_iter()
+        .take(page_rows + 1)
+        .map(|(k, row)| json!({"key": k, "row": row}))
+        .collect()
+}
+
+pub fn pd_sc_validate_attempt(
+    revocation: &Value,
+    attempt: &Value,
+    owner: i64,
+    owner_matches: bool,
+) -> ProjectResult<bool> {
+    let assoc = revocation.get("execution").unwrap_or(&Value::Null);
+    if !attempt.is_object()
+        || !owner_matches
+        || attempt.get("attemptId") != assoc.get("attemptId")
+        || attempt.get("turnId") != assoc.get("turnId")
+        || attempt.get("conversationId") != revocation.get("recipientId")
+    {
+        return Err(ProjectError::project_dispatch(
+            "Existing cancellation association is unavailable or changed",
+        ));
+    }
+    let _ = owner;
+    Ok(true)
+}
+
+pub fn pd_sc_build_view(change: &Value, evidence_by_recipient: &Map<String, Value>) -> Value {
+    let revocations = change
+        .get("revocations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let stop_confirmed = revocations.iter().all(|r| {
+        matches!(
+            r.get("cancellation")
+                .and_then(|c| c.get("state"))
+                .and_then(Value::as_str),
+            Some("unbound" | "terminal")
+        )
+    });
+    let mut notifs = change
+        .get("notifications")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for n in &mut notifs {
+        if let Some(obj) = n.as_object_mut() {
+            let mut ev = Value::Null;
+            if obj.get("state").and_then(Value::as_str) == Some("submitted") {
+                if let Some(rid) = obj.get("recipientId").and_then(Value::as_str) {
+                    if let Some(orig) = evidence_by_recipient.get(rid).and_then(Value::as_object) {
+                        ev = json!({
+                            "id": orig.get("id").cloned().unwrap_or(Value::Null),
+                            "revision": orig.get("revision").cloned().unwrap_or(Value::Null),
+                            "state": orig.get("state").cloned().unwrap_or(Value::Null),
+                            "decision": orig.get("decision").cloned().unwrap_or(Value::Null),
+                        });
+                    }
+                }
+            }
+            obj.insert("messageEvidence".into(), ev);
+        }
+    }
+    json!({
+        "changeId": change.get("changeId").cloned().unwrap_or(Value::Null),
+        "request": change.get("request").cloned().unwrap_or(Value::Null),
+        "createdAt": change.get("createdAt").cloned().unwrap_or(Value::Null),
+        "revocations": revocations,
+        "notifications": notifs,
+        "authorityRevoked": true,
+        "stopConfirmed": stop_confirmed,
+    })
+}
+
+pub fn pd_sc_notification_body(change: &Value) -> Value {
+    let cid = change.get("changeId").and_then(Value::as_str).unwrap_or("");
+    let req = change.get("request").unwrap_or(&Value::Null);
+    let kind = req.get("kind").and_then(Value::as_str).unwrap_or("");
+    let note = req.get("note").and_then(Value::as_str).unwrap_or("");
+    json!({
+        "kind": "steer",
+        "idempotency_key": format!("scope-change:{cid}"),
+        "content": format!(
+            "Scope change {cid} ({kind}). Pinned existing grants were revoked; \
+             this passive notice grants no execution authority.\n{note}"
+        ),
+    })
 }
 
 #[cfg(test)]

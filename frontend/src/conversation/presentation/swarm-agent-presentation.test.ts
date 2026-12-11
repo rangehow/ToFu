@@ -17,7 +17,7 @@ const localized = (messages: Record<string, string>): SwarmLabelText => (key, _f
 };
 
 // Chat-domain PHASE values a worker's own chat loop forwards
-// (lib/agent_core/events.py `Phase`), and the swarm's own words.
+// (packages/tofu-core-rs/src `Phase`), and the swarm's own words.
 const forwardedPhases = ['llm_thinking', 'tool_exec', 'retrying', 'waiting_model', 'stream_stalled',
   'executor_queued', 'working', 'compacting', 'todo_continuation', 'intent_stall_nudge',
   'tool_history_restored', 'tool_authority'];

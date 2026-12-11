@@ -61,7 +61,7 @@ the shipped JSON writer; it stays in the one overwritten `job.json`, with no
 new file, history or retention policy.
 **Alternative rejected:** permitting reserved-field writes or compensating in
 each API projection leaves the task carrier's identity inconsistent.
-Specs: `test_motion_video_identity.py`, asset-revision and work-unit contracts.
+Specs: `test_motion_video_identity`, asset-revision and work-unit contracts.
 
 **Initial-film admission — Problem:** HTTP, paper abstracts and Chat tools each
 minted tasks, prepared job files, mutated live task fields and submitted workers;
@@ -81,7 +81,7 @@ submission; a new initial film retains the same one directory/source write as
 before. No renderer, stage, worker quota or provider transport is added.
 **Alternatives rejected:** a generic callback launcher hides domain policy;
 keeping three submit sequences lets their cancellation/error ownership diverge.
-Specs: `test_motion_video_admission.py`, paper media, engine and API contracts.
+Specs: `test_motion_video_admission`, paper media, engine and API contracts.
 
 **Author-gate unit verification — Problem:** the synthetic neuter case repeated
 a tool reply while opening real Chromium for advisory fill, coupling a static
@@ -100,7 +100,7 @@ or cancellation. A partial codec write could therefore replace a valid film;
 an `ok` result without a new file could falsely reuse the previous deliverable.
 **Decision:** `packages/tofu-media-studio/` owns copy/mux/mix selection,
 byte receipts, media observation and atomic replacement for initial films and
-revisions. `revision_media.py` owns one private candidate directory per active
+revisions. `revision_media` owns one private candidate directory per active
 revision. The shared timeline/media gates check dimensions, finite frame rate
 and duration, and requested audio before publication; byte receipts bind the
 probe and publication to the same file. Failed or cancelled attempts retain the
@@ -121,8 +121,8 @@ remove the parent job or a sibling's live candidate to reclaim this scratch.
 **Alternatives rejected:** backing up after a failed in-place write exposes
 partial media first; copying publication logic into each revision repeats the
 gap; serializing all revision tasks is unnecessary for candidate ownership.
-Specs: `test_motion_video_revision_publication.py`,
-`test_motion_video_workflow.py`, `test_motion_video_edit.py`.
+Specs: `test_motion_video_revision_publication`,
+`test_motion_video_workflow`, `test_motion_video_edit`.
 
 Human outline/storyboard review is opt-in (`review_outline` /
 `review_storyboard`). It registers the owner-bound guidance waiter before
@@ -227,7 +227,7 @@ checks did not validate the final muxed film, and assembly could overwrite an
 existing published file before a failure or cancellation was observed.
 
 **Decision:** `packages/tofu-media-studio/` declares eleven typed nodes
-over the same stage executor. `engine.py` retains job settlement and revision
+over the same stage executor. `engine` retains job settlement and revision
 entry points. Model calls, browser/codec subprocesses, joined scene workers,
 human approvals, quality degradation and no-regression scene commits retain
 their existing domain owners. Each boundary records finite JSON artifacts;
@@ -258,7 +258,7 @@ receipt, not in public phase metadata or a new pipeline or store. The existing
 burn phase contract remains unchanged.
 A deliberate unburned run reports zero checked and an empty inconclusive list,
 which does not certify subtitle visibility. Tests in
-`test_motion_video_workflow.py` cover verified, ambiguous and failed burns through
+`test_motion_video_workflow` cover verified, ambiguous and failed burns through
 final settlement with synthetic media seams; they do not prove codec rendering.
 
 Retention: one overwritten `film_state.json` contains eleven current stage
@@ -465,7 +465,7 @@ cached pages still pass current validation before reuse.
 grow all page calls; exempting page-count-sized values would still admit invented
 experimental or career results. Numeric membership is a fidelity check, not proof
 that the source establishes the claim, its unit, or its causal interpretation.
-Verify `test_bible_prompt_budget.py` and `test_slide_evidence.py` alongside the
+Verify `test_bible_prompt_budget` and `test_slide_evidence` alongside the
 design-system and slide author/cache suites. No new retained files are added.
 
 ### Evidence-aware slide review and audience guidance
@@ -640,7 +640,7 @@ outlines invent decorative charts and diagrams. Separately, every Tofu deck
 (6/6) was refused at the `layout_qa` gate, so nothing was delivered even
 though the judge scored the refused decks above both competitors.
 **Decision:** supplied material is the evidence authority: it becomes
-verbatim units `[M#]` (`material.py`), the outline must cite them on every
+verbatim units `[M#]` (`material`), the outline must cite them on every
 content page, and each page author receives its cited units verbatim with
 qualifiers kept. Outline and author prompts require assertion titles carrying
 the decisive number, one point per page, charts only for comparable numbers,
@@ -704,7 +704,7 @@ Verify with the owning crate's test suite.
 ### Visual review on reasoning models
 
 **Problem:** with layout repaired, the shared visual review
-(lib/design_sys/visual_qa.py, also motion video's) was the main delivery
+(packages/tofu-core-utils/src/design_sys, also motion video's) was the main delivery
 loss: 5-10 of its replies per gpt-5.5 deck were empty. It asked for a fixed
 1,500 output tokens while the model reasons at its declared default effort
 (medium), and that allowance covers reasoning plus reply: one page spent all
@@ -956,7 +956,7 @@ setup/infra failures distinctly from a gate refusal.
 
 **Decision.** One declared contract (`contracts/deliverable_launch_v1.schema.json`)
 and one entry point, `deliverable_launch.launch`, used by
-`scripts/ run` and `run_tofu.py`. The documented
+`scripts/ run` and `run_tofu`. The documented
 deliverable-run wrapper script is not present in this checkout; callers use
 `deliverable_launch.launch` directly. The contract declares kind, input files, output directory,
 model name and routing endpoint, budget (`deadline_s`), owner and extra
@@ -1189,7 +1189,7 @@ This measures UI residency and request counts, not provider throughput or RSS.
 | Stage/recovery semantics | `packages/tofu-media-studio/` | resume, suffix invalidation, gate, abort |
 | Dedup/retention/task lifecycle | `packages/tofu-media-studio/` | concurrent claim, terminal pruning, restored identity and owner checks |
 | Restart behavior | `packages/tofu-media-studio/` | corrupt manifest, idempotent rescan, respawn failure |
-| Shared content contracts | `contracts.py`, `research.py` | every consuming recipe and finite validation |
+| Shared content contracts | `contracts`, `research` | every consuming recipe and finite validation |
 | One media recipe | its capability package | quality gate, artifact publication, task settlement |
 | Generic task projection | `packages/tofu-front-rs/host/src/routes/` | discovery, events, stream, abort |
 | Deliverable card and revision intents | `frontend/src/conversation/ui/work-unit/` | draft retention, authoritative settlement, owner fencing, mounted teardown, browser layouts |

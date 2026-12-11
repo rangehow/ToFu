@@ -10,7 +10,7 @@
 2. **“本质是大模型分类器” is half right.** It is a classifier, but not a *large generative* classifier; and the category also contains rerankers, reward models/verifiers and routers, which output scores or actions rather than business classes. §1.7 states exactly where the shorthand misleads.
 3. **ToFu is not ready to call it, and should not pretend it is.** There is no `/systemone` client, no `decision` capability kind, and no execution service. The model appears in our authority only as a non-callable draft (`identity_state=pending_identity`, `enabled=false`) with inherited `text` / 32,768-token facts that are wrong for it. [Verified]
 4. **Our current credential cannot settle the question anyway.** The Bailian Token Plan row is present, but the plan reports its quota exhausted with a reset at 2026-12-24 16:00 UTC; the only evidence is a `429 insufficient_quota` on the chat path, and `/systemone` was never probed on the plan host. Sending private ToFu data to it is forbidden by this task's constraints. [Verified evidence file; endpoint availability unverified]
-5. **The decision-shaped capability ToFu already owns is a local reranker, and it is unwired.** `Qwen3-Reranker-0.6B` is pinned in `lib/model_info/`, implemented in packages/tofu-search/tofu_search/local_rerank.py:55, exposed through `packages/tofu-search/rust/`, and **has no production caller**. The repo already recorded large gains on judged pools: nDCG@5 0.417 → 0.788, MRR 0.467 → 0.804, Hit@1 17/64 → 44/64. [Recorded]
+5. **The decision-shaped capability ToFu already owns is a local reranker, and it is unwired.** `Qwen3-Reranker-0.6B` is pinned in `lib/model_info/`, implemented in packages/tofu-search/rust/src, exposed through `packages/tofu-search/rust/`, and **has no production caller**. The repo already recorded large gains on judged pools: nDCG@5 0.417 → 0.788, MRR 0.467 → 0.804, Hit@1 17/64 → 44/64. [Recorded]
 6. **Highest-leverage recommendation:** do not integrate the vendor endpoint now; run the one offline pilot in §5 on the local reranker, and only then wire it into search ranking as an explicit opt-in. §6 explains why this beats the alternatives.
 
 The rest of this document is the evidence behind those six sentences.
@@ -114,10 +114,10 @@ A routing model chooses which model or path should handle a request. RouteLLM tr
 | Capability | ToFu status | Evidence | Usable today? |
 |---|---|---|---|
 | Classification via a chat prompt | Ordinary chat call; no constrained decoding, no logprobs | `packages/tofu-core-rs/` builds a normal chat body; `packages/tofu-tasks/` reads `responseFormat` | Yes, uncalibrated |
-| JSON-schema structured output | `response_format` is forwarded to the provider; Responses maps it to `text.format`; Anthropic-shaped routes accept only `json_schema` (mapped to `output_config.format`) and refuse `json_object` or extra fields; no internal caller sets it and no post-validation | `packages/tofu-core-rs/`; `packages/tofu-core-rs/`; `packages/tofu-core-rs/`; lib/compat/openai.py:67-68 | Partially: protocol-dependent, unverified |
+| JSON-schema structured output | `response_format` is forwarded to the provider; Responses maps it to `text.format`; Anthropic-shaped routes accept only `json_schema` (mapped to `output_config.format`) and refuse `json_object` or extra fields; no internal caller sets it and no post-validation | `packages/tofu-core-rs/`; `packages/tofu-core-rs/`; `packages/tofu-core-rs/`; packages/tofu-core-utils/src-68 | Partially: protocol-dependent, unverified |
 | logprobs / top_logprobs | Not exposed as a request field; only listed as a repairable parameter to strip when a provider rejects it | `packages/tofu-core-rs/` is the only `logprob` reference in `lib/` | No |
-| Remote rerank endpoint | The capability taxonomy declares `endpoint: rerank`, but there is no rerank execution service; only embeddings have one (`embedding_execution.py`) | `lib/model_info/`; `packages/tofu-model-routing/` | No |
-| Local reranker | Implemented and bound; pinned artifact installed and run offline for the 2026-11-27 pilot; no production caller | packages/tofu-search/tofu_search/local_rerank.py:55; `packages/tofu-search/rust/`; pilot: benchmarks/reranker_holdout/README.md (retired to git history) | Not wired; p95 152 s > 30 s and quality saturated (§5.9) |
+| Remote rerank endpoint | The capability taxonomy declares `endpoint: rerank`, but there is no rerank execution service; only embeddings have one (`embedding_execution`) | `lib/model_info/`; `packages/tofu-model-routing/` | No |
+| Local reranker | Implemented and bound; pinned artifact installed and run offline for the 2026-11-27 pilot; no production caller | packages/tofu-search/rust/src; `packages/tofu-search/rust/`; pilot: benchmarks/reranker_holdout/README.md (retired to git history) | Not wired; p95 152 s > 30 s and quality saturated (§5.9) |
 | Decision `/systemone` | No client, no `decision` capability kind, no execution service; the discovered offering is a non-callable draft | `lib/model_info/,45`; no `'decision'` in `lib/model_info/`; authority query below | No |
 | LLM-as-judge | Approval adjudicator is implemented and fail-closed | `packages/tofu-tasks/,226,297` | Yes, advisory only |
 
@@ -157,17 +157,17 @@ Ranking rule: daily impact × leverage ÷ regression risk. A candidate is only c
 
 | Rank | Use | Current owner | If changed to a probability model | Main risk | Falsifiable metric |
 |---|---|---|---|---|---|
-| 1 | Search result reranking | `ranking_phase.py:12-43` (BM25 fallback) | Semantic ordering of an existing candidate set | Over-trusting a score; CPU cost; small free-web gain | nDCG@5 / MRR / Hit@1 on a fresh judged holdout |
-| 2 | Duplicate delegation detection | No semantic detector; identity index only (`segmented.py:56`); prompt guidance (`coordinator.py:57-59`) | Flag “this looks like an open delegation” before spending | False positive blocks legitimate rework | Precision/recall on labelled historical pairs; FP cost |
-| 3 | Tool discovery reranking | `gateway.py:2194,2411-2445`; `mcp/tool_search.py:1-12` | Better top-k tool ordering in a large MCP catalog | Wrong tool hidden; short keyword-rich descriptions may not benefit | Top-1/top-3 recall on synthetic query→tool set; turns-to-correct-tool |
-| 4 | Task-board staleness annotation | Board statuses are Coordinator-declared (`coordinator.py:175-192`); due commitments are deterministic (`coordinator_commitments.py:1-20`); no stale classifier | Flag rows whose claimed progress has no evidence | Owner-facing truth; false stale erodes trust | Precision of stale flags vs owner/lead adjudication |
-| 5 | Memory prefetch reranking | Local high-confidence selection; former cheap-LLM reranker removed (`_memory_prefetch.py:1-8`) | Better memory recall | Context pollution; latency; no labels | Prefetch precision; answer quality with/without |
-| 6 | Model routing | Deterministic score tuple (`candidate_compiler.py:543-558`); quality-ranked degradation (`292-296`) | Learned cost/quality router (RouteLLM-style) | Overrides owner pins/authorization; silent quality downgrade | Cost per successful turn at matched quality; % pinned turns must stay 100% |
-| 7 | Compaction trigger | 0.90 of usable context (`_tokens.py:814`; `_constants.py:85`); route window is the hard boundary | “Compact when information density is low” | Lossy summaries; cache invalidation; a learned trigger is a new hyperparameter | Post-compaction task success at fixed budget; summary loss |
+| 1 | Search result reranking | `ranking_phase:12-43` (BM25 fallback) | Semantic ordering of an existing candidate set | Over-trusting a score; CPU cost; small free-web gain | nDCG@5 / MRR / Hit@1 on a fresh judged holdout |
+| 2 | Duplicate delegation detection | No semantic detector; identity index only (`segmented:56`); prompt guidance (`coordinator:57-59`) | Flag “this looks like an open delegation” before spending | False positive blocks legitimate rework | Precision/recall on labelled historical pairs; FP cost |
+| 3 | Tool discovery reranking | `gateway:2194,2411-2445`; `mcp/tool_search:1-12` | Better top-k tool ordering in a large MCP catalog | Wrong tool hidden; short keyword-rich descriptions may not benefit | Top-1/top-3 recall on synthetic query→tool set; turns-to-correct-tool |
+| 4 | Task-board staleness annotation | Board statuses are Coordinator-declared (`coordinator:175-192`); due commitments are deterministic (`coordinator_commitments:1-20`); no stale classifier | Flag rows whose claimed progress has no evidence | Owner-facing truth; false stale erodes trust | Precision of stale flags vs owner/lead adjudication |
+| 5 | Memory prefetch reranking | Local high-confidence selection; former cheap-LLM reranker removed (`_memory_prefetch:1-8`) | Better memory recall | Context pollution; latency; no labels | Prefetch precision; answer quality with/without |
+| 6 | Model routing | Deterministic score tuple (`candidate_compiler:543-558`); quality-ranked degradation (`292-296`) | Learned cost/quality router (RouteLLM-style) | Overrides owner pins/authorization; silent quality downgrade | Cost per successful turn at matched quality; % pinned turns must stay 100% |
+| 7 | Compaction trigger | 0.90 of usable context (`_tokens:814`; `_constants:85`); route window is the hard boundary | “Compact when information density is low” | Lossy summaries; cache invalidation; a learned trigger is a new hyperparameter | Post-compaction task success at fixed budget; summary loss |
 
 ### 3.1 Rank 1 — search result reranking (the only one with an existing implementation and measured gain)
 
-**Current:** `rank_search_candidates` (packages/tofu-search/tofu_search/search/ranking_phase.py:12-43) uses a caller-supplied local scorer if one is bound, otherwise `rerank_by_bm25` (`search/rerank.py:185`); `rerank_by_scores` (`:197`) applies the neural scores. The host binding exists at `packages/tofu-search/rust/`, but `rg bind_search_reranking` finds only the definition and its unit test — **no production caller**. [Verified]
+**Current:** `rank_search_candidates` (packages/tofu-search/rust/src-43) uses a caller-supplied local scorer if one is bound, otherwise `rerank_by_bm25` (`search/rerank:185`); `rerank_by_scores` (`:197`) applies the neural scores. The host binding exists at `packages/tofu-search/rust/`, but `rg bind_search_reranking` finds only the definition and its unit test — **no production caller**. [Verified]
 
 **Why it matters:** search is the highest-frequency decision with a candidate set in the product. Every research turn, every `web_search`, and every knowledge-base query depends on ordering. The current default is lexical; the repo's own quality doc records that lexical matching misses semantic relations.
 
@@ -234,7 +234,7 @@ Ranking rule: daily impact × leverage ÷ regression risk. A candidate is only c
 
 ### 3.6 Rank 6 — model routing (do not replace the deterministic policy)
 
-**Current:** `_rank_candidates` (`packages/tofu-model-routing/`) sorts by a tuple: preferred provider, offering priority, health penalty, cache affinity, connection priority, deployment priority, latency, price, provider/deployment/credential ids, quota rank, account default (`:543-558`). Quality-ranked degradation after a failure uses `quality_rank` (`:292-296`). Exact pins and grants are resolved by `selection_resolution.py:85-100`. [Verified]
+**Current:** `_rank_candidates` (`packages/tofu-model-routing/`) sorts by a tuple: preferred provider, offering priority, health penalty, cache affinity, connection priority, deployment priority, latency, price, provider/deployment/credential ids, quota rank, account default (`:543-558`). Quality-ranked degradation after a failure uses `quality_rank` (`:292-296`). Exact pins and grants are resolved by `selection_resolution:85-100`. [Verified]
 
 **What a learned router could improve:** cost/quality trade-off, as RouteLLM shows. But ToFu has no preference data, and its routing authority is an explicit owner contract with pins, grants, quotas and prices. A model that silently overrides a pin would be an authorization change, not an optimization.
 
@@ -267,13 +267,13 @@ These are not “high-risk” areas to be traded off. They are places where a pr
 | Owner decisions | `packages/tofu-tasks/` (first-resolution-wins); owner's exact words are the authority | A model cannot infer consent, classify silence as approval, or decide what the owner meant. | A model may summarize the options or restate a question; the owner (or an explicitly delegated human) decides. |
 | Reaper: alive vs. dead | `packages/tofu-tasks/` (`judge` uses event and dispatch clocks plus published `explained_wait` markers); `packages/tofu-tasks/` | A false “wedged” kills real work; a false “alive” hides a stuck task. The evidence is clocks and process state, not a guess. | None for the verdict. A model may draft an explanation for the UI, clearly labeled as a guess, and must not feed the reaper. |
 | Contract / schema validation | `packages/tofu-project/` (`Draft202012Validator`); `packages/tofu-project/` | A schema violation is exact. A probabilistic “looks valid” admits malformed durable state. | None. A model may propose a repaired value; the validator decides. |
-| Money / quota / budget | `packages/tofu-core-rs/src/engine/` (`ExecutionBudget`); cost owners under lib/cost.py | A wrong charge or a waived quota is a real financial/authorization event. | None. A model may estimate cost for display; the budget owner charges. |
-| Model routing authority / pins | `packages/tofu-model-routing/,543-558`; `selection_resolution.py:85-100` | A route change can cross a billing, capability, data-egress or owner-pin boundary. | A model may suggest a model in the UI; it must not select, fall back across, or override a pin. |
-| Compaction window safety | `packages/tofu-compaction/`; `_constants.py:85` | Exceeding the window is a hard provider failure, not a preference. | A model may choose among safe compaction actions; it cannot move the ceiling. |
-| Citation verification | packages/tofu-search/tofu_search/verify/__init__.py:1-8 | The verifier is deliberately zero-LLM: only a concrete identifier that definitively fails to resolve is `suspicious`; a missing title hit is `unverifiable`, never “fake.” | None. A model may explain a verdict; it must not upgrade `unverifiable` to `verified`. |
+| Money / quota / budget | `packages/tofu-core-rs/src/engine/` (`ExecutionBudget`); cost owners under packages/tofu-core-utils/src/cost_engine.rs | A wrong charge or a waived quota is a real financial/authorization event. | None. A model may estimate cost for display; the budget owner charges. |
+| Model routing authority / pins | `packages/tofu-model-routing/,543-558`; `selection_resolution:85-100` | A route change can cross a billing, capability, data-egress or owner-pin boundary. | A model may suggest a model in the UI; it must not select, fall back across, or override a pin. |
+| Compaction window safety | `packages/tofu-compaction/`; `_constants:85` | Exceeding the window is a hard provider failure, not a preference. | A model may choose among safe compaction actions; it cannot move the ceiling. |
+| Citation verification | packages/tofu-search/rust/src-8 | The verifier is deliberately zero-LLM: only a concrete identifier that definitively fails to resolve is `suspicious`; a missing title hit is `unverifiable`, never “fake.” | None. A model may explain a verdict; it must not upgrade `unverifiable` to `verified`. |
 | Delivery acceptance | `packages/tofu-project/` | Acceptance is the lead/owner's judgement over immutable checks; a model cannot accept on their behalf. | A model may summarize evidence or draft a review; the lead/owner decides. |
 
-**The pattern already in the repo:** `approval_delegate.py` is the reference implementation of a model in a red-line-adjacent path. It runs with no tools, one bounded round, a fresh context and a deadline; it can only talk; an approve binds a single-use receipt to the exact call; anything undecided falls through to the human gate. Any future use of a decision model near a red line must copy that shape, not invent a second gate.
+**The pattern already in the repo:** `approval_delegate` is the reference implementation of a model in a red-line-adjacent path. It runs with no tools, one bounded round, a fresh context and a deadline; it can only talk; an approve binds a single-use receipt to the exact call; anything undecided falls through to the human gate. Any future use of a decision model near a red line must copy that shape, not invent a second gate.
 
 ## 5. The one executable shadow/offline pilot
 
@@ -283,8 +283,8 @@ These are not “high-risk” areas to be traded off. They are places where a pr
 
 ### 5.1 Baseline and candidate
 
-- **Baseline:** current `rerank_by_bm25` ordering (packages/tofu-search/tofu_search/search/rerank.py:185), as called by `rank_search_candidates` when no local scorer is bound (`search/ranking_phase.py:41-43`).
-- **Candidate:** `LocalReranker.score()` (packages/tofu-search/tofu_search/local_rerank.py:55) with the pinned `qwen3-reranker-0.6b-bf16` artifact (`lib/model_info/`), applied through `rerank_by_scores` (`search/rerank.py:197`).
+- **Baseline:** current `rerank_by_bm25` ordering (packages/tofu-search/rust/src), as called by `rank_search_candidates` when no local scorer is bound (`search/ranking_phase:41-43`).
+- **Candidate:** `LocalReranker.score()` (packages/tofu-search/rust/src) with the pinned `qwen3-reranker-0.6b-bf16` artifact (`lib/model_info/`), applied through `rerank_by_scores` (`search/rerank:197`).
 - **Guard:** the candidate only reorders candidates already admitted by recall/evidence. It never adds, removes, or upgrades a candidate's evidence class. The existing guard is documented at `relevance-quality.md:580-584`.
 
 ### 5.2 Labelled data
@@ -334,7 +334,7 @@ If the primary metric fails, the correct outcome is “leave search on BM25.” 
 The pilot is offline; there is no production change. If the candidate is later wired:
 
 - `bind_search_reranking` is an explicit caller-owned scope (`packages/tofu-search/rust/`); removing the binding restores BM25.
-- `LocalReranker` owns a disposable process group; `close()` retires it. A scoring failure already falls back to lexical ranking (`ranking_phase.py:30-37`).
+- `LocalReranker` owns a disposable process group; `close()` retires it. A scoring failure already falls back to lexical ranking (`ranking_phase:30-37`).
 - There is no persistent feature flag and no default change in the pilot. The production decision is a separate, owner-visible step.
 
 ### 5.7 Prerequisites and non-goals
@@ -370,7 +370,7 @@ The offline pilot is recorded in benchmarks/reranker_holdout/README.md (retired 
 - **Quality arm (62/64 applied):** nDCG@5 0.9914 vs 0.5279 BM25; MRR 1.0000 vs 0.5299; Hit@1 62/62 vs 23/64; FP top-3 0.710 vs 0.984; FN 0.065 vs 0.516; Brier 0.0257 and ECE 0.0384 on 1,310 pairs; paired bootstrap **+0.4620, 95% CI [0.3707, 0.5503]** (10,000 resamples, seed 20261126).
 - **Deployability:** p50 104.2 s, p95 152.3 s, peak child RSS 1.927 GB. Every call exceeded the 30 s scorer allowance, so the production path would fall back to BM25 for 64/64 queries; two calls timed out at the 180 s offline bound. The host is an AVX2-only AMD EPYC 7402 (no BF16/AVX-512) with GPUs unavailable; 48 threads still took 32.8 s for one 20-candidate pool.
 - **Why the quality number is not accepted as independent confirmation:** the model put the human positive at rank 1 in all 62 applied queries, the new pool is easier than the prior hard pool (BM25 0.528 vs 0.417), and Qwen3/MIRACL exposure is likely. The result saturates rather than reproducing the prior 0.788. The dev queries were also exposed in the earlier 393-query comparison; the prior 64-pool manifest was not retained, so exact query-level disjointness cannot be proven.
-- **Verdict: do not wire.** The predeclared p95 condition fails and the quality condition, while numerically met, is not credible as a general gain. No score cutoff, no default change, no production enablement. Rollback (if ever wired) remains removing `bind_search_reranking`; the lexical fallback is `ranking_phase.py:38-43`.
+- **Verdict: do not wire.** The predeclared p95 condition fails and the quality condition, while numerically met, is not credible as a general gain. No score cutoff, no default change, no production enablement. Rollback (if ever wired) remains removing `bind_search_reranking`; the lexical fallback is `ranking_phase:38-43`.
 
 ## 6. The one highest-leverage recommendation
 
@@ -463,12 +463,12 @@ connection base_url = https://token-plan.cn-beijing.maas.aliyuncs.com/compatible
 **B.4 Capability gaps.**
 
 ```text
-$ rg -n "'decision'" lib/model_info/capability_taxonomy.py
+$ rg -n "'decision'" packages/tofu-core-utils/src/pricing
 NO decision in capability_taxonomy
 $ rg -n -i 'logprob' lib/ --glob '*.py'
-lib/llm/request_repair.py:82:    # ``top_logprobs`` is rejected without ``logprobs``.
-lib/llm/request_repair.py:83:    'logprobs': ('logprobs', 'top_logprobs'),
-lib/llm/llm_errors.py:1164:    'logprobs': 'logprobs',
+packages/tofu-core-rs/src/engine:    # ``top_logprobs`` is rejected without ``logprobs``.
+packages/tofu-core-rs/src/engine:    'logprobs': ('logprobs', 'top_logprobs'),
+packages/tofu-core-rs/src/engine:    'logprobs': 'logprobs',
 ```
 
 **B.5 The local reranker artifact was not found in the checked locations (pre-pilot state; superseded by §5.9).**
@@ -484,8 +484,8 @@ $ find "$HOME/.cache" /mnt/rangehow/github-recovery-2026-11/ToFu/data \
 
 ```text
 $ rg -n 'bind_search_reranking' . --glob '!node_modules/**' --glob '!*.map'
-./lib/search/search_bridge.py:246:def bind_search_reranking(reranker, *, cancel_event=None):
-./tests/search/test_local_reranker_binding.py:7:from lib.search.search_bridge import bind_search_reranking
+./packages/tofu-search/rust/src:def bind_search_reranking(reranker, *, cancel_event=None):
+./packages/tofu-search/rust/tests:from lib.search.search_bridge import bind_search_reranking
 ...
 ```
 

@@ -1,5 +1,5 @@
 //! Native Rust implementation of `tofu-sql-authority inspect`
-//! (replaces `debug/inspect_conversation.py`'s direct SQLite access).
+//! (replaces `debug/inspect_conversation`'s direct SQLite access).
 
 use std::collections::BTreeSet;
 use std::fs;

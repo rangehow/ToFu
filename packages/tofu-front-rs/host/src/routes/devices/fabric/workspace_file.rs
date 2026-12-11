@@ -63,20 +63,22 @@ fn unentered_workspace_stop() -> WorkspaceDispatch {
 }
 
 enum CommandAdmission {
-    Accepted(PreparedWorkspaceCommand),
+    Accepted(Box<PreparedWorkspaceCommand>),
     Review(WorkspaceExecReply),
+}
+
+struct PairedWorkspaceCommand {
+    workspace: LeasedCommandWorkspace,
+    path: ResolvedPath,
+    root: String,
+    link: desktop_workspace::Link,
+    http: BTreeSet<tofu_resource_fabric::ServiceId>,
+    inherited_services: Option<CommandServices>,
 }
 
 enum PreparedWorkspaceCommand {
     Local(HomeWorkspaceCommand),
-    Paired {
-        workspace: LeasedCommandWorkspace,
-        path: ResolvedPath,
-        root: String,
-        link: desktop_workspace::Link,
-        http: BTreeSet<tofu_resource_fabric::ServiceId>,
-        inherited_services: Option<CommandServices>,
-    },
+    Paired(Box<PairedWorkspaceCommand>),
 }
 
 impl NativeRoutes {
@@ -322,7 +324,7 @@ impl NativeRoutes {
         match admission? {
             CommandAdmission::Review(reply) => Ok(WorkspaceDispatch::Remote(reply)),
             CommandAdmission::Accepted(prepared) => {
-                self.dispatch_workspace_command(owner, request, prepared, false, stop)
+                self.dispatch_workspace_command(owner, request, *prepared, false, stop)
                     .await
             }
         }
@@ -403,7 +405,7 @@ impl NativeRoutes {
             match admission {
                 Ok(CommandAdmission::Accepted(prepared)) => {
                     return self
-                        .dispatch_workspace_command(owner, request, prepared, true, stop)
+                        .dispatch_workspace_command(owner, request, *prepared, true, stop)
                         .await;
                 }
                 Ok(CommandAdmission::Review(reply)) if alternatives.may_review => {
@@ -527,17 +529,17 @@ impl NativeRoutes {
                     .root
                     .path
                     .clone();
-                PreparedWorkspaceCommand::Paired {
+                PreparedWorkspaceCommand::Paired(Box::new(PairedWorkspaceCommand {
                     workspace: leased,
                     path,
                     root,
                     link,
                     http,
                     inherited_services,
-                }
+                }))
             }
         };
-        Ok(CommandAdmission::Accepted(accepted))
+        Ok(CommandAdmission::Accepted(Box::new(accepted)))
     }
 
     async fn dispatch_workspace_command(
@@ -555,14 +557,17 @@ impl NativeRoutes {
             PreparedWorkspaceCommand::Local(command) => {
                 return Ok(WorkspaceDispatch::Local(command))
             }
-            PreparedWorkspaceCommand::Paired {
-                workspace,
-                path,
-                root,
-                link,
-                http,
-                inherited_services,
-            } => (workspace, path, root, link, http, inherited_services),
+            PreparedWorkspaceCommand::Paired(paired) => {
+                let PairedWorkspaceCommand {
+                    workspace,
+                    path,
+                    root,
+                    link,
+                    http,
+                    inherited_services,
+                } = *paired;
+                (workspace, path, root, link, http, inherited_services)
+            }
         };
         let LeasedCommandWorkspace {
             workspace,

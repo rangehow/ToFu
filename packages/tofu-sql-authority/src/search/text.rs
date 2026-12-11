@@ -2,7 +2,7 @@
 //! `str.split()`/`strip()`, code-point slicing and `str.find`, the
 //! `json.dumps(..., separators=(',', ':'))` ASCII encoder of search cursors,
 //! `base64.b64decode(altchars=b'-_', validate=True)`, and
-//! `lib/conversations/search_index.py::build_search_text`.
+//! `packages/tofu-front-rs/host/src/routes/conversations.rs`.
 
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;

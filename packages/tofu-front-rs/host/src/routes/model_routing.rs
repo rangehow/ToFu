@@ -1,7 +1,7 @@
 //! Native Rust handlers for model-routing v2 reads and bounded conversation
-//! diagnostic reads (mirrors `routes/api_v1/providers.py` +
-//! `routes/conversations.py:get_conv_diagnostic` +
-//! `lib/model_routing/{repository,probe_plan,domain}.py`):
+//! diagnostic reads (mirrors `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-front-rs/host/src/routes/conversations.rs` +
+//! `packages/tofu-model-routing/src/{repository,probe_plan,domain}.py`):
 //! - `GET` / `HEAD` `/api/v4/providers`
 //! - `GET` / `HEAD` `/api/v4/providers/{provider_id}`
 //! - `GET` / `HEAD` `/api/v4/model-routing` (every stored authority, projected
@@ -339,7 +339,7 @@ pub(super) fn validate_stored_document(row: &Value) -> Option<(i64, &Map<String,
     Some((revision, doc))
 }
 
-/// Mirror `lib/model_routing/probe_plan.py:provider_bundle`.
+/// Mirror `packages/tofu-model-routing/src`.
 pub(crate) fn provider_bundle(document: &Map<String, Value>, provider_id: &str) -> Option<Value> {
     let providers = document.get("providers")?.as_array()?;
     let provider = providers

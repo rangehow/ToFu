@@ -1,4 +1,4 @@
-//! Host-only scratch placement policy (`rootless_vm/host_paths.py`).
+//! Host-only scratch placement policy (`rootless_vm/host_paths`).
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};

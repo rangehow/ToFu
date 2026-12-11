@@ -1,5 +1,5 @@
 //! Catalog identity binding and entity merging, ported from
-//! `lib/model_routing/catalog_identity.py` and `lib/model_routing/catalog_merge.py`.
+//! `packages/tofu-model-routing/src` and `packages/tofu-model-routing/src`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

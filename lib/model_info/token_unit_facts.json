@@ -1,7 +1,7 @@
 {
   "contract": "tofu.token-unit-facts/v1",
   "definition": "provider_per_local = provider-reported prompt tokens / Tofu's local count of the same request",
-  "generator": "scripts/measure_token_units.py",
+  "generator": "packages/tofu-core-utils/src/pricing/",
   "families": {
     "claude": {
       "local_encoding": "cl100k_base",

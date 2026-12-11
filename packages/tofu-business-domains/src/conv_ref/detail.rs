@@ -1,5 +1,5 @@
 //! Pure-Rust conversation detail rendering, digest building, raw window fitting,
-//! field clamping, and full transcript export (`_detail.py` & `_export.py`).
+//! field clamping, and full transcript export (`_detail` & `_export`).
 
 use serde_json::{json, Map, Value};
 

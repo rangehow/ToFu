@@ -1,6 +1,6 @@
 {
   "format": "tofu.storage-operation-catalog.v1",
-  "generatedBy": "scripts/gen_storage_operation_catalog.py",
+  "generatedBy": "packages/tofu-xtask/src/storage_and_replay.rs",
   "sourceProtocol": "storage.v1",
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,

@@ -12,7 +12,7 @@ use std::time::Duration;
 use tofu_resource_fabric::network::public_page::{PublicWebScope, PublicWebShare};
 
 /// The packaged app's process capability for its own server, handed over by
-/// the launcher (`lib/desktop_wire/process_agent_token.py`).
+/// the launcher (`packages/tofu-node/src`).
 const LOCAL_CAPABILITY_ENV: &str = "TOFU_DESKTOP_AGENT_TOKEN";
 
 const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --bridge-token TOKEN]
@@ -102,7 +102,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--allow-codex-login" => args.tiers.push("codex_login"),
             "--allow-all" => args.tiers.push("all"),
             // Fault-injection seam (tests/chaos): run as a simulated host so
-            // several "hosts" share one test machine, as tests/chaos/node_main.py
+            // several "hosts" share one test machine, as packages/tofu-server/tests
             // does for the Python node. It changes only which config slot this
             // process claims; the Home's credential binding and boot check apply.
             "--simulate-host" => {

@@ -1,4 +1,4 @@
-//! `operation_domains/observability.py`: aggregate-log operations.
+//! `operation_domains/observability`: aggregate-log operations.
 
 mod generated_unicode_simple_fold;
 
@@ -16,7 +16,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "log_aggregate.query", OperationSpec::query(log_aggregate_query));
 }
 
-// private port of lib/storage_authority_sql/operations_pkg/_runs.py::_optional_text; shared owner: workflows
+// private port of packages/tofu-sql-authority/src; shared owner: workflows
 fn optional_text(payload: &Payload, field: &str, default: &str, maximum: usize, scope: &str) -> OpResult<String> {
     match payload.get(field) {
         None => {
@@ -80,14 +80,14 @@ fn log_aggregate_flush(session: &Session<'_>, payload: &Payload) -> OpResult<Val
     Ok(json!({"flushed": rows.len(), "swept": swept}))
 }
 
-/// `simple_case_fold` (`generated_unicode_simple_fold.py`).
+/// `simple_case_fold` (`generated_unicode_simple_fold`).
 fn simple_case_fold(text: &str) -> String {
     text.chars()
         .map(|c| char::from_u32(generated_unicode_simple_fold::simple_case_fold(c as u32)).unwrap_or(c))
         .collect()
 }
 
-/// `adapters/search_support.py::simple_fold_column` for SQLite and PostgreSQL.
+/// `adapters/search_support::simple_fold_column` for SQLite and PostgreSQL.
 fn simple_fold_column(session: &Session<'_>, column: &str) -> OpResult<String> {
     let Some(connection) = session.sqlite_connection() else {
         return Ok(format!("LOWER({column})"));

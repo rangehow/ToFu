@@ -1,5 +1,5 @@
-//! `operations_pkg/_automation_definitions.py` (`automation.definition.update`)
-//! with private ports of `lib/automations/publication.py`
+//! `operations_pkg/_automation_definitions` (`automation.definition.update`)
+//! with private ports of `packages/tofu-business-domains/src/automations`
 //! (`validate_publication_record`, `request_digest`, `subscription_key`,
 //! `clock_job_id`).
 

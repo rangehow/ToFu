@@ -420,7 +420,7 @@ Example (private manifest rows contain `conversation`, `sha256`,
 `projection_bytes`, `rounds`; each `<conversation>.json` contains `turn`):
 
 ```sh
-TOFUDB_BIN=/path/to/verified/tofu-db python3 benchmarks/storage_history_cohort.py \
+TOFUDB_BIN=/path/to/verified/tofu-db python3 benchmarks/storage_history_cohort \
   --corpus /private/complete-history-export --directory /actual-volume/disposable \
   --output /private/barrier-result.json
 ```
@@ -653,7 +653,7 @@ hid failed attempts that eventually committed.
 
 **Decision:** the additive `performanceProfile` policy in
 `contracts/task_event_delivery_v1.json` owns anchor boundaries, populations,
-sampling, privacy and retention. `event_delivery_profile.py` records each sampled
+sampling, privacy and retention. `event_delivery_profile` records each sampled
 frame's successful FIFO admission, first batch dispatch, every persistence attempt
 and inter-attempt gap, client ACK, visibility-cursor update, publication callback
 and flush return/refusal. Sample every N newly queued batches; all merged frames
@@ -697,8 +697,8 @@ frame waits; an unbounded trace retains user-related metadata; success-only
 samples conceal retry stalls; summing nested spans invents elapsed time. None is
 used. No worker, storage authority, durable log or durability relaxation is added.
 
-Focused guards: `test_event_delivery_profile.py`, the owning crate's test suite,
-`test_storage_write_pipeline.py`, and `test_conversation_benchmark_acceptance.py`.
+Focused guards: `test_event_delivery_profile`, the owning crate's test suite,
+`test_storage_write_pipeline`, and `test_conversation_benchmark_acceptance`.
 Real native SIGKILL/readback, resource observations, failed timing gates and
 scope limits live in `tofudb_delivery_anchors_20261013.json`.
 The contract caps each batch at 500 frames and 1 MiB of canonical wire payload;
@@ -771,7 +771,7 @@ batch: the head's timing record carries its persist calls, storage time and
 FIFO-head wait while the members' records stay empty, so `BarrierCost` counts
 the run's storage calls once.
 
-The producer (`manager/_events.py`) attaches the port at acceptance to a
+The producer (`manager/_events`) attaches the port at acceptance to a
 conversation-attempt frame that is neither barrier-class nor a post-settlement
 observer. Its entry is exactly the carrier
 the single path would send: the same projected wire (projected once, in FIFO
@@ -820,7 +820,7 @@ barrier flag on `EventSpec` would have to register the Turn-only `aborted`
 terminal and add a second classification for kinds the existing flags
 already define.
 
-Measurement: `benchmarks/task_event_delivery_contention.py --backlog 16,64,136
+Measurement: `benchmarks/task_event_delivery_contention --backlog 16,64,136
 --authority-ms 50` queues N structural frames (phase, tool start and tool
 result with growing tool rows) through each tree's production `append_event`
 and `turn_lifecycle` record code while the first authority transaction is held
@@ -1144,7 +1144,7 @@ existing cadence and lifecycle ownership. Actual-application resource and timing
 evidence belongs to [Turn rendering performance](TURN_RENDERING_PERFORMANCE.md).
 This policy applies to the Python provider-text entry; native model ingress has
 its own callback transport and still needs equivalent whole-application evidence.
-Specs: `test_stream_delta_coalescing.py`, `test_progress_projection_deadline.py`,
+Specs: `test_stream_delta_coalescing`, `test_progress_projection_deadline`,
 progress-batch rollback tests and the full live-pipeline browser fixture.
 
 Problem: the coalescer held its buffer lock across the whole `append_event`,
@@ -1211,7 +1211,7 @@ finalizer queue that the next submission or metrics read settles, so residency
 stays exact without taking the coordinator lock from garbage collection.
 Alternatives rejected: retaining the source without its charge hides real
 residency; a time- or size-bounded retention cache adds knobs; re-capturing
-only the changed structure belongs to the capture owner in `turn_lifecycle.py`,
+only the changed structure belongs to the capture owner in `turn_lifecycle`,
 not the delivery lane. Measurement (production append entry, a delta after
 every drain, 200 samples, Python 3.12.13): 100 tool rounds of about 2 KB cost
 0.54-0.58 ms CPU per append before and 0.10 ms after, retaining 228,850
@@ -1259,7 +1259,7 @@ normalization, trace sanitizing, encoded sizes, timeline normalization,
 segment validation, block identity, checkpoint JSON text and snapshot message
 digests); the patch diff short-circuits on container identity. A memo entry lives exactly as long as its row. Settled API
 round costs are keyed by a pricing revision that every pricing writer bumps
-(lib/pricing/_revision.py: refresh publication, provider registry
+(packages/tofu-core-utils/src/pricing: refresh publication, provider registry
 copy-on-write, global table writes) plus the snapshot rates and the peak
 multiplier in force, so a pricing change reprices exactly the next fold.
 Pricing readers take no lock: refresh publishes an immutable snapshot by
@@ -1315,7 +1315,7 @@ the run's first row (`settled_rows.run_memo_get` / `run_memo_put`). The memo
 holds the run's other rows and answers only while a list starts with exactly
 those rows, which one C-level identity scan checks. `compute_api_rounds_cost`
 keeps there the exact state of builtin `sum`'s float loop after the run
-(lib/cost.py `_ColumnSums`), the run's model/provider/source labels, and the
+(packages/tofu-core-utils/src/cost_engine.rs `_ColumnSums`), the run's model/provider/source labels, and the
 `_LedgerPricing` validity (pricing revision, snapshot data key, peak
 multiplier in force) of every route priced in the run, under the fold's mode
 (fallback model, fallback provider, frozen costs). A fold resumes that state
@@ -1410,14 +1410,14 @@ invalidation; freezing a still-mutable list breaks rollback; truncating notes
 changes visible history; releasing on the terminal stamp alone loses retry
 evidence after an unknown acknowledgement.
 
-Executable retention measurement in `test_note_projection_index.py`: 128
+Executable retention measurement in `test_note_projection_index`: 128
 accepted notes held by 32 pending structural captures retain 128 unique note
 row objects, with 32 detached lists. The previous capture retained 4,096 note
 row objects. This is unique-object sharing, not a 32-fold whole-process RSS
 claim. Logical retained-byte charges still count each graph as documented
 above and remain observations, never admission gates. Tests cover mutable
 legacy rows, replacement/rollback, duplicate IDs and distinct execution scopes.
-`test_turn_event_record_batch.py` verifies frozen note history through
+`test_turn_event_record_batch` verifies frozen note history through
 unknown-ACK reconciliation against both SQL and native storage authorities.
 
 Matched-source measurement (2026-11-05): the current
@@ -1437,7 +1437,7 @@ of the three per-arm medians, in milliseconds per structural event:
 
 All three sources had identical projection/patch digests. Reproduce a comparison
 against either exported reference tree with
-`python3 benchmarks/turn_projection_incremental.py --source-root BASE_TREE
+`python3 benchmarks/turn_projection_incremental --source-root BASE_TREE
 --sizes 10,100,500 --busy 0 --events 25 --seed 7 --json`; alternate source order
 when comparing repeated arms. These are component wall clocks on a shared
 host, excluding provider, storage, delivery scheduling and browser work. They
@@ -1506,7 +1506,7 @@ pointer compares at C speed, no derivation or copying). Holding the memo on
 the delivery lane would tie the capture API to the coordinator for no
 lifetime gain.
 
-Measurement (Python 3.12.13, `benchmarks/turn_projection_incremental.py
+Measurement (Python 3.12.13, `benchmarks/turn_projection_incremental
 --entry append`, seeded tasks, 6 cycles of 8 frames, fresh workers alternating
 pre-change and post-change trees ABBA, producer-thread CPU; both trees produced
 identical charge and structure digests at every size and load): with 8

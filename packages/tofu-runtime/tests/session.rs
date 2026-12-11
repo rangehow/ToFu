@@ -380,7 +380,7 @@ fn terminal_receipts_match_actual_frozen_python_oracle() {
     }
     assert_eq!(
         rows.join("\n") + "\n",
-        include_str!("fixtures/python_execution_receipts.tsv")
+        include_str!("fixtures/execution_receipts.tsv")
     );
 }
 

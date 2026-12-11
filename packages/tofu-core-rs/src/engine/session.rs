@@ -8,8 +8,8 @@
 //! commit the round's events before publishing them. A Stop is accepted by
 //! the cancel token and settled here; a drain/restart stop saves the
 //! checkpoint first and settles paused. Python owners replaced:
-//! `lib/tasks_pkg/orchestrator/_root_agent_loop.py`, `_tool_dispatch_round.py`,
-//! `_finalize.py`, `lib/tasks_pkg/turn_retry.py`, `lib/tasks_pkg/executor/_execute.py`.
+//! `packages/tofu-core-rs/src/engine`, `_tool_dispatch_round`,
+//! `_finalize`, `packages/tofu-tasks/src`, `packages/tofu-tasks/src`.
 //!
 //! Observable rules pinned against the Python loop (`tests/rust_parity_engine`):
 //! the terminal event is always `done` (an error settles `done` with
@@ -2678,7 +2678,7 @@ impl Loop<'_> {
     }
 
     /// A failed Turn settles `done` with its error envelope, as
-    /// `_finalize.py` does; there is no separate terminal `error` event.
+    /// `_finalize` does; there is no separate terminal `error` event.
     fn settle_failed(&mut self, round: u32, finish_reason: &str, kind: &str, detail: &str) {
         self.emit("round_end", json!({"roundNum": round, "reason": "error"}));
         if kind == "internal" {
@@ -3026,7 +3026,7 @@ fn failure_text(kind: &FailureKind, outcome: &ProviderOutcome) -> (String, Strin
 }
 
 /// `ToolResultEnvelope.to_model_text` for an error: compact sorted JSON of
-/// the sparse projection (`lib/tools/result_envelope.py::_model_projection`).
+/// the sparse projection (`packages/tofu-core-rs/src/tools_catalog`).
 fn model_error_text(error: &TypedToolError) -> String {
     let mut projection = std::collections::BTreeMap::new();
     projection.insert("code", Value::from(error.code.as_str()));

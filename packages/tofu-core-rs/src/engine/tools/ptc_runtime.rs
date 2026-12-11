@@ -2158,9 +2158,7 @@ impl<'a> Vm<'a> {
                     self.scopes.push(HashMap::new());
                     let f_res = self.exec_stmts(fb);
                     self.scopes.pop();
-                    if let Err(sig) = f_res {
-                        return Err(sig);
-                    }
+                    f_res?;
                 }
                 outcome
             }
@@ -3274,7 +3272,7 @@ impl<'a> Vm<'a> {
                                 }
                             }
                         } else {
-                            arr.sort_by(|a, b| a.to_js_string().cmp(&b.to_js_string()));
+                            arr.sort_by_key(|a| a.to_js_string());
                         }
                         mutated = true;
                         JsValue::Array(arr.clone())

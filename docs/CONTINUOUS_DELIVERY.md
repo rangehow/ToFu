@@ -1,7 +1,7 @@
 # Continuous workspace delivery
 
-Owner: `packages/tofu-project/`, `task_delta_delivery.py`, `delivery_retry.py`
-and lib/integration_control.py. See [the integration map](modules/project_integration.md).
+Owner: `packages/tofu-project/`, `task_delta_delivery`, `delivery_retry`
+and packages/tofu-project/src/git_landing_engine.rs. See [the integration map](modules/project_integration.md).
 
 ## Scope: opt-in isolated tasks
 

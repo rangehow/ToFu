@@ -6,10 +6,10 @@
  */
 
 /* The titles the server gives the conversations it provisions for a role:
- * ROUTER_TITLE (lib/router/binding.py), WATCHDOG_TITLE
- * (lib/router/watchdog/binding.py) and PROJECT_ROUTER_TITLE
- * (lib/router/forwarding.py, also a human-created coordinator's title).
- * tests/router/test_role_title_sentinels.py keeps both sides equal. */
+ * ROUTER_TITLE (packages/tofu-channels-router/src/router), WATCHDOG_TITLE
+ * (packages/tofu-channels-router/src/router) and PROJECT_ROUTER_TITLE
+ * (packages/tofu-channels-router/src/router, also a human-created coordinator's title).
+ * packages/tofu-channels-router/tests keeps both sides equal. */
 const ROLE_TITLE_KEYS: ReadonlyMap<string, string> = new Map([
   ['Global Router', 'globalRouter.entry'],
   ['Watchdog', 'routerWatchdog.entry'],

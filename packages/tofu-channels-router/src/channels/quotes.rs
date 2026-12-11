@@ -1,4 +1,4 @@
-//! Pure-Rust quote resolution helpers and quote block rendering (`lib/channels/quotes.py`).
+//! Pure-Rust quote resolution helpers and quote block rendering (`packages/tofu-channels-router/src/channels`).
 
 use serde_json::{json, Value};
 

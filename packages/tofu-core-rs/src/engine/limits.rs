@@ -1,6 +1,6 @@
 //! Pure-Rust execution consumption limits validation, deadline clamping, and counting.
 //!
-//! Mirrors `lib/agent_core/execution_limits.py` and limit helpers in `execution_budget.py`.
+//! Mirrors `packages/tofu-core-rs/src` and limit helpers in `execution_budget`.
 
 use std::collections::HashSet;
 
@@ -61,7 +61,7 @@ pub fn parse_exact_nonneg_f64(val: &Value) -> Option<f64> {
     }
 }
 
-/// Validate `executionLimits` exactly matching `lib/agent_core/execution_limits.py`.
+/// Validate `executionLimits` exactly matching `packages/tofu-core-rs/src`.
 pub fn validate_execution_limits(limits: &Value) -> Result<Option<ExecutionLimits>, String> {
     if limits.is_null() {
         return Ok(None);

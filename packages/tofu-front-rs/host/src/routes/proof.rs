@@ -1,5 +1,5 @@
 //! Native Rust handlers for verifiable deliverable proof export & verification
-//! (mirrors `routes/api_v1/proof.py` + `lib/proof/{assemble,verify,evidence,digests,contract}.py`
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/proof/{assemble,verify,evidence,digests,contract}.py`
 //! + `contracts/deliverable_proof_v1.schema.json`):
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/proof` (scope `tasks`, owner-scoped)
 //! - `POST` `/api/v4/proof/verify` (scope `tasks`; foreign-owner bundles verify

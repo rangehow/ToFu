@@ -1,4 +1,4 @@
-//! Private port of `lib/turn_trace_contract.py`: bounded timing-trace
+//! Private port of `packages/tofu-core-utils/src`: bounded timing-trace
 //! documents (`compact_trace_document`, `merge_client_trace_evidence`,
 //! `append_client_trace_observation`).
 

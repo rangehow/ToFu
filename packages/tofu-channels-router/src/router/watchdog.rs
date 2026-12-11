@@ -1,7 +1,7 @@
 //! Watchdog fault signals, health snapshot aggregation, periodic review, quota lanes,
 //! compute patrol planning, and Watchdog tool formatting.
 //!
-//! Ported from `lib/router/watchdog/{signals,snapshot,review,quota,compute_patrol,tools}.py`.
+//! Ported from `packages/tofu-channels-router/src/router/watchdog/{signals,snapshot,review,quota,compute_patrol,tools}.py`.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;

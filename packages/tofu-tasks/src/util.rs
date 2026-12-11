@@ -72,9 +72,7 @@ pub(crate) fn as_int_like(val: Option<&Value>) -> Option<i64> {
     }
 }
 
-pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
-}
+pub(crate) use tofu_bytes_util::truncate_chars;
 
 pub(crate) fn format_commas_usize(n: usize) -> String {
     let digits = n.to_string();

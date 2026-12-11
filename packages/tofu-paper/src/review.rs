@@ -1,11 +1,11 @@
 //! Pure-Rust peer-review domain engine:
-//!   - Venue registry & composite review/rebuttal lang keys (`lib/paper/review/_lang.py`)
+//!   - Venue registry & composite review/rebuttal lang keys (`packages/tofu-paper/src`)
 //!   - Deterministic text-cleaning pipeline: smart quotes, slop dashes, table/emphasis
-//!     stripping, scorecard relocation, rebuttal decision parsing (`lib/paper/review/_textproc.py`)
-//!   - Venue-aware review & rebuttal prompt builders (`lib/paper/review/_prompts.py`)
-//!   - Peer-review dossier & LaTeX paper scaffold builders (`lib/paper/review_dossier.py`)
+//!     stripping, scorecard relocation, rebuttal decision parsing (`packages/tofu-paper/src`)
+//!   - Venue-aware review & rebuttal prompt builders (`packages/tofu-paper/src`)
+//!   - Peer-review dossier & LaTeX paper scaffold builders (`packages/tofu-paper/src`)
 //!   - OpenReview single-page autofill classifier, submit-free fill planner & scorecard
-//!     value extractor (`lib/paper/openreview_autofill.py`)
+//!     value extractor (`packages/tofu-paper/src`)
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -1022,7 +1022,7 @@ pub fn build_rebuttal_tool_instruction(ui_lang: &str) -> String {
     }
 }
 
-// ── Review dossier & LaTeX scaffold (`lib/paper/review_dossier.py`) ─────────
+// ── Review dossier & LaTeX scaffold (`packages/tofu-paper/src`) ─────────
 
 const DOSSIER_RUBRIC: &str = concat!(
     "## Review rubric (score each 1-10, one-line justification per score)\n\n",

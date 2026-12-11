@@ -1,4 +1,4 @@
-//! `operations_pkg/_conversation_clone.py`: atomic, inert conversation
+//! `operations_pkg/_conversation_clone`: atomic, inert conversation
 //! snapshots. A live (pending/running) source turn is frozen through
 //! `projection_with_stable_segments` (`segments.rs`).
 

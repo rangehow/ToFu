@@ -1,5 +1,5 @@
 //! CPython `json.loads` acceptance for the model-receipt readers of the
-//! tool-round replay scan: `lib/tools/result_projection_json.py::
+//! tool-round replay scan: `packages/tofu-core-rs/src/tools_catalog::
 //! load_projection_json` (duplicate keys and NaN/Infinity refused, numbers
 //! kept as tokens) and plain `json.loads` (last duplicate wins, constants
 //! accepted, `int()` digit limit). Callers only test acceptance and a few

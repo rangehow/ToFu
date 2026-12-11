@@ -2,11 +2,11 @@
 //! fingerprinting, deepen section extraction/prompts, and whole-paper translation chunking.
 //!
 //! Replaces pure-domain logic from:
-//! - `lib/paper/injection_guard.py`
-//! - `lib/paper/qa_context.py`
-//! - `lib/paper/request_policy.py`
-//! - `lib/paper/deepen_engine.py`
-//! - `lib/paper/translate_engine.py`
+//! - `packages/tofu-paper/src`
+//! - `packages/tofu-paper/src`
+//! - `packages/tofu-paper/src`
+//! - `packages/tofu-paper/src`
+//! - `packages/tofu-paper/src`
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{PaperError, PaperResult};
 use crate::prompts_and_report::date_anchor_clause;
 
-// ── Shared contracts (lib/paper/contracts.py) ─────────────────────────────
+// ── Shared contracts (packages/tofu-paper/src) ─────────────────────────────
 
 pub const PAPER_QA_HISTORY_MAX_CHARS: usize = 24_000;
 pub const PAPER_QA_HISTORY_MAX_MESSAGES: usize = 10;
@@ -27,7 +27,7 @@ pub const PAPER_QA_SOURCE_CONTEXT_MAX_CHARS: usize = 60_000;
 pub const FALLBACK_CHUNK_CHARS: usize = 3_500;
 pub const DEFAULT_TRANSLATE_CHUNK_SIZE: usize = 12_000;
 
-// ── Prompt-injection guard (lib/paper/injection_guard.py) ─────────────────
+// ── Prompt-injection guard (packages/tofu-paper/src) ─────────────────
 
 pub const INVISIBLE_CHARS: &str = "\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\
 \u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\
@@ -290,7 +290,7 @@ pub fn injection_guard_constants() -> Value {
     })
 }
 
-// ── Section-aware Q&A context assembly (lib/paper/qa_context.py) ──────────
+// ── Section-aware Q&A context assembly (packages/tofu-paper/src) ──────────
 
 const OMITTED_HISTORY_MARKER: &str = "\n[… middle of message omitted …]\n";
 const OMITTED_SECTIONS_MARKER: &str = "\n\n[… omitted sections not relevant to this question …]\n";
@@ -841,7 +841,7 @@ the paper/report, no web access is needed.",
     })
 }
 
-// ── Request policy (lib/paper/request_policy.py) ──────────────────────────
+// ── Request policy (packages/tofu-paper/src) ──────────────────────────
 
 const LONG_AGENT_POLICY_FIELDS: &[(&str, &str)] = &[
     ("responses", "promptProfile"),
@@ -927,7 +927,7 @@ pub fn paper_request_policy_telemetry(model: &str, config: &Value) -> Value {
     })
 }
 
-// ── Deepen pure helpers (lib/paper/deepen_engine.py) ──────────────────────
+// ── Deepen pure helpers (packages/tofu-paper/src) ──────────────────────
 
 pub fn deepen_lang_key(mode: &str, section_idx: i64, ui_lang: &str) -> String {
     let lang = if ui_lang.is_empty() { "en" } else { ui_lang };
@@ -1017,7 +1017,7 @@ pub fn build_deepen_question(
     }
 }
 
-// ── Whole-paper translation chunking (lib/paper/translate_engine.py) ──────
+// ── Whole-paper translation chunking (packages/tofu-paper/src) ──────
 
 fn blank_para_split_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -1410,7 +1410,7 @@ fn translate_lang_name(code: &str) -> &str {
 }
 
 /// Validate bounds, resolve target language + system prompt, and split paper text
-/// into translation chunks (`translate_engine.py:74-110`).
+/// into translation chunks (`translate_engine:74-110`).
 pub fn prepare_paper_translation_plan(
     paper_text: &str,
     lang: &str,
@@ -1458,7 +1458,7 @@ the translation — no preamble, no commentary."
 }
 
 /// Validate a translated chunk against non-empty and cumulative char/byte caps
-/// (`translate_engine.py:139-170`).
+/// (`translate_engine:139-170`).
 #[allow(clippy::too_many_arguments)]
 pub fn validate_translated_chunk_bounds(
     piece: Option<&str>,
@@ -1504,7 +1504,7 @@ pub fn validate_translated_chunk_bounds(
 }
 
 /// Resolve the persisted model provenance for a completed whole-paper translation
-/// (`translate_engine.py:185-192`).
+/// (`translate_engine:185-192`).
 pub fn resolve_translation_artifact_model(
     requested_model: Option<&str>,
     resolved_models: &[String],

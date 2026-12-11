@@ -18,7 +18,6 @@ use crate::authz::{self, AuthDecision};
 use crate::credential::{select_credential, Source};
 use http::HeaderMap;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -941,11 +940,7 @@ fn context_from_row(row: &Value) -> Result<AuthContext, AuthError> {
     .map_err(|_| AuthError::InvalidRow)
 }
 
-fn sha256_hex(value: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(value.as_bytes());
-    hex::encode(hasher.finalize())
-}
+use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 fn unix_seconds() -> f64 {
     SystemTime::now()

@@ -1,5 +1,5 @@
 //! Native Rust handlers for webhook subscription CRUD routes
-//! (mirrors `routes/api_v1/webhooks.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/webhooks`
 //! - `POST` `/api/v4/webhooks`
 //! - `DELETE` `/api/v4/webhooks/{sub_id}`

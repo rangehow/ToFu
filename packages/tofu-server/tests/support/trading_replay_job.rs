@@ -180,7 +180,7 @@ fn wait_for_replay(api: &RunningServer, run: &str, log: &Path) {
             matches!(job["data"]["status"].as_str(), Some("queued" | "running"))
                 && Instant::now() < deadline,
             "replay job did not settle: {job}\n{}",
-            std::fs::read_to_string(&log).unwrap()
+            std::fs::read_to_string(log).unwrap()
         );
         thread::sleep(Duration::from_millis(25));
     }

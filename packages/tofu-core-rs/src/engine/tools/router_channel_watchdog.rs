@@ -1624,7 +1624,7 @@ fn default_channel_thread_doc(
     .clone()
 }
 
-fn channel_thread_arg<'a>(args: &'a Value) -> Option<&'a str> {
+fn channel_thread_arg(args: &Value) -> Option<&str> {
     args.get("thread")
         .or_else(|| args.get("thread_key"))
         .and_then(Value::as_str)

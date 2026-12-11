@@ -1,4 +1,4 @@
-//! Pure-Rust core for `lib/desktop/node_registry.py`.
+//! Pure-Rust core for `packages/tofu-front-rs/host/src/desktop_domain`.
 
 use serde_json::{Map, Value};
 

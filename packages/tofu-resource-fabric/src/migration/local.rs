@@ -395,7 +395,7 @@ fn directory_digest(
                     fchmod(&target_node, permissions(stat.st_mode))?;
                     File::from(target_node).sync_all()?;
                 }
-                digest.update(u32::from(permissions(stat.st_mode).bits()).to_be_bytes());
+                digest.update(permissions(stat.st_mode).bits().to_be_bytes());
                 digest.update(subtree);
                 counts.directories += 1;
             }
@@ -524,7 +524,7 @@ fn file_digest(
         fchmod(&target, permissions(initial.st_mode))?;
         target.sync_all()?;
     }
-    tree.update(u32::from(permissions(initial.st_mode).bits()).to_be_bytes());
+    tree.update(permissions(initial.st_mode).bits().to_be_bytes());
     tree.update(size.to_be_bytes());
     tree.update(digest.finalize());
     Ok(size)

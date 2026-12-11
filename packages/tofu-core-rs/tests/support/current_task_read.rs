@@ -2319,9 +2319,7 @@ fn public_compat_blocking_requires_provider_terminal_evidence() {
 fn public_compat_sse_requires_provider_terminal_evidence() {
     const PRIVATE: &str = "private provider diagnostic";
     const PARTIAL: &str = "relay before disconnect";
-    const OPENAI_PARTIAL: &str = concat!(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"relay before disconnect\"},\"finish_reason\":null}]}\n\n",
-    );
+    const OPENAI_PARTIAL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"relay before disconnect\"},\"finish_reason\":null}]}\n\n";
     const OPENAI_TOOLS: &str = concat!(
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_preserved\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",

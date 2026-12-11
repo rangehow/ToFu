@@ -245,7 +245,7 @@ pub enum Settlement {
         allocation: ColabAllocation,
     },
     WorkspaceMigration {
-        migration: WorkspaceMigration,
+        migration: Box<WorkspaceMigration>,
     },
     ServiceEndpoint {
         change: ServiceEndpointChange,
@@ -1790,7 +1790,7 @@ impl ChangeRecord {
             Settlement::Applied { revision, .. } => ("applied", Some(revision)),
             Settlement::RevisionChanged { revision } => ("revision_changed", Some(revision)),
             Settlement::NeedsReconciliation { .. } => ("needs_reconciliation", None),
-            Settlement::WorkspaceMigration { migration } => match migration {
+            Settlement::WorkspaceMigration { migration } => match migration.as_ref() {
                 WorkspaceMigration::Copying { .. } | WorkspaceMigration::Cutover { .. } => {
                     ("applying", None)
                 }
@@ -1857,7 +1857,7 @@ impl ChangeRecord {
             };
         }
         if let Settlement::WorkspaceMigration { migration } = &self.settlement {
-            let (placement, version, reason) = match migration {
+            let (placement, version, reason) = match migration.as_ref() {
                 WorkspaceMigration::Copying {
                     placement, version, ..
                 }

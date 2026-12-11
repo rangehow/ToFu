@@ -10,7 +10,7 @@ optimization work is judged against.
 
 *python3 benchmarks/ [--smoke] [--references all]* (retired to git history)
 
-- **Model removed.** `stub_provider.py` answers every request at once (with
+- **Model removed.** `stub_provider` answers every request at once (with
   `TCP_NODELAY`, as provider front ends send) from a
   script on all three wire faces Tofu and the references speak (Chat
   Completions, Responses, Anthropic Messages). A marker in the user message
@@ -20,7 +20,7 @@ optimization work is judged against.
   common prefix with the same session's previous request.
 - **Tofu as deployed.** The driver boots, in a private 0700 root on local
   disk, the native TofuDB engine (pinned copy of `$TOFUDB_BIN`), the execution
-  host through the production `ExecutionService`, and `server.py` as the API
+  host through the production `ExecutionService`, and `tofu-server` as the API
   host (`TOFU_PROCESS_ROLE=api`, `TOFU_RUN_SERVER=1`, free ports). The owner's
   only model route is an Anthropic connection to the stub. Turns enter through
   `POST /api/v4/conversations/<id>/turns`, as the browser sends them. The live
@@ -53,7 +53,7 @@ optimization work is judged against.
   log markers per phase.
 - **Profiles.** py-spy (100 Hz, non-idle threads) of both hosts over the
   sequential phases and the concurrent phase: raw folded stacks and flamegraph
-  SVGs beside the report, plus stage attribution (`STAGES` in `run.py`).
+  SVGs beside the report, plus stage attribution (`STAGES` in `run`).
 - **Shapes.** Smoke: 3 chat, 3 `true`, 1×8-round `noop`/`shell`, 4 concurrent
   sessions, 1 run per reference scenario. Full: 10 chat, 10 `true`, 3×20-round
   `noop`/`shell`, 20 concurrent sessions × 2 Turns × 20 rounds, 3 runs per
@@ -62,10 +62,10 @@ optimization work is judged against.
   (default `output/harness_perf/`).
 - **CI smoke.** `--smoke` takes about 35 s for Tofu alone and about 60 s with
   `--references all` on this host (requires `$TOFUDB_BIN`; references require
-  the evaluation artifacts listed in `references.py`). The pure parts are
+  the evaluation artifacts listed in `references`). The pure parts are
   specified by the owning crate's test suite.
 
-Reference harness set-up (`references.py`): versions from the
+Reference harness set-up (`references`): versions from the
 takeover-smoke-20261117 artifacts (codex 0.148.0, claude-code 2.1.207,
 opencode 1.19.0, pi 1.4.0), private HOME, all approvals bypassed, every
 non-loopback connection refused through a dead proxy (`127.0.0.1:9`).
@@ -367,7 +367,7 @@ in its header) and `packages/tofu-project/`.
 
 Arm A: product at `76fa978731` (before); arm B: `d382d8f255` (this change,
 merged with the shared branch); both measured by the same harness (B's
-`run.py`, which also counts shard CPU/RSS and splits the concurrent phase by
+`run`, which also counts shard CPU/RSS and splits the concurrent phase by
 Turn). Runs alternated A, B, A, B, A, B on this host with load average 36-231
 (other tenants); artifacts in `output/harness_perf/shards-abab-20261117/`.
 Values are median / p95 per run; `true` has n=10 per run (30 per arm), every
@@ -419,7 +419,7 @@ persistence to another process (at most the 21 % of host CPU it uses).
 
 Follow-up to "Execution shards and `run_command`". Owners:
 `packages/tofu-manager/` (decision record in its header),
-`packages/tofu-manager/`, lib/durable_worker/service.py,
+`packages/tofu-manager/`, packages/tofu-core-utils/src,
 `packages/tofu-core-rs/`, `packages/tofu-core-rs/`.
 
 ### Root cause of the slow first Turn
@@ -443,7 +443,7 @@ Second Turns were fast only because the shards existed by then.
    for that shard to claim. A refused or stopping pool enters parked claims
    itself. No count, window or prewarm number exists.
 2. **Shards fork from a preloaded image.** One single-threaded fork server
-   (`execution_shard_boot.py --fork-server`) loads the primary's frozen
+   (`execution_shard_boot --fork-server`) loads the primary's frozen
    generation, imports the application and the primary's modules, refuses to
    fork once any thread exists, and forks each shard with its lease, manager
    and report descriptors (SCM_RIGHTS). The primary's first job starts it; it
@@ -767,7 +767,7 @@ heavy-state release deliberately refuses.
 
 ## Round hops (2026-11-18)
 
-Owners: benchmarks/ (retired to git history) (stub, `round_profile.py`),
+Owners: benchmarks/ (retired to git history) (stub, `round_profile`),
 `packages/tofu-tasks/` (provider abort check),
 `packages/tofu-tasks/` (prefetch pool),
 `packages/tofu-core-rs/src/engine/tools/` (round partitions, effect-free
@@ -779,7 +779,7 @@ batches), `packages/tofu-tasks/`,
 
 ### Method
 
-benchmarks/ (retired to git history) boots the deployment of `run.py`,
+benchmarks/ (retired to git history) boots the deployment of `run`,
 runs `noop` Turns (20 read rounds) and `true` Turns, and samples the execution
 host and its shards with `py-spy --idle --subprocesses`, so waits count as
 wall time. Every sample of the thread running the Turn is charged to the
@@ -894,7 +894,7 @@ stub's service time).
    attribute caches (0.05 ms for 29 entries here against 1.3 ms of lookups,
    more in the busy execution host).
 
-### ABAB (`round_profile.py --no-spy`, 5 pairs, fresh roots, same engine)
+### ABAB (`round_profile --no-spy`, 5 pairs, fresh roots, same engine)
 
 Arm A `90be3c5a3b`, arm B `2542abbf19` (changes 2–8). Each run: 3 `noop`
 Turns of 20 rounds and 12 `true` Turns after warm-up. Pairs 1–2 ran at host
@@ -1030,7 +1030,7 @@ larger than the quiet ABAB below). Artifacts:
 | MCP relay from a shard | 1.4 % · 0.9 | 2.4 % · 1.4 |
 | thread creation | 1.8 % · 1.1 | 0.2 % · 0.1 |
 
-### ABAB (`round_profile.py --no-spy`, 6 pairs, fresh roots, same engine)
+### ABAB (`round_profile --no-spy`, 6 pairs, fresh roots, same engine)
 
 Arm A `8c45505061` (shared tip with "Round hops"), arm B this change. Pairs
 1-4 ran at host load 6-20, pairs 5-6 at 119-165. Median / p95 (n), ms; codex
@@ -1167,7 +1167,7 @@ byte-identical, each distinct text scanned once, and the memo emptied after
 two unused rounds. the owning crate's test suite
 requires the three assembled maps to be settled.
 
-### ABAB (`round_profile.py --no-spy`, 6 pairs, fresh roots, host load 10-48)
+### ABAB (`round_profile --no-spy`, 6 pairs, fresh roots, host load 10-48)
 
 Arm A `d1f9865808` ("Round floor" merged), arm B `34b97a725f`. Median / p95
 (n), ms; codex and pi from the fixed-stub reference run ("Round hops").
@@ -1206,7 +1206,7 @@ Owners: `packages/tofu-tasks/` (`mark_state_evidence_tail`),
 (`send_query_many`), `packages/tofu-db/` (`send_many`),
 `packages/tofu-tasks/`, `packages/tofu-server/`
 (`relay_session`, session verbs), `packages/tofu-project/`
-(`resolved_scoped_guidance`), lib/experiments/registry.py.
+(`resolved_scoped_guidance`), packages/tofu-core-utils/src/experiments.
 Artifacts: `output/harness_perf/round-floor-iii-20261118/` (`abab/` the
 final comparison, `abab-pre-drain/` the run before change 3's drain,
 `profiles/` py-spy after each step).
@@ -1271,7 +1271,7 @@ the owning crate's test suite, and the discovery cases of
 the owning crate's test suite. Each new behavioral spec
 fails on the previous code.
 
-### ABAB (`round_profile.py --no-spy`, 10 pairs, fresh roots, host load 7-48)
+### ABAB (`round_profile --no-spy`, 10 pairs, fresh roots, host load 7-48)
 
 Arm A `0c4a093e5d` ("Round floor II" delivered), arm B `192a5ac8a9`.
 Median / p95 (n), ms; codex and pi from the fixed-stub reference run
@@ -1339,7 +1339,7 @@ which holds the current floor.
 Owners: `packages/tofu-core-rs/` (`range_hash`), `packages/tofu-core-rs/`
 (`AdmittedRequest.tool_names`, `wire_tool_names`), `packages/tofu-core-rs/`
 (`_sent_tool_names`), `packages/tofu-tasks/`,
-`packages/tofu-tasks/`, lib/utils.py
+`packages/tofu-tasks/`, packages/tofu-core-utils/src
 (`md5_holding_gil`), `packages/tofu-tasks/`,
 `packages/tofu-turn-lifecycle/` (`conversation_read_request`),
 `packages/tofu-turn-lifecycle/` (`scope(reads=)`),
@@ -1369,7 +1369,7 @@ work repeated every round over inputs that had not changed.
 2. **The sealed body's digest and the round fingerprints keep the GIL.** The
    lineage `wireBodyHash` (0.9 %) and the static-prefix / cache-tracking MD5s
    (0.4 %) hashed whole bodies with plain hashlib, handing the GIL away per
-   call (lib/utils.py); they now use the GIL-held helpers (identical
+   call (packages/tofu-core-utils/src); they now use the GIL-held helpers (identical
    digests, the owning crate's test suite).
 3. **Offered tool names are bound at sealing.** The stream's
    hallucinated-tool check read `body['tools']` from the `AdmittedRequest`,
@@ -1417,7 +1417,7 @@ boolean checks and the first differing byte index, never payload fragments or
 free-form comparator errors. This defensive boundary is not evidence of the
 provenance or parity of any unexamined request store.
 
-### ABAB (`round_profile.py --no-spy`, 14 pairs, fresh roots)
+### ABAB (`round_profile --no-spy`, 14 pairs, fresh roots)
 
 Arm A `2a2c17e24f` ("Round floor III" delivered), arm B `300c9c53b2`, the
 same pinned engine for both. Host load 49-89 except pair 8 (152 at its
@@ -1516,7 +1516,7 @@ resumed counts are on its lines. All 75 lines are identical between the
 f8b942a2 tree (`335cfcd534`) and this tree, with both the previous and the
 extended script (`byte-identity/`).
 
-### ABAB (`round_profile.py --no-spy`, fresh roots, pinned engine)
+### ABAB (`round_profile --no-spy`, fresh roots, pinned engine)
 
 Arm A `335cfcd534` (f8b942a2 delivered), arm B `0ebe5af68e`; both used one
 copy of the certified engine (`tofu-db`, sha256 `f9cddf197fbda95a...`). 19
@@ -1596,13 +1596,13 @@ above is the structure to remove each of them next.
 ## Startup, idle and dispatch
 
 Owner: process start-up, idle cost and the submit-to-provider handoff of the
-API host (`server.py`), the execution host (`packages/tofu-manager/`)
-and the manager's preparation for them (`serverctl.py start`).
+API host (`tofu-server`), the execution host (`packages/tofu-manager/`)
+and the manager's preparation for them (`tofu ctl start`).
 
 ### Method
 
 - **Manager-composed instance.** benchmarks/ (retired to git history) runs
-  the real `serverctl.py start` composition of the checkout it lives in
+  the real `tofu ctl start` composition of the checkout it lives in
   (manager, API host, execution host, SQL Sidecar) with a scrubbed
   environment, private manager/API ports, a private `TOFU_HEARTBEAT_DIR` and
   `TMPDIR`, and in-tree `data/`. `cold-start` stops and restarts the instance
@@ -1685,7 +1685,7 @@ token encoder.
    source-refresh authorization `packages/tofu-manager/` grants to a
    construction-time change).
 3. **One application per execution host.** `import server` already assembles
-   the application `server.py` serves; the host adopts it instead of a second
+   the application `tofu-server` serves; the host adopts it instead of a second
    `create_app()`.
 4. **The storage boundary caches every file.** Problem: each of the three to
    four boundary checks per boot ran `rg` over all of `lib/` and `packages/tofu-front-rs/host/src/routes/`
@@ -1733,7 +1733,7 @@ runs `recover_active_work_items` against a disposable **TofuDB on DolphinFS**
 (`.eval-runs/`), 32 restart-paused work items over 4 Git checkouts on the
 same volume (the live shape of 2026-11-17 00:15), 5 passes per process, arms
 alternating in fresh processes (`TOFU_BENCH_CHECKOUT`). **First Turn:** the
-manager-composed instance of `startup_idle_dispatch.py` per arm (exported
+manager-composed instance of `startup_idle_dispatch` per arm (exported
 pre-change tree vs. this tree, alternating, 3 rounds), first Turn submit to
 first provider byte after ready, then 5 more Turns, execution-host RSS 30 s
 after ready and after the Turns. The shared host was loaded (both hosts ready
@@ -1757,14 +1757,14 @@ DolphinFS) and per-item reads; the remaining 13 s is dispatch recovery
 the next execution-host restart.
 
 6. **A start never acts on another live instance.** Problem: a Tofu shell
-   exports the serving instance's `TOFU_PROJECT_PATH`; `serverctl.py` took
-   its project from it, so `serverctl.py start` in a worktree deployed the
+   exports the serving instance's `TOFU_PROJECT_PATH`; `tofu ctl` took
+   its project from it, so `tofu ctl start` in a worktree deployed the
    storage engine into the live checkout and launched a second manager. The
    manager read its worker's lock at `<project>/data` while a worker on
    `TOFU_DATA_DIR` writes it under that data root (its own worker reported as
    a foreign port owner), and every instance stamped one host-global
    heartbeat that the live manager reads for wedge evidence. Decision:
-   `serverctl.py` controls the checkout it belongs to; instance actions
+   `tofu ctl` controls the checkout it belongs to; instance actions
    (start, stop, restart, ensure, install-recovery, prepare-frontend) refuse
    with exit 2 under another checkout's `TOFU_PROJECT_PATH`, and `ensure`
    refuses a manager port answered by a manager of other projects instead of
@@ -1822,7 +1822,7 @@ operation (a pipelined batch is one). cProfile of the before arm located the
 cost. **Per-Turn preparation:** `[TaskStartupTiming]` stages of harness Turns,
 `ModelRoutingRepository.get` against TofuDB with the 91-model aggregate (60
 reads per process, 3 alternating pairs), and the harness suite
-(`harness_perf/run.py --smoke`, 5 alternating pairs, chat and `true` TTFR
+(`harness_perf/run --smoke`, 5 alternating pairs, chat and `true` TTFR
 pooled, n = 30 per arm). `scripts/` now installs the
 live catalog size (91 Models): every Turn reads and validates the whole owner
 aggregate, so the former one-model document hid that cost. The shared host
@@ -1992,7 +1992,7 @@ self-check is the owning crate's test suite.
 flattened function-tool dictionaries on every request even when final tool-wire
 projection had already retained the same immutable rows. The normal task path
 supplies that per-task row carrier in
-`orchestrator/_tool_request_metadata.py`; Anthropic already memoizes its own
+`orchestrator/_tool_request_metadata`; Anthropic already memoizes its own
 translation. This is separate from native declaration serialization (24→12),
 directory assembly, cold initialization and token/fee ledgers.
 

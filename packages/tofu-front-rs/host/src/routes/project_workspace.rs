@@ -1,8 +1,8 @@
 //! Native Rust handlers for project workspace lifecycle, file writing/uploading/
 //! archive extraction, undo/redo/rescan, gitignore suggestions, git integration
 //! control plane, and project coordination dispatch/batch/checker mutations
-//! (mirrors `routes/api_v1/project.py`, `routes/api_v1/integration.py`,
-//! `routes/api_v1/project_brain.py`, and `routes/api_v1/project_dispatch_batches.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes`, `packages/tofu-front-rs/host/src/routes`,
+//! `packages/tofu-front-rs/host/src/routes`, and `packages/tofu-front-rs/host/src/routes`):
 //! - `GET` / `HEAD` `/api/v4/project/status`
 //! - `POST` `/api/v4/project/set`
 //! - `PUT` `/api/v4/project/paths`

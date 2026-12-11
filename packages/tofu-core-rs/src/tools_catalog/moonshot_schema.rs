@@ -1,6 +1,6 @@
 //! Moonshot-flavoured JSON Schema (MFJS) wire projection and validation.
 //!
-//! Mirrors `lib/tools/moonshot_schema.py` with full semantic fidelity.
+//! Mirrors `packages/tofu-core-rs/src/tools_catalog` with full semantic fidelity.
 
 use std::collections::{HashMap, HashSet};
 

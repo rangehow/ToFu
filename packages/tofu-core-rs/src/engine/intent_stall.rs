@@ -3,22 +3,22 @@
 //! control-token hygiene of the delivered answer.
 //!
 //! Replaces, for the engine loop:
-//! - `lib/tasks_pkg/stream_handler/_intent_stall.py` (`parse_end_turn_reason`
+//! - `packages/tofu-core-rs/src/stream` (`parse_end_turn_reason`
 //!   :96, `is_silent_turn` :117, `strip_silent_turn_marker` :143,
 //!   `strip_end_turn_marker` :150, `build_stall_nudge_record` :180,
 //!   `known_external_blocker` :239, `_uncovered_failure` :262, `_round_failed`
 //!   :293, `_is_non_retryable` :318, `_awaiting_human` :337,
 //!   `should_nudge_intent_stall` :375, `NUDGE_TEXT` :424),
-//! - the call site `lib/tasks_pkg/stream_handler/_analyse.py::
+//! - the call site `packages/tofu-core-rs/src/stream::
 //!   _handle_intent_stall_nudge` (:189): checked after the commentary lane and
 //!   before the output-contract lane, in the no-tool-call branch; on a nudge it
 //!   appends the vetoed answer as an assistant prose row
-//!   (`assistant_messages.py::append_assistant_prose_message` :45) and then the
+//!   (`assistant_messages::append_assistant_prose_message` :45) and then the
 //!   nudge as a user-role injection, and continues the loop,
-//! - the live-text rule `lib/tasks_pkg/manager/_events.py::
+//! - the live-text rule `packages/tofu-core-rs/src/engine::
 //!   begin_live_text_paragraph` (:223): the vetoed answer stays the provisional
 //!   answer and the next round's text starts a new paragraph after it,
-//! - the delivered-answer hygiene of `lib/tasks_pkg/orchestrator/_finalize.py::
+//! - the delivered-answer hygiene of `packages/tofu-core-rs/src/engine::
 //!   _strip_end_turn_control_token` (:1246).
 //!
 //! THE SHAPE: a tool round is rejected or errors and the model's next round
@@ -39,24 +39,24 @@ use std::borrow::Cow;
 use super::types::{Message, Role, ToolCall};
 use crate::pyjson::py_blank;
 
-/// `_intent_stall.py::END_TURN_MARKER`.
+/// `_intent_stall::END_TURN_MARKER`.
 pub const END_TURN_MARKER: &str = "[END_TURN:";
-/// `_intent_stall.py::END_TURN_AWAITING_HUMAN`.
+/// `_intent_stall::END_TURN_AWAITING_HUMAN`.
 pub const END_TURN_AWAITING_HUMAN: &str = "awaiting_human";
-/// `_intent_stall.py::END_TURN_DONE`.
+/// `_intent_stall::END_TURN_DONE`.
 pub const END_TURN_DONE: &str = "done";
-/// `_intent_stall.py::END_TURN_BLOCKED`.
+/// `_intent_stall::END_TURN_BLOCKED`.
 pub const END_TURN_BLOCKED: &str = "blocked";
-/// `_intent_stall.py::_VALID_END_REASONS`.
+/// `_intent_stall::_VALID_END_REASONS`.
 const VALID_END_REASONS: [&str; 3] = [END_TURN_AWAITING_HUMAN, END_TURN_DONE, END_TURN_BLOCKED];
-/// `_intent_stall.py::SILENT_TURN_MARKER`.
+/// `_intent_stall::SILENT_TURN_MARKER`.
 pub const SILENT_TURN_MARKER: &str = "[SILENT]";
 
-/// `_intent_stall.py::_HUMAN_HANDOFF_TOOLS`.
+/// `_intent_stall::_HUMAN_HANDOFF_TOOLS`.
 const HUMAN_HANDOFF_TOOLS: [&str; 2] = ["ask_user", "request_human_input"];
 /// Round statuses `_awaiting_human` treats as a live handoff (D1b).
 const LIVE_WAIT_STATUSES: [&str; 3] = ["awaiting_human", "awaiting_stdin", "pending_approval"];
-/// `_intent_stall.py::_NON_RETRYABLE_MARKERS`.
+/// `_intent_stall::_NON_RETRYABLE_MARKERS`.
 const NON_RETRYABLE_MARKERS: [&str; 2] =
     ["is not a real tool", "not in the list of tools available"];
 /// Round statuses `_round_failed` reads as failure.
@@ -66,12 +66,12 @@ const FAILED_BADGES: [&str; 4] = ["blocked", "error", "failed", "timeout"];
 /// Rejection descriptor kind `known_external_blocker` reports.
 const GIT_GUARD_KIND: &str = "git_guard";
 
-/// Nudges per task: `_analyse.py::_handle_intent_stall_nudge`
+/// Nudges per task: `_analyse::_handle_intent_stall_nudge`
 /// (`if _stall_nudges >= 1: return None`, :208) and the chip's `'max': 1`
-/// (`_intent_stall.py::build_stall_nudge_record`, :235).
+/// (`_intent_stall::build_stall_nudge_record`, :235).
 pub const MAX_STALL_NUDGES: u32 = 1;
 
-/// `_intent_stall.py::NUDGE_TEXT`, with `END_TURN_MARKER` expanded.
+/// `_intent_stall::NUDGE_TEXT`, with `END_TURN_MARKER` expanded.
 pub const NUDGE_TEXT: &str = concat!(
     "[SYSTEM: UNRESOLVED TOOL FAILURE]\n",
     "A previous tool call was rejected or failed, and no later tool result ",
@@ -309,7 +309,7 @@ fn push_newlines(out: &mut String, count: usize) {
     out.push_str(&"\n".repeat(count.min(2)));
 }
 
-/// The settled answer: `_finalize.py::_strip_end_turn_control_token` applies
+/// The settled answer: `_finalize::_strip_end_turn_control_token` applies
 /// `strip_silent_turn_marker(strip_end_turn_marker(content))`.
 pub fn delivered_answer(content: &str) -> Cow<'_, str> {
     match strip_end_turn_marker(content) {
@@ -565,7 +565,7 @@ mod tests {
         should_nudge_intent_stall(&inputs(rounds, text))
     }
 
-    // tests/tasks_pkg/test_intent_stall_nudge.py
+    // packages/tofu-tasks/src
 
     #[test]
     fn the_ground_truth_sample_is_nudged() {
@@ -687,7 +687,7 @@ mod tests {
         } = *nudged;
         assert_eq!(assistant, Message::text(Role::Assistant, STALL_TEXT));
         assert_eq!(nudge, Message::text(Role::User, NUDGE_TEXT));
-        // tests/diagnostics/test_stall_nudge_lane_e2e.py::
+        // packages/tofu-server/tests::
         // test_the_record_carries_the_trigger_provenance
         assert_eq!(
             record,
@@ -806,7 +806,7 @@ mod tests {
         assert_eq!(verdict(&[], STALL_TEXT), (false, "no_tool_rounds"));
     }
 
-    // tests/tasks_pkg/test_intent_stall_background.py
+    // packages/tofu-tasks/src
 
     #[test]
     fn background_launch_does_not_nudge_duplicate_execution() {
@@ -873,7 +873,7 @@ mod tests {
         assert_eq!(verdict(&[entry], "bg"), (true, "intent_stall"));
     }
 
-    // tests/tasks_pkg/test_intent_stall_error_string_blindness.py (the
+    // packages/tofu-tasks/src (the
     // `type: error` stamp is produced by `build_project_tool_meta`, upstream
     // of this module; content mentioning "Error:" is never read here).
 
@@ -938,7 +938,7 @@ mod tests {
         );
     }
 
-    // tests/tasks_pkg/test_intent_stall_ui_contract.py
+    // packages/tofu-tasks/src
 
     #[test]
     fn the_control_token_is_removed_from_the_answer() {
@@ -1027,7 +1027,7 @@ mod tests {
         );
     }
 
-    // SILENT marker (tests/router/test_router_silence.py covers the lane).
+    // SILENT marker (packages/tofu-channels-router/tests covers the lane).
 
     #[test]
     fn only_a_bare_silent_token_is_silence() {
@@ -1039,7 +1039,7 @@ mod tests {
         assert_eq!(strip_silent_turn_marker("x [SILENT]"), "x [SILENT]");
     }
 
-    // tests/tasks_pkg/test_vetoed_answer_ownership.py
+    // packages/tofu-tasks/src
 
     #[test]
     fn the_next_message_starts_a_new_paragraph() {

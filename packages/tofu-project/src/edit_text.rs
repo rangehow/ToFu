@@ -1,6 +1,6 @@
 //! Pure text / fuzzy-match / indent-normalization helpers for `write_tools`.
 //!
-//! Pure-Rust port of `lib/project_mod/write_tools/_text.py`.
+//! Pure-Rust port of `packages/tofu-project/src`.
 
 use regex::Regex;
 use serde::Serialize;

@@ -22,7 +22,7 @@ import { createButton } from '../../ui';
 import { t } from '../../i18n';
 
 /** Header names that would impersonate Tofu's own outbound auth. Mirrors
- *  ``lib/provider/provider_headers.py`` so the panel refuses what the server
+ *  ``packages/tofu-model-routing/src`` so the panel refuses what the server
  *  refuses, instead of letting the operator discover it on save. */
 const RESERVED_HEADERS = new Set([
   'authorization', 'x-api-key', 'cookie', 'set-cookie', 'host',

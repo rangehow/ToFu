@@ -131,7 +131,7 @@ and no new permission or capability is requested. The project's existing
 documents document targeting; offline synthetic probes alone do not establish
 the first supported Chrome version or prove API behavior across browsers. Real
 Chromium/platform and old-extension verification require a separately authorized
-isolated browser test. Tests: `test_browser_interactive_identity.py`, adjacent
+isolated browser test. Tests: `test_browser_interactive_identity`, adjacent
 frame/poll/auth/ban contracts, and extension/store packaging parity.
 
 Alternatives rejected: using `tabs.get` before or after injection races
@@ -218,7 +218,7 @@ Ordinary page snapshots without a research scope retain their existing behavior.
 
 Alternatives rejected: final-URL checks miss a redirect that returns; worker-only
 checks race the injected page realm; filtering only the final text leaves state
-and captured evidence unaccounted for. Verify `test_browser_research_origins.py`,
+and captured evidence unaccounted for. Verify `test_browser_research_origins`,
 the generic research, Site Pack and temporary-tab contracts, and both packaged
 workers in Chromium.
 
@@ -236,7 +236,7 @@ Providers capture the selected owner, device, profile and refusal before
 fan-out. Browser and site-search providers without an explicit binding are
 inert.
 `packages/tofu-search/rust/` owns selection, context restoration and unclaimed
-file-transfer cleanup; provider wiring in `search_bridge.py` re-exports the
+file-transfer cleanup; provider wiring in `search_bridge` re-exports the
 existing entry points. It uses the shared exact owner parser before any device
 lookup. An absent owner is inert and never queries the operator's global view.
 
@@ -259,7 +259,7 @@ network throughput or model latency.
 Alternatives rejected: a globally registered current-request callback would
 retain the implicit dependency; binding every HTTP request would load the
 optional search runtime for unrelated routes. Verify
-the owning crate's test suite, `test_search_browser_scope.py`, browser provider contracts and
+the owning crate's test suite, `test_search_browser_scope`, browser provider contracts and
 the existing authenticated file-transfer/task suites.
 
 ### Owner browser authority for task execution
@@ -309,7 +309,7 @@ adapter check, and compatibility cooldown could suppress an unrelated native
 operation. Decision: native calls enter the already-bound site provider and
 share only result projection with compatibility execution. Native outcomes never
 read or update legacy pacing/cache state, whose owner is the search package's
-`search/engines/_xhs_guard.py`. Explicit cookie-replay-first order is retained;
+`search/engines/_xhs_guard`. Explicit cookie-replay-first order is retained;
 native fallback after an unavailable replay still owns its own outcome.
 Alternatives rejected: adding owner IDs to the outer cache would still skip
 live authorization and duplicate the native adapter's state. Verify native
@@ -319,9 +319,9 @@ browser-native runtime contracts and compatibility drift/replay-order tests.
 Problem: compatibility state also outlived browser registrations and credential
 changes. A query-only replay cache could return another session's rows, a prior
 smaller result set, or rows mutated by its first caller. Decision: the package's
-`_provider_scope.py` captures browser, site and auth-source views before binding
+`_provider_scope` captures browser, site and auth-source views before binding
 any callback. Nested calls and workers share that view; all exits restore it.
-`search/engines/_xhs_sessions.py` owns weakly held registration/bound-view state.
+`search/engines/_xhs_sessions` owns weakly held registration/bound-view state.
 Browser pacing/backoff follows that view, but browser content always reenters
 the provider. Native providers retain their own account policy. A host needing
 cross-operation pacing for different views must enforce it in its provider.
@@ -351,7 +351,7 @@ captured browser, bypassed the originating task's model account and cancellation
 and wrote executable JavaScript into a process-wide JSON file. Speculative reads
 could trigger those effects even when the corresponding tool was never admitted.
 
-Decision: `site_doctor/ownership.py` captures the explicit task principal and exact
+Decision: `site_doctor/ownership` captures the explicit task principal and exact
 browser/profile. A bound browser provider carries that scope across search workers.
 The listener records observations only. On successful completion, the admitted
 search handler runs repair synchronously before its own tool settlement, borrowing
@@ -366,8 +366,8 @@ Drift makes a speculative search result non-reusable, even when other engines
 returned rows. The ordinary admitted handler performs the fresh search and repair;
 cached results cannot silently bypass that authority boundary.
 
-`catalog.py` owns briefs and schemas, `verification.py` owns live proof, and
-`runner.py` composes the shared agent loop. Every new inspection or extractor attempt
+`catalog` owns briefs and schemas, `verification` owns live proof, and
+`runner` composes the shared agent loop. Every new inspection or extractor attempt
 revokes old proof before parsing. Every returned card must have a usable title and
 absolute HTTP(S) URL. Only the exact verified selector/JavaScript and scroll count
 can be published. Login walls and give-up terminate repair; a successful pin stops
@@ -399,11 +399,11 @@ terminal failure and cannot authorize another transport.
 Alternatives rejected: copying arbitrary request context retains HTTP/actor state;
 rebinding a browser in the worker can select a different device; a new timeout or
 detached worker would leave repair settlement racing its own observations. Verify
-`test_search_vertical_scope.py`, including foreign-context exclusion, initially
+`test_search_vertical_scope`, including foreign-context exclusion, initially
 unavailable devices, provider replacement, cancellation and exceptional cleanup.
 
 `contracts/site_knowledge_v1.schema.json` defines owned records.
-`site_knowledge/repository.py` uses the selected storage authority's existing record
+`site_knowledge/repository` uses the selected storage authority's existing record
 CAS, keyed by owner, tenant, browser, profile, domain and operation. Publication uses
 the revision captured before live verification. Conflicts require fresh verification;
 lost acknowledgements succeed only after exact version/value readback, with no blind
@@ -503,8 +503,8 @@ and receipt commit, execution does not receive it. The turn pipeline passes
 that same event only to its two existing automatic browser-demotion checks; a
 refusal still falls back to the ordinary approval path.
 
-The queue boundary's focused specifications are `test_browser_task_queue_stop.py`
-and the access/approval stop boundaries in `test_browser_access_stop.py`; queue
+The queue boundary's focused specifications are `test_browser_task_queue_stop`
+and the access/approval stop boundaries in `test_browser_access_stop`; queue
 ownership, Turn and approval/consumer neighbors run with fake devices and no network.
 
 ### Agent connection failures
@@ -517,7 +517,7 @@ A task tool call waits up to 15 seconds for a missing route **before enqueue**, 
 
 Alternatives considered: interpreting every `Error`-prefixed page string as a failure would confuse page content with execution status; treating discovery as lasting connection evidence or selecting another owner's browser would violate live routing and ownership. Increasing the connection freshness window would conceal a disconnected transport without repairing it. A private child retry loop would drift from root execution and could duplicate page mutations.
 
-Verification: `test_browser_connection_errors.py` covers isolation, refusal, reconnection and transport failure; `test_swarm_browser_tools.py` runs the real child invocation with direct and gateway browser calls through settlement, including reconnect-during-call and Stop. `test_browser_connection_recovery.py` checks root parity, owner/device fences and late-poll behavior.
+Verification: `test_browser_connection_errors` covers isolation, refusal, reconnection and transport failure; `test_swarm_browser_tools` runs the real child invocation with direct and gateway browser calls through settlement, including reconnect-during-call and Stop. `test_browser_connection_recovery` checks root parity, owner/device fences and late-poll behavior.
 
 ### Extension worker lifecycle
 
@@ -724,7 +724,7 @@ navigation; guessing 200 for an old extension or a detached debugger; replaying
 or routing a second independent request. Deterministic tests in
 the owning crate's test suite and
 the owning crate's test suite cover the protocol. The opt-in
-`test_browser_main_document_chromium.py` exercises a packaged worker against a
+`test_browser_main_document_chromium` exercises a packaged worker against a
 controlled loopback site when a local Chromium installation is available.
 The extension's files must be updated and its worker reloaded; the server process
 that owns browser fetch must restart before its Python transport change is live.
@@ -752,9 +752,9 @@ Decision: ownership, not activity, selects the target. The extension records eve
 
 Alternatives considered: keep seeding the active tab and rely on the `isClient` flag alone (protects the chat but not the owner's other tabs); open a new tab on every call (litters the tab strip and breaks multi-step flows that must stay on one page); mark automation tabs by URL (blank and freshly created tabs are indistinguishable, and the marker would drift).
 
-Verification: `test_browser_v2_surface.py` pins automation-only seeding, the `list_tabs` marker and the background create on first navigation; the extension probe `automationOwnership` covers the ledger and `navigateGuard` covers background creation for the client tab.
+Verification: `test_browser_v2_surface` pins automation-only seeding, the `list_tabs` marker and the background create on first navigation; the extension probe `automationOwnership` covers the ledger and `navigateGuard` covers background creation for the client tab.
 
-`browser_screenshot` follows the same rule. It used to omit the tab id when the model did, its schema promised "the active tab", and the extension then captured the focused window's active tab — in practice the Tofu chat itself rather than the page the agent was working in, while the access check also authorized that active tab. Dispatch now resolves the working tab for screenshots before the access check, the handler sends that exact id, and with no owned tab it returns the same "pass tab_id" guidance as `browser_read_page` instead of guessing. The extension's tab-less fallback remains only for internal callers. Verified by the `test_screenshot_*` cases in `test_browser_v2_surface.py`.
+`browser_screenshot` follows the same rule. It used to omit the tab id when the model did, its schema promised "the active tab", and the extension then captured the focused window's active tab — in practice the Tofu chat itself rather than the page the agent was working in, while the access check also authorized that active tab. Dispatch now resolves the working tab for screenshots before the access check, the handler sends that exact id, and with no owned tab it returns the same "pass tab_id" guidance as `browser_read_page` instead of guessing. The extension's tab-less fallback remains only for internal callers. Verified by the `test_screenshot_*` cases in `test_browser_v2_surface`.
 
 ### Interactive-element collection
 
@@ -841,12 +841,12 @@ Each `SiteAdapter` declares identity/version, domains, login URL, risk, and comm
 
 Default `web_search` runs true Web engines only: it neither discovers native sources nor broadcasts to Xiaohongshu, ModelPlaza or Friday. Existing package clients may explicitly choose `Site:<id>` or `Xiaohongshu`; explicit empty/unknown/unavailable selections fail with diagnostics, never widen to general search. Native queries reject Web operators and freshness before navigation, rather than stripping their constraints. No extra routing model or automatic query rewrite exists: the current agent selects a capability from its purpose and input schema. ModelPlaza search accepts model names/aliases, not documentation questions; `model-info` accepts bounded model names for its dedicated attribute API. A syntax validator cannot determine semantic suitability by itself.
 
-Xiaohongshu and ModelPlaza prefer the authenticated DOM over private-signing reimplementation. Adapters supply entry points, parameter knowledge and observed selector candidates; `content.py` alone decides whether those candidates satisfy the read. Friday uses this same deep-read pipeline without a hostname capture exception. `tofu-search` sees public provider interfaces, never host tabs, credentials, grants or device selection. Terminal native provider failures must not degrade to compatibility scraping or cookie replay.
+Xiaohongshu and ModelPlaza prefer the authenticated DOM over private-signing reimplementation. Adapters supply entry points, parameter knowledge and observed selector candidates; `content` alone decides whether those candidates satisfy the read. Friday uses this same deep-read pipeline without a hostname capture exception. `tofu-search` sees public provider interfaces, never host tabs, credentials, grants or device selection. Terminal native provider failures must not degrade to compatibility scraping or cookie replay.
 
-Xiaohongshu search/detail declare a 12-second minimum interval and 300-second cooldown after a challenge or three empty reads. Admission happens inside adapter execution, covering tool and provider calls. `site_pacing.py` stores no queries/content: owner/device/site routes with a 15-minute lazy TTL and no route-count quota; live cooldowns are never evicted for another route. The standalone search package retains its existing query cache/backoff; the host guard is the execution safety boundary, not a second result cache.
+Xiaohongshu search/detail declare a 12-second minimum interval and 300-second cooldown after a challenge or three empty reads. Admission happens inside adapter execution, covering tool and provider calls. `site_pacing` stores no queries/content: owner/device/site routes with a 15-minute lazy TTL and no route-count quota; live cooldowns are never evicted for another route. The standalone search package retains its existing query cache/backoff; the host guard is the execution safety boundary, not a second result cache.
 
 ### Target-driven content acceptance
-`ReadTarget(kind, query, fields)` and `CONTENT_RECEIPT_SCHEMA` are owned by `content_contract.py`. `collect_content` returns `status`, `title`, `url`, `content`, `records`, `coverage` and `evidence`. Status is `ok`, `partial`, explicit `empty`, `blocked`, or `unavailable`; a blank/shell page is not an empty search result. Coverage names observed scope, missing fields, unread media, truncation and stop reason. A page open, nonempty API, or hydration-present flag never proves extraction success.
+`ReadTarget(kind, query, fields)` and `CONTENT_RECEIPT_SCHEMA` are owned by `content_contract`. `collect_content` returns `status`, `title`, `url`, `content`, `records`, `coverage` and `evidence`. Status is `ok`, `partial`, explicit `empty`, `blocked`, or `unavailable`; a blank/shell page is not an empty search result. Coverage names observed scope, missing fields, unread media, truncation and stop reason. A page open, nonempty API, or hydration-present flag never proves extraction success.
 
 `browser_read_page` auto/text/data, browser text fetch and adapter search/detail use the same collector. Text mode excludes API/state enrichment; data mode selects API evidence and embedded data islands while retaining DOM only for corroboration. Unknown sites use generic snapshots and captured data, with an explicit unavailable diagnosis if insufficient (sparse page versus a target that selected none of the readable text). ModelPlaza's dedicated model-info operation uses bounded streamed JSON and the shared sanitizer; it is not generic page search. Its observed document/request/response receipt passes `read_pipeline.read_json_payload` and live `BrowserPage` source policy before admission ([contract and migration](../SITE_PACKS.md#specialized-json-source-receipts)).
 
@@ -872,7 +872,7 @@ Bodies are not cached on receipts or retained in diagnostics.
 Alternatives considered: a URL-keyed cache cannot distinguish repeated responses
 or establish current ownership; re-parsing the original capture duplicates work
 and separates diagnostics from acceptance. Public compatibility receipt arguments
-do not authorize later analysis. Verify `test_browser_evidence_projection.py`
+do not authorize later analysis. Verify `test_browser_evidence_projection`
 alongside content, network-evidence, research and site-observation contracts.
 
 Problem: acceptance judged a page only by its text and captures. A proxy/WAF
@@ -882,7 +882,7 @@ redirect returned its form and footer links as `partial` records, because the
 sign-in phrase; and `browser_read_page` called every `unavailable` receipt
 "sparse (0 chars), likely Canvas/SPA", even when `target.query` had filtered out
 thousands of readable characters.
-Decision: `content.py` classifies two structural page signals before accepting
+Decision: `content` classifies two structural page signals before accepting
 anything. An HTTP error document has a title that is exactly a 4xx/5xx status
 line with its `http.HTTPStatus` reason phrase (case- and separator-insensitive),
 and rendered text whose first line is that title: 401/403/407 are `blocked`,
@@ -907,8 +907,8 @@ login modals that keep the URL, hash-routed (`#/login?...`), relative or
 double-encoded return targets, nginx's non-standard phrases (`503 Service
 Temporarily Unavailable`, `401 Authorization Required`) and error bodies that do
 not repeat the title (Apache, CDN challenges) need a document-status or modal
-signal from the extension. Verify `test_browser_content.py` and the read_page
-specs in `test_browser_v2_surface.py`.
+signal from the extension. Verify `test_browser_content` and the read_page
+specs in `test_browser_v2_surface`.
 
 Problem: an untargeted API or hydrated-state record was corroborated when its
 title occurred anywhere in the rendered text as a substring. Config/telemetry
@@ -1061,7 +1061,7 @@ File location is a typed outcome, never an implication of “download”:
 
 `fetch_url` tries server HTTP first. If its authenticated browser text fallback discovers an extensionless attachment/non-text response, the extension streams that exact `fetch()` Response instead of issuing a second GET; a typed host handoff then stops the legacy text provider before cookie replay or anonymous HTTP can issue another request. Signed/one-time URLs therefore remain valid, including the post-login retry. Known binary suffixes skip tab navigation. Only a positively textual probe may open a rendered tab; missing metadata or probe failure stays on the byte path or fails explicitly. The server does not dispatch `fetch_url` to workers lacking `file_export`, because they predate this guard and could guess their way into a client download. `browser_download_url_to_server` is the explicit model contract when the requested outcome is a server file. Its browser namespace is intentional: the same contract can use a logged-in browser even though bounded server HTTP remains the first transport. It accepts an exact URL or resolves `text`/`selector` on one explicitly owned tab to the full link before acquisition, avoiding the 200-character interactive-element projection for signed URLs. Element resolution is a fixed, read-only DOM attribute projection; it never clicks, submits a form, interprets page JavaScript, or reads cookies. `text`/`selector` must name a real `<a href>` / `data-download-url` link or an `<img>`/`<video>`/`<audio>` element (see Page media inventory and acquisition) — action buttons (submit, menu items) have no URL to recover and the tool description points the model at `browser_click` for those; this is the conv-mubjnnu5k9jhfx lesson (128 `browser_download_target_ambiguous` failures on '新建容器' / '挂起' / etc.). When no explicit `tab_id` is given and the remembered working tab has died since the last call, resolution re-seeds from a live automation tab and retries once before surfacing `browser_download_target_ambiguous`, matching the self-heal `browser_click`/`browser_type` already had (`packages/tofu-browser/`); the access-policy grant is re-checked against the replacement tab. An explicit `tab_id` is a deliberate target and is never silently rerouted. The tool then uses one acquisition owner: bounded server HTTP first, followed by the selected owner/device's `file_export` transport when the direct response is unavailable or is an HTML/login page. Success always returns `server_staging`, absolute path, size, SHA-256 and transport; the model never chooses or reconstructs the authentication transport. The pre-migration name `download_url_to_server` is an execution/search alias only and never a second wire schema. A narrow pre-subprocess guard recognizes single-URL cookie-bearing `curl`/`wget` file-download commands and routes them through this same owner. Ambiguous shell expansion/pipelines are blocked rather than allowed to replay credentials. The guard does not rewrite ordinary API inspection (output to stdout or `/dev/null`), uploads, non-GET requests, cookie-free shell commands or a compound command's own cookie-jar session, and a redirected `-o` destination remains unwritten until a separate authorized filesystem action copies the staged file.
 
-The shell interception owner is `packages/tofu-project/`. **Problem:** whole-source keyword matching can combine a downloader example in a Python heredoc with Git's `-B2` and an unrelated `>` into a nonexistent cookie download. **Decision:** identify executable heads with the shared shell word/segment owners and bind cookie, output and method evidence to that invocation only. Quoted utility/program arguments, comments and proven literal Python/node/cat stdin are data; explicit shell `-c`/`eval` and live substitutions are separate executable sources. Static unquoted heredocs use expansion semantics even when their bodies contain quote bytes, and literal cat stdin directly piped into a shell is analyzed as executable shell source. Parsed file-output targets distinguish named destinations from descriptor aliases and `/dev/null`. Shell stdin classification separates redirects from argv and distinguishes command-string options from long options, option values and script operands. Command substitution boundaries ignore comment bytes, so a comment's `)` cannot hide later executable source; an embedded URL fragment is not a shell comment. Only the original standalone supported downloader can be redirected; matching wrapped downloads are refused before any subprocess or acquisition. One fact crosses invocations of a source: a cookie file that an earlier downloader wrote as its jar (curl `-c`, wget `--save-cookies`) while loading no other cookies is that command's own session, not browser material, because curl rewrites a `-c` jar from its in-memory store even when it holds no cookies; `curl -c jar … && curl -b jar -o out …` therefore runs. A writer that loads other cookies, or whose segment holds a substitution placeholder, withdraws the jars it may write. Source order states intent; control flow, concurrency and cwd changes between the two invocations are not modeled. The literal-stdin owner retains proven prefix evidence for intent analysis, while writer admission remains all-or-original and refuses physical-line continuations that alter header boundaries. **Alternatives rejected:** disabling interception loses credential safety; masking all quoted text hides executable shell payloads; a whole-command regex fallback recreates the false association; treating every cookie file as browser material blocks the anonymous sessions a command starts itself, while trusting any file a command names with `-c` would admit `curl -b exported.txt -c exported.txt`. This narrow recognizer is not a shell sandbox or authorization for arbitrary programs/unknown grammar. Verify the owning crate's test suite, `test_shell_data_write_admission.py`, the owning crate's test suite and the owning crate's test suite.
+The shell interception owner is `packages/tofu-project/`. **Problem:** whole-source keyword matching can combine a downloader example in a Python heredoc with Git's `-B2` and an unrelated `>` into a nonexistent cookie download. **Decision:** identify executable heads with the shared shell word/segment owners and bind cookie, output and method evidence to that invocation only. Quoted utility/program arguments, comments and proven literal Python/node/cat stdin are data; explicit shell `-c`/`eval` and live substitutions are separate executable sources. Static unquoted heredocs use expansion semantics even when their bodies contain quote bytes, and literal cat stdin directly piped into a shell is analyzed as executable shell source. Parsed file-output targets distinguish named destinations from descriptor aliases and `/dev/null`. Shell stdin classification separates redirects from argv and distinguishes command-string options from long options, option values and script operands. Command substitution boundaries ignore comment bytes, so a comment's `)` cannot hide later executable source; an embedded URL fragment is not a shell comment. Only the original standalone supported downloader can be redirected; matching wrapped downloads are refused before any subprocess or acquisition. One fact crosses invocations of a source: a cookie file that an earlier downloader wrote as its jar (curl `-c`, wget `--save-cookies`) while loading no other cookies is that command's own session, not browser material, because curl rewrites a `-c` jar from its in-memory store even when it holds no cookies; `curl -c jar … && curl -b jar -o out …` therefore runs. A writer that loads other cookies, or whose segment holds a substitution placeholder, withdraws the jars it may write. Source order states intent; control flow, concurrency and cwd changes between the two invocations are not modeled. The literal-stdin owner retains proven prefix evidence for intent analysis, while writer admission remains all-or-original and refuses physical-line continuations that alter header boundaries. **Alternatives rejected:** disabling interception loses credential safety; masking all quoted text hides executable shell payloads; a whole-command regex fallback recreates the false association; treating every cookie file as browser material blocks the anonymous sessions a command starts itself, while trusting any file a command names with `-c` would admit `curl -b exported.txt -c exported.txt`. This narrow recognizer is not a shell sandbox or authorization for arbitrary programs/unknown grammar. Verify the owning crate's test suite, `test_shell_data_write_admission`, the owning crate's test suite and the owning crate's test suite.
 
 Explicit file intent has a distinct streaming budget. Its command deadline is likewise independent of the search-page `FETCH_TIMEOUT`: explicit downloads use the existing 120-second command ceiling, issuing a 110-second browser stream budget and reserving five seconds for failure cleanup plus five seconds for settlement. The direct HTTP attempt retains its existing bounded search transport. A low search timeout must not silently reduce explicit streaming to 30 seconds.
 
@@ -1115,7 +1115,7 @@ Extension 5.7.0 turns the custom-control sweep (5.6.0, discovery) into *actionab
 ## Tool-Search discoverability
 The browser family is `discovery_policy='searchable'`: its schemas surface to the model through Tool Search, ranked by field-weighted BM25 over `name` (×3) + `description` (×2) + private `search_hints` (×3) + property names (×1). **Problem (conv-mubjnnu5k9jhfx-adjacent):** the family had no `search_hints`, so discoverability rode entirely on terse wire descriptions, and the ranker mis-served core intents — "click a button on the page" → `browser_get_cookies`, "read what is on the page" → `browser_list_tabs`, "go to a url" → `browser_list_tabs`, "upload a file to a form" → `browser_get_cookies`. **Decision:**
 
-- `packages/tofu-core-rs/src/tools_catalog/` — added ranking-only `search_hints` to the browser `ToolSpec` (never serialized into the wire schema, so zero prompt cost; verified via the `_spec.py` projection). Each action verb is pinned to its tool; `browser_fill_form` deliberately yields click/button terms to `browser_click` so its long field-type description cannot outrank the primitive.
+- `packages/tofu-core-rs/src/tools_catalog/` — added ranking-only `search_hints` to the browser `ToolSpec` (never serialized into the wire schema, so zero prompt cost; verified via the `_spec` projection). Each action verb is pinned to its tool; `browser_fill_form` deliberately yields click/button terms to `browser_click` so its long field-type description cannot outrank the primitive.
 - `packages/tofu-core-rs/src/tools_catalog/` — added a `browser_action` capability concept (click/type/fill/navigate/etc.). Every browser tool name carries the `browser_` prefix, so the concept resolves to a name-weighted token (`@browser_action` ∈ `_NAME_WEIGHTED_CONCEPTS`) that lifts the whole family above generic list/read tools for interaction phrasing.
 
 **Alternatives considered:** renaming tools to bare verbs (`click`, `type`, `scroll` à la browser-use / Playwright MCP) — rejected: 18 renames break prompt-cache prefixes, dispatch, display, and the eval corpus for marginal gain, since the BM25 ranking layer (not the names) was the actual defect. Expanding wire descriptions — rejected: wire bytes cost prompt every request whereas `search_hints` cost nothing.
@@ -1124,7 +1124,7 @@ The browser family is `discovery_policy='searchable'`: its schemas surface to th
 
 **`browser_scroll` (added):** the scroll primitive every market toolset ships. The extension already had the `scroll_page` command (used internally by the scrape provider); this only exposes it as a model-facing tool. Down/up by an amount (default ~75% viewport), to top/bottom, or a CSS selector into view; the handler reports the new `scrollY`/`scrollPercent` plus the top/bottom boundary so the model knows when to stop. **Read-only** — only the viewport changes, never page state — so it joins `provides`/`search_hints`/`_WORKING_TAB_TOOLS` but NOT `write_tools` (no approval, stays parallel-safe), matching every market toolset where scroll is unrestricted.
 
-**Registry specs have one source.** `packages/tofu-core-rs/src/tools_catalog/::build_builtin_specs` seeds the live registry; `_builtin_specs.py` only re-exports it, so no test-only mirror can drift. (A former mirror once carried browser `search_hints` the live registry lacked, which is why the discoverability test reads the live `all_specs()`.)
+**Registry specs have one source.** `packages/tofu-core-rs/src/tools_catalog/::build_builtin_specs` seeds the live registry; `_builtin_specs` only re-exports it, so no test-only mirror can drift. (A former mirror once carried browser `search_hints` the live registry lacked, which is why the discoverability test reads the live `all_specs()`.)
 
 ### Always on, deferred by default
 
@@ -1224,8 +1224,8 @@ presentation settles an aborted receipt without imageDataUris; a completed
 failure keeps its real error. The pool's ordinary timeout still owns its 15 s
 readiness and 45 s caller deadlines, and a timeout is not a task Stop.
 the owning crate's test suite,
-`test_preview_ready_port.py`, `test_preview_stop_publication.py` and
-`test_preview_task_cancellation.py` cover these fake, offline boundaries.
+`test_preview_ready_port`, `test_preview_stop_publication` and
+`test_preview_task_cancellation` cover these fake, offline boundaries.
 
 **Alternatives rejected.** A page-only route or final-URL check leaves network
 channels or redirects uncovered; a separate matcher would split the operator
@@ -1264,7 +1264,7 @@ policy; disabling all pool custom handlers would also break unrelated work.
 - `browser_download_url_to_server` is the canonical server-location intent; its schema requires a bounded URL/text/selector target, and cookie inspection or shell HTTP are never alternate authentication transports. `browser_preview_page` requires exactly one project HTML path or HTTP(S) URL and exposes the executor's bounded viewport/wait envelope.
 - Browser file export is GET-only, bounded, sequential, digest-verified and atomically committed; server path authority never crosses the bridge.
 ## Change routing and tests
-Use the ownership table above to locate the source. Policy/protocol changes require owner/device, redirect and upgrade tests; transport changes require byte/concurrency/cleanup tests; content changes require target, redaction, coverage and observation tests. `test_browser_temporary_tabs.py` covers stalled capture/extraction, timeout, late create, concurrency and restart cleanup.
+Use the ownership table above to locate the source. Policy/protocol changes require owner/device, redirect and upgrade tests; transport changes require byte/concurrency/cleanup tests; content changes require target, redaction, coverage and observation tests. `test_browser_temporary_tabs` covers stalled capture/extraction, timeout, late create, concurrency and restart cleanup.
 
 > Historical Python verification command (retired 2026-12-04).
 > Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.

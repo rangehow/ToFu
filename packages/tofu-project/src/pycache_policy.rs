@@ -1,5 +1,5 @@
 //! Pure-Rust Python bytecode cache workload/namespace/policy analysis
-//! (`lib/project_mod/python_bytecode_cache.py`).
+//! (`packages/tofu-project/src`).
 
 use regex::Regex;
 use sha2::{Digest, Sha256};

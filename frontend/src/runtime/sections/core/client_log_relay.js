@@ -110,7 +110,7 @@
     }
     flushing = true;
     // Route through the ONE frontend→backend seam (the api.js isolation rule,
-    // tests/frontend/test_frontend_api_isolation.py): Api.logs.clientRelay carries
+    // frontend/src): Api.logs.clientRelay carries
     // keepalive + silent-drop itself. Api absent = the bundle has not finished
     // evaluating (early pagehide) — drop the batch rather than hand-roll a
     // second channel (the never-amplify doctrine).

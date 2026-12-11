@@ -1,7 +1,7 @@
 //! Command output cleanup, progress bar compression, multi-GPU/ordinal ID extraction,
 //! and structural line fingerprinting.
 //!
-//! Pure-Rust port of `lib/project_mod/command_analysis.py` L49–450.
+//! Pure-Rust port of `packages/tofu-project/src` L49–450.
 
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};

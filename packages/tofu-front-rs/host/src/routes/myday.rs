@@ -1,5 +1,5 @@
 //! Native Rust handlers for API v4 My Day goals CRUD and linkable requests routes
-//! (mirrors `routes/api_v1/myday.py` + `lib/myday/{goals,evidence}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-business-domains/src/myday/{goals,evidence}.py`):
 //! - `GET` / `HEAD` `/api/v4/myday/goals`
 //! - `POST` `/api/v4/myday/goals`
 //! - `PATCH` `/api/v4/myday/goals/{goal_id}`

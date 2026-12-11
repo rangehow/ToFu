@@ -1,13 +1,13 @@
 //! Terminal settlement of one Turn attempt.
 //!
-//! Replaces the settlement half of `lib/turn_lifecycle.py` (terminal event
+//! Replaces the settlement half of `packages/tofu-turn-lifecycle/src` (terminal event
 //! recording, `_terminalTurnPending` retained replay, `automatic_recovery_
 //! blocker`, `_drain_queue_after_settlement`), the cancellation branch of
-//! `lib/tasks_pkg/orchestrator/_post_loop.py::handle_task_fatal`, the steer
-//! salvage of `lib/tasks_pkg/orchestrator/_finalize.py::
-//! _salvage_undelivered_steer` with `lib/tasks_pkg/committed_steers.py::
+//! `packages/tofu-core-rs/src/engine`, the steer
+//! salvage of `packages/tofu-core-rs/src/engine::
+//! _salvage_undelivered_steer` with `packages/tofu-tasks/src::
 //! requeue_orphaned_steers`, and the once-only acknowledgement of
-//! `lib/agent_core/terminal_delivery.py` (docs/contracts/TURN_SETTLEMENT.md,
+//! `packages/tofu-core-rs/src` (docs/contracts/TURN_SETTLEMENT.md,
 //! "Invariants to test", "Retrying a failed terminal commit", "Explicit user
 //! cancellation", "Known external blockers and unattended recovery").
 //!
@@ -89,7 +89,7 @@ impl TerminalCandidate {
 /// (`_settle_post_loop_finish_reason` + `handle_task_fatal` cancellation): a
 /// person, a restart or a lead hold settles `finishReason=aborted` with no
 /// error; a fence, dispatch authority or guard keeps its failed envelope.
-/// The envelope carries the fields `_finalize.py` passes to `make_envelope`;
+/// The envelope carries the fields `_finalize` passes to `make_envelope`;
 /// that builder's per-kind message and retryable defaults are not applied.
 pub fn stop_done_event(
     abort_reason: &str,
@@ -354,7 +354,7 @@ pub fn queue_drain_decision(inputs: &DrainInputs) -> QueueDrain {
     }
 }
 
-/// `STEER_BLOCK_PREFIX` of `lib/turn_initiation.py`.
+/// `STEER_BLOCK_PREFIX` of `packages/tofu-front-rs/host/src/routes/conversations_ext`.
 pub const STEER_BLOCK_PREFIX: &str = "injection:user-steer:";
 
 /// What happens to the steers committed to a settled Turn.
@@ -418,7 +418,7 @@ pub struct SteerBounce {
     pub reason: String,
 }
 
-/// Why a requeue did not land, worded as `committed_steers.py` words it.
+/// Why a requeue did not land, worded as `committed_steers` words it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequeueRefusal {
     /// The recipient did not accept it (the dispatch disposition).
@@ -452,7 +452,7 @@ pub fn steer_bounce(steer: &Value, refusal: &RequeueRefusal) -> Option<SteerBoun
 }
 
 /// Typed evidence that unattended replay cannot resolve a failed terminal
-/// (`lib/turn_lifecycle.py::automatic_recovery_blocker`). `Some` means the
+/// (`packages/tofu-turn-lifecycle/src`). `Some` means the
 /// Turn stays failed with no automatic retry.
 pub fn automatic_recovery_blocker(error: &Value) -> Option<Value> {
     let error_map = error.as_object()?;
@@ -511,7 +511,7 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-/// `lib/tool_results/tool_rejection.py::tool_rejection_descriptor`.
+/// `packages/tofu-core-rs/src/tools_catalog`.
 fn tool_rejection_descriptor(source: &Value) -> Option<&Map<String, Value>> {
     let map = source.as_object()?;
     for field in ["rejection", "_rejected", "rejected"] {
@@ -665,8 +665,8 @@ mod tests {
 
     /// Row "Terminal state is monotonic" (docs/RUST_REWRITE_EVIDENCE.md,
     /// "Behaviours that are easy to lose"; TURN_SETTLEMENT.md "Invariants to
-    /// test"); Python pins: `tests/turn_lifecycle/test_turn_lifecycle.py`,
-    /// `test_internal_delivery_error_attribution.py::
+    /// test"); Python pins: `packages/tofu-turn-lifecycle/tests`,
+    /// `test_internal_delivery_error_attribution::
     /// test_late_delivery_cancellation_preserves_stamped_terminal`.
     #[test]
     fn terminal_state_is_monotonic_and_later_candidates_are_refused_and_reported() {
@@ -700,7 +700,7 @@ mod tests {
     }
 
     /// Row "settlement and terminal projection commit together" (TURN_SETTLEMENT.md
-    /// "Invariants to test"); Python pin: `test_turn_lifecycle.py::
+    /// "Invariants to test"); Python pin: `test_turn_lifecycle::
     /// test_terminal_projection_and_attempt_cas_share_one_turn`.
     #[test]
     fn settlement_and_terminal_projection_commit_in_one_store_call() {
@@ -722,7 +722,7 @@ mod tests {
     /// Row "A failed terminal commit replays the retained terminal event;
     /// nothing reaches the browser before commit" (TURN_SETTLEMENT.md
     /// "Retrying a failed terminal commit"); Python pin:
-    /// `test_turn_lifecycle.py::test_terminal_storage_outage_retries_turn_before_diagnostics`
+    /// `test_turn_lifecycle::test_terminal_storage_outage_retries_turn_before_diagnostics`
     /// (rejection before commit and lost acknowledgement after commit).
     #[test]
     fn a_failed_terminal_commit_replays_the_same_retained_bytes_and_publishes_only_after_commit() {
@@ -752,7 +752,7 @@ mod tests {
 
     /// Row "A Stop ack means accepted, not settled; late frames raise typed
     /// cancellation, never `server_busy`" (TURN_SETTLEMENT.md "Explicit user
-    /// cancellation"); Python pins: `test_internal_delivery_error_attribution.py::
+    /// cancellation"); Python pins: `test_internal_delivery_error_attribution::
     /// test_later_admission_preserves_cancellation_identity` and
     /// `test_cancelled_delivery_settles_interrupted_without_capacity_error`.
     #[test]
@@ -815,7 +815,7 @@ mod tests {
     }
 
     /// Cancellation keeps guarded failures failed; Python pin:
-    /// `test_internal_delivery_error_attribution.py::
+    /// `test_internal_delivery_error_attribution::
     /// test_delivery_cancellation_does_not_hide_internal_stop`.
     #[test]
     fn a_stop_by_an_internal_fence_settles_failed_with_its_envelope() {
@@ -843,7 +843,7 @@ mod tests {
     }
 
     /// Row "a terminal queue drain dispatches at most one successor"
-    /// (TURN_SETTLEMENT.md "Invariants to test"; `lib/turn_lifecycle.py::
+    /// (TURN_SETTLEMENT.md "Invariants to test"; `packages/tofu-turn-lifecycle/src::
     /// _drain_queue_after_settlement`). A failed terminal commit cannot
     /// authorize a successor.
     #[test]
@@ -907,7 +907,7 @@ mod tests {
 
     /// Row "`git_guard` refusals stay failed with no automatic retry"
     /// (TURN_SETTLEMENT.md "Known external blockers and unattended recovery";
-    /// `lib/turn_lifecycle.py::automatic_recovery_blocker`).
+    /// `packages/tofu-turn-lifecycle/src`).
     #[test]
     fn git_guard_refusals_stay_failed_with_no_automatic_retry() {
         let error = json!({
@@ -957,7 +957,7 @@ mod tests {
 
     /// When recovery settles a Turn failed or stopped, its unconsumed
     /// committed steers are requeued (commit 066b87248e; Python pin:
-    /// `tests/conversation/test_worker_exit_recovery.py::
+    /// `packages/tofu-front-rs/host/tests::
     /// test_a_turn_recovery_fails_requeues_the_forward_its_executor_never_took`).
     #[test]
     fn a_failed_recovery_requeues_the_pending_steers_its_executor_never_took() {
@@ -986,7 +986,7 @@ mod tests {
     }
 
     /// A forward the recipient refuses is bounced to its sender; a steer
-    /// without an author is not (Python pin: `test_worker_exit_recovery.py::
+    /// without an author is not (Python pin: `test_worker_exit_recovery::
     /// test_a_forward_the_lead_cannot_take_is_bounced_to_the_global_router`).
     #[test]
     fn a_forward_the_recipient_cannot_take_is_bounced_to_its_sender() {

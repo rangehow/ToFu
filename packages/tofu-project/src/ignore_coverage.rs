@@ -1,5 +1,5 @@
 //! Pure-Rust Git `dir.c` / `wildmatch.c` bytewise ignore coverage engine
-//! (`lib/project_mod/tree_index_coverage.py`).
+//! (`packages/tofu-project/src`).
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;

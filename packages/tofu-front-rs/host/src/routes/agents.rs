@@ -1,5 +1,5 @@
 //! Native Rust handlers for agent utility endpoints
-//! (mirrors `routes/api_v1/agents.py:memory_search` +
+//! (mirrors `packages/tofu-front-rs/host/src/routes` +
 //! `packages/tofu-memory/src/{tokenize,score,search,redact}.rs`):
 //! - `POST` `/api/v4/agents/memory/search` (scope `agents:memory`)
 //!

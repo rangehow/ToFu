@@ -59,7 +59,7 @@ pub fn is_incomplete_stop(reason: &str) -> bool {
     INCOMPLETE_STOP_REASONS.contains(&reason)
 }
 
-// ── TerminalOutcome (outcome_domain.py) ─────────────────────────────────
+// ── TerminalOutcome (outcome_domain) ─────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalOutcome {
@@ -336,7 +336,7 @@ pub fn outcome_from_result(result: &Value, failure_kind: &str) -> TerminalOutcom
     )
 }
 
-// ── Outcome projections (outcome_projection.py) ─────────────────────────
+// ── Outcome projections (outcome_projection) ─────────────────────────
 
 fn error_message(val: Option<&Value>) -> String {
     let Some(v) = val else {
@@ -476,7 +476,7 @@ pub fn aborted_result(result: &Value) -> Value {
     project_terminal_result(&Value::Object(projected), &terminal)
 }
 
-// ── Outcome contract & schema (outcome_contract.py) ─────────────────────
+// ── Outcome contract & schema (outcome_contract) ─────────────────────
 
 pub fn outcome_contract() -> Value {
     json!({
@@ -865,7 +865,7 @@ pub fn mutation_endpoint_contract(endpoint: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("unknown orchestration mutation {}", py_str_repr(endpoint)))
 }
 
-// ── Durable run lifecycle policy (run_lifecycle_policy.py) ──────────────
+// ── Durable run lifecycle policy (run_lifecycle_policy) ──────────────
 
 #[derive(Debug, Clone)]
 pub struct RunLifecycle {

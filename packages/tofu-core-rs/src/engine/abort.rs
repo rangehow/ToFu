@@ -1,8 +1,8 @@
 //! Who stopped a Turn: the one `ABORT_CAUSES` table.
 //!
-//! Replaces `lib/turn_verdict/__init__.py` (`ABORT_CAUSES`, `abort_cause`,
+//! Replaces `packages/tofu-core-utils/src` (`ABORT_CAUSES`, `abort_cause`,
 //! `system_abort_label`, `_SYSTEM_STOP_VERDICTS`) and the stop branch of
-//! `lib/tasks_pkg/orchestrator/_finalize.py::_settle_post_loop_finish_reason`
+//! `packages/tofu-core-rs/src/engine`
 //! (docs/contracts/TURN_SETTLEMENT.md, "Abort causes").
 //!
 //! Entry points: `abort_cause` (the cause record of an abort reason; an
@@ -429,7 +429,7 @@ mod tests {
 
     /// Row "One `ABORT_CAUSES` table" (docs/RUST_REWRITE_EVIDENCE.md,
     /// "Behaviours that are easy to lose"); pins the `ATTRIBUTION` table of
-    /// `tests/turn_lifecycle/test_abort_cause_table.py::
+    /// `packages/tofu-turn-lifecycle/tests::
     /// test_each_stamped_abort_reason_is_attributed_the_same_at_every_site`
     /// (verdict, label, post-loop finish reason and envelope kind).
     #[test]
@@ -453,8 +453,8 @@ mod tests {
     }
 
     /// Row "One `ABORT_CAUSES` table"; pins
-    /// `test_abort_cause_table.py::test_every_registered_abort_reason_has_its_attribution_pinned`
-    /// against the Python table size (22 rows in `lib/turn_verdict/__init__.py`).
+    /// `test_abort_cause_table::test_every_registered_abort_reason_has_its_attribution_pinned`
+    /// against the Python table size (22 rows in `packages/tofu-core-utils/src`).
     #[test]
     fn the_table_has_one_row_per_reason_with_no_duplicates() {
         let names: HashSet<&str> = ABORT_CAUSES.iter().map(|(n, _)| *n).collect();
@@ -463,7 +463,7 @@ mod tests {
     }
 
     /// Row "an unknown reason reads as a person's Stop and logs ERROR once";
-    /// pins `test_abort_cause_table.py::
+    /// pins `test_abort_cause_table::
     /// test_an_unregistered_reason_reads_as_a_person_and_is_reported_once`.
     #[test]
     fn an_unregistered_reason_reads_as_a_person_and_is_reported_once() {
@@ -483,7 +483,7 @@ mod tests {
         assert!(!reported.first_report(&unstamped, ""));
     }
 
-    /// Pins `test_abort_cause_table.py::
+    /// Pins `test_abort_cause_table::
     /// test_the_tool_loop_breaker_fails_the_turn_without_inviting_a_retry`.
     #[test]
     fn the_tool_loop_breaker_fails_the_turn_without_inviting_a_retry() {
@@ -498,7 +498,7 @@ mod tests {
     }
 
     /// A dispatch-authority stop names its provenance and is non-retryable
-    /// (`_finalize.py` DISPATCH_AUTHORITY branch).
+    /// (`_finalize` DISPATCH_AUTHORITY branch).
     #[test]
     fn a_dispatch_authority_stop_is_not_a_manual_stop_and_not_retryable() {
         let stop = post_loop_stop(DISPATCH_GRANT_REVOKED, "stop", "by coordinator c1");

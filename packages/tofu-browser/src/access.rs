@@ -1,5 +1,5 @@
 //! Per-user browser domain access policy, write grants, site scope, and audit parameter summary
-//! (`lib/browser/access.py`, `lib/browser/site_scope.py`).
+//! (`packages/tofu-browser/src`, `packages/tofu-browser/src`).
 
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -575,7 +575,7 @@ pub fn devtools_source_url(fn_name: &str, fn_args: Option<&Value>) -> Option<Str
     }
 }
 
-/// SiteScope check (`lib/browser/site_scope.py`).
+/// SiteScope check (`packages/tofu-browser/src`).
 pub fn check_site_scope(
     url: &str,
     domains: &[String],

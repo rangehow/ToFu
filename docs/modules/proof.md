@@ -28,11 +28,11 @@ Entry points: `assemble_task_proof`, `verify_proof_bundle`,
 
 | Owner | Owns | Must not own |
 |---|---|---|
-| `contract.py` | wire-authority load, limits, fail-closed validation | assembly or verdict policy |
-| `digests.py` | one canonical form (orjson sorted keys) + `sha256:` addressing | evidence semantics |
-| `evidence.py` | one read-only adapter per authority; content-free round projection; the server resolver | new facts, write paths, second authorities |
-| `assemble.py` | subject/verdict fold, coverage degradation, bundle sealing | storage dialect, HTTP |
-| `verify.py` | pure verdict core (`tampered` > `unknown_evidence` > `partial` > `valid`) | evidence reads (injected as `resolver`) |
+| `contract` | wire-authority load, limits, fail-closed validation | assembly or verdict policy |
+| `digests` | one canonical form (orjson sorted keys) + `sha256:` addressing | evidence semantics |
+| `evidence` | one read-only adapter per authority; content-free round projection; the server resolver | new facts, write paths, second authorities |
+| `assemble` | subject/verdict fold, coverage degradation, bundle sealing | storage dialect, HTTP |
+| `verify` | pure verdict core (`tampered` > `unknown_evidence` > `partial` > `valid`) | evidence reads (injected as `resolver`) |
 | `packages/tofu-front-rs/host/src/routes/` | auth boundary, body cap, typed envelope | domain policy |
 
 - Owner identity is explicit everywhere; foreign and missing tasks stay

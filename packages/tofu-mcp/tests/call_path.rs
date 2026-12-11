@@ -1,4 +1,4 @@
-//! `tests/mcp_protocol/test_hope_mcp_queue_policy_boundary.py` and the bridge
+//! `packages/tofu-mcp/tests` and the bridge
 //! call-path cases, mapped onto the Rust bridge with an injected session: the
 //! owner Hope queue guard refuses before any send and fails closed on the
 //! contract default; deadlines, the degraded fast-fail, read-only replay

@@ -603,10 +603,7 @@ fn directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
         Ok(()) => sync_directory(parent)?,
         Err(error)
             if error.kind() == io::ErrorKind::AlreadyExists
-                && fs::symlink_metadata(&path)?.is_dir() =>
-        {
-            ()
-        }
+                && fs::symlink_metadata(&path)?.is_dir() => {}
         Err(error) => return Err(error),
     }
     Ok(path)

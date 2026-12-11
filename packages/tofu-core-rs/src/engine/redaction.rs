@@ -3,9 +3,9 @@
 //! settlement commit, the events and the model see it.
 //!
 //! Replaces the settlement call site in
-//! `lib/tasks_pkg/tool_dispatch/_pipeline.py` (after post-tool hooks, before
+//! `packages/tofu-tasks/src` (after post-tool hooks, before
 //! the empty-result marker and `capture_result`), which applies
-//! `lib/tool_results/credential_redaction.py` `known_credential_redactor()` to
+//! `packages/tofu-core-rs/src/tools_catalog` `known_credential_redactor()` to
 //! the model-visible content and to the canonical source. Contract:
 //! `docs/contracts/TOOL_EXECUTION_POLICY.md`, "Known credentials are redacted
 //! at write time".
@@ -218,7 +218,7 @@ mod tests {
     /// TOOL_EXECUTION_POLICY.md "Known credentials are redacted at write time":
     /// a known value printed by any tool never reaches the settlement, raw or
     /// URL-encoded; the marker text matches `credential_redaction._marker`
-    /// (tests/credentials_vault/test_known_credential_redaction.py).
+    /// (packages/tofu-server/tests).
     #[test]
     fn known_credential_is_redacted_in_tool_output_before_settlement() {
         let redactor =

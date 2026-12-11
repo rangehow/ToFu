@@ -1,5 +1,5 @@
 //! Upstream version checks and one-click updates for MCP servers: the port
-//! of `lib/mcp/updates.py`.
+//! of `packages/tofu-mcp/src`.
 //!
 //! Launch-spec parsing (`parse_package_ref`, npx/uvx, npm tokens, PEP 508-ish
 //! `--from` specs), the tolerant version order (`compare_versions`), the

@@ -1,7 +1,7 @@
 //! Scientific research-program contract normalization, readiness, history archive
 //! aggregates, receipt-page & source-index pure validation
-//! (ports `lib/research/program.py`, pure domain of `lib/research/history.py`,
-//! `lib/research/source_index.py`, and `lib/research/receipt_pages.py`).
+//! (ports `packages/tofu-research/src/research`, pure domain of `packages/tofu-research/src/research`,
+//! `packages/tofu-research/src/research`, and `packages/tofu-research/src/research`).
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -257,7 +257,7 @@ pub fn normalize_receipt_page_reference(value: &Value) -> ResearchResult<Value> 
             "Invalid Research receipt page reference",
         ));
     }
-    // Note: receipt_pages.py checks schema first (allowing integral float), then checks exact int
+    // Note: receipt_pages checks schema first (allowing integral float), then checks exact int
     let Some(count_val) = obj.get("count") else {
         return Err(ResearchError::value_error(
             "Invalid Research receipt page reference",
@@ -1095,7 +1095,7 @@ pub fn claim_evidence_digest(claim: &Value, runs: &[Value]) -> String {
     }))
 }
 
-// ── History pure domain (ports `lib/research/history.py`) ───────────────────
+// ── History pure domain (ports `packages/tofu-research/src/research`) ───────────────────
 
 pub fn scope_digest(program: &Value) -> ResearchResult<String> {
     let deps = dependency_digests(program)?;

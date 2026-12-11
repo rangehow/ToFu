@@ -1,4 +1,4 @@
-//! `lib/llm/responses_outbound/_reasoning.py` `ReasoningSummaryReconciler`:
+//! `packages/tofu-core-rs/src/engine` `ReasoningSummaryReconciler`:
 //! readable Responses reasoning (summary and content parts) reconciled across
 //! delta/done events, part lifecycles, item snapshots and the terminal output.
 //! Each part keeps its streamed text where Python keeps a SHA-256 prefix
@@ -12,7 +12,7 @@ use super::py;
 
 const MAX_INDEX: i64 = 4095;
 const MAX_ITEM_ID_CHARS: usize = 512;
-/// `lib/llm/_sse_framer.py` `MAX_SSE_EVENT_BYTES`.
+/// `packages/tofu-core-rs/src/engine` `MAX_SSE_EVENT_BYTES`.
 const MAX_SSE_EVENT_BYTES: usize = 1 << 20;
 
 /// `(channel, index)` with summary (0) sorting before content (1): `_part_order`.

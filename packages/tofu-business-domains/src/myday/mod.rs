@@ -131,9 +131,7 @@ fn item_text(value: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
-}
+use tofu_bytes_util::truncate_chars;
 
 fn title_from_text(text: &str) -> String {
     for line in text.lines() {

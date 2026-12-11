@@ -1,4 +1,4 @@
-//! Experimental & faithful compaction methods + MessageEditor (`_methods/*`, `_faithful_methods/*`, `_steps.py`).
+//! Experimental & faithful compaction methods + MessageEditor (`_methods/*`, `_faithful_methods/*`, `_steps`).
 
 use std::collections::HashSet;
 use std::sync::OnceLock;

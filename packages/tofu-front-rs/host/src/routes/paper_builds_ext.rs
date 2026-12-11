@@ -1,5 +1,5 @@
 //! Native Rust handlers for remaining Paper Builds & Proposals endpoints
-//! (mirrors `routes/api_v1/paper_builds.py` + `contracts/paper_build_v1.schema.json`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `contracts/paper_build_v1.schema.json`):
 //! - `POST` `/api/v4/paper/proposals/get`
 //! - `POST` `/api/v4/paper/proposals/accept`
 //! - `POST` `/api/v4/paper/proposals/reject`

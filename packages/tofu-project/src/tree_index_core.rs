@@ -1,6 +1,6 @@
 //! Pure-Rust binary `.tfix` persistence, prefix queries, freshness/refresh
-//! calculations, and disk retention scanning for `tree_index.py` and
-//! `tree_index_storage.py`.
+//! calculations, and disk retention scanning for `tree_index` and
+//! `tree_index_storage`.
 
 use serde_json::{json, Value};
 use std::fs::{self, File};

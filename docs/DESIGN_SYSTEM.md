@@ -20,7 +20,7 @@ The design system removes the vacuum instead of policing taste:
   implementation per control, consumed through factories.
 - **The gallery** (designs/ui-gallery/ (retired to git history)) makes every control inspectable in
   all three themes at desktop and mobile widths, with structural and
-  contrast proofs (`verify.py`, `capture.py`).
+  contrast proofs (`verify`, `capture`).
 
 ## Architecture
 
@@ -63,7 +63,7 @@ Theme values live in per-theme blocks at the bottom of
 `00-design-tokens.css`. Geometry (spacing/type/control heights) is
 theme-INVARIANT by design; the tofu theme's distinct body typeface may
 shift text-flow container heights and text-bearing control widths by ±1px —
-asserted scope of that exception: `verify.py` check #2.
+asserted scope of that exception: `verify` check #2.
 
 The warm dark palette (V5, 2026-10-27) replaces the dark violet/green accents
 with charcoal `#24221f`, cream `#f0e7d8`, warm secondary `#b9ae9c` and coral
@@ -106,7 +106,7 @@ a blanket font reduction loses the distinction between answers and process.
 - `--text-on-accent`: centralized as `#fff` (identical to every existing
   ghost fallback → zero visual change). Remaining legacy debt is the LIGHT
   accent (pre-existing primary-button paint, reported as WARN by
-  `capture.py`); deepening it changes shipped product surfaces and needs a
+  `capture`); deepening it changes shipped product surfaces and needs a
   product call, not a spike call. Tofu no longer owes this: its accent was
   deepened to `#8F5126` on 2026-10-20, which also fixed accent-as-text
   (4.35:1 → 5.5:1 on the ground) and puts white labels at 6.2:1.
@@ -229,7 +229,7 @@ Three artifacts land together, or the control does not ship:
 2. Styles in `30-ui-kit.css` (tokens only; no `[data-theme]` selectors;
    `.ui-*` scoped).
 3. Gallery entry in designs/ui-gallery/index.html (retired to git history), then regenerate
-   `previews/` and run `verify.py`.
+   `previews/` and run `verify`.
 
 ## Usage rules for feature CSS
 
@@ -303,8 +303,8 @@ workflow, so an agent lands on the kit instead of a blank stylesheet:
    controls land as factory + `30-ui-kit.css` + gallery entry together.
 3. Feature CSS is tokens-only; `npm run check:styles` (token gate + size
    budgets) is the definition of done.
-4. "Not ugly" is machine-checkable: `verify.py` (structural/behavioral) +
-   `capture.py` (three-theme screenshots + WCAG contrast). The agent posts
+4. "Not ugly" is machine-checkable: `verify` (structural/behavioral) +
+   `capture` (three-theme screenshots + WCAG contrast). The agent posts
    `previews/*.png` for user review instead of claiming quality.
 
 New-project checklist: scaffold cloned □ factories only □ no raw hex/px □
@@ -555,7 +555,7 @@ and program-surface suites own neighboring interaction and lifecycle contracts.
 visual tests screenshotted straight into the tracked `previews/`, so every
 suite run dirtied the checkout and unreviewed rendering drift was later swept
 into unrelated commits. Decision: visual tests write screenshots only to their
-`tmp_path`; `capture.py` is the one writer of the tracked copies, running those
+`tmp_path`; `capture` is the one writer of the tracked copies, running those
 tests under a temporary the test suite root and failing if a preview is missing or
 produced twice. Alternatives rejected: an environment switch that lets tests
 write `previews/` keeps a test as the writer of shipped files; copying images
@@ -590,7 +590,7 @@ flat accent buttons; and visual iteration required booting the full backend.
   `#projectBar[data-active="false"]` and `#turnNav[data-empty="true"]`, and
   hide `.paper-pdf-toolbar` automatically when `#paperPdfViewer > .paper-landing`
   is mounted.
-- Add designs/ui-lab/ (retired to git history) (`index.html` + `audit.py`): a pure-static visual
+- Add designs/ui-lab/ (retired to git history) (`index.html` + `audit`): a pure-static visual
   workbench that captures 30 scenes (chat desktop & 390px mobile, composer,
   topbar, settings, settings sub-panels including Local Deploy hardware/fit/state
   cards and `.btn-danger`, onboarding API form, context cards, paper reader,
@@ -634,7 +634,7 @@ digests to hide raw hex colors would defeat the style-token ratchet.
 1. Dark-mode contrast broke on cream-accent primary buttons (`color: #fff` on `#e6d6c3`, ~1.65:1), Settings capability/OAuth pills, and Memory/My-Day modals stuck on light cream `--tf-*` tokens (`lum 0.939` in dark theme).
 2. Competing Tofu-theme overrides in `11`/`12`/`13-tofu-theme-*.css` silently defeated `39-shell-polish.css` (restoring Neo-Brutalist 3–4px ink frames, 6–10px offset shadows, and purple `.stream-phase` banners), while `static/styles.css` sat at 98.4% of its 1,500,000 B cap due to double-shipped deferred CSS (`33-project-coordination.css`, `34-working-facts.css`) and eagerly bundled Paper Reader CSS.
 3. Power-user Agent Harness ergonomics lacked a unified Command Palette (`⌘K`), glanceable reasoning effort in the composer pill, live Settings tab filtering, and Escape/keyboard parity across dialogs and `[role="button"]` rows.
-4. Visual regression tooling referenced retired Python scripts (`audit.py` / `ui_inspect.py`), and `lit-html` surfaces under `frontend/src/surfaces/` had no declarative adapter over `30-ui-kit.css`.
+4. Visual regression tooling referenced retired Python scripts (`audit` / `ui_inspect`), and `lit-html` surfaces under `frontend/src/surfaces/` had no declarative adapter over `30-ui-kit.css`.
 
 **Decision:**
 - Fix dark-mode contrast and modal parity via shared semantic tokens (`--text-on-accent`, dark `--success-text`, `--project-frame-width: 1px`, calm editorial borders/shadows), confine model brand tints in `.preset-toggle` to `.ps-icon`, migrate 7 additional frozen-SHA stylesheets (`08-app-dialogs`, `08-timer-panels`, `09-tool-approval`, `09-guidance-question`, `10-light-chrome`, `14-memory-shell`, `14-memory-panel`) to strict tokens, and delete competing Tofu overrides plus dead `08-scheduler-panel.css` (`legacyTokenSha256`: 46 → 37).

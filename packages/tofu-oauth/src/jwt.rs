@@ -60,7 +60,7 @@ pub fn decode_jwt_exp(token: &str) -> Option<f64> {
 
 /// Parse OpenAI Codex ID/access JWT claims: `(email, account_id, plan_type)`.
 ///
-/// Mirrors `lib/oauth/codex.py:_parse_jwt_claims`.
+/// Mirrors `packages/tofu-oauth/src`.
 pub fn parse_codex_jwt_claims(token: &str, require_account_claim: bool) -> CodexJwtClaims {
     let Some(claims) = decode_jwt_payload(token) else {
         return CodexJwtClaims::default();

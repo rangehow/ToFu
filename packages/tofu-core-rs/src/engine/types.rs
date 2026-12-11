@@ -207,7 +207,7 @@ impl Message {
 }
 
 /// How one provider request ended. Mirrors the terminal states of
-/// `lib/llm/stream_result.py`: only `Completed` with a provider finish proves
+/// `packages/tofu-core-rs/src/engine`: only `Completed` with a provider finish proves
 /// completion; every other variant is a failure class the loop must decide.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderOutcome {

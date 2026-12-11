@@ -2,9 +2,9 @@
 //! and the circuit breaker, connect/disconnect ordering
 //! (`MCPBridge._keepalive_loop`/`_probe_liveness`/`_park_idle_stdio_server`/
 //! `_handle_server_message`/`_reconnect_server`/`_breaker_*`/`connect_all`/
-//! `_disconnect_one`/`disconnect_all` in `lib/mcp/client/_bridge.py`).
+//! `_disconnect_one`/`disconnect_all` in `packages/tofu-mcp/src`).
 //!
-//! Constants and their environment variables come from `lib/mcp/types.py`.
+//! Constants and their environment variables come from `packages/tofu-mcp/src`.
 //! Time is read through [`Bridge::monotonic`]/[`Bridge::wall`], which add a
 //! test-only offset ([`Bridge::advance_clock`]) so idle budgets and breaker
 //! backoffs are exercised without sleeping; [`Bridge::sweep_once`] runs one
@@ -528,7 +528,8 @@ impl Bridge {
             names.extend(
                 locks
                     .iter()
-                    .filter_map(|(name, lock)| lock.try_lock().is_err().then(|| name.clone())),
+                    .filter(|(_, lock)| lock.try_lock().is_err())
+                    .map(|(name, _)| name.clone()),
             );
         }
         // Each name retains its own close acknowledgement. Await them together

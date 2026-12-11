@@ -1,5 +1,5 @@
-//! Pure-Rust ports of `lib/cost.py` (cost arithmetic, usage normalization,
-//! Responses evidence, cache convention detection) and `lib/request_quotes.py`.
+//! Pure-Rust ports of `packages/tofu-core-utils/src/cost_engine.rs` (cost arithmetic, usage normalization,
+//! Responses evidence, cache convention detection) and `packages/tofu-core-utils/src`.
 
 #![forbid(unsafe_code)]
 
@@ -1146,7 +1146,7 @@ pub fn compute_cost(
 }
 
 // ============================================================================
-// 2. lib/request_quotes.py
+// 2. packages/tofu-core-utils/src
 // ============================================================================
 
 fn has_numbers(value: Option<&Value>, keys: &[&str]) -> bool {

@@ -56,7 +56,7 @@ use super::web_archive::{ArchivedPage, EvidenceArchive};
 use super::web_evidence::{augment_search, prior_evidence_output, SearchHit};
 use super::web_records::{greenhouse_posting, AshbyPosting, PublishedPosting};
 
-/// Matches `lib/tools/search.py::WEB_SEARCH_MAX_QUERY_CHARS`.
+/// Matches `packages/tofu-core-rs/src/tools_catalog`.
 pub const WEB_SEARCH_MAX_QUERY_CHARS: usize = 400;
 /// Default result count shared by managed search, candidate reads and the
 /// fallback provider path. This is the caller-visible result allowance, not a

@@ -8,7 +8,7 @@ their domain owners.
 
 ## Routing and delivery
 
-lib/proxy.py owns configured proxies, bypass rules and eligible route
+packages/tofu-core-utils/src/network_auth owns configured proxies, bypass rules and eligible route
 construction. `packages/tofu-core-utils/src/network_auth.rs` owns reachability, concurrent probe sharing,
 preferred routes and recovery. Health belongs to an origin (scheme, host,
 effective port) and one concrete route, never to every destination behind a
@@ -196,11 +196,11 @@ Alternatives rejected: a second domain-local route selector; replaying the
 business request against each node; writing `config.yaml`; treating a TCP
 connect as proof that a node works; switching to a node whose probe failed.
 
+Proxy rotation logic (probing candidate nodes, applying the first passing node, and verifying end-to-end) is owned by `packages/tofu-core-utils/src/network_auth/proxy_control.rs`:
+
 ```sh
-# Dry-run (default): probe the current node and its siblings, report only.
-python3 -m lib.http_transport.proxy_rotation --target https://chatgpt.com/
-# Apply the first node that passes the probe, then verify end to end.
-python3 -m lib.http_transport.proxy_rotation --target https://chatgpt.com/ --apply
+# Verify proxy-control probe, selection, apply, and rollback logic:
+cargo test --locked --offline -p tofu-core-utils proxy_control
 ```
 
 The delay endpoint's `timeout` field is the provider's probe budget (named

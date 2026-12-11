@@ -597,7 +597,11 @@ fn summary_cost_usage_check_and_price_finalization_fail_closed() {
         !check(&json!({"input_tokens": 100}), 100, 0),
         "output or thinking required"
     );
-    assert!(check(&json!({"input_tokens": 100, "thinking_tokens": 0}), 100, 0) == false);
+    assert!(!check(
+        &json!({"input_tokens": 100, "thinking_tokens": 0}),
+        100,
+        0
+    ));
     assert!(!check(
         &json!({"input_tokens": "abc", "output_tokens": 1}),
         100,
@@ -701,7 +705,7 @@ fn routing_helpers_require_every_member_to_fit_and_identify() {
     let full = json!({"revision": 3, "providerId": "p", "providerAccessId": "pa",
                      "offeringId": "o", "deploymentId": "d", "connectionId": "c", "credentialId": "k"});
     assert_eq!(
-        orchestration_helpers::routing_parent_identities(&[full.clone()]).len(),
+        orchestration_helpers::routing_parent_identities(std::slice::from_ref(&full)).len(),
         1
     );
     let mut incomplete = full.clone();
@@ -1510,8 +1514,7 @@ fn initiator_and_request_message_precedence_matrix() {
         json!({"_sourceActor": "critic"})
     )));
     assert!(
-        common::is_request_message(&msg(json!({"_sourceActor": "critic", "_turnId": "t1"})))
-            == false,
+        !common::is_request_message(&msg(json!({"_sourceActor": "critic", "_turnId": "t1"}))),
         "source actor gate precedes turn id"
     );
     assert!(common::is_request_message(&msg(

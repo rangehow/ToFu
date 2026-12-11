@@ -1,4 +1,4 @@
-//! `desktop_system_info`: the port of `lib/desktop_agent/_gui.py::cmd_system_info`.
+//! `desktop_system_info`: the port of `packages/tofu-node/src`.
 //!
 //! The Python node reads these facts through psutil; this node reads the
 //! platform directly (`/proc` and `statvfs` on Linux, `sysctl`/`vm_stat`/`ps`

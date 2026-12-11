@@ -5,11 +5,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 /// Compute lowercase hex SHA-256 of UTF-8 text.
-pub fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
-}
+pub use tofu_bytes_util::sha256_hex_str as sha256_hex;
 
 /// Compute lowercase hex SHA-256 of raw bytes.
 pub fn sha256_bytes_hex(input: &[u8]) -> String {
@@ -321,9 +317,7 @@ pub fn str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> &'a str {
 }
 
 /// Truncate a string by Unicode scalar count (matching Python `s[:max_chars]`).
-pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
-}
+pub use tofu_bytes_util::truncate_chars;
 
 /// Parse an ISO-8601 datetime string (aware or naive local) into epoch milliseconds,
 /// matching Python `int(datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp() * 1000)`.

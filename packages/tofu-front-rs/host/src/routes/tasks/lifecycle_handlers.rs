@@ -107,7 +107,7 @@ fn make_generic_error_envelope(raw_text: &str) -> Value {
     })
 }
 
-/// Deserialize `task_results.error` matching `lib/error_envelope/_serde.py:from_json`.
+/// Deserialize `task_results.error` matching `packages/tofu-core-utils/src/error.rs`.
 /// Returns `Err(())` only if an incomplete typed JSON dict requires Python's
 /// full multi-kind title table to normalize.
 fn parse_error_envelope(val: Option<&Value>) -> Result<Option<Value>, ()> {

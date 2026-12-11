@@ -1,5 +1,5 @@
 //! Resolve paper entry points and freeze complete source trees
-//! (`lib/paper/builds/sources.py`).
+//! (`packages/tofu-paper/src`).
 //!
 //! Entry points: `contained_path`, `read_source`, `resolve_main`,
 //! `snapshot_sources`. The caller supplies the already authorized project

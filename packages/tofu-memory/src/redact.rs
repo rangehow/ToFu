@@ -1,7 +1,7 @@
 //! Credential-shape detection and redaction for durable memory and My Context.
 //!
-//! Mirrors `lib/browser/network_evidence.py` (`secret_shape_findings` / `redact_text`)
-//! and `lib/memory/secret_scan.py` so both write-time refusal and read-time
+//! Mirrors `packages/tofu-browser/src` (`secret_shape_findings` / `redact_text`)
+//! and `packages/tofu-memory/src` so both write-time refusal and read-time
 //! redaction execute natively in Rust with zero drift.
 
 use std::collections::HashSet;

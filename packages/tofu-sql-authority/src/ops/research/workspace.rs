@@ -1,4 +1,4 @@
-//! `operations_pkg/_research_workspace.py`: versioned Research Foundry
+//! `operations_pkg/_research_workspace`: versioned Research Foundry
 //! workspaces on `storage_records` with optimistic revision CAS.
 
 use serde_json::{json, Map, Value};

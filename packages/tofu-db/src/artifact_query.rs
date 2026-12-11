@@ -762,7 +762,7 @@ impl Walker<'_> {
         let inner = (offset - window.start) as usize;
         let take = (window.buffer.len() - inner).min(65536);
         let bytes = &window.buffer[inner..inner + take];
-        let length = match std::str::from_utf8(&bytes) {
+        let length = match std::str::from_utf8(bytes) {
             Ok(_) => bytes.len(),
             Err(error)
                 if error.error_len().is_none()

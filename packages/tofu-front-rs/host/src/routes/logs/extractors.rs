@@ -299,7 +299,7 @@ fn guess_language_from(cjk: f64, latin: f64) -> &'static str {
     "unknown"
 }
 
-/// Mirror `lib/text_lang/_fasttext.py:detect_script`.
+/// Mirror `packages/tofu-core-utils/src`.
 fn detect_script_from(chars: &[char]) -> Option<&'static str> {
     if chars.len() < MIN_CHARS_FOR_DETECTION {
         return None;

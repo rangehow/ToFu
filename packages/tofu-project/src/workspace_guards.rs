@@ -1,6 +1,6 @@
 //! Pure-Rust workspace guards, policy checks, namespaced path parsing, and
-//! command-identity log formatting (`abs_path_guard.py`, `workspace_policy.py`,
-//! `path_resolution.py`, `command_log.py`).
+//! command-identity log formatting (`abs_path_guard`, `workspace_policy`,
+//! `path_resolution`, `command_log`).
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};

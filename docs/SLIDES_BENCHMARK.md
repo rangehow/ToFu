@@ -16,24 +16,24 @@ Decisions taken from these results live in
 - **Arms**, identical input text (Tofu received only the first 20,000
   characters until the source-coverage change below) and the same model
   (`gpt-5.5`) through the
-  running server's model routing (`llm_bridge.py`, `openai_proxy.py`; never
-  the canvas platform): Tofu's recipe (`run_tofu.py`, web research and image
+  running server's model routing (`llm_bridge`, `openai_proxy`; never
+  the canvas platform): Tofu's recipe (`run_tofu`, web research and image
   generation disabled for parity), PPTAgent (icip-cas) and SlideDeck AI
   (`competitors/`). Presenton was not run: its supported install is a Docker
   image and this host has no container runtime.
 - **One renderer**: every PPTX goes through the same LibreOffice headless
-  build to per-slide PNG (`render.py`).
-- **Blind judge** (`score.py`): a vision model sees every slide image of one
+  build to per-slide PNG (`render`).
+- **Blind judge** (`score`): a vision model sees every slide image of one
   anonymous deck (label is a seeded hash, arm order is seeded-shuffled per
   document) plus the source, and scores 1–10 on the written rubric:
   specificity, faithfulness, takeaways, coverage, no_filler, narrative
   (content) and visual_design, layout_readability (visual).
-- **Text audit** (`score.py`): slide text is split into statements and
+- **Text audit** (`score`): slide text is split into statements and
   classified specific / generic / unsupported / filler against the source;
   also the share of assertion titles and visible numbers absent from the
   source.
 - **Delivery**: a Tofu deck refused by a quality gate is undelivered. Its
-  authored pages are force-exported (`force_export.py`) and judged so content
+  authored pages are force-exported (`force_export`) and judged so content
   can still be compared, but they never enter delivered averages.
 
 Reproduce: *sh evaluations/slides_bench/run_arm_all.sh <run> <arm> [docs]* (retired to git history)
@@ -83,7 +83,7 @@ documents at successive revisions:
 
 The Tofu arm previously never ran visual QA (the benchmark process has no
 dispatcher slot); it now runs production visual QA through the same bridge
-(`run_tofu.py`). Its refusals vary run to run and are mostly not layout
+(`run_tofu`). Its refusals vary run to run and are mostly not layout
 (chart scales across two charts, a one-character title orphan, title
 qualifiers, a page count read from the source); it also cannot parse 5–10
 of its own replies per deck, because the 1500-token output budget is spent
@@ -190,8 +190,8 @@ judge pass, n=6 per arm; a 0.2 difference is one point on one deck.
 The changes are in [`modules/production.md`](modules/production.md), "Drawn
 geometry, fact-keeping repairs and reproducible refusals". Every Tofu run
 now also keeps its authored deck from before the layout and visual repair
-stages (`tofu-authored/<doc>`, `run_tofu.py`). Each generation is
-therefore its own repair-off control (`repair_effect.py`). All runs use
+stages (`tofu-authored/<doc>`, `run_tofu`). Each generation is
+therefore its own repair-off control (`repair_effect`). All runs use
 the same model, renderer and gates, with the visual review enforced.
 
 **Do the repair edits cost content?** No. The judge scored each
@@ -324,7 +324,7 @@ Means over six documents and both seeds:
 | visual mean | 7.33 | 7.21 | 3.29 | 3.42 |
 
 Paired per document against the fit4 deck in the same pass (6 pairs,
-seeds averaged, percentile bootstrap; `repair_effect.py cov5 --arms
+seeds averaged, percentile bootstrap; `repair_effect cov5 --arms
 tofu-prev,tofu`):
 
 - **Content:** +0.10 (95% CI -0.10, +0.30). With narrative included,

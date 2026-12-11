@@ -1,6 +1,6 @@
-//! Native Rust `tofu ctl login-url` implementation replacing `serverctl.py login-url`.
+//! Native Rust `tofu ctl login-url` implementation replacing `tofu ctl login-url`.
 //!
-//! Resolves the browser origin, checks `lib/auth_mode.py`-compatible auth mode
+//! Resolves the browser origin, checks `packages/tofu-front-rs/host/src/auth_mode.rs`-compatible auth mode
 //! (`TOFU_AUTH_MODE` -> `<data_dir>/config/auth.json` -> `open`), and reads/validates
 //! `<data_dir>/config/.first_run_token` only when explicitly requested by an operator.
 
@@ -107,7 +107,7 @@ pub fn validate_origin_url(candidate: &str) -> Result<String, String> {
     Ok(format!("{scheme_lower}://{authority}"))
 }
 
-/// Resolve the copyable browser origin with exact `serverctl.py::_login_base_url` precedence.
+/// Resolve the copyable browser origin with exact `tofu ctl::_login_base_url` precedence.
 pub fn resolve_login_base_url(
     explicit: &str,
     ambient: &Env,
@@ -172,7 +172,7 @@ fn normalize_auth_mode(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolve auth mode identically to `lib/auth_mode.py::get_mode()`.
+/// Resolve auth mode identically to `packages/tofu-front-rs/host/src/auth_mode.rs()`.
 pub fn resolve_auth_mode(worker_data_dir: &Path, ambient: &Env) -> String {
     if let Some(raw) = ambient.get("TOFU_AUTH_MODE") {
         if let Some(mode) = normalize_auth_mode(raw) {

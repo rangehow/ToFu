@@ -1,7 +1,7 @@
 # Offline portability comparison contracts
 
-Owners: evaluations/{scenario,models,run,journal,report,__main__}.py (retired to git history).
-Offline specifications: `tests/*.py`.
+Owners: retired evaluation harness (in git history).
+Offline specifications: `packages/tofu-core-rs/tests/`.
 
 ## Current scope
 

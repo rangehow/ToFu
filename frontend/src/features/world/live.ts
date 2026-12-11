@@ -96,7 +96,7 @@ export function readOnlyTransport(transport: ApiTransport): ApiTransport {
 }
 
 const blank = <T,>(): SourceState<T> => ({ value: null, status: 'idle', at: 0, inFlight: false, again: false });
-/** Project hints name the project by its normalized path (lib/conversations/project_identity.py). */
+/** Project hints name the project by its normalized path (packages/tofu-front-rs/host/src/routes/conversations.rs). */
 const trimPath = (path: string) => path.replace(/[\\/]+$/, '');
 type Row = ProjectDispatchHistoryRow;
 /** A page read can be older than a row read that landed while it was in flight: keep the newer result. */

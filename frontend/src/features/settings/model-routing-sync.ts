@@ -2,7 +2,7 @@
  * Model-routing live sync — hot updates for the Settings model panel.
  *
  * Responsibility: subscribe to the owner-scoped ``model_routing.changed``
- * wake hint (PUSH_FRAME_SPECS in lib/agent_core/events.py, emitted by every
+ * wake hint (PUSH_FRAME_SPECS in packages/tofu-core-rs/src, emitted by every
  * successful model-routing v2 aggregate commit), reconcile the staged v2
  * authority over HTTP, and repaint the model-routing settings tabs. Entry
  * point: module evaluation wires one idempotent push subscription; the

@@ -1,8 +1,8 @@
 //! Owner settings, owner delegation, project lifecycle, project repair, standing instructions,
 //! projects projection, broadcast chunking, quiet-hours hold, and owner questions pure logic.
 //!
-//! Ported from `lib/router/{owner_settings,owner_delegation,project_lifecycle,project_repair,
-//! instructions,projects,broadcast}.py` and `lib/router/proactive/{held,questions}.py`.
+//! Ported from `packages/tofu-channels-router/src/router/{owner_settings,owner_delegation,project_lifecycle,project_repair,
+//! instructions,projects,broadcast}.py` and `packages/tofu-channels-router/src/router/proactive/{held,questions}.py`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,5 +1,5 @@
 //! Portable TeX toolchain selection and the per-build font/cache environment
-//! (`lib/paper/builds/toolchain.py`).
+//! (`packages/tofu-paper/src`).
 //!
 //! Uses an explicitly configured TeX root (`TOFU_TEX_ROOT`, the variable the
 //! Python node reads) or the TeX toolchain on PATH. Never installs packages

@@ -3,20 +3,20 @@
 //! complete and durably archived; the active checklist always survives.
 //!
 //! Replaces, for the engine loop:
-//! - `lib/tasks_pkg/compaction/_admission_budget.py::resolve_admission_budget`
-//!   with `_tokens.py::_usable_context` (:631) and
-//!   `_compaction_trigger_threshold` (:805), constants from `_constants.py`
+//! - `packages/tofu-compaction/src`
+//!   with `_tokens::_usable_context` (:631) and
+//!   `_compaction_trigger_threshold` (:805), constants from `_constants`
 //!   (`_OUTPUT_RESERVE`, `_COMPACTION_RESERVE`, `_SUMMARY_TRIGGER_RATIO`) and
-//!   `_tokens.py::_MIN_USABLE_RATIO`;
-//! - the decisions of `_prompt_admission.py::enforce_dispatch_prompt_limit`
+//!   `_tokens::_MIN_USABLE_RATIO`;
+//! - the decisions of `_prompt_admission::enforce_dispatch_prompt_limit`
 //!   (:201), including `_MIN/_MAX_SUMMARY_PRESERVE_TOKENS`;
-//! - the completion gate of `_layer2/_summary_transport.py` (:139, :218) and
-//!   `_layer2/_summary.py` (`summary_empty`);
+//! - the completion gate of `_layer2/_summary_transport` (:139, :218) and
+//!   `_layer2/_summary` (`summary_empty`);
 //! - the joint L1/L2 detached candidate and its durable adoption
-//!   (`_layer2/_preparation.py`, `_projection.py`, `_compact.py`);
-//! - `llm_fallback/_credential_recovery.py::call_with_credential_recovery`
+//!   (`_layer2/_preparation`, `_projection`, `_compact`);
+//! - `llm_fallback/_credential_recovery::call_with_credential_recovery`
 //!   (`_CREDENTIAL_PREPARE_MAX_ATTEMPTS`, `_CREDENTIAL_PREPARE_RECOVERY_SECONDS`);
-//! - `context_composer/checklist.py` restoration with `lib/tools/todo.py`
+//! - `context_composer/checklist` restoration with `packages/tofu-core-rs/src/tools_catalog`
 //!   rendering and bounds.
 //!
 //! Contract: `docs/CONTEXT_COMPACTION.md` "Complete summaries without a
@@ -55,14 +55,14 @@ pub use tofu_compaction::tokens::SUMMARY_TRIGGER_RATIO;
 /// `_prompt_admission._MIN_SUMMARY_PRESERVE_TOKENS` / `_MAX_…`.
 pub const MIN_SUMMARY_PRESERVE_TOKENS: u64 = 8_000;
 pub const MAX_SUMMARY_PRESERVE_TOKENS: u64 = 32_000;
-/// Finish reasons of a complete summary (`_summary_transport.py`).
+/// Finish reasons of a complete summary (`_summary_transport`).
 pub const COMPLETE_SUMMARY_FINISH_REASONS: [&str; 4] =
     ["stop", "end_turn", "stop_sequence", "completed"];
 /// `_credential_recovery._CREDENTIAL_PREPARE_MAX_ATTEMPTS`.
 pub const CREDENTIAL_PREPARE_MAX_ATTEMPTS: u32 = 3;
 /// `_credential_recovery._CREDENTIAL_PREPARE_RECOVERY_SECONDS`.
 pub const CREDENTIAL_PREPARE_RECOVERY: Duration = Duration::from_secs(30);
-/// `lib/tools/todo.py` bounds.
+/// `packages/tofu-core-rs/src/tools_catalog` bounds.
 pub const TODO_MAX_ITEMS: usize = 24;
 pub const TODO_MAX_CONTENT_CHARS: usize = 512;
 pub const TODO_MAX_EXPLANATION_CHARS: usize = 2048;
@@ -301,9 +301,9 @@ pub fn summary_verdict(outcome: &ProviderOutcome) -> Result<String, SummaryFailu
         // failure. No credential-prepare retry applies here — route and
         // credential resolution already happened at composition time,
         // before this dispatch existed to retry.
-        ProviderOutcome::HttpError { status, .. } if matches!(status, 401 | 403) => {
-            Err(SummaryFailure::PermissionDenied)
-        }
+        ProviderOutcome::HttpError {
+            status: 401 | 403, ..
+        } => Err(SummaryFailure::PermissionDenied),
         ProviderOutcome::HttpError { .. } | ProviderOutcome::Internal { .. } => {
             Err(SummaryFailure::DispatchFailed)
         }
@@ -361,7 +361,7 @@ pub fn failed_attempt_receipt(trigger: &str, failure: SummaryFailure) -> Value {
            "summary": {"accepted": false, "failure": {"code": failure.code()}}})
 }
 
-/// One accepted checklist row (`lib/tools/todo.py`).
+/// One accepted checklist row (`packages/tofu-core-rs/src/tools_catalog`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChecklistItem {
     pub content: String,
@@ -603,8 +603,8 @@ mod tests {
 
     /// Row "an overfull prompt is refused, never head-truncated"
     /// (CONTEXT_COMPACTION.md "Complete summaries without a wall-clock
-    /// deadline"); pins `tests/compaction/test_summary_completion_policy.py`
-    /// and `tests/goals/test_checklist_context.py::
+    /// deadline"); pins `packages/tofu-compaction/tests`
+    /// and `packages/tofu-server/tests::
     /// test_required_checklist_overflow_refuses_instead_of_dispatching_partial_state`.
     #[test]
     fn an_overfull_prompt_is_refused_never_head_truncated() {
@@ -635,7 +635,7 @@ mod tests {
         ));
     }
 
-    /// Pins `test_summary_completion_policy.py::
+    /// Pins `test_summary_completion_policy::
     /// test_first_round_and_economic_target_do_not_reduce_route_capacity`:
     /// the ceiling is route capacity (window safety bounded by output room).
     #[test]
@@ -658,7 +658,7 @@ mod tests {
     }
 
     /// Row "only verified complete outputs qualify"; pins
-    /// `test_summary_completion_policy.py::
+    /// `test_summary_completion_policy::
     /// test_planned_summary_allowance_reaches_transport_without_accepting_truncation`
     /// and `test_nonstream_incomplete_output_is_rejected_and_charged`
     /// (finishes length, max_tokens, content_filter, tool_calls, '').
@@ -766,7 +766,7 @@ mod tests {
     }
 
     /// Row "L1 and L2 planned jointly on a detached candidate, adopted
-    /// durably"; pins `tests/compaction/test_compaction_joint_projection.py::
+    /// durably"; pins `packages/tofu-compaction/tests::
     /// test_joint_candidate_cleans_retained_images_and_keeps_original_archive`
     /// (the summary reads original observations, not L1 previews) and
     /// `test_joint_failure_keeps_source_and_has_no_l1_side_effects`.
@@ -811,7 +811,7 @@ mod tests {
 
     /// Row "Credential outages retry within the documented bound and settle
     /// failed attempts authentically"; pins
-    /// `tests/compaction/test_summary_credential_resilience.py::
+    /// `packages/tofu-compaction/tests::
     /// test_route_reselection_is_bounded_and_request_lifecycle_not_reset` and
     /// `test_unsafe_or_owner_stopped_failure_never_reselects`.
     #[test]
@@ -907,7 +907,7 @@ mod tests {
     }
 
     /// Row "The full active checklist survives final admission and
-    /// compaction"; pins `tests/goals/test_checklist_context.py::
+    /// compaction"; pins `packages/tofu-server/tests::
     /// test_final_summary_cannot_remove_snapshot_before_the_same_dispatch`,
     /// `test_maximum_active_list_is_complete_even_under_tiny_optional_context_budget`
     /// and `test_compaction_carries_state_without_emitting_another_intervention`.
@@ -927,7 +927,7 @@ mod tests {
         assert!(checklist_visible(&pending.view, &checklist));
     }
 
-    /// Pins `test_checklist_context.py::test_unchanged_state_preserves_cache_prefix_and_ignores_quoted_headings`,
+    /// Pins `test_checklist_context::test_unchanged_state_preserves_cache_prefix_and_ignores_quoted_headings`,
     /// `test_accepted_todo_result_proves_visibility_without_reinjection` and
     /// `test_round_zero_admission_restores_snapshot_before_measurement`.
     #[test]

@@ -21,7 +21,7 @@ that is rigorous instead of a vibe check.
 ## Decision
 
 - **Rules are vendored as code, table-driven** (`_SOURCE_RULES` in
-  `checks.py`), scanning the comment-stripped LIVE source tree with the
+  `checks`), scanning the comment-stripped LIVE source tree with the
   same symlink-refusing bounded readers as paper discovery. The rule subset
   is TeXtidote/chktex-inspired but implemented as small pure functions over
   one parsed source model, so the gate runs with zero external dependencies

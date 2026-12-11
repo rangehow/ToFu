@@ -940,7 +940,7 @@ async function _submitComposerDraft() {
 /**
  * Count of DISPATCHABLE queued messages for a conversation.
  *
- * Mirrors the backend's `_get_queue_depth` (lib/message_queue.py), which
+ * Mirrors the backend's `_get_queue_depth` (packages/tofu-server/src/execution_host), which
  * excludes the legacy autopilot marker (kind='autopilot'). That compatibility
  * row is not dispatchable; the new ``goal_continuation`` command is. Every frontend
  * gate that means "is there pending work the backend will start next?" MUST

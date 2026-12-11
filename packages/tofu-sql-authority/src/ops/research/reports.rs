@@ -1,5 +1,5 @@
 //! Paper reports, second-pass accounting and translations
-//! (`operations_pkg/_papers.py`; `lib/paper/report_metadata.py`).
+//! (`operations_pkg/_papers`; `packages/tofu-paper/src`).
 
 use serde_json::{json, Map, Value};
 

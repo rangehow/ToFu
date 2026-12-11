@@ -1,5 +1,5 @@
 //! Native Rust diagnostics (`tofu doctor`, `tofu ctl doctor`, `tofu ctl health`)
-//! replacing `healthcheck.py` and `serverctl.py doctor`.
+//! replacing `healthcheck` and `tofu ctl doctor`.
 //!
 //! Probes the lifecycle supervisor (`/health`, `/status`), live server
 //! (`/healthz`, `/api/health`, `/api/ready`), storage authority (`tofu-sql-authority status`
@@ -119,7 +119,7 @@ pub fn forwarded_option_values(args: &[String], name: &str) -> Result<Vec<String
     Ok(values)
 }
 
-/// Exact port of `serverctl.py::_forwarded_server_options_error`.
+/// Exact port of `tofu ctl::_forwarded_server_options_error`.
 pub fn validate_forwarded_server_options(
     project: &Path,
     args: &[String],

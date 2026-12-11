@@ -743,9 +743,10 @@ pub(super) async fn handle_document_open(
         .unwrap_or("");
     let remote_source = proj_root.starts_with("remote:");
 
-    let can_compile = if overleaf_source || remote_source {
-        false
-    } else if !paper_references(&settings).iter().any(|r| r == proj_root) {
+    let can_compile = if overleaf_source
+        || remote_source
+        || !paper_references(&settings).iter().any(|r| r == proj_root)
+    {
         false
     } else {
         let main_file = rec_source

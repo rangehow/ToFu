@@ -1,9 +1,9 @@
 //! Pairing links, join input and attachment migration (desktop_node_v1), and
 //! joining a Home by redeeming a one-time pairing.
 //!
-//! Port of `lib/desktop_wire/node_protocol.py` (link grammar, fingerprint,
+//! Port of `packages/tofu-node/src` (link grammar, fingerprint,
 //! attachment ids, legacy `remote_server` migration) and
-//! `lib/desktop_agent/attachments.py::join`. When no route answers directly (an
+//! `packages/tofu-node/src`. When no route answers directly (an
 //! SSO edge only the owner's signed-in browser passes), the node opens its
 //! loopback browser relay for the link's origins and the open Local Control
 //! page redeems the pairing on its behalf (`src/relay.rs`).

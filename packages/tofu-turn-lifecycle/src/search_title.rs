@@ -1,5 +1,5 @@
-//! Conversation search-index text extraction (`lib/conversations/search_index.py`)
-//! and LLM conversation title helpers (`lib/conversations/title_gen.py`).
+//! Conversation search-index text extraction (`packages/tofu-front-rs/host/src/routes/conversations.rs`)
+//! and LLM conversation title helpers (`packages/tofu-front-rs/host/src/routes/conversations.rs`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;

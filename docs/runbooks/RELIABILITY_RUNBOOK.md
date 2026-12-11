@@ -9,7 +9,7 @@
 
 **Executable launch.** Problem: an extracted helper tested its own
 `__name__`, silently bypassing manager startup and letting a persisted stop
-terminate a human launch. Decision: `server.py` owns the executable guard and
+terminate a human launch. Decision: `tofu-server` owns the executable guard and
 hands normal launches to the stdlib-only `bootstrap_pkg.server_entry` before
 any `lib` import. The existing `serverctl.managed_start` automatically starts
 or joins the manager and records the new start intent before spawning a
@@ -118,7 +118,7 @@ auto-restart 线程已退出后才签发 storage-boundary release certificate；
 re-exec 携带一个可能重新取得 SQLite lease 的后台线程。
 manager 的自动 crash recovery 也会在每次 worker spawn 前调用同一个隔离的
 `prepare-frontend` 门禁；因此 manager 长期存活期间发生的源码变更不能绕过校验。
-源码 manager 还把启动它的 checkout 中 `supervisor.py` 作为生命周期所有权哨兵：
+源码 manager 还把启动它的 checkout 中 `tofu-manager` 作为生命周期所有权哨兵：
 checkout 被删除或原子移走后，HTTP manager 与 watchdog 会在有界轮询内自行退出，
 释放监听端口、继承描述符和内存；watchdog 不会对已失去所有权的路径无限自愈。
 
@@ -387,7 +387,7 @@ manager 离线、启动卡住、端口漂移或运行态 conflict/crashloop/degr
 `oom_kill` 增长是 memcg OOM 的硬证据；只有 “Killed” 而无 traceback 通常是
 `SIGKILL`，不要误当 Python 异常处理。
 
-监听丢失由 `server_fault_watchdog.py` 的连接观察与 `server_loop_watchdog.py` 的
+监听丢失由 `server_fault_watchdog` 的连接观察与 `server_loop_watchdog` 的
 连续五次丢失判定共同负责。问题：本地临时端口、FD 或 socket 内存耗尽会让探针
 尚未发出便失败。决策：这类观察保持未知，不建立首次绑定事实，并中断丢失计数；
 真实拒绝连接或连接超时仍记录不可用，loop heartbeat 与线程栈诊断独立运行。
@@ -434,7 +434,7 @@ failures cannot orphan handles or interrupt release. Disposal tries every siblin
 and remains retryable after a release failure. Execution settlement/discard owns
 release; TTL never evicts productive routes. Registration completeness, owner,
 capability, egress, credential and exact planned-witness checks remain mandatory.
-Specifications: tests/llm_dispatch/test_ephemeral_capacity.py and the model-routing
+Specifications: packages/tofu-server/tests and the model-routing
 capability/control contracts; slot materialization preserves provider isolation.
 
 ## Restart source validation latency

@@ -207,7 +207,7 @@ placeholder has id 0; a stored LOCAL row, which is optional, has another).
   Opening This phone puts it in front at once, before it is ready.
   Nothing is decided before the kernel is Ready, and an unknown answer keeps
   it running. The notification's Stop always works.
-- **Running-work signal.** `GET /health/quiescence` (`routes/common.py`), the
+- **Running-work signal.** `GET /health/quiescence` (`packages/tofu-front-rs/host/src/routes/mod.rs`), the
   server's process-wide running-task count for lifecycle owners: the same
   judge as the update-restart guard, busy when its registry fails, and public
   on the local kernel (`/health/*`). Schedules: `GET /api/v4/scheduler/tasks`
@@ -295,8 +295,8 @@ All SSH kernels share the cookie host `127.0.0.2`.
 ## 7. The host supervisor (URL kernels)
 
 A stopped server cannot answer "start me", so starting and stopping a URL
-kernel goes through `supervisor.py` (repository root): a small always-on daemon
-that spawns `python server.py` and runs the project's own `stop.sh` for an
+kernel goes through `tofu-manager` (repository root): a small always-on daemon
+that spawns `tofu-server` and runs the project's own `stop.sh` for an
 allow-listed project path.
 
 - **Reachability.** It is proxied by the same code-server as Tofu, one port up

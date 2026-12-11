@@ -1,6 +1,6 @@
 //! Condition-based retry evidence and conflict path parsing for durable delivery.
 //!
-//! Pure-Rust port of the pure functions in `lib/project_mod/delivery_retry.py`.
+//! Pure-Rust port of the pure functions in `packages/tofu-project/src`.
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};

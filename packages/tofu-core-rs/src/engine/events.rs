@@ -6,7 +6,7 @@
 //! required field or a wrong field kind is refused here instead of reaching
 //! the durable log. The admitted value is the re-serialised contract type, so
 //! field spelling always matches the contract. `seq` is stamped per attempt
-//! in emission order (`lib/agent_core/events.py` assigns it the same way).
+//! in emission order (`packages/tofu-core-rs/src` assigns it the same way).
 
 use serde_json::{Map, Value};
 use tofu_contracts::generated_events_v1::ContractedEvent;

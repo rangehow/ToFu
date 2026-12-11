@@ -141,7 +141,7 @@ pub(in crate::engine) fn specification() -> Value {
             "../../../../../contracts/rich_response_v1.schema.json"
         ))
         .expect("rich response schema");
-        let mut spec = crate::tools_catalog::deep_tools_part2::rich_response_build_tools(&schema)
+        let mut spec = crate::tools_catalog::rich_response::rich_response_build_tools(&schema)
             .as_array()
             .and_then(|specs| specs.iter().find(|spec| spec["function"]["name"] == NAME))
             .cloned()

@@ -1,4 +1,4 @@
-//! Bounded compaction receipt builder (`_receipt.py`).
+//! Bounded compaction receipt builder (`_receipt`).
 
 use serde_json::{json, Map, Value};
 

@@ -1,7 +1,7 @@
 //! Pure domain logic for research persistence, run records, workspaces,
 //! context projection, protocol drafting, action budgets, and action result
-//! application (ports pure logic from `persistence.py`, `records.py`,
-//! `workspace.py`, `context.py`, `draft.py`, `action_budget.py`, `action.py`).
+//! application (ports pure logic from `persistence`, `records`,
+//! `workspace`, `context`, `draft`, `action_budget`, `action`).
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -35,7 +35,7 @@ pub const ACTION_OUTPUT_TOKEN_CEILING: i64 = 8_000;
 const MAX_SURVEY_EXCERPT_CHARS: usize = 12_000;
 const MAX_IDEA_FIELD_CHARS: usize = 2_000;
 
-// ── Persistence helpers (`lib/research/persistence.py`) ─────────────────────
+// ── Persistence helpers (`packages/tofu-research/src/research`) ─────────────────────
 
 fn py_casefold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -281,7 +281,7 @@ pub fn fold_research_artifacts(direction: &str, lang: &str, rows: &[Value]) -> V
     Value::Object(out)
 }
 
-// ── Records helpers (`lib/research/records.py`) ─────────────────────────────
+// ── Records helpers (`packages/tofu-research/src/research`) ─────────────────────────────
 
 fn paper_field_alias(field: &str) -> &str {
     match field {
@@ -707,7 +707,7 @@ pub fn recover_evidence(record: &mut Value) -> ResearchResult<()> {
     Ok(())
 }
 
-// ── Workspace pure helpers (`lib/research/workspace.py`) ────────────────────
+// ── Workspace pure helpers (`packages/tofu-research/src/research`) ────────────────────
 
 fn text_trim_max(value: Option<&Value>, maximum: usize) -> String {
     let s = match value {
@@ -942,7 +942,7 @@ pub fn validate_workspace_save_runs(
     Ok(())
 }
 
-// ── Context projection (`lib/research/context.py`) ──────────────────────────
+// ── Context projection (`packages/tofu-research/src/research`) ──────────────────────────
 
 pub fn output_budget_for_window(window: i64) -> i64 {
     ACTION_OUTPUT_TOKEN_CEILING.min(512.max(window / 8))
@@ -987,7 +987,7 @@ pub fn project_workspace(workspace: &Value, action: &str) -> Value {
     Value::Object(ctx)
 }
 
-// ── Protocol draft pure helpers (`lib/research/draft.py`) ───────────────────
+// ── Protocol draft pure helpers (`packages/tofu-research/src/research`) ───────────────────
 
 pub fn find_idea(accepted: &Value, idea_id: &str) -> Option<Value> {
     let arr = accepted.as_array()?;
@@ -1171,7 +1171,7 @@ fn is_truthy_json(v: &Value) -> bool {
     }
 }
 
-// ── Action logical budget (`lib/research/action_budget.py`) ─────────────────
+// ── Action logical budget (`packages/tofu-research/src/research`) ─────────────────
 
 pub fn normalize_action_logical_budget(value: Option<&Value>) -> ResearchResult<Value> {
     let mut token_budget: i64 = 0;
@@ -1219,7 +1219,7 @@ pub fn normalize_action_logical_budget(value: Option<&Value>) -> ResearchResult<
     }))
 }
 
-// ── Action domain logic (`lib/research/action.py`) ──────────────────────────
+// ── Action domain logic (`packages/tofu-research/src/research`) ──────────────────────────
 
 pub fn binding_applies(action: &str, capability: &str) -> bool {
     let prefixes: &[&str] = match action {

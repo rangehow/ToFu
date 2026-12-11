@@ -1,6 +1,6 @@
-//! `operations_pkg/_automation_approval.py` (`automation.run.approve`) with
-//! private ports of `lib/automations/approval.py::prepare_approval` and
-//! `registry.py::ActionContract.from_document`.
+//! `operations_pkg/_automation_approval` (`automation.run.approve`) with
+//! private ports of `packages/tofu-business-domains/src/automations` and
+//! `registry::ActionContract.from_document`.
 
 use serde_json::{json, Value};
 use tofu_business_domains::automations::definitions_and_events::validate_action_contract_doc;

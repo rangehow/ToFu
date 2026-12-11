@@ -5,7 +5,7 @@
 //! `x-command-tiers` / `x-command-param-tiers`) is allowed by the node's own
 //! switch AND by the Home ceiling the command carries (`home_tiers`), so the
 //! effective permission is the intersection of what the Home and the device
-//! allow. Port of `lib/desktop_agent/_dispatch.py::permission_refusal` and
+//! allow. Port of `packages/tofu-node/src` and
 //! `home_tier_refusal`.
 
 use crate::contract;

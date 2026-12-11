@@ -1,4 +1,4 @@
-//! Historical user evidence carriers (`_history.py`).
+//! Historical user evidence carriers (`_history`).
 
 use std::collections::HashMap;
 

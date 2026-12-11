@@ -1,7 +1,7 @@
 /**
  * Apply ordered projection-patch operations without mutating prior reducer
  * state or borrowed patch values. Entry: applyProjectionPatch; dependencies:
- * standard JavaScript only. Producer: lib/turn_projection_patch.py.
+ * standard JavaScript only. Producer: packages/tofu-core-utils/src/turn_projection.rs.
  */
 
 type UnknownRecord = Record<string, unknown>;

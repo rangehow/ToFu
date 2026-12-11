@@ -1,5 +1,5 @@
 //! Canonical input and resource budgets for automated research jobs
-//! (ports `lib/research/contracts.py` and `normalize_arxiv_id`).
+//! (ports `packages/tofu-research/src/research` and `normalize_arxiv_id`).
 
 use crate::error::{ResearchError, ResearchResult};
 use regex::Regex;

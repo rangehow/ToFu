@@ -3,8 +3,8 @@
 //! run outside it so new submissions and unrelated landings can proceed.
 
 use super::*;
-use crate::git_ops_w14e::mq_repair_command_id;
 use crate::landing_ops_core::{mq_atomic_write, mq_build_submit_record, mq_read_doc};
+use crate::landing_verification::mq_repair_command_id;
 use crate::radar_queue_core::{mq_fingerprint, mq_repair_accepted};
 use crate::workspace_meta::wt_main_worktree;
 use fs2::FileExt;

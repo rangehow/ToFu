@@ -1,6 +1,6 @@
 //! Deterministic daily digest assembly and formatting.
 //!
-//! Ported from `lib/router/proactive/digest.py`.
+//! Ported from `packages/tofu-channels-router/src/router`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -141,7 +141,7 @@ skipping recovery/readiness gates can report unusable data as ready; silently
 adopting a new engine under a live worker breaks configuration ownership.
 
 Problem (2026-11-06): only the native launcher passed that verifier. The manager
-spawns the Web worker right after the storage host, and `server.py` takes
+spawns the Web worker right after the storage host, and `tofu-server` takes
 `data/.server.lock` before application assembly, so the SQL Sidecar refused its
 first start ("A Web process still owns project storage") and every crash or
 successor relaunch under the live worker: a fresh managed Linux install on the
@@ -183,9 +183,9 @@ engine path and digest, the search projection directory, the storage,
 data-root and placement environment (`TOFU_STORAGE_*`, `TOFUDB_*`, `TOFU_DB_*`,
 the data-root keys, `TOFU_LOCAL_DIR`, `XDG_STATE_HOME`), and the bytes of every
 module the host runs while launching the native daemon: its lifecycle owners and
-the automatic fastpath planner (`native_fastpath_auto.py`, `local_placement.py`,
-`startup_budget.py`, `generated_v2_semantics.py`) and the search projection
-launch preparation (`projection_paths.py`), whose capacity decision chooses the
+the automatic fastpath planner (`native_fastpath_auto`, `local_placement`,
+`startup_budget`, `generated_v2_semantics`) and the search projection
+launch preparation (`projection_paths`), whose capacity decision chooses the
 directory each daemon launch receives. Problem (2026-10-27): the
 planner runs in the resident host at every daemon launch, but its modules and
 placement roots were outside the identity. A restart after changing only them
@@ -363,7 +363,7 @@ policy; automatically restarting the entire service interrupts unrelated tasks;
 a new retry loop would duplicate the manager's existing budget. This adds one
 optional failure classification to the replaced private record, no retained
 history, timer, setting or task registry. Verify plan, composition and lifespan
-specifications plus the real-process recovery in `test_execution_service.py`.
+specifications plus the real-process recovery in `test_execution_service`.
 
 An explicit restart retires an execution host whose close failed after it
 exited. Problem (2026-11-06): an approved Settings restart stopped the API,
@@ -482,7 +482,7 @@ the failure the restart outcome now reports). Verify
 `test_only_an_explicit_replacement_may_retire_a_failed_storage_close`. The
 manager side of the contract is in
 [infra runtime](modules/infra_runtime.md#assembly-and-lifecycle).
-Verify `test_execution_composition.py` and `test_execution_application.py`;
+Verify `test_execution_composition` and `test_execution_application`;
 the latter boots the common application against a real SQL authority while the
 HTTP port is occupied, joins execution, and proves storage remains alive.
 
@@ -834,7 +834,7 @@ replacing application code, the very change needed to fix the fault, although
 the resident host was still serving an admitted engine.
 
 Decision: the manager prepares the storage engine and the frontend in separate
-children (`serverctl.py prepare-frontend --parts storage-engine|frontend`).
+children (`tofu ctl prepare-frontend --parts storage-engine|frontend`).
 When engine preparation fails and this manager owns a ready storage host
 whose engine shares this source's storage contract (`native_engine.retention_refusal`,
 see "Engine certification gate"), `LifecycleManager.restart` retains that host
@@ -964,7 +964,7 @@ must not become certification inputs.
   certified engine. The first deployment after the change records the new
   identity; until then a retained storage host bound to the old one is refused
   retention, like any contract change. Deployments record the contract of the
-  tree they prepared in `build.json`; manual `deploy_tofudb_engine.py` runs
+  tree they prepared in `build.json`; manual `deploy_tofudb_engine` runs
   record none, and new bytes never inherit the previous deployment's evidence,
   certification note or contract.
 - **One decision for every door** (`native_engine._prepare_generation`, shared by
@@ -999,7 +999,7 @@ must not become certification inputs.
   for a first deployment, when nothing is deployed yet.
 - **Automatic certification before a normal start** (requested 2026-11-16 by the project coordinator for the owner:
   an IR-only contract change must not leave `serverctl start`/`restart` or
-  `migrate_host.py --start` refusing). Before serverctl asks the manager for
+  `migrate_host --start` refusing). Before serverctl asks the manager for
   anything, `native_engine.certify_head_before_start` checked the same decision;
   when preparation would refuse, it ran `scripts/` for HEAD's
   commit itself (retired with the Python tree; now preparation refuses or the
@@ -1067,7 +1067,7 @@ must not become certification inputs.
 
   Alternatives rejected:
   - Certifying in CI: no CI host has a settled production-shaped fixture.
-  - Certifying only in `git_land.py`: most landings are integration
+  - Certifying only in `git_land`: most landings are integration
     deliveries that bypass it.
   - Keeping certification lazy: 20-60 min blocked restarts.
 
@@ -1115,7 +1115,7 @@ one, any `--previous-engine`) exits 0 with no refused read, saves its write, see
 every acknowledged row and verifies offline with `verdict=ok` and
 `missing_blocks=0`, and all legs share one conversation digest. The load harness
 stops storage with the production host's `NATIVE_DAEMON_STOP_SECONDS`;
-`load_run.py` gives older harnesses the same budget.
+`load_run` gives older harnesses the same budget.
 
 Problem (2026-11-16): the crash probe slept a fixed 5 s after the first
 catalog location table and assumed the packed-filter build was still running.
@@ -1139,7 +1139,7 @@ fixture only (the start-path gate uses whatever store the host has). Verify
 (386 and 4,096 segments) and, opt-in against a real engine and drill source,
 the owning crate's test suite.
 
-Operating it was `.venv/bin/python3 scripts/engine_certify.py --fixture <authority>
+Operating it was `.venv/bin/cargo run --locked --offline -p tofu-xtask -- --fixture <authority>
 [--commit REV] [--work-root DIR]` before the Python tree was retired; the command
 no longer exists. The native path is `tofu ctl restart`, whose preparation
 compiles, identity-checks and smoke-probes a changed engine, or the audited
@@ -1163,7 +1163,7 @@ rollback to the newest certified engine (downgrades cross on-disk format
 boundaries); `storage_v2.json` alone as the contract (the compiled operation
 catalog changes independently); a runtime-handshake digest (itself an engine
 change); the override as an environment or dotenv setting (a delegable knob);
-retention on an incompatible contract; making `deploy_tofudb_engine.py` refuse
+retention on an incompatible contract; making `deploy_tofudb_engine` refuse
 uncertified bytes (it is also the pin-repair tool). Verify
 the owning crate's test suite, the retention specs in
 the owning crate's test suite and

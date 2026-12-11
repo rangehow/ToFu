@@ -159,5 +159,5 @@ explicit-refusal path. Nothing in that suite uses a model, network or OCR.
 ## Non-goals
 
 No PDF reading, glyph rasterization, PDF writing, hyphenation dictionaries,
-model calls, or network access. Rendering lives in lib/pdf_parser/render.py
+model calls, or network access. Rendering lives in packages/tofu-knowledge-studio/src
 and consumes the plan's `PlacedLine`/`TextRun` data.

@@ -1,7 +1,7 @@
 //! Literature bibliometrics, discovery query diversification & corpus deduplication,
 //! capability catalog ranking & validation, and manuscript LaTeX scaffolding & ZIP export
-//! (ports `lib/research/literature.py`, `lib/research/discovery.py`,
-//! `lib/research/capabilities.py`, `lib/research/manuscript.py`).
+//! (ports `packages/tofu-research/src/research`, `packages/tofu-research/src/research`,
+//! `packages/tofu-research/src/research`, `packages/tofu-research/src/research`).
 
 use crate::error::ResearchResult;
 use crate::json_util::{as_exact_i64, canonical_json_unsorted, sha256_hex, truncate_chars};
@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-// ── Literature helpers (`lib/research/literature.py`) ───────────────────────
+// ── Literature helpers (`packages/tofu-research/src/research`) ───────────────────────
 
 fn re_doi_prefix() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -185,7 +185,7 @@ pub fn crossref_record(item: &Value) -> Value {
     })
 }
 
-// ── Discovery (`lib/research/discovery.py`) ─────────────────────────────────
+// ── Discovery (`packages/tofu-research/src/research`) ─────────────────────────────────
 
 pub const MAX_CITATION_CALLS: usize = 8;
 pub const CITATION_CALLS_PER_TARGET: f64 = 0.13;
@@ -676,7 +676,7 @@ impl DiscoveryCorpusState {
     }
 }
 
-// ── Capabilities (`lib/research/capabilities.py`) ───────────────────────────
+// ── Capabilities (`packages/tofu-research/src/research`) ───────────────────────────
 
 pub struct CapabilitySpec {
     pub id: &'static str,
@@ -1039,7 +1039,7 @@ pub fn validate_bindings(bindings: &[Value], catalog: &Value) -> Value {
     json!({"resolved": resolved, "problems": problems})
 }
 
-// ── Manuscript scaffolding & ZIP export (`lib/research/manuscript.py`) ──────
+// ── Manuscript scaffolding & ZIP export (`packages/tofu-research/src/research`) ──────
 
 pub fn latex_escape(value: &Value) -> String {
     let text = value_to_str_or_empty(value);

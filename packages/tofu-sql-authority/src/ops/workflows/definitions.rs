@@ -1,5 +1,5 @@
 //! Owner-scoped orchestration definitions with atomic CAS
-//! (`operations_pkg/_orchestration_definitions.py`).
+//! (`operations_pkg/_orchestration_definitions`).
 
 use serde_json::{json, Map, Value};
 
@@ -11,7 +11,7 @@ use crate::params;
 use crate::payload::{integer, required_text, Payload};
 use crate::session::{Row, Session};
 
-/// `lib/orchestration/definition_contract_registry.py::MAX_DEFINITION_VERSION`.
+/// `packages/tofu-orchestration/src`.
 const MAX_DEFINITION_VERSION: i64 = 9_007_199_254_740_991;
 
 /// `_definition_document(row)`.

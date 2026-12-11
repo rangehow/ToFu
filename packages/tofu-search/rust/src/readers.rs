@@ -2,9 +2,9 @@
 //! fetch diagnostics, browser proxy options, content filter prompts/verdicts,
 //! and HTTP cache freshness/range validators.
 //!
-//! Ports `fetch/readers.py`, `fetch/declared_alternates.py`, `fetch/diagnostics.py`,
-//! `fetch/browser_proxy.py`, `fetch/content_filter.py`, `fetch/cache.py`, and
-//! `fetch/http.py` pure-domain helpers.
+//! Ports `fetch/readers`, `fetch/declared_alternates`, `fetch/diagnostics`,
+//! `fetch/browser_proxy`, `fetch/content_filter`, `fetch/cache`, and
+//! `fetch/http` pure-domain helpers.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -53,7 +53,7 @@ pub fn extract_tweet_id(url: &str) -> Option<String> {
 }
 
 /// Port of V8's `Number.prototype.toString(radix)` (ES5 §9.8.1) matching
-/// `fetch/readers.py::_js_number_to_string`.
+/// `fetch/readers::_js_number_to_string`.
 pub fn js_number_to_string(mut val: f64, radix: u32) -> String {
     if val.is_nan() {
         return "NaN".to_string();
@@ -369,7 +369,7 @@ pub fn openalex_paper_api_url(url: &str) -> Option<String> {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Declared text alternates (port of fetch/declared_alternates.py)
+//  Declared text alternates (port of fetch/declared_alternates)
 // ═══════════════════════════════════════════════════════
 
 pub fn is_text_alternate_type(media_type: &str) -> bool {
@@ -561,7 +561,7 @@ pub fn declared_text_alternate(
 }
 
 // ═══════════════════════════════════════════════════════
-//  Fetch diagnostics (port of fetch/diagnostics.py)
+//  Fetch diagnostics (port of fetch/diagnostics)
 // ═══════════════════════════════════════════════════════
 
 pub fn fetch_failure_observation(cause: Option<&str>) -> (Option<String>, String, Option<u16>) {
@@ -622,7 +622,7 @@ pub fn fetch_failure_observation(cause: Option<&str>) -> (Option<String>, String
 }
 
 // ═══════════════════════════════════════════════════════
-//  Browser proxy options (port of fetch/browser_proxy.py)
+//  Browser proxy options (port of fetch/browser_proxy)
 // ═══════════════════════════════════════════════════════
 
 pub fn browser_proxy_options(value: &str) -> Result<JsonValue, String> {
@@ -693,7 +693,7 @@ pub fn browser_proxy_options(value: &str) -> Result<JsonValue, String> {
 }
 
 // ═══════════════════════════════════════════════════════
-//  Browser skip domains (fetch/http.py)
+//  Browser skip domains (fetch/http)
 // ═══════════════════════════════════════════════════════
 
 const BROWSER_SKIP_DOMAINS: &[&str] = &[
@@ -857,7 +857,7 @@ pub fn evaluate_filter_reply(
 }
 
 // ═══════════════════════════════════════════════════════
-//  HTTP Cache freshness & range validators (fetch/cache.py)
+//  HTTP Cache freshness & range validators (fetch/cache)
 // ═══════════════════════════════════════════════════════
 
 pub fn parse_cache_control_directives(header: &str) -> BTreeMap<String, Option<String>> {

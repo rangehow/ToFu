@@ -104,7 +104,7 @@ fn hex_decode_32(hex: &str) -> io::Result<[u8; 32]> {
         ));
     }
     let mut out = [0u8; 32];
-    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 hex"))?;
         out[idx] = u8::from_str_radix(s, 16)

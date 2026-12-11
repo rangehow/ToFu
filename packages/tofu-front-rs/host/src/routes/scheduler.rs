@@ -1,7 +1,7 @@
 //! Native Rust handlers for scheduled jobs, poll logs, proactive status, and
-//! timer reads/controls (mirrors `routes/api_v1/scheduler.py` +
-//! `lib/scheduler/{manager,cron,proactive,authority}.py` +
-//! `lib/scheduler/timer/_crud.py`):
+//! timer reads/controls (mirrors `packages/tofu-front-rs/host/src/routes` +
+//! `packages/tofu-scheduler/src/{manager,cron,proactive,authority}.py` +
+//! `packages/tofu-scheduler/src`):
 //! - `GET` / `HEAD` `/api/v4/scheduler/tasks`
 //! - `GET` / `HEAD` `/api/v4/scheduler/tasks/{task_id}`
 //! - `GET` / `HEAD` `/api/v4/scheduler/tasks/{task_id}/history`
@@ -233,7 +233,7 @@ pub(crate) async fn handle(
 }
 
 // ── Cron parsing, next-run computation, and description ───────────────
-// Mirrors `packages/tofu-scheduler/src/cron.rs` and `lib/scheduler/cron.py`.
+// Mirrors `packages/tofu-scheduler/src/cron.rs` and `packages/tofu-scheduler/src`.
 
 fn parse_cron_field(field: &str, minimum: i32, maximum: i32) -> Result<BTreeSet<i32>, String> {
     let mut values = BTreeSet::new();
@@ -589,7 +589,7 @@ async fn handle_poll_log(
     payload.insert("limit".to_owned(), Value::from(limit));
     let entries = match routes.query("scheduler.poll.log", payload).await {
         Ok(Value::Array(items)) => items,
-        // Mirror `lib/scheduler/proactive.py:get_poll_log` returning [] on failure.
+        // Mirror `packages/tofu-scheduler/src` returning [] on failure.
         _ => Vec::new(),
     };
     v4_conditional_read_response(method, headers, &json!({"poll_log": entries}), request_id)

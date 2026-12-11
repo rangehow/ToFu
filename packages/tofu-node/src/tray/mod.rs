@@ -1,7 +1,7 @@
 //! `tofu node --tray`: the node's system-tray surface.
 //!
-//! Port of the node parts of `desktop/launcher.py::_run_tray`,
-//! `desktop/role_window.py` (link verdicts) and `desktop/connect_ui.py` (the
+//! Port of the node parts of `desktop/launcher::_run_tray`,
+//! `desktop/role_window` (link verdicts) and `desktop/connect_ui` (the
 //! join dialog): one row per joined server with its link status, "Join a
 //! server…" (a native input dialog), leaving a server, the permission tiers,
 //! Computer Control on/off, "Connect through browser" (opens the server's

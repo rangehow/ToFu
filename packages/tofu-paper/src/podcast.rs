@@ -2,9 +2,9 @@
 //! figure-list rendering, JSON parsing, normalization, and duration estimation.
 //!
 //! Replaces 100% of pure-domain logic in:
-//!   - `lib/paper/podcast_prompts.py`
-//!   - `lib/paper/podcast_engine/_validate.py`
-//!   - `lib/paper/podcast_engine/_script.py` (pure helpers)
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src`
+//!   - `packages/tofu-paper/src` (pure helpers)
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
@@ -283,7 +283,7 @@ pub fn build_critic_prompt(
     )
 }
 
-// ── Quality gates (`lib/paper/podcast_engine/_validate.py`) ────────────────
+// ── Quality gates (`packages/tofu-paper/src`) ────────────────
 
 fn latex_patterns() -> &'static [Regex] {
     static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -715,7 +715,7 @@ pub fn validate_script(
     issues
 }
 
-// ── Script assembly pure helpers (`lib/paper/podcast_engine/_script.py`) ───
+// ── Script assembly pure helpers (`packages/tofu-paper/src`) ───
 
 pub fn render_figure_list(images: &[Value]) -> (String, Vec<String>) {
     let mut files = Vec::new();
@@ -882,7 +882,7 @@ fn is_podcast_sentence_end(c: char) -> bool {
 }
 
 /// Split `text` into <= `max_chars` chunks on sentence boundaries, matching
-/// `lib/paper/podcast_engine/_audio.py:_chunk_text`.
+/// `packages/tofu-paper/src`.
 pub fn podcast_chunk_text(text: &str, max_chars: usize) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1209,7 +1209,7 @@ pub fn plan_podcast_audio_stitch(
     })
 }
 
-/// Extract critic issue strings from an LLM critic reply (mirrors `_script.py:_critic_review`).
+/// Extract critic issue strings from an LLM critic reply (mirrors `_script:_critic_review`).
 pub fn parse_podcast_critic_verdict(content: &str) -> Vec<String> {
     let trimmed = content.trim();
     let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) else {
@@ -1259,7 +1259,7 @@ pub fn podcast_script_char_target(lang: &str, mode: &str) -> usize {
 }
 
 /// Build the revision follow-up message list for `json_repair`, `gate_feedback`,
-/// or `critic_feedback` rounds (mirrors `_script.py` lines 329–388).
+/// or `critic_feedback` rounds (mirrors `_script` lines 329–388).
 pub fn build_podcast_revision_messages(
     base_messages: &[Value],
     reason: &str,
@@ -1328,7 +1328,7 @@ pub fn build_podcast_revision_messages(
     Ok(msgs)
 }
 
-/// Safe filesystem voice slug (mirrors `worker.py:_voice_slug`).
+/// Safe filesystem voice slug (mirrors `worker:_voice_slug`).
 pub fn podcast_voice_slug(voice: &str) -> String {
     let slug: String = voice
         .chars()
@@ -1348,14 +1348,14 @@ pub fn podcast_voice_slug(voice: &str) -> String {
     }
 }
 
-/// Client-facing v4 podcast audio URL (mirrors `worker.py:podcast_audio_url`).
+/// Client-facing v4 podcast audio URL (mirrors `worker:podcast_audio_url`).
 pub fn podcast_audio_url(paper_hash: &str, mode: &str, lang: &str, voice: &str) -> String {
     let raw_voice = if voice.is_empty() { "-" } else { voice };
     let quoted = utf8_percent_encode(raw_voice, PY_QUOTE_SAFE_EMPTY).to_string();
     format!("/api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{quoted}")
 }
 
-/// Build the `phase_started` stepper event (mirrors `worker.py:_phase_started`).
+/// Build the `phase_started` stepper event (mirrors `worker:_phase_started`).
 pub fn podcast_phase_event(phase: &str, started_at: f64) -> PaperResult<Value> {
     let Some(idx) = PODCAST_PHASES.iter().position(|&p| p == phase) else {
         return Err(PaperError::value_error(format!(

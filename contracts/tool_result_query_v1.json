@@ -101,7 +101,7 @@
     "ownerRows": 1024,
     "globalRows": 4096
   },
-  "quotaAuthority": "lib.tool_results.tool_result_query_contract reads these ceilings; launch TOFU_BROWSER_STAGING_MAX_MIB tightens the reclamation target, never a valid artifact's admission (artifactBytes is the only size refusal)",
+  "quotaAuthority": "packages/tofu-core-rs/src/tools_catalog/ reads these ceilings; launch TOFU_BROWSER_STAGING_MAX_MIB tightens the reclamation target, never a valid artifact's admission (artifactBytes is the only size refusal)",
   "response": {
     "tokens": 7000,
     "budgetSurface": "declared model projection from contracts/tool_result_surfaces_v1.json; canonical and decoded query JSON remain exact",

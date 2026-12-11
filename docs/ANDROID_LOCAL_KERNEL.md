@@ -7,7 +7,7 @@ loopback, as one more kernel next to URL and SSH kernels.
 The runtime decision, kernel kinds and security rules are in
 [`ANDROID_KERNELS.md`](ANDROID_KERNELS.md):
 - A proot Ubuntu arm64 userland runs the unmodified Linux server through
-  `local_kernel.py` (Option B at targetSdk 34, decided; device test S1 is
+  `Android local kernel` (Option B at targetSdk 34, decided; device test S1 is
   pending).
 - The in-process API below serves embedding hosts and tests.
 
@@ -15,16 +15,16 @@ The runtime decision, kernel kinds and security rules are in
 
 | Concern | Owner |
 |---|---|
-| Entry: launch policy, CLI, in-process API | `local_kernel.py` |
-| Serve path shared with `python server.py` | `server.serve_until_shutdown` |
-| Pre-bound sockets and the listening report | lib/hypercorn_runtime.py `serve(..., sockets=, on_listening=)` |
+| Entry: launch policy, CLI, in-process API | `Android local kernel` |
+| Serve path shared with `tofu-server` | `server.serve_until_shutdown` |
+| Pre-bound sockets and the listening report | packages/tofu-server/src `serve(..., sockets=, on_listening=)` |
 | Install-secret admission | `packages/tofu-front-rs/host/` `install_personal_key`, `packages/tofu-front-rs/host/` `require_personal_key_secret` |
 | Default deny and the Host fence | `packages/tofu-front-rs/host/src/routes/` `auth_before_request`, `local_kernel_host_fence` (registered first by `packages/tofu-server/`), `local_kernel_authority_refused`; push socket in `packages/tofu-front-rs/host/src/routes/` |
 | Updates and restarts refused | `packages/tofu-front-rs/host/src/routes/` |
 | Device pairing refused | `packages/tofu-front-rs/host/src/routes/` `_is_public`, `packages/tofu-front-rs/host/src/routes/` |
-| One kernel per data directory | lib/server_boot/lock.py `_acquire_instance_lock`, `_pid_is_live_server` |
+| One kernel per data directory | packages/tofu-manager/src `_acquire_instance_lock`, `_pid_is_live_server` |
 
-`local_kernel.py` publishes `app.extensions['tofu_local_kernel'] = {'host':
+`Android local kernel` publishes `app.extensions['tofu_local_kernel'] = {'host':
 '127.0.0.1:<port>'}` before serving. The Host fence and the update refusal key
 on that value, and so does the pairing refusal. A server started any other way
 has no such entry and behaves as before.
@@ -33,14 +33,14 @@ has no such entry and behaves as before.
 
 The launcher (the app's `KernelProcess`) does this:
 
-1. **Command.** `python local_kernel.py --data-dir <data dir> [--port N]`,
+1. **Command.** `tofu-server (Android local kernel) --data-dir <data dir> [--port N]`,
    from the payload root.
    - `--port` defaults to 0, which lets the OS choose a free port.
    - Never put the secret in argv. Other apps can read argv, and so can
      anything that lists processes.
    - Start a kernel only after the previous one on that data directory has
      exited. Before binding, the CLI takes the server's single-instance lock
-     `<data dir>/.server.lock`, the one `python server.py` and `asgi.py`
+     `<data dir>/.server.lock`, the one `tofu-server` and `tofu-server`
      take. If another kernel or a desktop server holds it, the CLI writes
      `another Tofu server already serves this data directory (<dir>)` to
      stderr, prints no stdout record, and exits 2.
@@ -80,12 +80,12 @@ The launcher (the app's `KernelProcess`) does this:
 7. **Stop.** Send SIGTERM; SIGINT and SIGHUP behave the same.
    - The kernel drains and exits 0.
    - A drain that outlives `TOFU_SHUTDOWN_HARD_SECS` (existing setting,
-     default 30 s, lib/server/server_shutdown.py) exits 1. The launcher's
+     default 30 s, packages/tofu-server/src) exits 1. The launcher's
      minimal environment does not set it, so the default applies.
    - **Stop deadline.** 35 s after SIGTERM, a kernel that is still running is
      stopped by force (the app sends SIGQUIT to proot, which kills every
      guest; android/README.md "Local kernel"). This is the desktop lifecycle
-     manager's escalation rule (`server_manager.py`
+     manager's escalation rule (`tofu-manager`
      `_terminate_timeout_seconds`): the drain deadline plus
      `WORKER_TERMINATE_TIMEOUT_MARGIN` (5 s), so the kernel's own deadline
      always fires first and its bounded storage stop is never cut short. It is
@@ -101,7 +101,7 @@ The launcher (the app's `KernelProcess`) does this:
 9. **Restart budget.** Restart a crashed kernel. Enter safe mode after 5
    crashes within 120 s, until the user starts it again. These are the
    desktop lifecycle manager's existing liveness constants
-   (`server_manager.py` `DEFAULT_MAX_FAILURES`, `DEFAULT_FAILURE_WINDOW`).
+   (`tofu-manager` `DEFAULT_MAX_FAILURES`, `DEFAULT_FAILURE_WINDOW`).
    A requested stop never spends the budget.
 
 **In-process API** (one kernel per process lifetime):
@@ -161,12 +161,12 @@ The launcher (the app's `KernelProcess`) does this:
 
 **Entry and port report.**
 - *Problem.* The launcher needs an ephemeral loopback port and a
-  machine-readable way to learn it. `server.py`, the serverctl option
+  machine-readable way to learn it. `tofu-server`, the serverctl option
   validator and the lifecycle manager all assume a fixed port from 1 to
   65535: the manager health-checks a stable endpoint.
 - *Decision.*
-  - A separate entry, `local_kernel.py`, shares `server.serve_until_shutdown`
-    with `python server.py`.
+  - A separate entry, `Android local kernel`, shares `server.serve_until_shutdown`
+    with `tofu-server`.
   - It binds loopback before the lifespan, so the watchdog, the LAN guard and
     the first-boot key all see the real port.
   - It reports once listening, as one stdout line (CLI) or the return value of
@@ -174,7 +174,7 @@ The launcher (the app's `KernelProcess`) does this:
   - The desktop entry passes no pre-bound sockets; its bind timing and startup
     order are unchanged.
 - *Alternatives considered.*
-  - `--port 0` in `server.py`: this would change the shared validator and the
+  - `--port 0` in `tofu-server`: this would change the shared validator and the
     manager's stable-endpoint contract.
   - A port file in the data directory: stale files and cleanup races.
   - An inherited report fd: a new flag.
@@ -246,7 +246,7 @@ The launcher (the app's `KernelProcess`) does this:
 - the owning crate's test suite: route enumeration,
   transports, Host fence, push socket, update and pairing refusal.
 - the owning crate's test suite: a live
-  `local_kernel.py` holder keeps its lock.
+  `Android local kernel` holder keeps its lock.
 - the owning crate's test suite (`api` + `slow`): real CLI and
   in-process boots, and a second CLI kernel on the same data directory
   exiting 2 while the first keeps serving. Checks the stdin secret, the stdout record, no listener

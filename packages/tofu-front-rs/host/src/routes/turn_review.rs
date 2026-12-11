@@ -1,5 +1,5 @@
 //! Native Rust handlers for ordinary Turn owner acceptance reviews
-//! (mirrors `routes/api_v1/turn_review.py` + `lib/acceptance/{review,turns,continuity}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/acceptance/{review,turns,continuity}.py`):
 //! - `GET` / `HEAD` `/api/v4/conversations/{conversation_id}/turns/{turn_id}/review`
 //! - `POST` `/api/v4/conversations/{conversation_id}/turns/{turn_id}/review`
 //!

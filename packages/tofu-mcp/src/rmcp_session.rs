@@ -211,7 +211,7 @@ pub struct OwnedEnvContext {
     pub pool_proxy: Option<String>,
 }
 
-/// `lib/tools/process_environment.resolve_executable`: `shutil.which` against the
+/// `packages/tofu-core-rs/src/tools_catalog/process_environment.resolve_executable`: `shutil.which` against the
 /// mapping the child receives, made absolute.
 pub fn resolve_executable(command: &str, env: &Env) -> Option<String> {
     let runnable = |path: &str| {

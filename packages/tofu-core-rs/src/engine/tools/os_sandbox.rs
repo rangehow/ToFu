@@ -518,6 +518,12 @@ impl PreparedSandbox {
         self.seatbelt_profile.as_deref()
     }
 
+    /// Enforce the Landlock ruleset inside a `pre_exec` child hook.
+    ///
+    /// # Safety
+    /// Must only be called in a freshly forked child process (`pre_exec`) with a
+    /// valid, open Landlock ruleset file descriptor `ruleset_fd`, using only
+    /// async-signal-safe syscalls.
     #[cfg(target_os = "linux")]
     pub unsafe fn enforce_in_pre_exec(ruleset_fd: std::os::fd::RawFd) -> std::io::Result<()> {
         linux::enforce_in_pre_exec(ruleset_fd)

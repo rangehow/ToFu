@@ -1,4 +1,4 @@
-//! Pure-Rust native OOXML PPTX exporter (`lib/slides/export_pptx.py`).
+//! Pure-Rust native OOXML PPTX exporter (`packages/tofu-media-studio/src`).
 //!
 //! Generates complete, editable PowerPoint/WPS/LibreOffice OOXML `.pptx`
 //! packages directly via `super::ooxml::ZipWriter` (zero `python-pptx`, zero

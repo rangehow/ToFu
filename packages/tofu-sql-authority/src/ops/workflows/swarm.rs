@@ -1,5 +1,5 @@
 //! Durable swarm sessions, agent checkpoints and compact markers
-//! (`operations_pkg/_runs.py`, `lib/swarm/persistence_contract.py`).
+//! (`operations_pkg/_runs`, `packages/tofu-orchestration/src`).
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -73,7 +73,7 @@ fn or_default(value: &SqlValue, default: &str) -> OpResult<Value> {
     }
 }
 
-/// `require_user_id(value)` succeeds (`lib/identity.py`).
+/// `require_user_id(value)` succeeds (`packages/tofu-front-rs/host/src/auth.rs`).
 fn is_valid_user_id(value: Option<&Value>) -> bool {
     parse_require_user_id(value).is_ok()
 }

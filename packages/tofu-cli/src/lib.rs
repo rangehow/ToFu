@@ -7,10 +7,10 @@
 //!
 //! - `tofu manager ...` — in-process `tofu-manager` lifecycle supervisor (zero fork)
 //! - `tofu ctl <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|prepare-frontend> ...`
-//!   — native Rust replacement for `serverctl.py` over loopback HTTP and the
+//!   — native Rust replacement for `tofu ctl` over loopback HTTP and the
 //!   artifact preflight the lifecycle manager runs before a replacement
-//! - `tofu doctor ...` — native Rust replacement for `serverctl.py doctor`
-//! - `tofu healthcheck ...` — native Rust replacement for `healthcheck.py` (default & `--runtime`)
+//! - `tofu doctor ...` — native Rust replacement for `tofu ctl doctor`
+//! - `tofu healthcheck ...` — native Rust replacement for `healthcheck` (default & `--runtime`)
 //! - `tofu bootstrap ...` — native Rust foreground server launcher
 //! - `tofu install <source|exec> ...` — native Rust source installer & bounded command tooling
 //! - `tofu status-page ...` — loopback-only bootstrap SSE status page and API configuration form

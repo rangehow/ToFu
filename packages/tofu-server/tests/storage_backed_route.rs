@@ -300,6 +300,55 @@ mod timer_sqlite;
 #[path = "support/ui_language.rs"]
 mod ui_language;
 
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_chunk(chunk_type: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+}
+
+fn solid_grayscale_png_data_uri(tone: u8, size: usize) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write as _;
+
+    let px = if tone != 0 { 0u8 } else { 255u8 };
+    let mut raw_scanlines = Vec::with_capacity(size * (1 + size));
+    for _ in 0..size {
+        raw_scanlines.push(0u8);
+        raw_scanlines.extend(std::iter::repeat_n(px, size));
+    }
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&raw_scanlines).unwrap();
+    let compressed = enc.finish().unwrap();
+
+    let mut png = Vec::with_capacity(64 + compressed.len());
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(size as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(size as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+    png_chunk(b"IHDR", &ihdr, &mut png);
+    png_chunk(b"IDAT", &compressed, &mut png);
+    png_chunk(b"IEND", &[], &mut png);
+    format!("data:image/png;base64,{}", STANDARD.encode(&png))
+}
+
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,
     operation: &str,

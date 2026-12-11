@@ -345,7 +345,7 @@ fn search_gateway_view(routes: &NativeRoutes, saved: &Map<String, Value>) -> Val
             .unwrap_or(false);
     let hint = secret
         .as_deref()
-        .map(tofu_core_utils::vault_api_utils::vault_hint)
+        .map(crate::routes::fernet::vault_hint)
         .unwrap_or_default();
     view.insert("has_key".to_owned(), Value::Bool(has_key));
     view.insert("key_hint".to_owned(), Value::String(hint));

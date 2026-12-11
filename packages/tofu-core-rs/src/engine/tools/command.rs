@@ -1002,7 +1002,7 @@ pub fn verify_project_integration_gate(
     registered: Option<&super::project_checkers::ProjectCheckers<'_>>,
     cancel: &CancelToken,
 ) -> tofu_project::error::ProjectResult<()> {
-    use tofu_core_utils::git_benchmark::{gcp_forbidden_checkpoint_paths, gcp_semantic_gate_paths};
+    use tofu_core_utils::git_checkpoint::{gcp_forbidden_checkpoint_paths, gcp_semantic_gate_paths};
     use tofu_project::error::ProjectError;
 
     if !gcp_forbidden_checkpoint_paths(retained_paths, false).is_empty() {

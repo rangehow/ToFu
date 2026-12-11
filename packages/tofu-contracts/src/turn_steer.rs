@@ -38,6 +38,111 @@ pub const VALID_ORIGIN_INITIATORS: [&str; 9] = [
 pub const VALID_TURN_ACTORS: [&str; 5] =
     ["human", "assistant", "planner", "critic", "virtual_user"];
 
+/// Declared top-level properties of `ConversationSyncV3_TurnProjection` (`contracts/api_v1.yaml`),
+/// sorted lexicographically for `binary_search` and contract-tested against `contracts/api_v1.yaml`.
+pub const VALID_PROJECTION_KEYS: [&str; 95] = [
+    "_autopilotRunId",
+    "_bgCommandInjects",
+    "_boardTaskId",
+    "_brainDispatch",
+    "_brainEpic",
+    "_branchLanes",
+    "_compactionArchiveId",
+    "_compactions",
+    "_ctx",
+    "_estimatedPromptTokens",
+    "_flowApproved",
+    "_flowIteration",
+    "_flowNextPhase",
+    "_flowNodeId",
+    "_flowPlannerIteration",
+    "_flowRunId",
+    "_foldedToolRounds",
+    "_fromConv",
+    "_inboxInjects",
+    "_initiator",
+    "_isCompactionSummary",
+    "_isFlowPlanner",
+    "_isFlowReview",
+    "_isStuck",
+    "_isVirtualUser",
+    "_peerHuman",
+    "_peerInjects",
+    "_peerMessage",
+    "_proactive",
+    "_proactiveTaskId",
+    "_showingTranslation",
+    "_stallNudges",
+    "_swarmAutoContinue",
+    "_timer",
+    "_translateDone",
+    "_translateError",
+    "_translateFailed",
+    "_translateModel",
+    "_translatePartial",
+    "_translatePartialByRound",
+    "_translateSkippedReason",
+    "_translateStatus",
+    "_translateStatusKind",
+    "_translateTaskId",
+    "_userSteerInjects",
+    "activityTimeline",
+    "apiRounds",
+    "attachments",
+    "backgroundCommand",
+    "boardTaskId",
+    "compaction",
+    "content",
+    "contextSnapshot",
+    "convRefs",
+    "cost",
+    "error",
+    "fallbackFrom",
+    "fallbackKind",
+    "fallbackModel",
+    "fallbackReason",
+    "fileChanges",
+    "imageGeneration",
+    "images",
+    "lastRoundUsage",
+    "model",
+    "modifiedFileList",
+    "modifiedFiles",
+    "modifiedFilesTruncated",
+    "orchestration",
+    "origin",
+    "originalContent",
+    "pdfTexts",
+    "planExecution",
+    "preset",
+    "proposedPlan",
+    "provenance",
+    "providerId",
+    "provider_id",
+    "replyQuotes",
+    "rolledBack",
+    "routeSnapshot",
+    "segments",
+    "thinking",
+    "thinkingDepth",
+    "timestamp",
+    "timingTrace",
+    "todoState",
+    "toolRounds",
+    "translatedContent",
+    "translation",
+    "usage",
+    "usageComplete",
+    "usageRecovery",
+    "videos",
+    "waitingOn",
+];
+
+/// Return whether `key` is a declared top-level property of `ConversationSyncV3_TurnProjection`.
+pub fn is_valid_projection_key(key: &str) -> bool {
+    VALID_PROJECTION_KEYS.binary_search(&key).is_ok()
+}
+
 /// Contract string bounds on `ConversationSyncV3_TurnToolRejection` (`contracts/api_v1.yaml`).
 pub const TOOL_REJECTION_KIND_MAX_CHARS: usize = 128;
 pub const TOOL_REJECTION_ATTEMPTED_MAX_CHARS: usize = 256;
@@ -194,10 +299,16 @@ fn normalize_injection_record(record: &mut Value) {
     }
 }
 
-/// Normalize a Turn `projection` map against the `ConversationSyncV3` wire contract:
-/// strips undeclared envelope leaks (`text`, `author`, `_steerFallback`, `initiator`),
-/// coerces `origin.initiator` to declared vocabulary, backfills/validates steer
+/// Normalize a Turn `projection` map for storage/wire hygiene: folds `text`,
+/// `author.origin`, and `initiator`, strips leaked queue-envelope fields
+/// (`_steerFallback`, `input_actor`, `_requeuedFromSteer`), coerces
+/// `origin.initiator` to declared vocabulary, backfills/validates steer
 /// `author.text`, and bounds `TurnToolRejection` strings.
+///
+/// Storage authorities (`tofu-db`) call this so internal tracking fields such as
+/// `_deviceWaitId` remain intact in storage; HTTP/SSE wire boundaries call
+/// [`enforce_turn_projection_wire_contract`] to enforce the strict OpenAPI
+/// `ConversationSyncV3_TurnProjection` property whitelist.
 pub fn normalize_projection_wire_hygiene(projection: &mut Map<String, Value>) {
     // 1. Fold/strip undeclared `text` (preserving into `content` if `content` is absent/empty).
     if let Some(raw_text) = projection.remove("text") {
@@ -224,8 +335,10 @@ pub fn normalize_projection_wire_hygiene(projection: &mut Map<String, Value>) {
             }
         }
     }
-    // 3. Strip undeclared queue-fallback marker and legacy top-level `initiator`.
+    // 3. Strip known leaked queue-envelope markers and fold legacy top-level `initiator`.
     projection.remove("_steerFallback");
+    projection.remove("input_actor");
+    projection.remove("_requeuedFromSteer");
     if let Some(raw_initiator) = projection.remove("initiator") {
         if !projection.contains_key("origin") {
             if let Some(raw) = raw_initiator.as_str().filter(|s| !s.trim().is_empty()) {
@@ -282,7 +395,16 @@ pub fn normalize_projection_wire_hygiene(projection: &mut Map<String, Value>) {
     }
 }
 
-/// Apply the same wire hygiene rules to a `projectionPatch` operation list.
+/// Normalize a Turn `projection` map AND enforce the closed OpenAPI
+/// `ConversationSyncV3_TurnProjection` property whitelist (`VALID_PROJECTION_KEYS`)
+/// so no undeclared storage-internal or queue-envelope field ever reaches wire clients.
+pub fn enforce_turn_projection_wire_contract(projection: &mut Map<String, Value>) {
+    normalize_projection_wire_hygiene(projection);
+    projection.retain(|key, _| is_valid_projection_key(key));
+}
+
+/// Apply wire hygiene AND the closed `ConversationSyncV3_TurnProjection`
+/// whitelist to a `projectionPatch` operation list.
 pub fn normalize_patch_wire_hygiene(patch: &mut Value) {
     let Some(ops) = patch
         .as_object_mut()
@@ -311,16 +433,11 @@ pub fn normalize_patch_wire_hygiene(patch: &mut Value) {
             .unwrap_or_default();
         if path.is_empty() {
             if let Some(Value::Object(projection)) = op_obj.get_mut("value") {
-                normalize_projection_wire_hygiene(projection);
+                enforce_turn_projection_wire_contract(projection);
             }
             return true;
         }
-        if path.len() == 1
-            && matches!(
-                path[0].as_str(),
-                "text" | "author" | "_steerFallback" | "initiator"
-            )
-        {
+        if !is_valid_projection_key(path[0].as_str()) {
             return false;
         }
         match path[0].as_str() {
@@ -585,6 +702,9 @@ mod tests {
             "content": "Wake notice",
             "text": "Wake notice",
             "_steerFallback": true,
+            "input_actor": "virtual_user",
+            "_requeuedFromSteer": "injection:user-steer:old-cmd",
+            "undeclaredQueueEnvelope": {"x": 1},
             "author": {"actor": "virtual_user", "origin": {"initiator": "coordinator_wake"}},
             "origin": {"initiator": "coordinator_wake"},
             "_userSteerInjects": [{
@@ -606,11 +726,20 @@ mod tests {
         .unwrap()
         .clone();
 
-        normalize_projection_wire_hygiene(&mut projection);
+        let mut storage_projection = projection.clone();
+        normalize_projection_wire_hygiene(&mut storage_projection);
+        assert!(storage_projection.get("input_actor").is_none());
+        assert!(storage_projection.get("_requeuedFromSteer").is_none());
+        assert!(storage_projection.get("undeclaredQueueEnvelope").is_some());
+
+        enforce_turn_projection_wire_contract(&mut projection);
 
         assert!(projection.get("text").is_none());
         assert!(projection.get("author").is_none());
         assert!(projection.get("_steerFallback").is_none());
+        assert!(projection.get("input_actor").is_none());
+        assert!(projection.get("_requeuedFromSteer").is_none());
+        assert!(projection.get("undeclaredQueueEnvelope").is_none());
         assert_eq!(projection["origin"]["blockId"], "origin");
         assert_eq!(projection["origin"]["initiator"], "proactive");
         assert_eq!(
@@ -637,5 +766,21 @@ mod tests {
                 .count(),
             TOOL_REJECTION_ATTEMPTED_MAX_CHARS
         );
+
+        let mut patch = json!({
+            "version": 1,
+            "baseRevision": 1,
+            "targetRevision": 2,
+            "operations": [
+                {"op": "set", "path": ["input_actor"], "value": "virtual_user"},
+                {"op": "set", "path": ["_requeuedFromSteer"], "value": "injection:user-steer:c1"},
+                {"op": "set", "path": ["author", "origin"], "value": {"initiator": "human"}},
+                {"op": "set", "path": ["content"], "value": "Hello"}
+            ]
+        });
+        normalize_patch_wire_hygiene(&mut patch);
+        let ops = patch["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["path"], json!(["content"]));
     }
 }

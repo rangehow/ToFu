@@ -63,6 +63,11 @@ pub trait StorageProjection: Send + Sync {
         event: &Value,
         terminal_summary: Option<&Value>,
     ) -> Result<PreparedTurnEvent, StoreError>;
+
+    /// Synchronize the projection owner's next expected base revision after an
+    /// authoritative readback (e.g. a concurrent steer or guidance answer
+    /// bumped `projectionRevision` while this attempt remained current).
+    fn sync_revision(&self, _revision: u64) {}
 }
 
 pub trait SteerRequeue: Send + Sync {
@@ -1148,6 +1153,55 @@ impl StorageV2DurableStore {
         ))
     }
 
+    fn inspect_committed_entries(
+        &self,
+        payload: &Value,
+    ) -> Result<CommittedEntriesState, StoreError> {
+        let entries = payload["entries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(payload));
+        let Some(first_seq) = entries
+            .first()
+            .and_then(|entry| entry["task_event"]["sequence"].as_u64())
+        else {
+            return Ok(CommittedEntriesState::Absent);
+        };
+        let Some(after_sequence) = first_seq.checked_sub(1) else {
+            return Ok(CommittedEntriesState::Absent);
+        };
+        let query = json!({
+            "task_id": self.identity.task_id,
+            "after_sequence": after_sequence,
+            "limit": entries.len(),
+        });
+        let rows = self
+            .client
+            .query("event.list", query.as_object(), None, None)
+            .map_err(storage_error)?;
+        let Some(rows) = rows.as_array() else {
+            return Ok(CommittedEntriesState::Absent);
+        };
+        if !rows
+            .iter()
+            .any(|row| row["sequence"].as_u64() == Some(first_seq))
+        {
+            return Ok(CommittedEntriesState::Absent);
+        }
+        if rows.len() != entries.len() {
+            return Ok(CommittedEntriesState::SequenceOccupied);
+        }
+        for (stored, entry) in rows.iter().zip(entries) {
+            let row = &entry["task_event"];
+            let mut expected = row["event"].clone();
+            expected["v"] = json!(tofu_contracts::storage_protocol::EVENT_FORMAT_VERSION);
+            if stored["sequence"] != row["sequence"] || stored["event"] != expected {
+                return Ok(CommittedEntriesState::SequenceOccupied);
+            }
+        }
+        Ok(CommittedEntriesState::ExactMatch)
+    }
+
     fn record(&self, events: &[Value], terminal: Option<&Value>) -> Result<(), StoreError> {
         self.record_with_sequences(events, terminal, false)
             .map(|_| ())
@@ -1187,7 +1241,8 @@ impl StorageV2DurableStore {
         };
         let id = self.command_id(operation, &json!([events, terminal]));
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        if !pending.contains_key(&id) {
+        let was_already_pending = pending.contains_key(&id);
+        if !was_already_pending {
             let entries = events
                 .iter()
                 .map(|event| self.prepare_record(event, terminal))
@@ -1212,21 +1267,111 @@ impl StorageV2DurableStore {
             };
             pending.insert(id.clone(), payload);
         }
-        let result = match self.command(operation, &pending[&id], &id) {
-            Ok(result) => result,
-            Err(error)
-                if self.client.backend() == StorageBackend::TofuDb
-                    && operation == "turn.event.record"
-                    && (error.code == "turn_projection_stale"
-                        || error.message == "turn_projection_stale")
-                    && self.read_prepared_file_intent(&pending[&id])? =>
-            {
-                // Nonterminal TofuDB events lack a generic receipt. Adopt only this
-                // exact persisted task event and its matching projection revision.
-                pending.remove(&id);
-                return Ok(None);
+        let is_tool_effect = events.iter().any(|e| e["type"] == "tool_effect");
+        let mut last_rebased_to: Option<u64> = None;
+        let result = loop {
+            match self.command(operation, &pending[&id], &id) {
+                Ok(result) => break result,
+                Err(error) if is_turn_projection_stale(&error) => {
+                    if self.client.backend() == StorageBackend::TofuDb
+                        && operation == "turn.event.record"
+                        && self.read_prepared_file_intent(&pending[&id])?
+                    {
+                        // Nonterminal TofuDB events lack a generic receipt. Adopt only this
+                        // exact persisted task event and its matching projection revision.
+                        pending.remove(&id);
+                        return Ok(None);
+                    }
+                    let meta = match self.read_turn_metadata() {
+                        Ok(meta) => meta,
+                        Err(meta_err) if meta_err.transient => return Err(meta_err),
+                        Err(_) => return Err(error),
+                    };
+                    if meta.get("currentAttemptId").and_then(Value::as_str)
+                        != Some(self.identity.attempt_id.as_str())
+                        || !is_live_attempt_status(meta.get("status").and_then(Value::as_str))
+                    {
+                        return Err(error);
+                    }
+                    let Some(live_rev) = meta.get("projectionRevision").and_then(Value::as_u64)
+                    else {
+                        return Err(error);
+                    };
+                    if terminal.is_none() {
+                        match self.inspect_committed_entries(&pending[&id]) {
+                            Ok(CommittedEntriesState::ExactMatch)
+                                if was_already_pending
+                                    && !is_tool_effect
+                                    && self.client.backend() == StorageBackend::TofuDb =>
+                            {
+                                // Genuine retry of an already-committed nonterminal TofuDB batch
+                                // after a transport drop: adopt it and resync the revision cursor.
+                                self.projection.sync_revision(live_rev);
+                                *self
+                                    .steers_known_empty_at_rev
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner()) = None;
+                                {
+                                    let entries_slice = pending[&id]["entries"]
+                                        .as_array()
+                                        .map(Vec::as_slice)
+                                        .unwrap_or_else(|| std::slice::from_ref(&pending[&id]));
+                                    let mut deliveries = self
+                                        .steer_deliveries
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    for entry in entries_slice {
+                                        if let Some(round) = entry["steer_delivery"]["round"]
+                                            .as_u64()
+                                            .and_then(|round| u32::try_from(round).ok())
+                                        {
+                                            deliveries.remove(&round);
+                                        }
+                                    }
+                                }
+                                let payload = pending
+                                    .remove(&id)
+                                    .expect("adopted committed event payload");
+                                return Ok(include_sequences
+                                    .then(|| extract_entry_sequences(&payload, events.len())));
+                            }
+                            Ok(CommittedEntriesState::ExactMatch)
+                            | Ok(CommittedEntriesState::SequenceOccupied) => {
+                                // Sequence is already persisted in the task log; never rebase
+                                // and duplicate a previously committed event.
+                                return Err(error);
+                            }
+                            Ok(CommittedEntriesState::Absent) => {}
+                            Err(query_err) if query_err.transient => return Err(query_err),
+                            Err(_) => return Err(error),
+                        }
+                    }
+                    if !entries_have_contiguous_revisions(&pending[&id]) {
+                        return Err(error);
+                    }
+                    let current_base = first_entry_base_revision(&pending[&id]);
+                    let made_progress = match last_rebased_to {
+                        None => current_base != Some(live_rev),
+                        Some(prev) => live_rev > prev,
+                    };
+                    if !made_progress {
+                        return Err(error);
+                    }
+                    let Some(next_rev) = pending
+                        .get_mut(&id)
+                        .and_then(|payload| rebase_stale_entries(payload, live_rev))
+                    else {
+                        return Err(error);
+                    };
+                    self.projection.sync_revision(next_rev);
+                    *self
+                        .steers_known_empty_at_rev
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = None;
+                    last_rebased_to = Some(live_rev);
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
         let exact_ack = |result: &Value, entry: &Value| {
             result.get("applied") == Some(&Value::Bool(true))
@@ -1298,22 +1443,95 @@ impl StorageV2DurableStore {
         if !include_sequences {
             return Ok(None);
         }
-        let sequence = |entry: &Value| {
-            entry["task_event"]["sequence"]
-                .as_u64()
-                .expect("prepared task sequence")
+        Ok(Some(extract_entry_sequences(&payload, events.len())))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommittedEntriesState {
+    Absent,
+    ExactMatch,
+    SequenceOccupied,
+}
+
+fn is_turn_projection_stale(error: &StoreError) -> bool {
+    error.code == "turn_projection_stale" || error.message == "turn_projection_stale"
+}
+
+fn is_live_attempt_status(status: Option<&str>) -> bool {
+    matches!(status, Some("pending" | "queued" | "running"))
+}
+
+fn extract_entry_sequences(payload: &Value, event_count: usize) -> Vec<u64> {
+    let sequence = |entry: &Value| {
+        entry["task_event"]["sequence"]
+            .as_u64()
+            .expect("prepared task sequence")
+    };
+    if event_count == 1 {
+        vec![sequence(payload)]
+    } else {
+        payload["entries"]
+            .as_array()
+            .expect("prepared event batch")
+            .iter()
+            .map(sequence)
+            .collect()
+    }
+}
+
+fn first_entry_base_revision(payload: &Value) -> Option<u64> {
+    let first = payload["entries"]
+        .as_array()
+        .and_then(|entries| entries.first())
+        .unwrap_or(payload);
+    first["projection_patch"]["baseRevision"].as_u64()
+}
+
+fn entries_have_contiguous_revisions(payload: &Value) -> bool {
+    let entries = payload["entries"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(payload));
+    let Some(first_base) = entries
+        .first()
+        .and_then(|entry| entry["projection_patch"]["baseRevision"].as_u64())
+    else {
+        return false;
+    };
+    for (idx, entry) in entries.iter().enumerate() {
+        let Some(expected_base) = first_base.checked_add(idx as u64) else {
+            return false;
         };
-        let applied_sequences = if events.len() == 1 {
-            vec![sequence(&payload)]
-        } else {
-            payload["entries"]
-                .as_array()
-                .expect("prepared event batch")
-                .iter()
-                .map(sequence)
-                .collect()
+        let Some(expected_target) = expected_base.checked_add(1) else {
+            return false;
         };
-        Ok(Some(applied_sequences))
+        if entry["projection_patch"]["baseRevision"].as_u64() != Some(expected_base)
+            || entry["projection_patch"]["targetRevision"].as_u64() != Some(expected_target)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn rebase_stale_entries(payload: &mut Value, live_rev: u64) -> Option<u64> {
+    let rebase_one = |entry: &mut Value, base: u64| -> Option<()> {
+        let target = base.checked_add(1)?;
+        let patch = entry.get_mut("projection_patch")?.as_object_mut()?;
+        patch.insert("baseRevision".to_owned(), json!(base));
+        patch.insert("targetRevision".to_owned(), json!(target));
+        Some(())
+    };
+    if let Some(entries) = payload.get_mut("entries").and_then(Value::as_array_mut) {
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            let base = live_rev.checked_add(idx as u64)?;
+            rebase_one(entry, base)?;
+        }
+        live_rev.checked_add(entries.len() as u64)
+    } else {
+        rebase_one(payload, live_rev)?;
+        live_rev.checked_add(1)
     }
 }
 

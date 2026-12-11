@@ -533,6 +533,8 @@ pub(super) fn normalized_turn_projection_raw(
         projection.remove("text");
     }
     projection.remove("_steerFallback");
+    projection.remove("input_actor");
+    projection.remove("_requeuedFromSteer");
     if let Some(raw_author) = projection.remove("author") {
         if !projection.contains_key("origin") {
             if let Ok(Value::Object(author)) = serde_json::from_str::<Value>(raw_author.get()) {

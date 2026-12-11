@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  parseRestartManagerProgress,
   projectRestartHealth,
   restartBindProgress,
   restartDrainProgress,
+  restartManagerStageProgress,
   restartPhaseLabel,
   restartPhaseProgress,
   restartPreparationProgress,
@@ -133,5 +135,35 @@ describe('restart health authority', () => {
     expect(restartPhaseLabel('new_phase', '', translate)).toBe('New phase');
     expect(restartPhaseLabel('', 'Execution service', translate)).toBe('Execution service');
     expect(restartPhaseLabel('bind', '', translate)).not.toContain('update.phase.');
+  });
+
+  it('parses and projects live manager restart stages monotonically', () => {
+    expect(parseRestartManagerProgress(null)).toBeNull();
+    expect(parseRestartManagerProgress({})).toBeNull();
+    expect(parseRestartManagerProgress({ restartProgress: {} })).toBeNull();
+    const parsed = parseRestartManagerProgress({
+      restartProgress: {
+        outcome: 'started',
+        stage: 'building_server',
+        stageIndex: 2,
+        stageTotal: 9,
+        stageLabel: 'Building server and execution engine',
+        detail: 'Compiling tofu-server',
+        updatedAt: 100,
+      },
+    });
+    expect(parsed?.stage).toBe('building_server');
+    const early = restartManagerStageProgress(parsed);
+    const later = restartManagerStageProgress({
+      outcome: 'started',
+      stage: 'starting_worker',
+      stageIndex: 9,
+      stageTotal: 9,
+      stageLabel: 'Starting replacement server process',
+    });
+    expect(early!.pct).toBeGreaterThanOrEqual(12);
+    expect(later!.pct).toBeGreaterThan(early!.pct);
+    expect(later!.pct).toBeLessThanOrEqual(72);
+    expect(restartManagerStageProgress(null)).toBeNull();
   });
 });

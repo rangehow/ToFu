@@ -5,7 +5,7 @@ import { t } from '../i18n/index';
 import { escapeHtml } from '../html-safety';
 import { watchRestartPreparation } from '../features/settings/restart-preparation';
 import { dockRestartProgress, recordRestartDiagnostic, offerRestartReload } from '../features/settings/restart-progress-dock';
-import { projectRestartHealth, restartPhaseLabel, restartPhaseProgress, restartBindProgress, restartPreparationProgress, restartDrainProgress, restartWaitNotice } from '../features/settings/restart-observation';
+import { projectRestartHealth, restartPhaseLabel, restartPhaseProgress, restartBindProgress, restartPreparationProgress, restartDrainProgress, restartWaitNotice, parseRestartManagerProgress, restartManagerStageProgress } from '../features/settings/restart-observation';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('utility-panels runtime dependency is unavailable: Api');
@@ -937,6 +937,9 @@ function _restartSetControlsBusy(busy) {
 var _restartPreparationStop = null;
 var _restartPreparationSnapshot = null;
 var _restartOutcomeApprovalId = null;
+var _restartManagerProgress = null;
+var _restartManagerLastEventAt = 0;
+var _restartManagerLastUpdatedAt = 0;
 
 var _RESTART_PREPARATION_PHASES = new Set([
   'checking', 'waiting', 'downloading', 'cached', 'compiling',
@@ -1111,12 +1114,13 @@ function _paintRestartProgress(progress, totalElapsed) {
   }
   if (phaseEl && !selectionActive) {
     const observedPhase = _restartObservedBoot && _restartObservedBoot.currentPhase;
-    const preparingLive = _restartBootingAt === 0 && _restartPreparationSnapshot
+    const serverLabel = progress.label
+      || (observedPhase && observedPhase.key === progress.key ? observedPhase.label : '');
+    const preparingLive = !_restartManagerProgress && _restartBootingAt === 0 && _restartPreparationSnapshot
       && _restartPreparationSnapshot.phase && _restartPreparationSnapshot.phase !== 'prepared';
     const label = preparingLive
       ? t('update.preparation.' + _restartPreparationSnapshot.phase)
-      : restartPhaseLabel(progress.key,
-        observedPhase && observedPhase.key === progress.key ? observedPhase.label : '', t);
+      : restartPhaseLabel(progress.key, serverLabel, t);
     const secs = ' · ' + t('update.restartElapsed').replace(
       '%s', String(Math.round(totalElapsed)));
     _setRestartText(phaseEl, label + secs);
@@ -1158,6 +1162,10 @@ function _restartCurrentProgress(now) {
       key: 'bind',
     };
   }
+  if (_restartManagerProgress) {
+    const staged = restartManagerStageProgress(_restartManagerProgress);
+    if (staged) return staged;
+  }
   return {
     pct: _restartDrainProgress(Math.max(0, now - _restartAcceptedAt) / 1000),
     key: 'shutdown',
@@ -1190,6 +1198,9 @@ function _restartBeginExperience() {
   _restartPhaseSince = 0;
   _restartT0 = Date.now();
   _restartPreparationSnapshot = null;
+  _restartManagerProgress = null;
+  _restartManagerLastEventAt = 0;
+  _restartManagerLastUpdatedAt = 0;
   _restartAcceptedAt = 0;
   _restartBootingAt = 0;
   _restartLastPct = _RESTART_PREPARE_FLOOR;
@@ -1337,6 +1348,8 @@ function _restartCancelPreparation() {
   } else {
     _runUpdateCheck();
   }
+  const modal = document.getElementById('updateModal');
+  if (modal) modal.classList.add('open');
 }
 
 /** Snap to readiness and offer reload without discarding drafts. */
@@ -1702,6 +1715,69 @@ async function _lcDecide(btn, approved) {
   }
 }
 
+/** Clear a transient wait notice once live backend status resumes. */
+function _restartClearNotice(fallbackSub) {
+  if (!_restartNotice) return;
+  _restartNotice = '';
+  if (fallbackSub) {
+    const sub = document.getElementById('updRestartSub');
+    if (sub && !_restartCardSelectionActive()) _setRestartText(sub, fallbackSub);
+  }
+}
+
+/** Relay live `tofu-manager` restart stage/detail onto the restart card and
+ *  diagnostic log. Returns true when a terminal refusal/cancellation ended the
+ *  observation. */
+function _restartApplyManagerProgress(record) {
+  const card = document.getElementById('updRestartCard');
+  const progress = parseRestartManagerProgress(record);
+  if (!progress) return false;
+  if (Array.isArray(progress.recentEvents)) {
+    for (let i = 0; i < progress.recentEvents.length; i++) {
+      const ev = progress.recentEvents[i];
+      const at = Number(ev.at) || 0;
+      if (at > 0 && at < _restartManagerLastEventAt) continue;
+      if (at > _restartManagerLastEventAt) _restartManagerLastEventAt = at;
+      const line = [ev.stage, ev.detail || ev.label].filter(Boolean).join(' · ');
+      if (line) recordRestartDiagnostic(card, line);
+    }
+  }
+  const stagePrefix = progress.stageIndex && progress.stageTotal
+    ? '[' + progress.stageIndex + '/' + progress.stageTotal + '] '
+    : '';
+  const summaryLine = [
+    stagePrefix + progress.stage,
+    progress.detail || progress.stageLabel || '',
+  ].filter(Boolean).join(' · ');
+  if (summaryLine) recordRestartDiagnostic(card, summaryLine);
+  if (!progress.superseded && (progress.outcome === 'refused' || progress.outcome === 'cancelled')) {
+    const failureText = progress.message || record.restartFailure || progress.detail || t('update.errUnknown');
+    _restartFailBeforeStart({ message: failureText }, true);
+    return true;
+  }
+  _restartManagerProgress = progress;
+  if (record.preparation && typeof record.preparation === 'object') {
+    _restartPreparationSnapshot = record.preparation;
+  }
+  const updatedAt = Number(progress.updatedAt) || 0;
+  if (updatedAt > _restartManagerLastUpdatedAt) {
+    _restartManagerLastUpdatedAt = updatedAt;
+    if (_restartNotice === 'unreachable') _restartNotice = '';
+  }
+  const sub = document.getElementById('updRestartSub');
+  if (sub && !_restartCardSelectionActive()) {
+    const localizedStage = restartPhaseLabel(progress.stage, progress.stageLabel, t);
+    const liveDetail = progress.detail && progress.detail !== progress.stageLabel
+      ? progress.detail
+      : '';
+    const liveLine = liveDetail
+      ? (stagePrefix + localizedStage + ' — ' + liveDetail)
+      : (stagePrefix + localizedStage);
+    _setRestartText(sub, liveLine || t('update.restartSub'));
+  }
+  return false;
+}
+
 /** One bounded health probe. Replacement identity and boot readiness decide
  * completion; elapsed time only warns. Older health endpoints retain their
  * identity-only fallback. A boot adopted before POST intentionally has no
@@ -1713,20 +1789,25 @@ async function _restartCheckHealth() {
   const attemptGeneration = _restartAttemptGeneration;
   _restartHealthProbeActive = true;
   let info = null;
+  let transportAnswered = false;
   try {
-    info = await Api.health.info({ timeout: 4000 });
+    info = await Api.health.info({ timeout: 4000, onError: 'throw' });
+    transportAnswered = !!(info && typeof info === 'object');
     if (_restartOutcomeApprovalId && info && (!_restartPreBootId || info.bootId === _restartPreBootId)) {
       let status;
       try {
         status = await Api.update.getLifecycleApproval(_restartOutcomeApprovalId, { timeout: 4000 });
       } catch (_e) { /* The worker can disappear while the restart is in flight. */ }
       if (attemptGeneration === _restartAttemptGeneration && !_restartDone && status && status.record) {
+        if (!_restartPreBootId && typeof status.record.previousBootId === 'string') {
+          _restartPreBootId = status.record.previousBootId;
+        }
+        if (_restartApplyManagerProgress(status.record)) {
+          return;
+        }
         if (status.record.restartFailure) {
           _restartFailBeforeStart({ message: status.record.restartFailure }, true);
           return;
-        }
-        if (!_restartPreBootId && typeof status.record.previousBootId === 'string') {
-          _restartPreBootId = status.record.previousBootId;
         }
         if (status.record.preparation && typeof status.record.preparation.phase === 'string') {
           _restartApplyPreparationSnapshot(status.record.preparation);
@@ -1737,9 +1818,15 @@ async function _restartCheckHealth() {
     // A boot-gated 503 still carries the live phase projection in its body;
     // keep it so the card advances instead of freezing at the bind band.
     const boot = e && e.body && e.body.boot;
-    info = boot && typeof boot === 'object'
-      ? { ok: true, bootId: _restartPreBootId, boot: boot }
-      : null;
+    if (boot && typeof boot === 'object') {
+      transportAnswered = true;
+      const bodyBootId = e && e.body && typeof e.body.bootId === 'string' && e.body.bootId
+        ? e.body.bootId
+        : 'booting-503';
+      info = { ok: true, bootId: bodyBootId, boot: boot };
+    } else {
+      info = null;
+    }
   } finally {
     if (attemptGeneration === _restartAttemptGeneration) {
       _restartHealthProbeActive = false;
@@ -1750,7 +1837,34 @@ async function _restartCheckHealth() {
   if (verdict.kind === 'unavailable' || verdict.kind === 'booting') {
     _restartBeginCutover();
   }
-  if (verdict.kind === 'unavailable') {
+  if (verdict.kind === 'ready' && (!_restartOutcomeApprovalId || _restartPreBootId)) {
+    _restartSucceed(info.version || '', info);
+    return;
+  }
+  if (verdict.kind === 'failed') {
+    _restartFailBoot(verdict.boot);
+    return;
+  }
+  const card = document.getElementById('updRestartCard');
+  if (verdict.kind === 'booting') {
+    if (_restartNotice === 'unreachable') _restartClearNotice('');
+    _restartObservedBoot = verdict.boot;
+    if (verdict.boot.bootProfile) _restartPreBootProfile = verdict.boot.bootProfile;
+    recordRestartDiagnostic(card, verdict.boot);
+    if (!_restartBootingAt) _restartBootingAt = Date.now();
+    const sub = document.getElementById('updRestartSub');
+    if (sub && !_restartCardSelectionActive()) {
+      const bootPhase = verdict.boot.currentPhase;
+      const bootLabel = bootPhase
+        ? restartPhaseLabel(bootPhase.key, bootPhase.label, t)
+        : '';
+      const bootErr = verdict.boot.error || '';
+      const detail = bootErr && bootLabel && bootErr !== bootLabel
+        ? (bootLabel + ' — ' + bootErr)
+        : (bootErr || bootLabel);
+      if (detail) _setRestartText(sub, detail);
+    }
+  } else if (verdict.kind === 'unavailable') {
     if (_restartPreparationSnapshot) {
       _restartPreparationSnapshot = null;
       if (!_restartCardSelectionActive()) {
@@ -1760,29 +1874,39 @@ async function _restartCheckHealth() {
         if (sub) _setRestartText(sub, t('update.restartSub'));
       }
     }
-    if (!_restartBootingAt) _restartBootingAt = Date.now();
-  }
-  if (verdict.kind === 'ready' && (!_restartOutcomeApprovalId || _restartPreBootId)) {
-    _restartSucceed(info.version || '', info);
-    return;
-  }
-  if (verdict.kind === 'failed') {
-    _restartFailBoot(verdict.boot);
-    return;
-  }
-  if (verdict.kind === 'booting') {
-    _restartObservedBoot = verdict.boot;
-    if (verdict.boot.bootProfile) _restartPreBootProfile = verdict.boot.bootProfile;
-    recordRestartDiagnostic(document.getElementById('updRestartCard'), verdict.boot);
-    if (!_restartBootingAt) _restartBootingAt = Date.now();
+    if (!transportAnswered) {
+      if (!_restartBootingAt) {
+        _restartBootingAt = Date.now();
+        recordRestartDiagnostic(card, 'old process stopped · waiting for replacement server to listen');
+      }
+    } else {
+      // The new server answered HTTP 200 but readiness evidence (e.g. storage)
+      // is not yet affirmative; surface the real backend detail instead of
+      // mislabeling an answering server as unreachable.
+      if (!_restartBootingAt) _restartBootingAt = Date.now();
+      const storageErr = info && info.storage && typeof info.storage.last_error === 'string'
+        ? info.storage.last_error
+        : '';
+      const diag = storageErr ? ('storage waiting · ' + storageErr) : 'server answered · waiting for readiness';
+      recordRestartDiagnostic(card, diag);
+      const sub = document.getElementById('updRestartSub');
+      if (sub && !_restartCardSelectionActive() && storageErr) {
+        _setRestartText(sub, restartPhaseLabel('storage_recovery', '', t) + ' — ' + storageErr);
+      }
+    }
   }
   const now = Date.now();
-  if (verdict.kind !== 'unavailable') _restartUnreachableSince = 0;
-  else if (!_restartUnreachableSince) _restartUnreachableSince = now;
-  _restartShowNotice(restartWaitNotice(
+  if (transportAnswered) {
+    _restartUnreachableSince = 0;
+  } else if (!_restartUnreachableSince) {
+    _restartUnreachableSince = now;
+  }
+  const notice = restartWaitNotice(
     (now - waitingSince) / 1000,
     _restartUnreachableSince ? (now - _restartUnreachableSince) / 1000 : 0,
-    _RESTART_SLOW_AFTER_S));
+    _RESTART_SLOW_AFTER_S);
+  if (notice) _restartShowNotice(notice);
+  else if (_restartNotice === 'unreachable') _restartClearNotice('');
 }
 
 /** Compare fingerprints produced by the same runtime identity scheme. */

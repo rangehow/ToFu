@@ -195,6 +195,12 @@ test('health polling surfaces deferred manager preparation and advances to bind 
     _restartPreBootProfile: null,
     _restartUnreachableSince: 0,
     _restartPreparationSnapshot: null,
+    _restartManagerProgress: null,
+    _restartManagerLastEventAt: 0,
+    _restartManagerLastUpdatedAt: 0,
+    _restartNotice: '',
+    parseRestartManagerProgress: record => (record && record.restartProgress) || null,
+    restartManagerStageProgress: p => (p ? { pct: 35, key: p.stage, label: p.stageLabel || '', detail: p.detail || '' } : null),
     document: { getElementById: id => elements.get(id) || null },
     Api: {
       health: { info: async () => { if (healthAnswer instanceof Error) throw healthAnswer; return healthAnswer; } },
@@ -206,8 +212,8 @@ test('health polling surfaces deferred manager preparation and advances to bind 
       return { kind: 'ready', info };
     },
     restartPhaseLabel: (key, serverLabel, translate) => {
-      phaseLabelCalls.push({ key, hasTranslate: typeof translate === 'function' });
-      return translate(`update.phase.${key}`);
+      phaseLabelCalls.push({ key, serverLabel, hasTranslate: typeof translate === 'function' });
+      return serverLabel || translate(`update.phase.${key}`);
     },
     restartWaitNotice: () => null,
     recordRestartDiagnostic: (_card, line) => diagnostics.push(line),
@@ -221,7 +227,7 @@ test('health polling surfaces deferred manager preparation and advances to bind 
     t: key => `T:${key}`,
   };
   runInNewContext(
-    `${extract('_restartApplyPreparationSnapshot')}\n${extract('_paintRestartProgress')}\n${extract('_restartCheckHealth')}`,
+    `${extract('_restartClearNotice')}\n${extract('_restartApplyManagerProgress')}\n${extract('_restartApplyPreparationSnapshot')}\n${extract('_paintRestartProgress')}\n${extract('_restartCheckHealth')}`,
     ctx,
   );
   // 1. Old server still answers while manager runs frontend preparation.
@@ -233,14 +239,82 @@ test('health polling surfaces deferred manager preparation and advances to bind 
   assert.ok(elements.get('updRestartPhase').textContent.startsWith('T:update.preparation.frontend'));
   assert.ok(diagnostics.some(line => line.includes('preparation=frontend')));
 
-  // 2. Old server stops; port becomes unreachable -> clears preparation and starts bind timeline.
+  // 2. When live restartProgress arrives alongside preparation, live stage label wins.
+  approvalAnswer = {
+    record: {
+      preparation: { phase: 'compiling', elapsedSeconds: 30, updatedAt: 110 },
+      restartProgress: {
+        outcome: 'started',
+        stage: 'building_server',
+        stageIndex: 2,
+        stageTotal: 9,
+        stageLabel: 'Building server and execution engine',
+        detail: 'Compiling tofu-server',
+        updatedAt: 110,
+      },
+    },
+  };
+  await ctx._restartCheckHealth();
+  ctx._paintRestartProgress({ pct: 25, key: 'building_server', label: 'Building server and execution engine' }, 30);
+  assert.ok(
+    elements.get('updRestartPhase').textContent.startsWith('Building server and execution engine'),
+    `expected live manager stage label, got ${elements.get('updRestartPhase').textContent}`,
+  );
+
+  // 3. Old server stops; port becomes unreachable -> clears preparation, logs cutover, starts bind timeline.
   healthAnswer = new Error('Failed to fetch');
   await ctx._restartCheckHealth();
   assert.equal(ctx._restartPreparationSnapshot, null);
   assert.ok(ctx._restartBootingAt > 0, 'first unavailable probe must start bind timeline');
+  assert.ok(
+    diagnostics.some(line => line.includes('old process stopped')),
+    `expected old-process-stopped diagnostic, got ${JSON.stringify(diagnostics)}`,
+  );
   assert.equal(elements.get('updRestartTitle').textContent, 'T:update.restartTitle');
   ctx._paintRestartProgress({ pct: 22, key: 'bind' }, 95);
-  assert.equal(phaseLabelCalls.length, 1);
-  assert.equal(phaseLabelCalls[0].hasTranslate, true);
-  assert.equal(phaseLabelCalls[0].key, 'bind');
+  assert.ok(phaseLabelCalls.some(call => call.key === 'bind' && call.hasTranslate));
+});
+
+test('cancelling force-confirm preparation re-opens updateModal and restartServer is eagerly bridged', () => {
+  const updatePath = path.resolve(__dirname, '../frontend/src/runtime/sections/update.js');
+  const source = ts.createSourceFile(updatePath, fs.readFileSync(updatePath, 'utf8'), ts.ScriptTarget.Latest);
+  const cancelFn = source.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === '_restartCancelPreparation');
+  assert.ok(cancelFn);
+  let dockRemoved = false;
+  let modalOpen = false;
+  let rendered = false;
+  const ctx = {
+    _restartDone: false,
+    _restartActive: true,
+    _updateDoneResult: null,
+    _updateState: { up_to_date: true },
+    _restartStopTimers: () => {},
+    _restartEndAvailabilityScope: () => {},
+    _restartSetControlsBusy: () => {},
+    _renderUpdateDialogBody: () => { rendered = true; },
+    document: {
+      getElementById: id => {
+        if (id === 'restart-progress-dock') return { remove: () => { dockRemoved = true; } };
+        if (id === 'updateModal') return { classList: { add: cls => { if (cls === 'open') modalOpen = true; } } };
+        return null;
+      },
+    },
+  };
+  runInNewContext(`(${cancelFn.getText(source)})()`, ctx);
+  assert.equal(dockRemoved, true);
+  assert.equal(rendered, true);
+  assert.equal(modalOpen, true);
+
+  const bridgeSrc = fs.readFileSync(
+    path.resolve(__dirname, '../frontend/src/runtime/sections/feature-bridge.js'),
+    'utf8',
+  );
+  const appSrc = fs.readFileSync(
+    path.resolve(__dirname, '../frontend/src/application.ts'),
+    'utf8',
+  );
+  for (const entry of ['restartServer', 'shutdownServer']) {
+    assert.ok(bridgeSrc.includes(`'${entry}'`), `feature-bridge.js must stub ${entry}`);
+    assert.ok(appSrc.includes(`'${entry}'`), `application.ts must route ${entry}`);
+  }
 });

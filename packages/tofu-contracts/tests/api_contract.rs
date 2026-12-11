@@ -184,3 +184,63 @@ fn closed_problem_envelope_round_trips_and_refuses_undeclared_members() {
     extended["traceId"] = serde_json::Value::from("t");
     assert!(serde_json::from_value::<api::Problem>(extended).is_err());
 }
+
+#[test]
+fn turn_projection_whitelist_matches_openapi_schema() {
+    use tofu_contracts::turn_steer::{is_valid_projection_key, VALID_PROJECTION_KEYS};
+
+    // Binary search requires strict ascending lexicographical order.
+    for pair in VALID_PROJECTION_KEYS.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "VALID_PROJECTION_KEYS must be strictly sorted: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    let yaml = fs::read_to_string(repository().join("contracts/api_v1.yaml")).expect("api_v1.yaml");
+    let mut in_schema = false;
+    let mut in_props = false;
+    let mut expected = BTreeSet::new();
+    for line in yaml.lines() {
+        if !in_schema {
+            if line == "    ConversationSyncV3_TurnProjection:" {
+                in_schema = true;
+            }
+            continue;
+        }
+        if line.starts_with("    ") && !line.starts_with("     ") && line.ends_with(':') {
+            break;
+        }
+        if line == "      properties:" {
+            in_props = true;
+            continue;
+        }
+        if in_props && line.starts_with("      ") && !line.starts_with("       ") {
+            in_props = false;
+            continue;
+        }
+        if in_props {
+            if let Some(rest) = line.strip_prefix("        ") {
+                if !rest.starts_with(' ') {
+                    if let Some((name, _)) = rest.split_once(':') {
+                        expected.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        !expected.is_empty(),
+        "failed to parse ConversationSyncV3_TurnProjection properties from contracts/api_v1.yaml"
+    );
+    let actual: BTreeSet<String> = VALID_PROJECTION_KEYS
+        .iter()
+        .map(|k| (*k).to_owned())
+        .collect();
+    assert_eq!(actual, expected);
+    assert!(is_valid_projection_key("content"));
+    assert!(!is_valid_projection_key("input_actor"));
+    assert!(!is_valid_projection_key("_requeuedFromSteer"));
+}

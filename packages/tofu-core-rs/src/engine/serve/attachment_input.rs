@@ -17,28 +17,218 @@ use crate::engine::ports::{ProviderPort, ProviderRequest, StreamItem};
 use crate::engine::provider_wire::GEMINI_INLINE_VIDEO_REQUEST_BYTES;
 use crate::engine::types::{Message, MessageImage, MessageVideo, ProviderOutcome};
 
+/// One retained Knowledge row, as hydration needs to read it.
+#[cfg(unix)]
+enum RetainedRecord {
+    /// The row is readable and inside a retained scope.
+    Ready(Value),
+    /// The row is absent, or outside `attachment`/`shared`: stale history.
+    Gone,
+    /// The metadata query failed: the authority could not answer, which is a
+    /// transport fault rather than an absent row.
+    Unavailable,
+    /// The storage client is bound to another owner than this attempt: an
+    /// owner-identity invariant breach.
+    ForeignOwner,
+}
+
+/// The retained media kind a reference names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaKind {
+    Image,
+    Video,
+}
+
+impl MediaKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+        }
+    }
+}
+
+/// Why a reference no longer names anything the owner retains. Every arm is
+/// absence: a retry can never repair it, so the reference is skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stale {
+    /// The metadata row is gone, outside the retained scopes
+    /// (`attachment`/`shared`), or no longer projects as retained media.
+    NotRetained,
+    /// The row still exists but its projection describes different media than
+    /// the reference the Turn retained (rewritten under the same id).
+    ReferenceDrift,
+    /// The retained source file cannot be opened under the owner's data root.
+    SourceMissing,
+}
+
+impl Stale {
+    fn phrase(self) -> &'static str {
+        match self {
+            Self::NotRetained => "is no longer available in the owner's Knowledge sources",
+            Self::ReferenceDrift => "no longer matches the reference the Turn retained",
+            Self::SourceMissing => "source file is gone from the owner's Knowledge sources",
+        }
+    }
+}
+
+/// Why a reference's bytes failed verification. The security invariant already
+/// held (unverified bytes are never sent), but this is an integrity fault and
+/// must never be reported as absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Corrupt {
+    /// The retained size or SHA-256 no longer matches the source bytes.
+    DigestMismatch {
+        expected_digest: String,
+        expected_size: u64,
+        actual_digest: String,
+        actual_size: u64,
+        /// Bytes actually hashed: the read is capped at `expected_size + 1`, so a
+        /// file longer than the retained size is hashed only as a prefix.
+        hashed_bytes: u64,
+    },
+    /// The bytes do not sniff as the media type the row claims.
+    ContentMismatch,
+}
+
+impl Corrupt {
+    /// Short, accurate wording for the in-prompt marker.
+    fn phrase(&self) -> &'static str {
+        match self {
+            Self::DigestMismatch { .. } => "failed verification (digest mismatch)",
+            Self::ContentMismatch => "failed verification (content mismatch)",
+        }
+    }
+
+    /// Log wording, naming the expected and observed digests when there are any.
+    fn log_phrase(&self) -> String {
+        match self {
+            Self::DigestMismatch {
+                expected_digest,
+                expected_size,
+                actual_digest,
+                actual_size,
+                hashed_bytes,
+            } => {
+                let observed = if hashed_bytes == actual_size {
+                    format!("sha256 {actual_digest} / {actual_size} bytes")
+                } else {
+                    format!(
+                        "sha256 {actual_digest} over the first {hashed_bytes} bytes of a {actual_size} byte file"
+                    )
+                };
+                format!(
+                    "{}: expected sha256 {expected_digest} / {expected_size} bytes, got {observed}",
+                    self.phrase()
+                )
+            }
+            Self::ContentMismatch => self.phrase().to_owned(),
+        }
+    }
+}
+
+/// Why hydration may not silently omit a reference: the Turn must settle
+/// exactly as it did before stale references were skippable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fatal {
+    /// The storage client is bound to another owner than this attempt: an
+    /// owner-identity invariant breach, never a stale reference.
+    ForeignOwner,
+    /// The owner id cannot address a Knowledge data root on this host.
+    UnaddressableOwner,
+    /// The Knowledge metadata query failed: an authority/transport fault that a
+    /// later attempt may well answer correctly.
+    MetadataUnavailable,
+    /// The request cannot be carried at all (the Gemini inline video budget).
+    InlineBudget,
+    /// This execution host cannot read owned sources. Only reachable from the
+    /// non-unix resolvers and the tests that pin them.
+    #[cfg_attr(unix, allow(dead_code))]
+    HostCannotRead,
+}
+
+impl Fatal {
+    /// The settlement detail. The adjudication failures keep the pre-skip detail
+    /// verbatim so the `internal` settlement an operator sees is unchanged; the
+    /// host and budget refusals keep their own long-standing detail.
+    fn detail(self, kind: MediaKind) -> &'static str {
+        match (self, kind) {
+            (Self::InlineBudget, _) => {
+                "The submitted videos exceed the Gemini inline request limit"
+            }
+            (Self::HostCannotRead, MediaKind::Image) => {
+                "The current execution host cannot read owned images"
+            }
+            (Self::HostCannotRead, MediaKind::Video) => {
+                "The current execution host cannot read owned videos"
+            }
+            (_, MediaKind::Image) => {
+                "A submitted image is no longer available in the owner's Knowledge sources"
+            }
+            (_, MediaKind::Video) => {
+                "A submitted video is no longer available in the owner's Knowledge sources"
+            }
+        }
+    }
+}
+
 /// What hydration can do with one retained media reference.
 enum Resolution<T> {
     /// The bytes were read and verified under the current owner.
     Ready(T),
-    /// The stored Turn names a Knowledge row or source file that no longer
-    /// exists, was re-scoped, or no longer matches its retained digest. Nothing
-    /// in the request can bring it back, so the reference is dropped with a
-    /// visible warning instead of failing the whole Turn.
-    Stale,
-    /// The reference is real but this host or this request shape cannot carry
-    /// it. Retrying cannot repair that either, yet it must stay a settlement
-    /// rather than a silent omission.
-    Fatal(&'static str),
+    /// The reference no longer names anything the owner retains: stale history
+    /// that a retry cannot repair, so it is skipped and reported as absence.
+    Stale { cause: Stale },
+    /// The bytes are there but fail verification: skipped and reported as an
+    /// integrity fault, never as absence.
+    Corrupt { cause: Corrupt },
+    /// The reference cannot be adjudicated, or the request cannot be carried:
+    /// settle the Turn exactly as before.
+    Fatal { reason: Fatal },
 }
 
 /// One retained reference hydration had to leave out of the hydrated request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DroppedAttachment {
-    kind: &'static str,
+    kind: MediaKind,
     attachment_id: String,
     /// 0-based index of the hydrated message that carried the reference.
     message_index: usize,
+    cause: Skip,
+}
+
+/// Why an attachment was left out, as the operator and the model are told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Skip {
+    Stale(Stale),
+    Corrupt(Corrupt),
+}
+
+impl Skip {
+    /// Accurate wording for the in-prompt marker: absence and integrity faults
+    /// must never be described with the same sentence.
+    fn phrase(&self) -> String {
+        match self {
+            Self::Stale(cause) => cause.phrase().to_owned(),
+            Self::Corrupt(cause) => cause.phrase().to_owned(),
+        }
+    }
+
+    /// Log wording; integrity faults carry the digests that disagreed.
+    fn log_phrase(&self) -> String {
+        match self {
+            Self::Stale(cause) => cause.phrase().to_owned(),
+            Self::Corrupt(cause) => cause.log_phrase(),
+        }
+    }
+
+    /// Absence is a warning; an integrity fault is an error.
+    fn level(&self) -> &'static str {
+        match self {
+            Self::Stale(_) => "warning",
+            Self::Corrupt(_) => "error",
+        }
+    }
 }
 
 impl DroppedAttachment {
@@ -47,18 +237,33 @@ impl DroppedAttachment {
     /// media.
     fn marker(&self) -> String {
         format!(
-            "\n\n[tofu: {} attachment {} is no longer available in the owner's Knowledge sources and was not sent]",
-            self.kind, self.attachment_id
+            "\n\n[tofu: {} attachment {} {} and was not sent]",
+            self.kind.name(),
+            self.attachment_id,
+            self.cause.phrase()
+        )
+    }
+
+    /// The console line for this drop.
+    fn log_line(&self) -> String {
+        format!(
+            "tofu-engine serve: {}: dropped {} attachment {} from message {} of the provider request: it {}; the Turn continues without it",
+            self.cause.level(),
+            self.kind.name(),
+            self.attachment_id,
+            self.message_index,
+            self.cause.log_phrase()
         )
     }
 }
 
-/// Replace every retained reference in `messages` with verified bytes, dropping
-/// the ones the owner's Knowledge sources no longer hold.
+/// Replace every retained reference in `messages` with verified bytes, skipping
+/// the ones the owner's Knowledge sources no longer hold or can no longer
+/// verify.
 ///
-/// A dropped reference is removed from its message, marked in that message's
-/// content and returned for the caller's log line; only [`Resolution::Fatal`]
-/// still settles the Turn.
+/// A skipped reference is removed from its message, marked in that message's
+/// content and returned with the cause that describes it; only
+/// [`Resolution::Fatal`] still settles the Turn.
 fn hydrate_messages(
     messages: &mut [Arc<Message>],
     cancel: &CancelToken,
@@ -81,15 +286,25 @@ fn hydrate_messages(
             }
             match resolve_image(image.reference()) {
                 Resolution::Ready(image) => images.push(image),
-                Resolution::Stale => dropped.push(DroppedAttachment {
-                    kind: "image",
+                Resolution::Stale { cause } => dropped.push(DroppedAttachment {
+                    kind: MediaKind::Image,
                     attachment_id: image.reference().attachment_id().to_owned(),
                     message_index,
+                    cause: Skip::Stale(cause),
                 }),
-                Resolution::Fatal(detail) => {
-                    return Err(ProviderOutcome::Internal {
-                        detail: detail.into(),
-                    })
+                Resolution::Corrupt { cause } => dropped.push(DroppedAttachment {
+                    kind: MediaKind::Image,
+                    attachment_id: image.reference().attachment_id().to_owned(),
+                    message_index,
+                    cause: Skip::Corrupt(cause),
+                }),
+                Resolution::Fatal { reason } => {
+                    return Err(refuse(
+                        MediaKind::Image,
+                        reason,
+                        message_index,
+                        image.reference().attachment_id(),
+                    ))
                 }
             }
         }
@@ -103,19 +318,33 @@ fn hydrate_messages(
             }
             match resolve_video(video.reference(), &mut inline_video_budget) {
                 Resolution::Ready(video) => videos.push(video),
-                Resolution::Stale => dropped.push(DroppedAttachment {
-                    kind: "video",
+                Resolution::Stale { cause } => dropped.push(DroppedAttachment {
+                    kind: MediaKind::Video,
                     attachment_id: video.reference().attachment_id().to_owned(),
                     message_index,
+                    cause: Skip::Stale(cause),
                 }),
-                Resolution::Fatal(detail) => {
-                    return Err(ProviderOutcome::Internal {
-                        detail: detail.into(),
-                    })
+                Resolution::Corrupt { cause } => dropped.push(DroppedAttachment {
+                    kind: MediaKind::Video,
+                    attachment_id: video.reference().attachment_id().to_owned(),
+                    message_index,
+                    cause: Skip::Corrupt(cause),
+                }),
+                Resolution::Fatal { reason } => {
+                    return Err(refuse(
+                        MediaKind::Video,
+                        reason,
+                        message_index,
+                        video.reference().attachment_id(),
+                    ))
                 }
             }
         }
         message.videos = videos;
+    }
+    for entry in &dropped {
+        let line = entry.log_line();
+        eprintln!("{line}");
     }
     for entry in &dropped {
         let marker = entry.marker();
@@ -124,6 +353,27 @@ fn hydrate_messages(
             .push_str(&marker);
     }
     Ok(dropped)
+}
+
+/// Refuse the whole request: name the real reason at error level next to the
+/// settlement detail the operator has always seen.
+fn refuse(
+    kind: MediaKind,
+    reason: Fatal,
+    message_index: usize,
+    attachment_id: &str,
+) -> ProviderOutcome {
+    let detail = reason.detail(kind);
+    eprintln!(
+        "tofu-engine serve: error: cannot hydrate {} attachment {} in message {}: {} is not stale history ({reason:?}); settling the Turn as internal: {detail}",
+        kind.name(),
+        attachment_id,
+        message_index,
+        kind.name()
+    );
+    ProviderOutcome::Internal {
+        detail: detail.into(),
+    }
 }
 
 pub(super) struct OwnedAttachmentProvider<'a> {
@@ -191,76 +441,112 @@ impl OwnedAttachmentProvider<'_> {
             return Ok(std::borrow::Cow::Borrowed(request));
         }
         let mut hydrated = request.clone();
-        let dropped = hydrate_messages(
+        // `hydrate_messages` logs every skip it reports, so the line here would
+        // only repeat it.
+        hydrate_messages(
             &mut hydrated.messages,
             cancel,
             |reference| self.resolve_image(reference),
             |reference, inline_budget| self.resolve_video(reference, inline_budget),
         )?;
-        for entry in &dropped {
-            eprintln!(
-                "tofu-engine serve: dropped {} attachment {} from message {} of the provider request: no longer available in the owner's Knowledge sources; the Turn continues without it",
-                entry.kind, entry.attachment_id, entry.message_index
-            );
-        }
         Ok(std::borrow::Cow::Owned(hydrated))
     }
 
     #[cfg(unix)]
-    fn retained_record(&self, id: &str) -> Option<Value> {
+    fn retained_record(&self, id: &str) -> RetainedRecord {
         if self.client.owner_id() != self.owner {
-            return None;
+            return RetainedRecord::ForeignOwner;
         }
         let payload = json!({"user_id":self.owner,"document_id":id});
-        let record = self
-            .client
-            .query(
-                "knowledge.document.metadata",
-                payload.as_object(),
-                None,
-                None,
-            )
-            .ok()?;
+        let Ok(record) = self.client.query(
+            "knowledge.document.metadata",
+            payload.as_object(),
+            None,
+            None,
+        ) else {
+            return RetainedRecord::Unavailable;
+        };
         if !matches!(record["scope"].as_str(), Some("attachment" | "shared")) {
-            return None;
+            return RetainedRecord::Gone;
         }
-        Some(record)
+        RetainedRecord::Ready(record)
     }
 
     #[cfg(unix)]
-    fn read_verified_source(&self, record: &Value, size: u64, digest: &str) -> Option<Vec<u8>> {
-        let file = tofu_knowledge_studio::knowledge::source_files::open_document_source(
+    fn read_verified_source(&self, record: &Value, size: u64, digest: &str) -> Resolution<Vec<u8>> {
+        let Ok(owner) = i64::try_from(self.owner) else {
+            return Resolution::Fatal {
+                reason: Fatal::UnaddressableOwner,
+            };
+        };
+        let Some(stored_name) = record["stored_name"].as_str() else {
+            return Resolution::Stale {
+                cause: Stale::SourceMissing,
+            };
+        };
+        let Ok(file) = tofu_knowledge_studio::knowledge::source_files::open_document_source(
             self.data_root,
-            i64::try_from(self.owner).ok()?,
-            record["stored_name"].as_str()?,
-        )
-        .ok()?;
-        read_verified_bytes(file, size, digest)
+            owner,
+            stored_name,
+        ) else {
+            return Resolution::Stale {
+                cause: Stale::SourceMissing,
+            };
+        };
+        verify_source_file(file, size, digest)
     }
 
     #[cfg(unix)]
     fn resolve_image(&self, reference: &ImageReference) -> Resolution<MessageImage> {
         let id = reference.attachment_id();
-        let Some(record) = self.retained_record(id) else {
-            return Resolution::Stale;
+        let record = match self.retained_record(id) {
+            RetainedRecord::Ready(record) => record,
+            RetainedRecord::Gone => {
+                return Resolution::Stale {
+                    cause: Stale::NotRetained,
+                }
+            }
+            RetainedRecord::Unavailable => {
+                return Resolution::Fatal {
+                    reason: Fatal::MetadataUnavailable,
+                }
+            }
+            RetainedRecord::ForeignOwner => {
+                return Resolution::Fatal {
+                    reason: Fatal::ForeignOwner,
+                }
+            }
         };
         let Some(projection) = image_projection(id, &record) else {
-            return Resolution::Stale;
+            return Resolution::Stale {
+                cause: Stale::NotRetained,
+            };
         };
         if ImageReference::from_projection(&projection).as_ref() != Some(reference) {
-            return Resolution::Stale;
+            return Resolution::Stale {
+                cause: Stale::ReferenceDrift,
+            };
         }
         let Some(size) = projection["sizeBytes"].as_u64() else {
-            return Resolution::Stale;
+            return Resolution::Stale {
+                cause: Stale::NotRetained,
+            };
         };
-        let Some(bytes) = self.read_verified_source(&record, size, reference.digest()) else {
-            return Resolution::Stale;
+        let bytes = match self.read_verified_source(&record, size, reference.digest()) {
+            Resolution::Ready(bytes) => bytes,
+            Resolution::Stale { cause } => return Resolution::Stale { cause },
+            Resolution::Corrupt { cause } => return Resolution::Corrupt { cause },
+            Resolution::Fatal { reason } => return Resolution::Fatal { reason },
         };
         let Some(mime) = tofu_tasks::message_builder::sniff_image_mime_from_bytes(&bytes) else {
-            return Resolution::Stale;
+            return Resolution::Corrupt {
+                cause: Corrupt::ContentMismatch,
+            };
         };
         if projection["mimeType"] != mime {
-            return Resolution::Stale;
+            return Resolution::Corrupt {
+                cause: Corrupt::ContentMismatch,
+            };
         }
         Resolution::Ready(MessageImage::verified(reference.clone(), mime, bytes))
     }
@@ -269,7 +555,9 @@ impl OwnedAttachmentProvider<'_> {
     fn resolve_image(&self, _reference: &ImageReference) -> Resolution<MessageImage> {
         // A host that cannot read owned sources at all is a capability gap, not
         // a stale reference: keep it fatal instead of silently sending nothing.
-        Resolution::Fatal("The current execution host cannot read owned images")
+        Resolution::Fatal {
+            reason: Fatal::HostCannotRead,
+        }
     }
 
     #[cfg(unix)]
@@ -278,39 +566,74 @@ impl OwnedAttachmentProvider<'_> {
         reference: &VideoReference,
         inline_budget: &mut u64,
     ) -> Resolution<MessageVideo> {
-        const INLINE_LIMIT: &str = "The submitted videos exceed the Gemini inline request limit";
         let id = reference.attachment_id();
-        let Some(record) = self.retained_record(id) else {
-            return Resolution::Stale;
+        let record = match self.retained_record(id) {
+            RetainedRecord::Ready(record) => record,
+            RetainedRecord::Gone => {
+                return Resolution::Stale {
+                    cause: Stale::NotRetained,
+                }
+            }
+            RetainedRecord::Unavailable => {
+                return Resolution::Fatal {
+                    reason: Fatal::MetadataUnavailable,
+                }
+            }
+            RetainedRecord::ForeignOwner => {
+                return Resolution::Fatal {
+                    reason: Fatal::ForeignOwner,
+                }
+            }
         };
         let Some(projection) = video_projection(id, &record) else {
-            return Resolution::Stale;
+            return Resolution::Stale {
+                cause: Stale::NotRetained,
+            };
         };
         if VideoReference::from_projection(&projection).as_ref() != Some(reference) {
-            return Resolution::Stale;
+            return Resolution::Stale {
+                cause: Stale::ReferenceDrift,
+            };
         }
         let Some(size) = projection["sizeBytes"].as_u64() else {
-            return Resolution::Stale;
+            return Resolution::Stale {
+                cause: Stale::NotRetained,
+            };
         };
-        let Some(encoded_size) = size.div_ceil(3).checked_mul(4) else {
-            return Resolution::Fatal(INLINE_LIMIT);
-        };
-        let Some(remaining) = (*inline_budget).checked_sub(encoded_size) else {
-            return Resolution::Fatal(INLINE_LIMIT);
-        };
-        *inline_budget = remaining;
-        let Some(bytes) = self.read_verified_source(&record, size, reference.digest()) else {
-            return Resolution::Stale;
+        let bytes = match self.read_verified_source(&record, size, reference.digest()) {
+            Resolution::Ready(bytes) => bytes,
+            Resolution::Stale { cause } => return Resolution::Stale { cause },
+            Resolution::Corrupt { cause } => return Resolution::Corrupt { cause },
+            Resolution::Fatal { reason } => return Resolution::Fatal { reason },
         };
         let Some(mime) = projection["mimeType"].as_str() else {
-            return Resolution::Stale;
+            return Resolution::Stale {
+                cause: Stale::NotRetained,
+            };
         };
         let Some(container) = video_container_for_mime(mime) else {
-            return Resolution::Stale;
+            return Resolution::Stale {
+                cause: Stale::NotRetained,
+            };
         };
         if sniff_video_container(&bytes) != Some(container) {
-            return Resolution::Stale;
+            return Resolution::Corrupt {
+                cause: Corrupt::ContentMismatch,
+            };
         }
+        // Charge the inline budget only for a video that will actually be sent,
+        // so a skipped one never starves the next.
+        let Some(encoded_size) = size.div_ceil(3).checked_mul(4) else {
+            return Resolution::Fatal {
+                reason: Fatal::InlineBudget,
+            };
+        };
+        let Some(remaining) = (*inline_budget).checked_sub(encoded_size) else {
+            return Resolution::Fatal {
+                reason: Fatal::InlineBudget,
+            };
+        };
+        *inline_budget = remaining;
         Resolution::Ready(MessageVideo::verified(
             reference.clone(),
             mime.into(),
@@ -324,8 +647,48 @@ impl OwnedAttachmentProvider<'_> {
         _reference: &VideoReference,
         _inline_budget: &mut u64,
     ) -> Resolution<MessageVideo> {
-        Resolution::Fatal("The current execution host cannot read owned videos")
+        Resolution::Fatal {
+            reason: Fatal::HostCannotRead,
+        }
     }
+}
+
+/// Compare one source file with the retained size and digest, keeping an
+/// integrity fault apart from an unreadable file.
+#[cfg(unix)]
+fn verify_source_file(file: std::fs::File, size: u64, digest: &str) -> Resolution<Vec<u8>> {
+    let Ok(metadata) = file.metadata() else {
+        return Resolution::Stale {
+            cause: Stale::SourceMissing,
+        };
+    };
+    let actual_size = metadata.len();
+    let mut bytes = Vec::new();
+    if file
+        .take(size.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Resolution::Stale {
+            cause: Stale::SourceMissing,
+        };
+    }
+    let actual_digest = format!("{:x}", Sha256::digest(&bytes));
+    if actual_size != size
+        || u64::try_from(bytes.len()).ok() != Some(size)
+        || actual_digest != digest
+    {
+        return Resolution::Corrupt {
+            cause: Corrupt::DigestMismatch {
+                expected_digest: digest.to_owned(),
+                expected_size: size,
+                actual_digest,
+                actual_size,
+                hashed_bytes: bytes.len() as u64,
+            },
+        };
+    }
+    Resolution::Ready(bytes)
 }
 
 #[cfg(unix)]
@@ -393,43 +756,76 @@ mod hydration_tests {
         MessageImage::verified(reference.clone(), "image/png", PNG.to_vec())
     }
 
-    fn verified_video(reference: &VideoReference) -> MessageVideo {
-        MessageVideo::verified(reference.clone(), "video/mp4".into(), b"ftyp".to_vec())
-    }
-
     fn message_with_images(images: Vec<ImageReference>) -> Vec<Arc<Message>> {
         let mut message = Message::text(Role::User, "look at these images");
         message.images = images.into_iter().map(MessageImage::Reference).collect();
         vec![Arc::new(message)]
     }
 
-    /// A stale reference in the history must not settle the whole Turn: the
-    /// verified sibling is still sent, and the drop is visible in the request.
+    fn message_with_videos(videos: Vec<VideoReference>) -> Vec<Arc<Message>> {
+        let mut message = Message::text(Role::User, "look at this clip");
+        message.videos = videos.into_iter().map(MessageVideo::Reference).collect();
+        vec![Arc::new(message)]
+    }
+
+    /// Hydrate with every image resolving to `image` and every video to `video`.
+    fn hydrate_with(
+        messages: &mut [Arc<Message>],
+        image: impl FnMut(&ImageReference) -> Resolution<MessageImage>,
+        video: impl FnMut(&VideoReference, &mut u64) -> Resolution<MessageVideo>,
+    ) -> Result<Vec<DroppedAttachment>, ProviderOutcome> {
+        hydrate_messages(messages, &CancelToken::new(), image, video)
+    }
+
+    fn skip(cause: Skip) -> Resolution<MessageImage> {
+        match cause {
+            Skip::Stale(cause) => Resolution::Stale { cause },
+            Skip::Corrupt(cause) => Resolution::Corrupt { cause },
+        }
+    }
+
+    fn digest_mismatch() -> Corrupt {
+        Corrupt::DigestMismatch {
+            expected_digest: "b".repeat(64),
+            expected_size: 4,
+            actual_digest: "d".repeat(64),
+            actual_size: 9,
+            hashed_bytes: 5,
+        }
+    }
+
+    // ---- stale references: skipped, each with truthful wording -------------
+
+    /// A row the owner no longer retains must not settle the whole Turn: the
+    /// verified sibling is still sent and the skip is visible in the request.
     #[test]
-    fn a_dangling_image_is_skipped_and_the_good_image_still_reaches_the_wire() {
+    fn a_stale_row_is_skipped_and_the_good_image_still_reaches_the_wire() {
         let good = image_reference("good-image");
         let stale = image_reference("stale-image");
         let mut messages = message_with_images(vec![stale.clone(), good.clone()]);
-        let cancel = CancelToken::new();
-        let dropped = hydrate_messages(
+        let dropped = hydrate_with(
             &mut messages,
-            &cancel,
             |reference| {
                 if reference == &good {
                     Resolution::Ready(verified_image(reference))
                 } else {
-                    Resolution::Stale
+                    Resolution::Stale {
+                        cause: Stale::NotRetained,
+                    }
                 }
             },
-            |_reference, _budget| Resolution::Stale,
+            |_reference, _budget| Resolution::Stale {
+                cause: Stale::NotRetained,
+            },
         )
-        .expect("a dangling image must not settle the Turn as internal");
+        .expect("a stale image must not settle the Turn as internal");
         assert_eq!(
             dropped,
             vec![DroppedAttachment {
-                kind: "image",
+                kind: MediaKind::Image,
                 attachment_id: stale.attachment_id().to_owned(),
                 message_index: 0,
+                cause: Skip::Stale(Stale::NotRetained),
             }]
         );
         let message = &messages[0];
@@ -444,8 +840,10 @@ mod hydration_tests {
             "the surviving image must carry verified bytes"
         );
         assert!(
-            message.content.contains("stale-image") && message.content.contains("was not sent"),
-            "the skip must be visible in the hydrated request: {}",
+            message
+                .content
+                .contains("[tofu: image attachment stale-image is no longer available in the owner's Knowledge sources and was not sent]"),
+            "the skip must be visible and truthfully worded in the hydrated request: {}",
             message.content
         );
         assert!(
@@ -453,23 +851,69 @@ mod hydration_tests {
             "a delivered image must not be marked as dropped: {}",
             message.content
         );
+        assert!(
+            dropped[0]
+                .log_line()
+                .starts_with("tofu-engine serve: warning: dropped image attachment stale-image"),
+            "absence is a warning naming the id: {}",
+            dropped[0].log_line()
+        );
     }
 
-    /// Defined behaviour when every attachment is dangling: proceed with none,
-    /// still no `internal`, and every missing id is recorded.
+    /// A row rewritten under the same id is a different cause than absence, and
+    /// the marker must say so.
     #[test]
-    fn a_request_whose_every_image_is_dangling_proceeds_with_no_image() {
-        let first = image_reference("gone-one");
-        let second = image_reference("gone-two");
-        let mut messages = message_with_images(vec![first.clone(), second.clone()]);
-        let cancel = CancelToken::new();
-        let dropped = hydrate_messages(
+    fn a_reference_drift_is_skipped_with_its_own_wording() {
+        let mut messages = message_with_images(vec![image_reference("drifted-image")]);
+        let dropped = hydrate_with(
             &mut messages,
-            &cancel,
-            |_reference| Resolution::Stale,
-            |_reference, _budget| Resolution::Stale,
+            |_reference| Resolution::Stale {
+                cause: Stale::ReferenceDrift,
+            },
+            |_reference, _budget| unreachable!("no videos"),
         )
-        .expect("an all-dangling request must not settle the Turn as internal");
+        .expect("reference drift must not settle the Turn as internal");
+        assert_eq!(
+            messages[0].content,
+            "look at these images\n\n[tofu: image attachment drifted-image no longer matches the reference the Turn retained and was not sent]"
+        );
+        assert!(!dropped[0].log_line().contains("no longer available"));
+    }
+
+    /// The row survives but its source file is gone: skipped, and named as such.
+    #[test]
+    fn a_missing_source_file_is_skipped_with_its_own_wording() {
+        let mut messages = message_with_images(vec![image_reference("sourceless-image")]);
+        hydrate_with(
+            &mut messages,
+            |_reference| Resolution::Stale {
+                cause: Stale::SourceMissing,
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect("a missing source file must not settle the Turn as internal");
+        assert_eq!(
+            messages[0].content,
+            "look at these images\n\n[tofu: image attachment sourceless-image source file is gone from the owner's Knowledge sources and was not sent]"
+        );
+    }
+
+    /// Defined behaviour when every attachment is stale: proceed with none,
+    /// still no `internal`, and every stale id is recorded.
+    #[test]
+    fn a_request_whose_every_image_is_stale_proceeds_with_no_image() {
+        let mut messages = message_with_images(vec![
+            image_reference("gone-one"),
+            image_reference("gone-two"),
+        ]);
+        let dropped = hydrate_with(
+            &mut messages,
+            |_reference| Resolution::Stale {
+                cause: Stale::NotRetained,
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect("an all-stale request must not settle the Turn as internal");
         assert_eq!(
             dropped
                 .iter()
@@ -477,53 +921,215 @@ mod hydration_tests {
                 .collect::<Vec<_>>(),
             vec!["gone-one", "gone-two"]
         );
-        let message = &messages[0];
-        assert!(message.images.is_empty());
-        assert!(message.videos.is_empty());
+        assert!(messages[0].images.is_empty());
+        assert!(messages[0].videos.is_empty());
         assert!(
-            message.content.contains("gone-one") && message.content.contains("gone-two"),
-            "every dropped id must be named in the hydrated request: {}",
-            message.content
+            messages[0].content.contains("gone-one") && messages[0].content.contains("gone-two"),
+            "every skipped id must be named in the hydrated request: {}",
+            messages[0].content
         );
     }
 
     /// The same stale branch exists for videos in this hydration path.
     #[test]
-    fn a_dangling_video_is_skipped_like_a_dangling_image() {
-        let stale = video_reference("stale-video");
-        let mut message = Message::text(Role::User, "look at this clip");
-        message.videos = vec![MessageVideo::Reference(stale.clone())];
-        let mut messages = vec![Arc::new(message)];
-        let cancel = CancelToken::new();
-        let dropped = hydrate_messages(
+    fn a_stale_video_is_skipped_like_a_stale_image() {
+        let mut messages = message_with_videos(vec![video_reference("stale-video")]);
+        let dropped = hydrate_with(
             &mut messages,
-            &cancel,
-            |_reference| Resolution::Stale,
-            |_reference, _budget| Resolution::Stale,
+            |_reference| unreachable!("no images"),
+            |_reference, _budget| Resolution::Stale {
+                cause: Stale::NotRetained,
+            },
         )
-        .expect("a dangling video must not settle the Turn as internal");
+        .expect("a stale video must not settle the Turn as internal");
         assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].kind, "video");
+        assert_eq!(dropped[0].kind, MediaKind::Video);
         assert_eq!(dropped[0].attachment_id, "stale-video");
         assert!(messages[0].videos.is_empty());
-        assert!(messages[0].content.contains("stale-video"));
+        assert!(messages[0].content.contains("video attachment stale-video"));
+    }
+
+    // ---- corrupt bytes: skipped, reported as an integrity fault ------------
+
+    /// Verified-then-changed bytes are not absence: the Turn proceeds, but the
+    /// marker and the log both call it a verification failure and the log names
+    /// the expected and observed digests.
+    #[test]
+    fn corrupt_bytes_are_skipped_and_reported_as_an_integrity_fault() {
+        let mut messages = message_with_images(vec![image_reference("rotten-image")]);
+        let dropped = hydrate_with(
+            &mut messages,
+            |_reference| Resolution::Corrupt {
+                cause: digest_mismatch(),
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect("corrupt bytes must not settle the Turn as internal");
+        assert_eq!(
+            messages[0].content,
+            "look at these images\n\n[tofu: image attachment rotten-image failed verification (digest mismatch) and was not sent]"
+        );
+        let log = dropped[0].log_line();
+        assert!(
+            log.starts_with("tofu-engine serve: error: dropped image attachment rotten-image"),
+            "an integrity fault is an error, not a warning: {log}"
+        );
+        assert!(
+            log.contains(&format!(
+                "expected sha256 {} / 4 bytes, got sha256 {} over the first 5 bytes of a 9 byte file",
+                "b".repeat(64),
+                "d".repeat(64)
+            )),
+            "the log must name both digests and say how much was hashed: {log}"
+        );
+        assert!(
+            !log.contains("no longer available"),
+            "corruption must never be reported as absence: {log}"
+        );
+    }
+
+    /// Bytes that are not the media type the row claims are also an integrity
+    /// fault, not absence.
+    #[test]
+    fn mismatched_content_is_skipped_and_not_called_absent() {
+        let mut messages = message_with_videos(vec![video_reference("not-a-video")]);
+        let dropped = hydrate_with(
+            &mut messages,
+            |_reference| unreachable!("no images"),
+            |_reference, _budget| Resolution::Corrupt {
+                cause: Corrupt::ContentMismatch,
+            },
+        )
+        .expect("a content mismatch must not settle the Turn as internal");
+        assert_eq!(
+            messages[0].content,
+            "look at this clip\n\n[tofu: video attachment not-a-video failed verification (content mismatch) and was not sent]"
+        );
+        assert!(!dropped[0].log_line().contains("no longer available"));
+    }
+
+    /// Every cause must describe itself; only real absence may say "no longer
+    /// available", and only integrity faults may say "error".
+    #[test]
+    fn each_cause_describes_itself_truthfully() {
+        let causes = [
+            Skip::Stale(Stale::NotRetained),
+            Skip::Stale(Stale::ReferenceDrift),
+            Skip::Stale(Stale::SourceMissing),
+            Skip::Corrupt(digest_mismatch()),
+            Skip::Corrupt(Corrupt::ContentMismatch),
+        ];
+        let mut phrases = Vec::new();
+        for cause in &causes {
+            let entry = DroppedAttachment {
+                kind: MediaKind::Image,
+                attachment_id: "att-1".into(),
+                message_index: 0,
+                cause: cause.clone(),
+            };
+            let absent = cause.phrase().contains("no longer available");
+            assert_eq!(
+                absent,
+                matches!(cause, Skip::Stale(Stale::NotRetained)),
+                "only an unrereable row may be called absent: {cause:?}"
+            );
+            assert_eq!(
+                entry.log_line().contains(": error: "),
+                matches!(cause, Skip::Corrupt(_)),
+                "only integrity faults log at error level: {}",
+                entry.log_line()
+            );
+            assert!(
+                entry.marker().contains("attachment att-1")
+                    && entry.marker().contains("was not sent"),
+                "every marker names the attachment and states it was not sent: {}",
+                entry.marker()
+            );
+            phrases.push(cause.phrase());
+        }
+        let mut distinct = phrases.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            phrases.len(),
+            "causes must not share wording: {phrases:?}"
+        );
+    }
+
+    // ---- fatal reasons: the Turn must still settle ---------------------------
+
+    /// An owner-identity invariant breach is not staleness: it must abort.
+    #[test]
+    fn a_foreign_owner_still_settles_the_turn() {
+        let mut messages = message_with_images(vec![image_reference("other-owners-image")]);
+        let outcome = hydrate_with(
+            &mut messages,
+            |_reference| Resolution::Fatal {
+                reason: Fatal::ForeignOwner,
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect_err("an owner-identity breach must settle the Turn");
+        assert_eq!(
+            outcome,
+            ProviderOutcome::Internal {
+                detail: "A submitted image is no longer available in the owner's Knowledge sources"
+                    .into(),
+            },
+            "the settlement detail must stay the pre-skip one"
+        );
+    }
+
+    /// An unanswerable metadata query is a transport fault a later attempt may
+    /// answer, not absence: it must abort rather than look permanent.
+    #[test]
+    fn an_unanswerable_metadata_query_still_settles_the_turn() {
+        let mut images = message_with_images(vec![image_reference("image-1")]);
+        let outcome = hydrate_with(
+            &mut images,
+            |_reference| Resolution::Fatal {
+                reason: Fatal::MetadataUnavailable,
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect_err("an unanswerable metadata query must settle the Turn");
+        assert_eq!(
+            outcome,
+            ProviderOutcome::Internal {
+                detail: "A submitted image is no longer available in the owner's Knowledge sources"
+                    .into(),
+            }
+        );
+
+        let mut videos = message_with_videos(vec![video_reference("video-1")]);
+        let outcome = hydrate_with(
+            &mut videos,
+            |_reference| unreachable!("no images"),
+            |_reference, _budget| Resolution::Fatal {
+                reason: Fatal::MetadataUnavailable,
+            },
+        )
+        .expect_err("an unanswerable metadata query must settle the Turn");
+        assert_eq!(
+            outcome,
+            ProviderOutcome::Internal {
+                detail: "A submitted video is no longer available in the owner's Knowledge sources"
+                    .into(),
+            }
+        );
     }
 
     /// A video that is present but cannot fit the provider inline budget is not
     /// staleness: the request genuinely cannot be carried, so it stays fatal.
     #[test]
     fn a_video_that_cannot_fit_the_inline_budget_still_settles_the_turn() {
-        let video = video_reference("huge-video");
-        let mut message = Message::text(Role::User, "look at this clip");
-        message.videos = vec![MessageVideo::Reference(video.clone())];
-        let mut messages = vec![Arc::new(message)];
-        let cancel = CancelToken::new();
-        let outcome = hydrate_messages(
+        let mut messages = message_with_videos(vec![video_reference("huge-video")]);
+        let outcome = hydrate_with(
             &mut messages,
-            &cancel,
-            |_reference| Resolution::Stale,
-            |_reference, _budget| {
-                Resolution::Fatal("The submitted videos exceed the Gemini inline request limit")
+            |_reference| unreachable!("no images"),
+            |_reference, _budget| Resolution::Fatal {
+                reason: Fatal::InlineBudget,
             },
         )
         .expect_err("an inline-budget refusal must still settle the Turn");
@@ -535,56 +1141,73 @@ mod hydration_tests {
         );
     }
 
-    /// Hydration works on copies: the session history that shares these `Arc`s
-    /// must keep its references, so a retried or re-hydrated request cannot
-    /// accumulate markers or lose the media it still holds.
+    /// A host that cannot read owned sources is a capability gap, not staleness.
     #[test]
-    fn hydration_leaves_the_shared_history_untouched() {
-        let stale = image_reference("stale-image");
-        let mut messages = message_with_images(vec![stale.clone()]);
-        let history = messages[0].clone();
-        let cancel = CancelToken::new();
-        hydrate_messages(
-            &mut messages,
-            &cancel,
-            |_reference| Resolution::Stale,
-            |_reference, _budget| Resolution::Stale,
+    fn a_host_that_cannot_read_sources_still_settles_the_turn() {
+        let mut images = message_with_images(vec![image_reference("image-1")]);
+        let outcome = hydrate_with(
+            &mut images,
+            |_reference| Resolution::Fatal {
+                reason: Fatal::HostCannotRead,
+            },
+            |_reference, _budget| unreachable!("no videos"),
         )
-        .expect("a dangling image must not settle the Turn");
-        assert!(messages[0].images.is_empty());
-        assert_eq!(history.images.len(), 1);
-        assert_eq!(history.images[0].reference(), &stale);
-        assert_eq!(history.content, "look at these images");
+        .expect_err("a host capability gap must settle the Turn");
+        assert_eq!(
+            outcome,
+            ProviderOutcome::Internal {
+                detail: "The current execution host cannot read owned images".into(),
+            }
+        );
+
+        let mut videos = message_with_videos(vec![video_reference("video-1")]);
+        let outcome = hydrate_with(
+            &mut videos,
+            |_reference| unreachable!("no images"),
+            |_reference, _budget| Resolution::Fatal {
+                reason: Fatal::HostCannotRead,
+            },
+        )
+        .expect_err("a host capability gap must settle the Turn");
+        assert_eq!(
+            outcome,
+            ProviderOutcome::Internal {
+                detail: "The current execution host cannot read owned videos".into(),
+            }
+        );
     }
 
-    /// Video budget accounting stays exact: a dropped video consumes none.
+    // ---- invariants of the hydration loop itself ----------------------------
+
+    /// A skipped video must not starve the next one of inline budget.
     #[test]
-    fn a_dropped_video_leaves_the_inline_budget_untouched() {
-        let stale = video_reference("stale-video");
+    fn a_skipped_video_leaves_the_inline_budget_untouched() {
+        let skipped = video_reference("skipped-video");
         let good = video_reference("good-video");
-        let mut message = Message::text(Role::User, "two clips");
-        message.videos = vec![
-            MessageVideo::Reference(stale),
-            MessageVideo::Reference(good.clone()),
-        ];
-        let mut messages = vec![Arc::new(message)];
-        let cancel = CancelToken::new();
+        let mut messages = message_with_videos(vec![skipped, good.clone()]);
         let mut budgets = Vec::new();
-        let dropped = hydrate_messages(
+        let dropped = hydrate_with(
             &mut messages,
-            &cancel,
-            |_reference| Resolution::Stale,
+            |_reference| unreachable!("no images"),
             |reference, budget| {
                 budgets.push(*budget);
                 if reference == &good {
                     *budget -= 1;
-                    Resolution::Ready(verified_video(reference))
+                }
+                if reference == &good {
+                    Resolution::Ready(MessageVideo::verified(
+                        reference.clone(),
+                        "video/mp4".into(),
+                        b"ftyp".to_vec(),
+                    ))
                 } else {
-                    Resolution::Stale
+                    Resolution::Stale {
+                        cause: Stale::NotRetained,
+                    }
                 }
             },
         )
-        .expect("one stale video must not settle the Turn");
+        .expect("a skipped video must not settle the Turn");
         assert_eq!(dropped.len(), 1);
         assert_eq!(
             budgets,
@@ -595,5 +1218,80 @@ mod hydration_tests {
         );
         assert_eq!(messages[0].videos.len(), 1);
         assert_eq!(messages[0].videos[0].reference(), &good);
+    }
+
+    /// Hydration works on copies: the session history that shares these `Arc`s
+    /// must keep its references, so a retried or re-hydrated request cannot
+    /// accumulate markers or lose the media it still holds.
+    #[test]
+    fn hydration_leaves_the_shared_history_untouched() {
+        let stale = image_reference("stale-image");
+        let mut messages = message_with_images(vec![stale.clone()]);
+        let history = messages[0].clone();
+        hydrate_with(
+            &mut messages,
+            |_reference| Resolution::Stale {
+                cause: Stale::NotRetained,
+            },
+            |_reference, _budget| unreachable!("no videos"),
+        )
+        .expect("a stale image must not settle the Turn");
+        assert!(messages[0].images.is_empty());
+        assert_eq!(history.images.len(), 1);
+        assert_eq!(history.images[0].reference(), &stale);
+        assert_eq!(history.content, "look at these images");
+    }
+
+    /// The on-disk split itself: an unopenable file is stale, a file whose bytes
+    /// disagree with the retained size/digest is corrupt (and says how).
+    #[test]
+    fn byte_verification_separates_a_short_file_from_a_wrong_digest() {
+        let path = std::env::temp_dir().join(format!(
+            "tofu-attachment-verify-{}-{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, b"not-the-retained-bytes")
+            .expect("a scratch file under the test temp dir");
+        let file = std::fs::File::open(&path).expect("the scratch file reopens");
+
+        let resolution = verify_source_file(file, 4, &"b".repeat(64));
+        std::fs::remove_file(&path).ok();
+
+        let Resolution::Corrupt {
+            cause:
+                Corrupt::DigestMismatch {
+                    expected_size,
+                    actual_size,
+                    actual_digest,
+                    hashed_bytes,
+                    ..
+                },
+        } = resolution
+        else {
+            panic!("changed bytes must be corrupt, not absent");
+        };
+        assert_eq!(expected_size, 4);
+        assert_eq!(actual_size, b"not-the-retained-bytes".len() as u64);
+        assert_eq!(hashed_bytes, 5, "one byte past the retained size");
+        assert_eq!(actual_digest, format!("{:x}", Sha256::digest(b"not-t")));
+    }
+
+    /// The skip type maps back to the resolution it came from, so a resolver can
+    /// be scripted with the same vocabulary the loop reports.
+    #[test]
+    fn a_scripted_skip_survives_the_resolution_boundary() {
+        assert!(matches!(
+            skip(Skip::Stale(Stale::ReferenceDrift)),
+            Resolution::Stale {
+                cause: Stale::ReferenceDrift
+            }
+        ));
+        assert!(matches!(
+            skip(Skip::Corrupt(Corrupt::ContentMismatch)),
+            Resolution::Corrupt {
+                cause: Corrupt::ContentMismatch
+            }
+        ));
     }
 }

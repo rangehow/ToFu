@@ -34,6 +34,7 @@ pub mod http_client;
 pub mod login_url;
 pub mod manager_cmd;
 pub mod prepare;
+pub mod project_memory;
 pub mod python_wheels;
 pub mod runtime_repair;
 pub mod support_bundle;
@@ -221,6 +222,7 @@ Core commands:
   healthcheck          Project checkout audit or live `--runtime` health probe
   bootstrap            Foreground native server launcher with SIGKILL watchdog & status page
   install <ACTION>     Native source installer & bounded execution tooling (source|exec)
+  project-memory       Manage portable repo-native .tofu/memory/ (status|list|check|export|import|init-agents-link|mcp)
   status-page          Loopback-only bootstrap SSE status page and API configuration form
   version              Print Tofu version and compiled Rust binary inventory
 
@@ -273,6 +275,7 @@ pub fn run(args: &[String]) -> i32 {
         "healthcheck" => healthcheck::run(rest),
         "bootstrap" => bootstrap::run(rest),
         "install" => bootstrap_install::run_cli(rest),
+        "project-memory" => project_memory::run(rest),
         "repair" => runtime_repair::run_cli(rest),
         "status-page" => bootstrap_status::run_cli(rest),
         other => {

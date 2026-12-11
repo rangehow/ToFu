@@ -1760,6 +1760,19 @@ impl ProductionToolPort {
                 "merge_memories" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_merge_memories(ctx, &args, cancel)
                 }),
+                "project_memory" => {
+                    let allow_write = self.session_role != SessionRole::TaskWorkerL2
+                        && self.session_role != SessionRole::Watchdog;
+                    self.run_storage_tool(call, |ctx| {
+                        storage_tools::tool_project_memory(
+                            ctx,
+                            Some(self.workspace.as_path()),
+                            allow_write,
+                            &args,
+                            cancel,
+                        )
+                    })
+                }
                 "schedule_create" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_schedule_create(ctx, &args, cancel)
                 }),
@@ -1865,9 +1878,19 @@ impl ProductionToolPort {
                 "recall_span" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_recall_span(ctx, &args, cancel)
                 }),
-                "rule_board" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_rule_board(ctx, &args, cancel)
-                }),
+                "rule_board" => {
+                    let mirror = self.session_role.is_coordination_role()
+                        && self.session_role != SessionRole::Watchdog;
+                    self.run_storage_tool(call, |ctx| {
+                        storage_tools::tool_rule_board_with_workspace(
+                            ctx,
+                            Some(self.workspace.as_path()),
+                            mirror,
+                            &args,
+                            cancel,
+                        )
+                    })
+                }
                 // ── Coordinator, Global Router, Mailbox, Channel, Watchdog ───
                 "delegate_project_work"
                 | "get_project_workers"

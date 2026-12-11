@@ -219,7 +219,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
 
         // ── Owner-scoped storage tools (memory, schedule, swarm, artifacts, coordination) ──
         "search_memories" | "recall_memory" | "create_memory" | "save_memory" | "update_memory"
-        | "delete_memory" | "merge_memories" | "read_working_facts" | "record_working_fact"
+        | "delete_memory" | "merge_memories" | "project_memory" | "read_working_facts" | "record_working_fact"
         | "schedule_create" | "schedule_list"
         | "schedule_manage" | "timer_manage" | tofu_contracts::timer_management::CREATE_NAME
         | super::device_wait::NAME | super::coordinator_report::NAME | super::coordinator_board::NAME
@@ -698,6 +698,42 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
                 "value": {"type": "string"}
             },
             "required": ["op", "key"]
+        }),
+    );
+    map.insert(
+        "project_memory".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "list", "read", "record", "update", "supersede", "delete", "restore", "state", "rule", "sync"]
+                },
+                "id": {"type": "string"},
+                "target": {"type": "string"},
+                "kind": {"type": "string", "enum": ["decision", "lesson", "context", "digest"]},
+                "title": {"type": "string"},
+                "summary": {"type": "string"},
+                "body": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "related_paths": {"type": "array", "items": {"type": "string"}},
+                "supersedes_id": {"type": "string"},
+                "expected_revision": {"type": "integer", "minimum": 1},
+                "status": {"type": "string", "enum": ["active", "superseded", "disproved"]},
+                "reason": {"type": "string"},
+                "include_inactive": {"type": "boolean"},
+                "pending_only": {"type": "boolean"},
+                "trash": {"type": "boolean"},
+                "objective": {"type": "string"},
+                "active_focus": {"type": "array", "items": {"type": "string"}},
+                "open_threads": {"type": "array", "items": {"type": "string"}},
+                "blockers": {"type": "array", "items": {"type": "string"}},
+                "recent_milestones": {"type": "array", "items": {"type": "string"}},
+                "key": {"type": "string"},
+                "value": {"type": "string"},
+                "op": {"type": "string", "enum": ["set", "remove"]}
+            },
+            "required": ["action"]
         }),
     );
     map.insert(

@@ -69,6 +69,7 @@ mod coordination_mutations;
 mod coordination_read;
 mod dispatch_dag;
 mod history_and_continuity;
+mod memory;
 mod shared_files_handlers;
 
 pub(super) use brain::{brain_command, read_brain_projection};
@@ -116,6 +117,10 @@ use history_and_continuity::{
 use history_and_continuity::{
     progress_head_key, project_conv_decode_cursor, project_conv_encode_cursor,
     project_conv_scope_key,
+};
+use memory::{
+    handle_project_memory_export, handle_project_memory_get, handle_project_memory_import,
+    handle_project_memory_mutate, handle_project_memory_sync,
 };
 use shared_files_handlers::{
     canonical_abs_project_path, handle_coordination_responsibilities_control,
@@ -271,6 +276,10 @@ enum ProjectsRoute {
     CoordinationSharedFilesRefresh,
     CoordinationSharedFilesRegister,
     CoordinationBatches,
+    ProjectMemory,
+    ProjectMemorySync,
+    ProjectMemoryExport,
+    ProjectMemoryImport,
 }
 
 fn match_route(path: &str) -> Option<ProjectsRoute> {
@@ -340,6 +349,10 @@ fn match_route(path: &str) -> Option<ProjectsRoute> {
             Some(ProjectsRoute::CoordinationSharedFilesRegister)
         }
         "/api/v4/project/coordination/batches" => Some(ProjectsRoute::CoordinationBatches),
+        "/api/v4/project/memory" => Some(ProjectsRoute::ProjectMemory),
+        "/api/v4/project/memory/sync" => Some(ProjectsRoute::ProjectMemorySync),
+        "/api/v4/project/memory/export" => Some(ProjectsRoute::ProjectMemoryExport),
+        "/api/v4/project/memory/import" => Some(ProjectsRoute::ProjectMemoryImport),
         _ => None,
     }
 }
@@ -374,7 +387,10 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                         | "/api/v4/project/coordination/responsibilities/reconcile"
                         | "/api/v4/project/coordination/shared-files/read"
                         | "/api/v4/project/coordination/shared-files/refresh"
-                        | "/api/v4/project/coordination/shared-files/register",
+                        | "/api/v4/project/coordination/shared-files/register"
+                        | "/api/v4/project/memory"
+                        | "/api/v4/project/memory/sync"
+                        | "/api/v4/project/memory/import",
                 )
         )
 }
@@ -606,6 +622,32 @@ pub(crate) async fn handle(
             handle_coordination_batches(routes, method, path, query, headers, principal, request_id)
                 .await
         }
+        (&Method::GET | &Method::HEAD, ProjectsRoute::ProjectMemory) => Some(
+            handle_project_memory_get(routes, method, path, query, headers, principal, request_id)
+                .await,
+        ),
+        (&Method::POST, ProjectsRoute::ProjectMemory) => Some(
+            handle_project_memory_mutate(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await,
+        ),
+        (&Method::POST, ProjectsRoute::ProjectMemorySync) => Some(
+            handle_project_memory_sync(routes, method, path, headers, body, principal, request_id)
+                .await,
+        ),
+        (&Method::GET | &Method::HEAD, ProjectsRoute::ProjectMemoryExport) => Some(
+            handle_project_memory_export(
+                routes, method, path, query, headers, principal, request_id,
+            )
+            .await,
+        ),
+        (&Method::POST, ProjectsRoute::ProjectMemoryImport) => Some(
+            handle_project_memory_import(
+                routes, method, path, headers, body, principal, request_id,
+            )
+            .await,
+        ),
         _ => None,
     }
 }

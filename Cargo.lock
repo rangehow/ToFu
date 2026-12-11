@@ -3271,6 +3271,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-manager",
+ "tofu-memory",
  "webpki-roots 1.0.12",
 ]
 
@@ -3578,6 +3579,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "regex",
+ "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",

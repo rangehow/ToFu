@@ -81,7 +81,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-manager` | `certification`, `child`, `datapaths`, `envpolicy`, `execution_plan`, `fingerprint`, `flock`, `front_door`, … |
 | `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `health_probe`, `host`, … |
 | `tofu-media-studio` | `common`, `motion`, `slides` |
-| `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `redact`, `storage`, `working_facts` |
+| `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `project_memory`, `redact`, `storage`, `working_facts` |
 | `tofu-model-routing` | `candidate`, `catalog`, `controls`, `creator_identity`, `display_names`, `domain`, `envelope`, `error`, … |
 | `tofu-node` | `autostart`, `cli`, `commands`, `config`, `contract`, `host_identity`, `http`, `inventory`, … |
 | `tofu-oauth` | `account_usage`, `accounts`, `antigravity`, `cloaking`, `codex_native`, `error`, `flow_manager`, `json_util`, … |
@@ -99,6 +99,6 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-server` | `composition`, `config`, `dispatch_effects`, `engine`, `execution`, `execution_host`, `instance_lock`, `lifecycle`, … |
 | `tofu-sql-authority` | `attempt_event_metrics`, `backend`, `backup`, `codec`, `control`, `error`, `fastpath`, `faults`, … |
 | `tofu-storage-client` | `contract`, `policy`, `redaction`, `semantics`, `swarm_archive`, `trading_archive`, `trading_replay_job` |
-| `tofu-tasks` | `background`, `compaction_payload`, `external_runtime`, `message_builder`, `mode_identity`, `segments`, `snapshot_replay`, `wire_inspector` |
+| `tofu-tasks` | `background`, `compaction_payload`, `external_runtime`, `message_builder`, `mode_identity`, `segments`, `snapshot_replay`, `tool_display`, … |
 | `tofu-turn-lifecycle` | `commitments`, `continuation`, `deliverables`, `diagnostic`, `domain_batch2_ops`, `error`, `mailbox_progress_ops`, `progress`, … |
 | `tofu-xtask` | — |

@@ -84,6 +84,115 @@ pub struct HandoffSummary {
     pub covered_turn_ids: Vec<String>,
 }
 
+impl HandoffSummary {
+    /// Deterministically project repo-native `.tofu/memory/` (`STATE.md`, `RULES.md`, `INDEX.md`)
+    /// into a bounded portable handoff for Codex / OpenCode / Antigravity ACP sessions.
+    pub fn from_project_memory_dir(workspace: &std::path::Path) -> Option<Self> {
+        let mem_dir = workspace.join(".tofu").join("memory");
+        if !mem_dir.is_dir() {
+            return None;
+        }
+        let mut summary = Self::default();
+
+        if let Ok(state_md) = std::fs::read_to_string(mem_dir.join("STATE.md")) {
+            let body = strip_frontmatter(&state_md);
+            let mut section = "";
+            let mut obj_lines = Vec::new();
+            for line in body.lines() {
+                let t = line.trim();
+                if let Some(h) = t.strip_prefix("## ") {
+                    section = h.trim();
+                    continue;
+                }
+                if t.is_empty()
+                    || t.starts_with("# ")
+                    || matches!(t, "_Not set yet._" | "_None._" | "_None yet._")
+                {
+                    continue;
+                }
+                let bullet = t
+                    .strip_prefix("- ")
+                    .or_else(|| t.strip_prefix("* "))
+                    .map(str::trim);
+                match section {
+                    "Objective" => obj_lines.push(t.to_owned()),
+                    "Recent Milestones" => {
+                        if let Some(item) = bullet {
+                            summary.completed.push(item.to_owned());
+                        }
+                    }
+                    "Active Focus" | "Open Threads" => {
+                        if let Some(item) = bullet {
+                            summary.open_items.push(item.to_owned());
+                        }
+                    }
+                    "Blockers" => {
+                        if let Some(item) = bullet {
+                            summary.open_items.push(format!("Blocker: {item}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            summary.objective = obj_lines.join(" ");
+        }
+
+        if let Ok(rules_md) = std::fs::read_to_string(mem_dir.join("RULES.md")) {
+            let body = strip_frontmatter(&rules_md);
+            for line in body.lines() {
+                let t = line.trim();
+                if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        summary.constraints.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+
+        if let Ok(index_md) = std::fs::read_to_string(mem_dir.join("INDEX.md")) {
+            if !index_md.contains("_No active project memories recorded yet._") {
+                summary.evidence.push(
+                    "Full project memory directory: .tofu/memory/INDEX.md (read decisions/, lessons/, context/, digests/ on demand)".to_owned(),
+                );
+                for line in index_md.lines() {
+                    let t = line.trim();
+                    if let Some(item) = t.strip_prefix("- [") {
+                        summary.evidence.push(format!("[{item}"));
+                        if summary.evidence.len() >= 16 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_any = !summary.objective.is_empty()
+            || !summary.completed.is_empty()
+            || !summary.constraints.is_empty()
+            || !summary.open_items.is_empty()
+            || !summary.evidence.is_empty();
+        has_any.then_some(summary)
+    }
+}
+
+fn strip_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+    else {
+        return trimmed;
+    };
+    if let Some(pos) = rest.find("\n---\n") {
+        return &rest[pos + 5..];
+    }
+    if let Some(pos) = rest.find("\r\n---\r\n") {
+        return &rest[pos + 7..];
+    }
+    trimmed
+}
+
 pub fn render_handoff(summary: &HandoffSummary, max_chars: Option<usize>) -> String {
     let mut text = String::new();
     let mut push_section = |title: &str, rows: &[String]| {
@@ -327,5 +436,51 @@ pub fn build_handoff_record(
         covered_turn_ids,
         delivered_context_digest: projection.digest.clone(),
         created_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_summary_reads_repo_native_project_memory() {
+        let dir = std::env::temp_dir().join(format!("tofu-runtime-handoff-{}", std::process::id()));
+        let mem_dir = dir.join(".tofu").join("memory");
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        std::fs::write(
+            mem_dir.join("STATE.md"),
+            "---\nrevision: 1\n---\n\n## Objective\nMigrate ToFu cleanly to another host\n\n## Active Focus\n- Keep .tofu/memory/ self-contained\n\n## Open Threads\n- Verify MCP stdio server\n\n## Blockers\n- None\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mem_dir.join("RULES.md"),
+            "---\nrevision: 1\n---\n\n- `storage.authority` [owner-stated|locked]: Never reintroduce Python\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mem_dir.join("INDEX.md"),
+            "# Project Memory Index\n\n- [Repo-native Markdown authority](decisions/dec-1.md) (`dec-1`, owner-stated)\n",
+        )
+        .unwrap();
+
+        let handoff = HandoffSummary::from_project_memory_dir(&dir)
+            .expect("expected handoff summary from .tofu/memory/");
+        assert!(handoff.objective.contains("Migrate ToFu cleanly"));
+        assert!(handoff
+            .constraints
+            .iter()
+            .any(|c| c.contains("storage.authority")));
+        assert!(handoff
+            .open_items
+            .iter()
+            .any(|i| i.contains("Verify MCP stdio server")));
+        assert!(handoff.evidence.iter().any(|e| e.contains("dec-1")));
+
+        let rendered = render_handoff(&handoff, None);
+        assert!(rendered.contains("Migrate ToFu cleanly"));
+        assert!(rendered.contains("storage.authority"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

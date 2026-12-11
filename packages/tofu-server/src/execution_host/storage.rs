@@ -915,6 +915,29 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             .then_some(self.config.data_root.as_path());
         let workspace = self.workspace(task);
         let workspace_opt = workspace.is_dir().then_some(workspace.as_path());
+        if let (Some(client), Some(ws)) = (self.config.storage_client.as_deref(), workspace_opt) {
+            if matches!(
+                role_str,
+                Some(
+                    "project_coordinator_l1"
+                        | "l1"
+                        | "project_coordinator"
+                        | "attended_coordinator"
+                        | "attended_project_coordinator"
+                        | "global_router_l0"
+                        | "global_router"
+                        | "l0"
+                )
+            ) {
+                tofu_core_rs::engine::ledger_runtime::bootstrap_online_coordinator_memory(
+                    client,
+                    task.identity.owner_user_id,
+                    &task.identity.conversation_id,
+                    0,
+                    ws,
+                );
+            }
+        }
 
         if let Some(stable_ctx) = tofu_core_rs::engine::memory_index::build_stable_turn1_context(
             data_root,
@@ -982,6 +1005,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         }
         let provider = self.provider(task)?;
         let workspace = self.workspace(task);
+        let workspace_for_pm = workspace.clone();
         let mut tools = ProductionToolPort::new(
             workspace,
             task.identity.owner_user_id,
@@ -1126,11 +1150,17 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 // this host; each task holds only a lightweight scoped handle
                 // whose Drop never blocks or stops in-flight archival seals.
                 let summarizer = self.compaction_summarizer(task, client)?;
-                let worker = self.shared_compaction_pool(client).scoped_handle(
+                let mut worker = self.shared_compaction_pool(client).scoped_handle(
                     summarizer,
                     None,
                     config.clone(),
                 );
+                if role.is_coordination_role()
+                    && role != SessionRole::Watchdog
+                    && workspace_for_pm.is_dir()
+                {
+                    worker = worker.with_project_memory(workspace_for_pm);
+                }
                 (
                     Some(Arc::new(StorageLedgerPort::new(Arc::clone(client), config))
                         as Arc<dyn tofu_core_rs::engine::ports::ContextLedgerPort>),

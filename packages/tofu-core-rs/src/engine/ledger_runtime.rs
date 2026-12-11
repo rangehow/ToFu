@@ -22,15 +22,23 @@
 //! * a stale CAS (`StaleCasRejected`) drops an expired result; the main loop
 //!   already advanced the watermark.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_memory::project_memory::compaction::{
+    ArchiveSnapshotInput, CrystallizeReport, EpisodeCrystallizeInput, EraCrystallizeInput,
+};
+use tofu_memory::project_memory::{
+    compute_source_fingerprint, ActorClass, CreateMemoryRequest, EvidenceAnchor, MemoryKind,
+    ProjectMemoryStore, ReviewState, TrustClass, Visibility,
+};
 use tofu_storage_client::{StorageError, StorageV2Client};
 
 use super::cancel::CancelToken;
@@ -552,6 +560,13 @@ impl CompactionSummarizer for NoModelSummarizer {
 pub type CompactionEventObserver = dyn Fn(&str, Value) + Send + Sync;
 pub type CompactionEventHook = Arc<CompactionEventObserver>;
 
+/// Target workspace for online compaction -> `.tofu/memory/` crystallization.
+/// Only attached to Project Coordinator / Router sessions, never temporary L2 workers.
+#[derive(Clone, Debug)]
+pub struct ProjectMemoryCompactionTarget {
+    pub workspace: PathBuf,
+}
+
 struct CompactionJob {
     frame: LedgerFrame,
     ticket: Value,
@@ -559,6 +574,7 @@ struct CompactionJob {
     config: LedgerStorageConfig,
     summarizer: Arc<dyn CompactionSummarizer>,
     events: Option<CompactionEventHook>,
+    project_memory: Option<ProjectMemoryCompactionTarget>,
 }
 
 #[derive(Default)]
@@ -594,6 +610,21 @@ pub struct ScopedCompactionHandle {
     summarizer: Arc<dyn CompactionSummarizer>,
     events: Option<CompactionEventHook>,
     config: LedgerStorageConfig,
+    project_memory: Option<ProjectMemoryCompactionTarget>,
+}
+
+impl ScopedCompactionHandle {
+    /// Attach a workspace target so sealed Episodes and Eras crystallize into
+    /// `.tofu/memory/` asynchronously on the background compaction pool.
+    pub fn with_project_memory(self: Arc<Self>, workspace: PathBuf) -> Arc<ScopedCompactionHandle> {
+        Arc::new(ScopedCompactionHandle {
+            pool: Arc::clone(&self.pool),
+            summarizer: Arc::clone(&self.summarizer),
+            events: self.events.clone(),
+            config: self.config.clone(),
+            project_memory: Some(ProjectMemoryCompactionTarget { workspace }),
+        })
+    }
 }
 
 impl CompactionWorkerPort for ScopedCompactionHandle {
@@ -605,6 +636,7 @@ impl CompactionWorkerPort for ScopedCompactionHandle {
             self.config.clone(),
             Arc::clone(&self.summarizer),
             self.events.clone(),
+            self.project_memory.clone(),
         )
     }
 
@@ -616,6 +648,7 @@ impl CompactionWorkerPort for ScopedCompactionHandle {
             self.config.clone(),
             Arc::clone(&self.summarizer),
             self.events.clone(),
+            self.project_memory.clone(),
         )
     }
 }
@@ -644,6 +677,7 @@ impl ResidentCompactionWorker {
             summarizer,
             events,
             config,
+            project_memory: None,
         })
     }
 
@@ -715,6 +749,7 @@ impl ResidentCompactionWorker {
                                                 config: job.config.clone(),
                                                 summarizer: Arc::clone(&job.summarizer),
                                                 events: job.events.clone(),
+                                                project_memory: job.project_memory.clone(),
                                             },
                                         );
                                     }
@@ -730,6 +765,7 @@ impl ResidentCompactionWorker {
                                                 config: job.config.clone(),
                                                 summarizer: Arc::clone(&job.summarizer),
                                                 events: job.events.clone(),
+                                                project_memory: job.project_memory.clone(),
                                             },
                                         );
                                     }
@@ -773,6 +809,7 @@ impl ResidentCompactionWorker {
         config: LedgerStorageConfig,
         summarizer: Arc<dyn CompactionSummarizer>,
         events: Option<CompactionEventHook>,
+        project_memory: Option<ProjectMemoryCompactionTarget>,
     ) -> bool {
         try_enqueue_on(
             &self.sender,
@@ -785,6 +822,7 @@ impl ResidentCompactionWorker {
                 config,
                 summarizer,
                 events,
+                project_memory,
             },
         )
     }
@@ -854,6 +892,7 @@ impl CompactionWorkerPort for ResidentCompactionWorker {
             self.config.clone(),
             Arc::clone(&self.default_summarizer),
             self.default_events.clone(),
+            None,
         )
     }
 
@@ -865,6 +904,7 @@ impl CompactionWorkerPort for ResidentCompactionWorker {
             self.config.clone(),
             Arc::clone(&self.default_summarizer),
             self.default_events.clone(),
+            None,
         )
     }
 }
@@ -1000,6 +1040,7 @@ fn run_episode_job(
         json!([covered.0, covered.1]),
     );
     seal.insert("created_at_ms".to_owned(), json!(now_ms()));
+    let episode_payload_for_memory = payload.clone();
     if let Some(payload) = payload {
         seal.insert("episode_payload".to_owned(), payload);
     } else {
@@ -1015,6 +1056,31 @@ fn run_episode_job(
     );
     match storage.seal_episode(&seal, &command_id) {
         Ok(reply) => {
+            if let (Some(target), Some(ep_json)) =
+                (&job.project_memory, &episode_payload_for_memory)
+            {
+                let episode_id = reply.get("episode_id").and_then(Value::as_u64).unwrap_or(0);
+                let input = EpisodeCrystallizeInput {
+                    conversation_id: job.frame.conversation_id.clone(),
+                    episode_id,
+                    covered_seq_range: [covered.0, covered.1],
+                    objective_narrative: ep_json
+                        .get("objective_narrative")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    pinned_decisions: string_list(ep_json.get("pinned_decisions")),
+                    rejected_alternatives: string_list(ep_json.get("rejected_alternatives")),
+                    touched_files_and_symbols: string_list(
+                        ep_json.get("touched_files_and_symbols"),
+                    ),
+                    unresolved_threads: string_list(ep_json.get("unresolved_threads")),
+                    anchor_terms: string_list(ep_json.get("anchor_terms")),
+                };
+                // Fail-soft: compaction seal already committed durably; project memory
+                // distillation runs best-effort on the same background thread.
+                let _ = ProjectMemoryStore::new(&target.workspace).crystallize_episode(&input);
+            }
             if let Some(hook) = events {
                 hook(
                     "compaction",
@@ -1137,6 +1203,7 @@ fn run_era_job(
         json!([covered.0, covered.1]),
     );
     seal.insert("created_at_ms".to_owned(), json!(now_ms()));
+    let era_payload_for_memory = payload.clone();
     if let Some(payload) = payload {
         seal.insert("era_payload".to_owned(), payload);
     } else {
@@ -1152,6 +1219,27 @@ fn run_era_job(
     );
     match storage.seal_era(&seal, &command_id) {
         Ok(reply) => {
+            if let (Some(target), Some(era_json)) = (&job.project_memory, &era_payload_for_memory) {
+                let era_id = reply.get("era_id").and_then(Value::as_u64).unwrap_or(0);
+                let covered_seq_range = [
+                    episodes.first().map(|e| e.covered_seq_range.0).unwrap_or(0),
+                    episodes.last().map(|e| e.covered_seq_range.1).unwrap_or(0),
+                ];
+                let input = EraCrystallizeInput {
+                    conversation_id: job.frame.conversation_id.clone(),
+                    era_id,
+                    covered_episode_range: [covered.0, covered.1],
+                    covered_seq_range,
+                    macro_summary: era_json
+                        .get("macro_summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    global_milestones: string_list(era_json.get("global_milestones")),
+                    anchor_terms: string_list(era_json.get("anchor_terms")),
+                };
+                let _ = ProjectMemoryStore::new(&target.workspace).crystallize_era(&input);
+            }
             if let Some(hook) = events {
                 hook(
                     "compaction",
@@ -1211,4 +1299,272 @@ fn now_ms() -> u64 {
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(1)
         .max(1)
+}
+
+// ── Online Coordinator Ledger <-> `.tofu/memory/` Sync & Cold-Start Bootstrap ─
+
+/// Synchronize an already-running (or historical) Coordinator conversation's
+/// sealed Episodes, Eras, RuleBoard, and legacy flat `.tofu/memories/*.md` into
+/// `<workspace>/.tofu/memory/`.
+///
+/// Uses incremental `turn.compaction.load_slice(kind="archive_snapshot")` on
+/// TofuDB, gracefully falling back to `compaction_archive.list` on SQLite or
+/// older authorities. Also seeds standing rules from `.tofu/memory/RULES.md`
+/// into a fresh conversation whose `RuleBoard` is still empty.
+pub fn sync_project_memory_from_ledger(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    frame_id: u64,
+    workspace: &Path,
+) -> Result<CrystallizeReport, String> {
+    let store = ProjectMemoryStore::new(workspace);
+    let _ = store.adopt_legacy_flat_memories();
+
+    let manifest = store.read_manifest().map_err(|e| e.to_string())?;
+    let wm = manifest
+        .as_ref()
+        .and_then(|m| m.synced_conversations.get(conversation_id));
+    let after_episode_id = wm.map(|w| w.last_episode_id).unwrap_or(0);
+    let after_era_id = wm.map(|w| w.last_era_id).unwrap_or(0);
+
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), json!(owner_user_id));
+    payload.insert("conversation_id".to_owned(), json!(conversation_id));
+    payload.insert("frame_id".to_owned(), json!(frame_id));
+    payload.insert("kind".to_owned(), json!("archive_snapshot"));
+    payload.insert("after_episode_id".to_owned(), json!(after_episode_id));
+    payload.insert("after_era_id".to_owned(), json!(after_era_id));
+
+    match client.query(
+        "turn.compaction.load_slice",
+        Some(&payload),
+        Some(LOAD_SLICE_DEADLINE),
+        None,
+    ) {
+        Ok(reply) => {
+            let episodes: Vec<EpisodeCrystallizeInput> = reply
+                .get("episodes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|ep| EpisodeCrystallizeInput {
+                            conversation_id: conversation_id.to_owned(),
+                            episode_id: ep.get("episode_id").and_then(Value::as_u64).unwrap_or(0),
+                            covered_seq_range: parse_u64_pair(ep.get("covered_seq_range")),
+                            objective_narrative: ep
+                                .get("objective_narrative")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            pinned_decisions: string_list(ep.get("pinned_decisions")),
+                            rejected_alternatives: string_list(ep.get("rejected_alternatives")),
+                            touched_files_and_symbols: string_list(
+                                ep.get("touched_files_and_symbols"),
+                            ),
+                            unresolved_threads: string_list(ep.get("unresolved_threads")),
+                            anchor_terms: string_list(ep.get("anchor_terms")),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let eras: Vec<EraCrystallizeInput> = reply
+                .get("eras")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|era| EraCrystallizeInput {
+                            conversation_id: conversation_id.to_owned(),
+                            era_id: era.get("era_id").and_then(Value::as_u64).unwrap_or(0),
+                            covered_episode_range: parse_u64_pair(era.get("covered_episode_range")),
+                            covered_seq_range: parse_u64_pair(era.get("covered_seq_range")),
+                            macro_summary: era
+                                .get("macro_summary")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            global_milestones: string_list(era.get("global_milestones")),
+                            anchor_terms: string_list(era.get("anchor_terms")),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut rule_board = BTreeMap::new();
+            if let Some(map) = reply.get("rule_board").and_then(Value::as_object) {
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        rule_board.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+            let rule_board_revision = reply
+                .get("rule_board_revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+
+            // Cold-start seeding: if this Coordinator has an empty RuleBoard but
+            // `.tofu/memory/RULES.md` already has standing rules (e.g. after server
+            // migration or starting a fresh Lead session), seed them into the live
+            // ledger RuleBoard so Layer 3 carries them natively.
+            if rule_board.is_empty() && rule_board_revision == 0 {
+                if let Ok(disk_rules) = store.read_rules() {
+                    for rule in disk_rules {
+                        let cmd_id = format!(
+                            "pm-seed-rule:{owner_user_id}:{conversation_id}:{frame_id}:{}",
+                            rule.key
+                        );
+                        let seed_payload = json!({
+                            "owner_user_id": owner_user_id,
+                            "conversation_id": conversation_id,
+                            "frame_id": frame_id,
+                            "op": "set",
+                            "key": rule.key,
+                            "value": rule.value,
+                            "updated_by_seq": 0,
+                        });
+                        let _ = client.command(
+                            "turn.rule_board.mutate",
+                            seed_payload.as_object(),
+                            Some(&cmd_id),
+                            Some(Duration::from_secs(5)),
+                        );
+                    }
+                }
+            }
+
+            let snapshot = ArchiveSnapshotInput {
+                conversation_id: conversation_id.to_owned(),
+                episodes,
+                eras,
+                rule_board,
+                rule_board_revision,
+            };
+            store
+                .crystallize_archive_snapshot(&snapshot)
+                .map_err(|e| e.to_string())
+        }
+        Err(_) => {
+            // Fallback for SQLite or older engines without `archive_snapshot`:
+            // read latest `compaction_archive.list` summary if available.
+            let mut report = CrystallizeReport::default();
+            let list_payload = json!({
+                "conversation_id": conversation_id,
+                "limit": 5,
+            });
+            if let Ok(archives) = client.query(
+                "compaction_archive.list",
+                list_payload.as_object(),
+                Some(Duration::from_secs(10)),
+                None,
+            ) {
+                let items = archives
+                    .as_array()
+                    .or_else(|| archives.get("items").and_then(Value::as_array))
+                    .or_else(|| archives.get("archives").and_then(Value::as_array))
+                    .cloned()
+                    .unwrap_or_default();
+                for (idx, arch) in items.iter().enumerate() {
+                    let summary = arch
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if summary.chars().count() < 20 {
+                        continue;
+                    }
+                    let arch_id = arch.get("id").and_then(Value::as_str).unwrap_or("latest");
+                    let fp = compute_source_fingerprint(
+                        "compaction_archive",
+                        &format!("{conversation_id}:{arch_id}:{summary}"),
+                    );
+                    let title = format!("Compaction Archive Digest ({arch_id})");
+                    match store.create_item(CreateMemoryRequest {
+                        id: None,
+                        kind: MemoryKind::Digest,
+                        title,
+                        summary: None,
+                        body: summary.to_owned(),
+                        tags: vec!["compaction-archive".to_owned()],
+                        related_paths: Vec::new(),
+                        evidence: vec![EvidenceAnchor {
+                            kind: "conversation_origin".to_owned(),
+                            r#ref: Some(arch_id.to_owned()),
+                            path: None,
+                            sha256: None,
+                            conversation_id: Some(conversation_id.to_owned()),
+                            turn_range: None,
+                            seq_range: None,
+                            episode_id: None,
+                            era_id: None,
+                            note: Some(format!("Legacy compaction archive #{idx}")),
+                        }],
+                        trust: Some(TrustClass::Inferred),
+                        review_state: Some(ReviewState::Pending),
+                        visibility: Some(Visibility::RepoShared),
+                        supersedes_id: None,
+                        source_fingerprint: Some(fp),
+                        author_agent: Some("tofu-online-compaction".to_owned()),
+                        actor: ActorClass::Compaction,
+                    }) {
+                        Ok(created) => report.created_ids.push(created.id),
+                        Err(_) => report.skipped_duplicate += 1,
+                    }
+                }
+            }
+            Ok(report)
+        }
+    }
+}
+
+fn parse_u64_pair(val: Option<&Value>) -> [u64; 2] {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return [0, 0];
+    };
+    [
+        arr.first().and_then(Value::as_u64).unwrap_or(0),
+        arr.get(1).and_then(Value::as_u64).unwrap_or(0),
+    ]
+}
+
+fn bootstrapped_coordinators_cache() -> &'static Mutex<HashSet<(String, String)>> {
+    static CACHE: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Fail-soft once-per-process bootstrap for online Coordinators:
+/// ensures an already-running Coordinator's existing episodes/eras/rule_board
+/// are synced into `.tofu/memory/`, and seeds `.tofu/memory/RULES.md` into fresh
+/// Coordinator sessions automatically.
+pub fn bootstrap_online_coordinator_memory(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    conversation_id: &str,
+    frame_id: u64,
+    workspace: &Path,
+) {
+    if conversation_id.trim().is_empty() || !workspace.is_dir() {
+        return;
+    }
+    let key = (
+        workspace.to_string_lossy().into_owned(),
+        conversation_id.to_owned(),
+    );
+    let first_seen = {
+        let mut guard = bootstrapped_coordinators_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.insert(key)
+    };
+    if !first_seen {
+        return;
+    }
+    let _ = sync_project_memory_from_ledger(
+        client,
+        owner_user_id,
+        conversation_id,
+        frame_id,
+        workspace,
+    );
 }

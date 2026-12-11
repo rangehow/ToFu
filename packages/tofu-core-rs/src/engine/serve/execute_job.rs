@@ -1992,8 +1992,17 @@ fn execute_conversation_attempt(
         let compaction_handle = ctx
             .build_compaction_summarizer(&attempt_config, &provider, &model, task_id)
             .map(|summarizer| {
-                ctx.shared_compaction_pool()
-                    .scoped_handle(summarizer, None, ledger_cfg)
+                let handle = ctx
+                    .shared_compaction_pool()
+                    .scoped_handle(summarizer, None, ledger_cfg);
+                if require_action_on_open_work
+                    && has_project_workspace
+                    && workspace_preview.is_dir()
+                {
+                    handle.with_project_memory(workspace_preview.clone())
+                } else {
+                    handle
+                }
             });
         Some((ledger_port, compaction_handle))
     } else {
@@ -2264,6 +2273,17 @@ fn execute_conversation_attempt(
                             && !staged_automation_agent
                             && session_role != super::super::tools::SessionRole::Watchdog
                         {
+                            if require_action_on_open_work {
+                                if let Some(ws) = workspace_opt {
+                                    super::super::ledger_runtime::bootstrap_online_coordinator_memory(
+                                        &ctx.client,
+                                        ctx.owner_user_id,
+                                        conversation_id,
+                                        frame_id,
+                                        ws,
+                                    );
+                                }
+                            }
                             if let Some(stable_ctx) =
                                 super::super::memory_index::build_stable_turn1_context(
                                     Some(&ctx.data_root),

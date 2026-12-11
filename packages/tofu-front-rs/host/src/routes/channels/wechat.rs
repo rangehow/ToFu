@@ -29,13 +29,15 @@ use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use tokio::sync::{oneshot, Notify};
 
-use crate::routes::http_client::request_bytes;
 use crate::routes::{
     now_millis, random_hex, v4_json_response, v4_storage_problem, NativeRoutes, RouteStorageError,
     RouteStore,
 };
 use crate::BoxBody;
 
+use std::time::Duration;
+
+use super::egress::{http_request as egress_http_request, EgressError};
 use super::{
     bot_vault_entry_name, channel_error, render_bot_account_view, store_get_with, store_put_with,
 };
@@ -77,22 +79,19 @@ impl WeChatNetwork for HttpWeChatNetwork {
         timeout_secs: u64,
     ) -> WeChatReplyFuture<'a> {
         Box::pin(async move {
-            let response = request_bytes(
+            let response = egress_http_request(
                 method,
                 url,
                 headers,
-                body.map(<[u8]>::to_vec),
-                timeout_secs,
-                false,
+                body,
+                Duration::from_secs(timeout_secs.max(1)),
                 MAX_RESPONSE_BYTES,
+                None,
             )
             .await
-            .map_err(|error| {
-                if error.timed_out {
-                    "timeout".to_owned()
-                } else {
-                    "network".to_owned()
-                }
+            .map_err(|error| match error {
+                EgressError::ReadTimeout(_) => "timeout".to_owned(),
+                _ => "network".to_owned(),
             })?;
             Ok(WeChatReply {
                 status: response.status,

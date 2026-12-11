@@ -497,8 +497,8 @@ fn read_feishu_idle_state(config_dir: &Path) -> Option<Value> {
         "connected": false,
         "status": if configured {
             json!({
-                "state": "disconnected",
-                "detail": "The Feishu bot is not running; save the settings again",
+                "state": "runtime_unavailable",
+                "detail": "Feishu native bot runtime is not enabled on this server",
             })
         } else {
             json!({"state": "disabled", "detail": ""})

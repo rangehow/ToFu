@@ -1585,7 +1585,7 @@ let fetchEnabled = true,
   searchMode = "multi",
   /* Two-tier capability dial (chat/studio). The ONE user-facing toolbar
    * control; setChatMode() expands it into the atomic tool flags above
-   * (mirrors the backend lib/tasks_pkg/chat_mode). 'studio' ⟺ a project is
+   * (mirrors the backend packages/tofu-tasks/src/chat_mode). 'studio' ⟺ a project is
    * attached, so the derived state stays truthful. Default 'chat' matches the
    * everyday all-rounder + DEFAULT_CHAT_MODE on the backend. (The old lean
    * 'air' tier merged into 'chat'; legacy air/pro normalise forward.) */
@@ -5982,7 +5982,7 @@ function _renderConvRefChips() {
 // ═══════════════════════════════════════════════════════════════════
 
 // Known cache-break reason keys stamped by the backend
-// (lib/tasks_pkg/cache_tracking.detect_cache_break). The human-readable label
+// (packages/tofu-tasks/src/cache_tracking.detect_cache_break). The human-readable label
 // for each resolves at render time via t('finishInfo.cb.<key>') so it follows
 // the current UI language (zh/en). Membership in this Set is the "is this a
 // known flag key?" predicate used by _cacheBreakReason. server_side /
@@ -6180,7 +6180,7 @@ const _CACHE_CAUSE_PHRASES = [
 
 /** Resolve a backend cause string to the CURRENT UI language.
  *
- * The backend (lib/tasks_pkg/cache_tracking) emits the cause as free-form
+ * The backend (packages/tofu-tasks/src/cache_tracking) emits the cause as free-form
  * ENGLISH. On an English UI we therefore return it verbatim; on a Chinese UI
  * we substring-rewrite the known English fragments to their Chinese
  * equivalents (_CACHE_CAUSE_PHRASES). The phrase map is the 'zh' side of the
@@ -6208,7 +6208,7 @@ const _CP_WARN_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24
 
 /** Render the human-readable cache-break reason for one round, or ''.
  *
- * Display-only: the backend (lib/tasks_pkg/cache_tracking) is the single
+ * Display-only: the backend (packages/tofu-tasks/src/cache_tracking) is the single
  * source of truth for the CAUSE. For keys that carry a descriptive value
  * (server_side / no_cache_reuse / prefix_mutation) we render that backend
  * cause VERBATIM (translated word-for-word) and do NOT prepend a fixed
@@ -18124,7 +18124,7 @@ function loadCompactionHistory(conversationId) {
   'use strict';
 
   /* ── Context-window policy.  The authoritative limits + compaction
-   *    thresholds live in Python (lib/tasks_pkg/compaction) and are served
+   *    thresholds live in Python (packages/tofu-tasks/src/compaction) and are served
    *    via /api/v4/server-config → cached on `runtimeScope._contextPolicy` by
    *    _loadServerConfigAndPopulate().  We DO NOT re-derive them here — a
    *    hard-coded copy silently drifted (the JS threshold was stuck at 0.82

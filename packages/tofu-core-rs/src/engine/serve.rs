@@ -1204,6 +1204,23 @@ pub fn drain_pending_watchdog_messages(
     )
 }
 
+/// Drain unread `project.conversation_messages.v1` mailbox items addressed to
+/// `recipient_conv_id` in `project_path` (Layer 4 nonhuman tail injection),
+/// shared by `tofu-engine serve` and embedded `NativeExecutionHost`.
+pub fn drain_pending_project_mailbox(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    recipient_conv_id: &str,
+) -> Vec<String> {
+    super::tools::coordination_runtime::drain_pending_project_mailbox(
+        client,
+        owner,
+        project_path,
+        recipient_conv_id,
+    )
+}
+
 /// Emit a structured Watchdog fault signal into `watchdog.signals.v1`, shared
 /// by embedded `NativeExecutionHost`.
 pub fn emit_watchdog_fault_signal(

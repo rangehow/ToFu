@@ -2014,6 +2014,9 @@ fn execute_conversation_attempt(
     .with_data_root(ctx.data_root.clone())
     .with_disabled_tools(disabled_tools.clone())
     .with_workspace_roots(extra_workspace_roots, read_only_roots);
+    if let Some(ref wake) = ctx.channel_outbox_wake {
+        tools = tools.with_channel_outbox_wake(Arc::clone(wake));
+    }
     if let Some(ref proj) = lifecycle_projection {
         tools = tools.with_lifecycle_projection(proj, &initial_disclosed_tools);
     }
@@ -2650,6 +2653,16 @@ fn execute_conversation_attempt(
                                 )
                             {
                                 tail_notes.push(wd_advisory);
+                            }
+                            if let Some(ws) = workspace_opt.and_then(|p| p.to_str()) {
+                                let mailbox_blocks =
+                                    super::super::tools::coordination_runtime::drain_pending_project_mailbox(
+                                        &ctx.client,
+                                        ctx.owner_user_id,
+                                        ws,
+                                        conversation_id,
+                                    );
+                                tail_notes.extend(mailbox_blocks);
                             }
                             if !tail_notes.is_empty() {
                                 let mut note_msg =

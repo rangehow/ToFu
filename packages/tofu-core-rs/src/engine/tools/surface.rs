@@ -873,15 +873,8 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "restart_server",
-        "Request a supervised Tofu server restart via tofu-manager (refuses if other conversations are active unless interrupt=true).",
-        json!({
-            "type": "object",
-            "properties": {
-                "reason": {"type": "string"},
-                "interrupt": {"type": "boolean"}
-            },
-            "required": ["reason"]
-        }),
+        "Request supervised Tofu server restart.",
+        json!({"type": "object", "properties": {"reason": {"type": "string"}, "interrupt": {"type": "boolean"}}, "required": ["reason"]}),
     );
 
     // ── Conversation inspection & control ────────────────────────────────────
@@ -947,7 +940,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     // ── Project mailbox messaging ────────────────────────────────────────────
     add(
         "send_project_message",
-        "Send a durable project mailbox message (`project.conversation_messages.v1`) to a same-project conversation or another project's lead.",
+        "Send a project mailbox message.",
         json!({
             "type": "object",
             "properties": {
@@ -964,7 +957,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "get_project_messages",
-        "Read incoming or outgoing messages in the project mailbox (`project.conversation_messages.v1`).",
+        "Read project mailbox messages.",
         json!({
             "type": "object",
             "properties": {
@@ -979,7 +972,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "consider_project_message",
-        "Record an explicit consideration decision (accepted, rejected, deferred, conflict) on a project mailbox message.",
+        "Record a decision on a project mailbox message.",
         json!({
             "type": "object",
             "properties": {
@@ -1136,12 +1129,12 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "channel_read",
-        "Read messages from an external channel thread (e.g. dx:gid:123) or one event_id.",
+        "Read messages from a channel thread or event_id.",
         json!({"type": "object", "properties": {"thread": {"type": "string"}, "event_id": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}),
     );
     add(
         "channel_send",
-        "Send or draft an outbound message on an external channel thread under reply policy.",
+        "Send or draft a message on a channel thread.",
         json!({
             "type": "object",
             "properties": {
@@ -1157,7 +1150,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "channel_configure_thread",
-        "Configure listening mode and reply policy on a channel thread.",
+        "Set mode and reply policy on a channel thread.",
         json!({
             "type": "object",
             "properties": {
@@ -1170,7 +1163,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "channel_subscribe",
-        "Subscribe a conversation to notifications from a channel thread.",
+        "Subscribe a conversation to a channel thread.",
         json!({"type": "object", "properties": {"thread": {"type": "string"}, "conversation_id": {"type": "string"}}, "required": ["thread"]}),
     );
     add(
@@ -1180,12 +1173,12 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "channel_outbox",
-        "List or inspect external channel outbox items.",
+        "List or inspect channel outbox items.",
         json!({"type": "object", "properties": {"item_id": {"type": "string"}, "thread": {"type": "string"}, "state": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}),
     );
     add(
         "channel_outbox_approve",
-        "Approve or discard a pending channel outbox draft.",
+        "Approve or discard a channel outbox draft.",
         json!({
             "type": "object",
             "properties": {
@@ -1274,12 +1267,12 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     // ── DAG & Three-Tier Autonomy tools ──────────────────────────────────────
     add(
         "topology_board",
-        "Inspect a project's live DAG topology board and contextSha256 from project.dispatch.",
+        "Read project DAG topology board.",
         json!({"type": "object", "properties": {"project_path": {"type": "string"}, "max_parallel_slots": {"type": "integer", "minimum": 1}}}),
     );
     add(
         "admit_dag",
-        "Compile and commit a task DAG (specs array) into project.dispatch for parallel Worker execution.",
+        "Admit a task DAG for parallel Workers.",
         json!({
             "type": "object",
             "properties": {
@@ -1293,7 +1286,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "verify_dag_node",
-        "Commit verification outcome for a DAG node and pump unblocked downstream nodes.",
+        "Record DAG node verification and pump downstream.",
         json!({
             "type": "object",
             "properties": {
@@ -1310,7 +1303,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "pd_dag_park_redline",
-        "Park a DAG node on a Tier3 redline decision gate.",
+        "Park a DAG node on a Tier3 redline.",
         json!({
             "type": "object",
             "properties": {
@@ -1324,7 +1317,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "pd_dag_resolve_redline",
-        "Resolve a parked DAG node's Tier3 redline.",
+        "Resolve a parked DAG redline.",
         json!({
             "type": "object",
             "properties": {
@@ -1350,12 +1343,12 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "pd_dag_watchdog_sweep",
-        "Sweep project DAG nodes for expired leases or redline timeouts.",
+        "Sweep DAG nodes for expired leases or redlines.",
         json!({"type": "object", "properties": {"project_path": {"type": "string"}}}),
     );
     add(
         "evaluate_decision_proposal",
-        "Evaluate and persist a Tier1/Tier2/Tier3 decision proposal in project.dispatch.",
+        "Evaluate a Tier1/Tier2/Tier3 decision proposal.",
         json!({
             "type": "object",
             "properties": {
@@ -1367,7 +1360,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "resolve_decision_proposal",
-        "Commit the owner's chosen_option_id resolution for a Tier3 redline decision (L0).",
+        "Resolve a Tier3 redline decision (L0).",
         json!({
             "type": "object",
             "properties": {
@@ -1380,7 +1373,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "emit_scoped_directive",
-        "Issue and persist a single-target scoped directive to one exact bound project path (L0).",
+        "Issue a scoped directive to one project (L0).",
         json!({
             "type": "object",
             "properties": {
@@ -1395,7 +1388,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "revoke_scoped_directive",
-        "Revoke a persisted scoped directive (L0).",
+        "Revoke a scoped directive (L0).",
         json!({
             "type": "object",
             "properties": {
@@ -1408,7 +1401,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "rework_decision_memo",
-        "Overturn a Tier2 optimistic decision memo and emit a rework directive (L0).",
+        "Overturn a Tier2 memo for rework (L0).",
         json!({
             "type": "object",
             "properties": {

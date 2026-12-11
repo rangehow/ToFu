@@ -59,7 +59,7 @@ pub(in crate::engine) const BACKGROUND_POLL_WAIT_CAP_S: u64 = 1500;
 pub(in crate::engine) fn poll_specification() -> Value {
     json!({"type":"function","function":{
         "name":"poll",
-        "description":"Read delegated Workers, project DAG nodes, local background commands, and current Swarm members in this conversation. Omit handles to list active work. wait_s waits until delegated Workers, local commands, or Swarm members settle, new input arrives, or this turn is stopped.",
+        "description":"Read or wait on delegated Workers, project DAG nodes, background commands, and Swarm members in this conversation.",
         "parameters":{"type":"object","properties":{
             "id":{"type":"string"},
             "ids":{"type":"array","items":{"type":"string"}},

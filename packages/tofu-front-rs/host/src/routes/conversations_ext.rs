@@ -886,6 +886,7 @@ pub(super) async fn abort_attempt(
 /// the caller has already established that the sender is the account's bound
 /// owner in its command chat. It is never exposed as an HTTP route and it
 /// grants no scope beyond the owner's ordinary attended chat.
+#[allow(dead_code)]
 pub(crate) async fn submit_channel_text(
     routes: &NativeRoutes,
     owner: i64,

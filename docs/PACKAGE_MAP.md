@@ -99,6 +99,6 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-server` | `composition`, `config`, `dispatch_effects`, `engine`, `execution`, `execution_host`, `instance_lock`, `lifecycle`, … |
 | `tofu-sql-authority` | `attempt_event_metrics`, `backend`, `backup`, `codec`, `control`, `error`, `fastpath`, `faults`, … |
 | `tofu-storage-client` | `contract`, `policy`, `redaction`, `semantics`, `swarm_archive`, `trading_archive`, `trading_replay_job` |
-| `tofu-tasks` | `background`, `compaction_payload`, `external_runtime`, `message_builder`, `mode_identity`, `segments`, `snapshot_replay`, `wire_inspector` |
+| `tofu-tasks` | `background`, `compaction_payload`, `external_runtime`, `message_builder`, `mode_identity`, `segments`, `snapshot_replay`, `tool_display`, … |
 | `tofu-turn-lifecycle` | `commitments`, `continuation`, `deliverables`, `diagnostic`, `domain_batch2_ops`, `error`, `mailbox_progress_ops`, `progress`, … |
 | `tofu-xtask` | — |

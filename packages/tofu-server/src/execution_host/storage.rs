@@ -986,18 +986,32 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 }
             }
         }
-        // Drain pending watchdog advisory messages (Layer 4 tail injection) for
-        // non-watchdog roles so embedded coordinators/routers match `serve`.
+        // Drain pending watchdog advisory messages and unread project mailbox
+        // items (Layer 4 tail injection) for non-watchdog roles so embedded
+        // coordinators/routers match `serve`.
         if role != SessionRole::Watchdog && !task.identity.conversation_id.is_empty() {
             if let Some(client) = &self.config.storage_client {
+                let mut advisories = Vec::new();
                 if let Some(advisory) = tofu_core_rs::engine::serve::drain_pending_watchdog_messages(
                     client,
                     task.identity.owner_user_id,
                     &task.identity.conversation_id,
                 ) {
+                    advisories.push(advisory);
+                }
+                let ws_path = self.workspace(task);
+                if let Some(ws) = ws_path.to_str().filter(|s| !s.is_empty()) {
+                    advisories.extend(tofu_core_rs::engine::serve::drain_pending_project_mailbox(
+                        client,
+                        task.identity.owner_user_id,
+                        ws,
+                        &task.identity.conversation_id,
+                    ));
+                }
+                if !advisories.is_empty() {
                     let mut note = tofu_core_rs::engine::types::Message::text(
                         tofu_core_rs::engine::types::Role::User,
-                        advisory,
+                        advisories.join("\n\n"),
                     );
                     note.is_meta = true;
                     let insert_at = messages
@@ -1098,6 +1112,26 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         .with_domain_cli(tofu_core_rs::engine::tools::DomainCliPool::new())
         .with_data_root(self.config.data_root.clone())
         .with_read_before_edit(true);
+        if let Some(client_ref) = self.config.storage_client.clone() {
+            tools = tools.with_channel_outbox_wake(Arc::new(move |owner: u64| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let wake_payload = json!({
+                    "namespace": "channels.v1",
+                    "user_id": owner,
+                    "key": format!("u{owner}/outbox-wake"),
+                    "value": {
+                        "owner": owner,
+                        "updatedAtMs": now,
+                    },
+                });
+                let cmd_id = format!("channel-outbox-wake:{owner}:{now}");
+                let _ =
+                    client_ref.command("record.put", wake_payload.as_object(), Some(&cmd_id), None);
+            }));
+        }
         if let Some(ctx_obj) = task.context.as_object() {
             tools = tools.with_disabled_tools(
                 tofu_core_rs::engine::tools::surface::disabled_tool_set(ctx_obj),

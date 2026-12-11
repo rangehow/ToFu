@@ -190,6 +190,29 @@ is `contracts/hope_queue_policy_v1.schema.json`.
     common owner); routing tools back through HTTP to `tofu-server` (rejected:
     adds loopback coupling and breaks single-process / `tofu-engine serve`
     autonomy).
+- **End-to-end Coordinator, Dispatch, and Messaging Channel unification** (2026-12-11):
+  - *Problem*: Post-cutover split-brain left `tofu-server` and `tofu-engine serve`
+    running separate execution loops (`NativeDispatchEffects` bypassing `tofu-engine`,
+    4/5 abort routes missing `worker_job.request_cancel`, `injectMode: steer|queue`
+    returning 501, `worker_job.active.list` missing `task_kinds`/filtering), LLM tools
+    writing orphan namespaces (`project.mailbox.v1`, `outbox:{owner}:*`, unprefixed
+    instructions/portfolio/questions), `POST /api/v4/router` and `/watchdog` returning
+    409 provisioning stubs, `coordination/messages` crashing on canonical decision
+    verbs, and WeCom/QQ/WeChat/GitHub channels missing a unified Rust supervisor,
+    routed egress, and canonical outbox/settlement delivery.
+  - *Decision*: Converged `NativeDispatchEffects` and all 5 abort/steer/queue paths
+    onto `tofu-engine serve` + `resident_control` with settlement queue-drain and
+    canonical `channels.v1` outbox/wake delivery; aligned all Coordinator, Router,
+    Watchdog, Autonomy/DAG, Mailbox (`project.conversation_messages.v1`), and Channel
+    tools to canonical owner-scoped storage contracts with Layer 4 mailbox injection;
+    implemented native Global Router/Watchdog provisioning and full 6-family
+    `router/office` facts; and replaced the single-owner WeChat loop with a unified
+    multi-owner Rust `ChannelSupervisor` (`packages/tofu-front-rs/host/src/routes/channels/supervisor.rs`)
+    hosting WeChat, WeCom, QQ, and GitHub inbound delivery + outbox draining over
+    `tofu-core-utils::network_auth` routed egress.
+  - *Alternatives considered*: Keeping per-platform ad-hoc polling loops or
+    synchronous `wait_for_turn` bridges (rejected: head-of-line blocks inbound chat,
+    drops async delegated project reports, and bypasses outbox durability).
 
 ## Verification
 

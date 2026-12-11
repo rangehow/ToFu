@@ -572,7 +572,9 @@ fn handle_non_pending_attempt(
                     project_file_worker::FileWorker::bind(ctx, &identity, claim, &attempt["config"])
                         .and_then(|worker| worker.checkpoint())
                 {
-                    eprintln!("tofu-engine serve: could not recover project file checkpoint {task_id}: {error}");
+                    eprintln!(
+                        "tofu-engine serve: could not recover project file checkpoint {task_id}: {error}"
+                    );
                     integration::defer_claimed_effect(ctx, job, claim);
                     return true;
                 }
@@ -727,7 +729,9 @@ fn execute_conversation_attempt(
             match automation::load_skill_material(ctx, &job, &attempt["config"], budget) {
                 Ok(material) => material,
                 Err(detail) => {
-                    eprintln!("tofu-engine serve: automation skill input refused for {attempt_id}: {detail}");
+                    eprintln!(
+                        "tofu-engine serve: automation skill input refused for {attempt_id}: {detail}"
+                    );
                     settle_pending("automation_agent_skill_input_invalid");
                     return;
                 }
@@ -1074,7 +1078,10 @@ fn execute_conversation_attempt(
                 drain_next_queued_turn(ctx, conversation_id, &attempt_config);
             }
             Err(error) => {
-                eprintln!("tofu-engine serve: external runtime settlement could not be recorded for {attempt_id}: {}", error.code);
+                eprintln!(
+                    "tofu-engine serve: external runtime settlement could not be recorded for {attempt_id}: {}",
+                    error.code
+                );
                 integration::defer_claimed_effect(ctx, &job, &claim);
             }
         }
@@ -3010,7 +3017,9 @@ fn execute_conversation_attempt(
             {
                 if let Some(worker) = &file_worker {
                     if let Err(error) = worker.checkpoint() {
-                        eprintln!("tofu-engine serve: could not checkpoint project file work {task_id}: {error}");
+                        eprintln!(
+                            "tofu-engine serve: could not checkpoint project file work {task_id}: {error}"
+                        );
                         integration::defer_claimed_effect(ctx, &job, &claim);
                         return;
                     }
@@ -4112,6 +4121,7 @@ pub(super) fn drain_next_queued_turn(
     if !is_human {
         input_projection.insert("_isVirtualUser".into(), json!(true));
     }
+    tofu_contracts::turn_steer::normalize_projection_wire_hygiene(&mut input_projection);
 
     let mut pair_payload = Map::new();
     pair_payload.insert("conversation_id".into(), json!(conversation_id));

@@ -208,6 +208,8 @@ fn run_git_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<std::process::Output> {
+    use std::io::Read as _;
+
     let mut child = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -217,16 +219,45 @@ fn run_git_with_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+    // Drain stdout and stderr concurrently with `try_wait`: a large `git diff`
+    // (> 64 KiB on Linux) fills the OS pipe buffer and blocks the child forever
+    // if the parent waits for exit before reading the pipes.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => {
+                let stdout = stdout_reader.join().ok()?;
+                let stderr = stderr_reader.join().ok()?;
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return None;
             }
         }
@@ -1379,7 +1410,7 @@ pub(crate) async fn handle(
                 match parse_json_body(body, headers, true, false, None) {
                     Ok(map) => map,
                     Err(message) => {
-                        return Some(v4_bad_request(method, &message, path, request_id))
+                        return Some(v4_bad_request(method, &message, path, request_id));
                     }
                 }
             };
@@ -2045,5 +2076,26 @@ mod tests {
             "{\"generated\":true}\n",
             "paths the incoming revision does not change keep the live build"
         );
+    }
+
+    #[test]
+    fn run_git_with_timeout_drains_output_larger_than_pipe_buffer() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("large.txt"), "base\n").unwrap();
+        git(repo, &["add", "large.txt"]);
+        git(repo, &["commit", "-q", "-m", "base"]);
+        // Exceed Linux's 64 KiB pipe buffer by 4× so a parent that waits for
+        // exit before reading stdout deadlocks until timeout.
+        let large_body = "x".repeat(256 * 1024) + "\n";
+        std::fs::write(repo.join("large.txt"), &large_body).unwrap();
+        let diff = run_git_with_timeout(repo, &["diff", "HEAD"], Duration::from_secs(5))
+            .expect("large git diff must drain concurrently without deadlocking");
+        assert!(diff.status.success());
+        assert!(diff.stdout.len() > 256 * 1024);
+        let identity = observe_source_identity(repo);
+        assert_eq!(identity.dirty, Some(true));
+        assert!(identity.digest.is_some());
     }
 }

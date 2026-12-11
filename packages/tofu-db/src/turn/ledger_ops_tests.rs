@@ -1065,6 +1065,86 @@ mod dispatch {
             other => panic!("unexpected stale-CAS error: {other:?}"),
         }
     }
+
+    #[test]
+    fn seal_episode_and_sync_fallback_mirror_archives_for_active_conversation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        execute(
+            &mut database,
+            &request(
+                "conversation.create",
+                json!({
+                    "user_id": OWNER,
+                    "conv_id": "conv-active-ledger",
+                    "title": "Active conversation for ledger archive mirror",
+                }),
+                Some("conv-create-active-ledger"),
+            ),
+        )
+        .unwrap();
+
+        let append = execute(
+            &mut database,
+            &request(
+                "turn.ledger.append_group",
+                json!({
+                    "user_id": OWNER,
+                    "conversation_id": "conv-active-ledger",
+                    "frame_id": 0,
+                    "b_hist_tokens": 100_000,
+                    "policy": "coding_react",
+                    "created_at_ms": 1,
+                    "spans": [{
+                        "role": "user",
+                        "content_text": "hello from active conversation"
+                    }]
+                }),
+                Some("active-ledger-append-1"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(append["seq_start"], 1);
+        assert_eq!(append["seq_end"], 1);
+
+        let sealed = execute(
+            &mut database,
+            &request(
+                "turn.compaction.seal_episode",
+                json!({
+                    "user_id": OWNER,
+                    "conversation_id": "conv-active-ledger",
+                    "frame_id": 0,
+                    "expected_prev_sealed_seq": 0,
+                    "covered_seq_range": [1, 1],
+                    "fallback_deterministic": true,
+                    "b_hist_tokens": 100_000
+                }),
+                Some("active-ledger-seal-1"),
+            ),
+        )
+        .expect("sealing an episode for an active conversation must have identity-claim scope");
+        assert_eq!(sealed["episode_id"], 1);
+
+        let archives = execute(
+            &mut database,
+            &request(
+                "compaction_archive.list",
+                json!({
+                    "user_id": OWNER,
+                    "conversation_id": "conv-active-ledger",
+                    "limit": 10
+                }),
+                None,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            archives["archives"].as_array().map(Vec::len),
+            Some(1),
+            "episode seal must mirror into the compatibility compaction archive"
+        );
+    }
 }
 
 #[test]

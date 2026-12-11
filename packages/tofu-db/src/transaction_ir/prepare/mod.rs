@@ -108,6 +108,10 @@ fn needs_identity_claim_scopes(ir: &TransactionIr) -> bool {
                 | TransactionIrStep::TurnQueueActivate { .. }
                 | TransactionIrStep::TurnQueueCancel { .. }
                 | TransactionIrStep::TurnSteerCommit { .. }
+                // Unified ledger commands mirror sealed episodes into
+                // `compaction_archive` (which writes the tenant-global
+                // `COMPACTION_ARCHIVE_ID_CLAIM_NAMESPACE` claim key).
+                | TransactionIrStep::TurnLedger { .. }
                 | TransactionIrStep::TurnRelatedAnnounce { .. }
                 | TransactionIrStep::TurnVisibleSync { .. }
                 | TransactionIrStep::TurnAttemptCreate { .. }

@@ -633,7 +633,8 @@ impl WorkerConversationPort for StorageWorkerConversations {
                             "images": [],
                             "author": {
                                 "actor": "virtual_user",
-                                "origin": {"initiator": "coordinator_wake"},
+                                "text": brief,
+                                "origin": {"blockId": "origin", "initiator": "proactive"},
                             },
                         })
                         .as_object(),
@@ -680,9 +681,10 @@ impl WorkerConversationPort for StorageWorkerConversations {
                         "_msgId": key,
                         "author": {
                             "actor": "virtual_user",
-                            "origin": {"initiator": "coordinator_wake"},
+                            "text": brief,
+                            "origin": {"blockId": "origin", "initiator": "proactive"},
                         },
-                        "origin": {"initiator": "coordinator_wake"},
+                        "origin": {"blockId": "origin", "initiator": "proactive"},
                     },
                     "config": config,
                     "created_at_ms": now_unix_ms(),
@@ -1415,7 +1417,8 @@ impl DispatchEffectPort for NativeDispatchEffects {
                                 "text": brief,
                                 "author": {
                                     "actor": "virtual_user",
-                                    "origin": {"initiator": "coordinator_wake"},
+                                    "text": brief,
+                                    "origin": {"blockId": "origin", "initiator": "proactive"},
                                 },
                             }),
                             None,
@@ -1468,7 +1471,8 @@ impl DispatchEffectPort for NativeDispatchEffects {
                         text: brief.to_owned(),
                         author: Some(json!({
                             "actor": "virtual_user",
-                            "origin": {"initiator": "coordinator_wake"},
+                            "text": brief,
+                            "origin": {"blockId": "origin", "initiator": "proactive"},
                         })),
                     });
                 }

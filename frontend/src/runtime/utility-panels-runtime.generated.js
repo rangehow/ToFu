@@ -938,6 +938,40 @@ var _restartPreparationStop = null;
 var _restartPreparationSnapshot = null;
 var _restartOutcomeApprovalId = null;
 
+var _RESTART_PREPARATION_PHASES = new Set([
+  'checking', 'waiting', 'downloading', 'cached', 'compiling',
+  'retrying', 'validating', 'publishing', 'frontend', 'prepared', 'failed',
+]);
+
+function _restartApplyPreparationSnapshot(snapshot) {
+  if (_restartDone || !snapshot || typeof snapshot.phase !== 'string'
+      || !_RESTART_PREPARATION_PHASES.has(snapshot.phase)) return;
+  const elapsed = Number(snapshot.elapsedSeconds);
+  const elapsedLabel = Number.isFinite(elapsed) && elapsed >= 0 ? elapsed.toFixed(1) + 's' : '?';
+  recordRestartDiagnostic(document.getElementById('updRestartCard'),
+    'preparation=' + snapshot.phase + ' elapsed=' + elapsedLabel);
+  if (snapshot.phase === 'prepared') {
+    _restartPreparationSnapshot = null;
+    if (!_restartCardSelectionActive()) {
+      const card = document.getElementById('updRestartCard');
+      const title = document.getElementById('updRestartTitle');
+      const sub = document.getElementById('updRestartSub');
+      if (card) card.classList.remove('is-preparing');
+      if (title) _setRestartText(title, t('update.restartTitle'));
+      if (sub) _setRestartText(sub, t('update.restartSub'));
+    }
+    return;
+  }
+  _restartPreparationSnapshot = snapshot;
+  const title = document.getElementById('updRestartTitle');
+  const sub = document.getElementById('updRestartSub');
+  if (!_restartCardSelectionActive()) {
+    if (title) _setRestartText(title, t('update.preparation.' + snapshot.phase));
+    if (sub) _setRestartText(sub, t('update.preparation.' +
+      (snapshot.recovering === true ? 'retrying' : snapshot.phase) + 'Hint'));
+  }
+}
+
 function _restartObservePreparation(approvalId) {
   if (_restartPreparationStop) _restartPreparationStop();
   if (typeof watchRestartPreparation !== 'function' || !Api.update.getLifecycleApproval) return;
@@ -945,16 +979,7 @@ function _restartObservePreparation(approvalId) {
     () => Api.update.getLifecycleApproval(approvalId, { timeout: 4000 }),
     (snapshot) => {
       if (_restartDone || _restartAcceptedAt > 0) return;
-      _restartPreparationSnapshot = snapshot;
-      recordRestartDiagnostic(document.getElementById('updRestartCard'),
-        'preparation=' + snapshot.phase + ' elapsed=' + snapshot.elapsedSeconds.toFixed(1) + 's');
-      const title = document.getElementById('updRestartTitle');
-      const sub = document.getElementById('updRestartSub');
-      if (!_restartCardSelectionActive()) {
-        if (title) _setRestartText(title, t('update.preparation.' + snapshot.phase));
-        if (sub) _setRestartText(sub, t('update.preparation.' +
-          (snapshot.recovering === true ? 'retrying' : snapshot.phase) + 'Hint'));
-      }
+      _restartApplyPreparationSnapshot(snapshot);
     },
   );
 }
@@ -1086,10 +1111,12 @@ function _paintRestartProgress(progress, totalElapsed) {
   }
   if (phaseEl && !selectionActive) {
     const observedPhase = _restartObservedBoot && _restartObservedBoot.currentPhase;
-    const label = _restartAcceptedAt === 0 && _restartPreparationSnapshot
+    const preparingLive = _restartBootingAt === 0 && _restartPreparationSnapshot
+      && _restartPreparationSnapshot.phase && _restartPreparationSnapshot.phase !== 'prepared';
+    const label = preparingLive
       ? t('update.preparation.' + _restartPreparationSnapshot.phase)
       : restartPhaseLabel(progress.key,
-        observedPhase && observedPhase.key === progress.key ? observedPhase.label : '');
+        observedPhase && observedPhase.key === progress.key ? observedPhase.label : '', t);
     const secs = ' · ' + t('update.restartElapsed').replace(
       '%s', String(Math.round(totalElapsed)));
     _setRestartText(phaseEl, label + secs);
@@ -1701,6 +1728,9 @@ async function _restartCheckHealth() {
         if (!_restartPreBootId && typeof status.record.previousBootId === 'string') {
           _restartPreBootId = status.record.previousBootId;
         }
+        if (status.record.preparation && typeof status.record.preparation.phase === 'string') {
+          _restartApplyPreparationSnapshot(status.record.preparation);
+        }
       }
     }
   } catch (e) {
@@ -1719,6 +1749,18 @@ async function _restartCheckHealth() {
   const verdict = projectRestartHealth(info, _restartPreBootId);
   if (verdict.kind === 'unavailable' || verdict.kind === 'booting') {
     _restartBeginCutover();
+  }
+  if (verdict.kind === 'unavailable') {
+    if (_restartPreparationSnapshot) {
+      _restartPreparationSnapshot = null;
+      if (!_restartCardSelectionActive()) {
+        const title = document.getElementById('updRestartTitle');
+        const sub = document.getElementById('updRestartSub');
+        if (title) _setRestartText(title, t('update.restartTitle'));
+        if (sub) _setRestartText(sub, t('update.restartSub'));
+      }
+    }
+    if (!_restartBootingAt) _restartBootingAt = Date.now();
   }
   if (verdict.kind === 'ready' && (!_restartOutcomeApprovalId || _restartPreBootId)) {
     _restartSucceed(info.version || '', info);

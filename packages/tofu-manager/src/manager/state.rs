@@ -21,7 +21,10 @@ impl LifecycleManager {
         match envpolicy::read_dotenv(&self.project.join(".env")) {
             Ok(values) => values,
             Err(error) => {
-                mlog!(Warning, "project .env not applied; inherited Supervisor values remain in effect: {error}");
+                mlog!(
+                    Warning,
+                    "project .env not applied; inherited Supervisor values remain in effect: {error}"
+                );
                 Env::new()
             }
         }
@@ -194,7 +197,11 @@ impl LifecycleManager {
 
     pub(super) fn save_logged(&self, s: &mut Inner) {
         if let Err(error) = self.save(s) {
-            mlog!(Error, "could not persist the manager state to {}: {error}; recovery continues from memory", self.state_path.display());
+            mlog!(
+                Error,
+                "could not persist the manager state to {}: {error}; recovery continues from memory",
+                self.state_path.display()
+            );
         }
     }
 
@@ -334,6 +341,28 @@ impl LifecycleManager {
         let _ = crate::lead_audit::record(kind, fields, &self.logs_dir);
     }
 
+    /// Publish the live restart preparation phase into `lastRestart.preparation`
+    /// (`contracts/restart_preparation_v1.json`) while the old worker serves.
+    pub(super) fn set_restart_preparation(s: &mut Inner, phase: &str, elapsed_seconds: u64) {
+        if let Some(Value::Object(record)) = s.state.get_mut("lastRestart") {
+            if record.str_of("outcome") == "started" {
+                record.insert(
+                    "preparation".into(),
+                    json!({
+                        "phase": phase,
+                        "elapsedSeconds": elapsed_seconds,
+                        "updatedAt": now(),
+                    }),
+                );
+            }
+        }
+    }
+
+    pub(super) fn record_restart_preparation(&self, phase: &str, started: std::time::Instant) {
+        let mut s = self.lock();
+        Self::set_restart_preparation(&mut s, phase, started.elapsed().as_secs());
+    }
+
     /// Record the outcome of the restart in progress; other spawns leave it alone.
     pub(super) fn settle_restart(
         &self,
@@ -354,6 +383,24 @@ impl LifecycleManager {
             json!(message.chars().take(2000).collect::<String>()),
         );
         record.insert("settledAt".into(), json!(now()));
+        if outcome == "refused" {
+            let now_ts = now();
+            let elapsed = record
+                .get("startedAt")
+                .and_then(Value::as_f64)
+                .map(|started_at| (now_ts - started_at).max(0.0) as u64)
+                .unwrap_or(0);
+            record.insert(
+                "preparation".into(),
+                json!({
+                    "phase": "failed",
+                    "elapsedSeconds": elapsed,
+                    "updatedAt": now_ts,
+                }),
+            );
+        } else {
+            record.remove("preparation");
+        }
         for (key, value) in fields {
             record.insert(key, value);
         }
@@ -509,5 +556,58 @@ impl LifecycleManager {
             s.last_scratch_maintenance = Some(Instant::now());
             crate::scratch_retention::request_sweep();
         }
+    }
+}
+
+#[cfg(test)]
+mod restart_preparation_state_tests {
+    use super::*;
+
+    fn test_manager() -> (std::path::PathBuf, std::sync::Arc<LifecycleManager>) {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-manager-prep-state-{}-{}",
+            std::process::id(),
+            (now() * 1000.0) as u128
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mgr = LifecycleManager::new(&dir, dir.clone()).expect("manager");
+        (dir, mgr)
+    }
+
+    #[test]
+    fn set_restart_preparation_tracks_phases_and_settle_transitions() {
+        let (dir, mgr) = test_manager();
+        let mut s = mgr.lock();
+        s.state.insert(
+            "lastRestart".into(),
+            json!({
+                "source": "application-restart",
+                "outcome": "started",
+                "startedAt": now() - 5.0,
+            }),
+        );
+        LifecycleManager::set_restart_preparation(&mut s, "compiling", 4);
+        assert_eq!(s.state["lastRestart"]["preparation"]["phase"], "compiling");
+        assert_eq!(s.state["lastRestart"]["preparation"]["elapsedSeconds"], 4);
+
+        mgr.settle_restart(&mut s, "refused", "build failed", Object::new());
+        assert_eq!(s.state["lastRestart"]["outcome"], "refused");
+        assert_eq!(s.state["lastRestart"]["preparation"]["phase"], "failed");
+
+        // On completed restart, preparation is cleared.
+        s.state.insert(
+            "lastRestart".into(),
+            json!({
+                "source": "application-restart",
+                "outcome": "started",
+                "startedAt": now() - 2.0,
+                "preparation": {"phase": "prepared", "elapsedSeconds": 2, "updatedAt": now()},
+            }),
+        );
+        mgr.settle_restart(&mut s, "completed", "ok", Object::new());
+        assert_eq!(s.state["lastRestart"]["outcome"], "completed");
+        assert!(s.state["lastRestart"].get("preparation").is_none());
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

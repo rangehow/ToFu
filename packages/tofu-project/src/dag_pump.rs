@@ -675,6 +675,32 @@ pub fn on_worker_code_complete(
     }
 }
 
+/// Why a worker report must not move this node, if it must not.
+///
+/// The effect layer delivers at least once, so the same verdict can arrive
+/// twice or out of order — after the node settled, or after an owner gate
+/// closed it. A stale report must leave the authoritative state untouched
+/// instead of revising it: otherwise settled work is landed twice, a
+/// cancelled branch is resurrected, and an item retracted by the owner still
+/// reports success. Callers see a typed refusal, never a silent rewrite.
+fn stale_worker_report_refusal(node_id: &str, state: &TaskNodeState) -> Option<String> {
+    match state {
+        TaskNodeState::Succeeded { .. }
+        | TaskNodeState::Failed { .. }
+        | TaskNodeState::Cancelled { .. } => Some(format!(
+            "Node '{node_id}' is already settled ({state:?}); \
+             a re-delivered worker report cannot revise it"
+        )),
+        TaskNodeState::Blocked {
+            blocker: BlockerReason::WaitRedlineDecision { .. },
+        } => Some(format!(
+            "Node '{node_id}' is parked awaiting an owner redline decision; \
+             a worker report cannot settle it"
+        )),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn on_worker_verified_success(
     project_path: &str,
@@ -690,6 +716,9 @@ pub fn on_worker_verified_success(
         let node = nodes
             .get_mut(completed_node_id)
             .ok_or_else(|| format!("Node '{completed_node_id}' not found"))?;
+        if let Some(refusal) = stale_worker_report_refusal(completed_node_id, &node.state) {
+            return Err(refusal);
+        }
         node.state = TaskNodeState::Succeeded {
             worker_conv_id,
             landed_sha,
@@ -725,6 +754,9 @@ pub fn on_worker_verification_failed(
         let node = nodes
             .get_mut(failed_node_id)
             .ok_or_else(|| format!("Node '{failed_node_id}' not found"))?;
+        if let Some(refusal) = stale_worker_report_refusal(failed_node_id, &node.state) {
+            return Err(refusal);
+        }
         if node.retry_count < node.max_retries {
             node.retry_count += 1;
             node.resolved_decision_notes.push(format!(
@@ -778,6 +810,13 @@ pub fn park_node_for_redline(
         let node = nodes
             .get_mut(node_id)
             .ok_or_else(|| format!("Node '{node_id}' not found"))?;
+        if node.state.is_terminal() {
+            // A late park effect cannot un-settle work that already landed.
+            return Err(format!(
+                "Node '{node_id}' is already settled ({:?}); it cannot be parked for a redline",
+                node.state
+            ));
+        }
         if let TaskNodeState::Running { worker_conv_id, .. } = &node.state {
             abort_commands.push(AbortWorkerCommand {
                 node_id: node_id.to_owned(),
@@ -815,6 +854,15 @@ pub fn apply_redline_resolution_to_dag(
         let node = nodes
             .get_mut(node_id)
             .ok_or_else(|| format!("Node '{node_id}' not found"))?;
+        if node.state.is_terminal() {
+            // A decision that arrives after the node already settled — because
+            // the owner retracted the subtree while the inbox click was in
+            // flight — must not rewrite the settled outcome or its audit note.
+            return Err(format!(
+                "Node '{node_id}' is already settled ({:?}); a redline resolution cannot revise it",
+                node.state
+            ));
+        }
         match resolution {
             RedlineNodeResolution::ProceedWithOption { chosen_label } => {
                 node.resolved_decision_notes

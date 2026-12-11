@@ -237,9 +237,20 @@ make test-project
 make test-server
 cargo test --locked --offline --manifest-path packages/tofu-turn-lifecycle/Cargo.toml
 make test-contracts
+make robustness-check
 ```
 
 Dispatch DAG and coordinator tests live in `packages/tofu-project/tests/`,
 `packages/tofu-front-rs/host/tests/project_dispatch_dag.rs` and the
 turn-lifecycle crate. The browser project surfaces are checked by
 `make test-frontend`.
+
+`make robustness-check` runs the two deterministic chaos harnesses that own the
+delivery layer's contracts: `packages/tofu-project/tests/coordination_chaos.rs`
+(DAG pump, watchdog, retraction, revision and redline gates under at-least-once
+delivery, reordering and clock jumps) and
+`packages/tofu-turn-lifecycle/tests/mailbox_chaos.rs` (mailbox append under
+duplicate delivery, lost acknowledgments and exhausted CAS retries). A failure
+names the violated invariant and prints a `TOFU_CHAOS_SEED` / `TOFU_MAILBOX_SEED`
+replay command. [`DEFENSIVE_PATTERNS.md`](DEFENSIVE_PATTERNS.md) holds the
+invariant table and the reverse controls proving the harness can fail.

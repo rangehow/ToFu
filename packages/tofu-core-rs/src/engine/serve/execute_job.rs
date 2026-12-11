@@ -4121,7 +4121,7 @@ pub(super) fn drain_next_queued_turn(
     if !is_human {
         input_projection.insert("_isVirtualUser".into(), json!(true));
     }
-    tofu_contracts::turn_steer::normalize_projection_wire_hygiene(&mut input_projection);
+    tofu_contracts::turn_steer::enforce_turn_projection_wire_contract(&mut input_projection);
 
     let mut pair_payload = Map::new();
     pair_payload.insert("conversation_id".into(), json!(conversation_id));

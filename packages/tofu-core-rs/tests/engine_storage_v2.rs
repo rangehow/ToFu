@@ -451,4 +451,161 @@ mod real_authority {
             .record_events(&[json!({"type": "round_start", "roundNum": 2, "seq": 5})])
             .is_err());
     }
+
+    #[test]
+    fn real_storage_rebases_batch_and_terminal_after_concurrent_steer_commits() {
+        let daemon = Daemon::start();
+        let client = daemon.client();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let pair = command(
+            &client,
+            "turn.create_pair",
+            json!({
+                "conversation_id": "steer-rebase-conv",
+                "user_id": 7,
+                "command_id": "create-steer-rebase-pair",
+                "input_projection": {"content": "start"},
+                "config": {"model": "fixture"},
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": "steer rebase",
+                    "createdAt": now,
+                    "settings": {},
+                },
+            }),
+            "create-steer-rebase-pair",
+        );
+        let attempt = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+        command(
+            &client,
+            "turn.attempt.bind",
+            json!({"attempt_id": attempt, "task_id": "task-steer-rebase", "user_id": 7}),
+            "bind-steer-rebase",
+        );
+        let identity = StorageIdentity {
+            owner_user_id: 7,
+            conversation_id: "steer-rebase-conv".into(),
+            task_id: "task-steer-rebase".into(),
+            turn_id: turn_id.clone(),
+            attempt_id: attempt.clone(),
+        };
+        let head = client
+            .query(
+                "turn.get",
+                json!({
+                    "conversation_id": "steer-rebase-conv",
+                    "turn_id": turn_id,
+                    "user_id": 7,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let base_revision = head["projectionRevision"].as_u64().unwrap();
+        let projection = Arc::new(tofu_core_rs::engine::serve::LiveProjection::new(
+            base_revision,
+            1,
+            String::new(),
+            String::new(),
+            Vec::new(),
+        ));
+        let store = StorageV2DurableStore::new(
+            client.clone(),
+            identity,
+            CheckpointArchive {
+                archive_id: "steer-rebase-ckpt".into(),
+                created_at_ms: now,
+            },
+            projection,
+            Arc::new(Requeue::default()),
+        )
+        .unwrap();
+
+        // Advance two revisions normally: full init + delta append_text.
+        store
+            .record_events(&[json!({"type": "round_start", "roundNum": 1})])
+            .unwrap();
+        store
+            .record_events(&[json!({"type": "delta", "content": "Hello "})])
+            .unwrap();
+
+        // Concurrent steer bumps TofuDB's projectionRevision ahead of LiveProjection.
+        command(
+            &client,
+            "turn.steer.commit",
+            json!({
+                "conversation_id": "steer-rebase-conv",
+                "attempt_id": attempt,
+                "command_id": "steer-mid-turn-1",
+                "text": "Check edge case",
+                "author": {"actor": "human", "text": "Check edge case"},
+                "user_id": 7,
+                "now": now + 10,
+            }),
+            "steer-mid-turn-1",
+        );
+
+        // Recording a 2-event batch must rebase onto the post-steer revision,
+        // preserve the steer, append text cleanly, and keep future events aligned.
+        store
+            .record_events(&[
+                json!({"type": "delta", "content": "world"}),
+                json!({"type": "round_end", "roundNum": 1, "reason": "complete"}),
+            ])
+            .unwrap();
+        let mid_turn = store.read_turn().unwrap();
+        assert_eq!(mid_turn["projectionRevision"], base_revision + 5);
+        assert_eq!(mid_turn["projection"]["content"], "Hello world");
+        assert_eq!(
+            mid_turn["projection"]["_userSteerInjects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // A second steer right before terminal settlement must also rebase cleanly.
+        command(
+            &client,
+            "turn.steer.commit",
+            json!({
+                "conversation_id": "steer-rebase-conv",
+                "attempt_id": attempt,
+                "command_id": "steer-pre-terminal-2",
+                "text": "One more note",
+                "author": {"actor": "human", "text": "One more note"},
+                "user_id": 7,
+                "now": now + 20,
+            }),
+            "steer-pre-terminal-2",
+        );
+        let done = json!({"type": "done", "finishReason": "stop"});
+        store
+            .settle_terminal(
+                &done,
+                &json!({"turnId": turn_id, "attemptId": attempt, "status": "done"}),
+            )
+            .unwrap();
+
+        let settled = store.read_turn().unwrap();
+        assert_eq!(settled["status"], "completed");
+        assert_eq!(settled["projection"]["content"], "Hello world");
+        assert_eq!(
+            settled["projection"]["_userSteerInjects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        // Settled attempts must never rebase new events.
+        assert!(store
+            .record_events(&[json!({"type": "round_start", "roundNum": 2})])
+            .is_err());
+    }
 }

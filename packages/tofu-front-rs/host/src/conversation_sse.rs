@@ -2058,7 +2058,7 @@ pub(crate) fn fold_legacy_projection_initiator(projection: &mut Map<String, Valu
 fn fold_projection_value_initiator(projection: &mut Value) {
     if let Some(map) = projection.as_object_mut() {
         fold_legacy_projection_initiator(map);
-        tofu_contracts::turn_steer::normalize_projection_wire_hygiene(map);
+        tofu_contracts::turn_steer::enforce_turn_projection_wire_contract(map);
     }
 }
 

@@ -46,6 +46,7 @@ export function dockRestartProgress(card: HTMLElement | null, label: string): vo
   dock.appendChild(card);
   doc.body.appendChild(dock);
   doc.getElementById('updateModal')?.classList.remove('open');
+  doc.getElementById('settingsModal')?.classList.remove('open');
   views.set(card, {logs, entries: [], signature: ''});
 }
 

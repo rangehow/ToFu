@@ -4,10 +4,11 @@ import { dockRestartProgress, offerRestartReload, recordRestartDiagnostic } from
 
 describe('restart progress dock', () => {
   it('leaves the settings modal and keeps diagnostics bounded and copyable', () => {
-    document.body.innerHTML = '<div id="updateModal" class="open"><div id="card"></div></div><textarea id="draft">keep me</textarea>';
+    document.body.innerHTML = '<div id="settingsModal" class="open"></div><div id="updateModal" class="open"><div id="card"></div></div><textarea id="draft">keep me</textarea>';
     const card = document.getElementById('card')!;
     dockRestartProgress(card, 'Debug logs');
     expect(document.getElementById('updateModal')!.classList.contains('open')).toBe(false);
+    expect(document.getElementById('settingsModal')!.classList.contains('open')).toBe(false);
     expect(card.parentElement!.id).toBe('restart-progress-dock');
     for (let index = 0; index < 300; index++) recordRestartDiagnostic(card, `phase ${index} ${'x'.repeat(2100)}`);
     const logs = card.querySelector('pre')!;

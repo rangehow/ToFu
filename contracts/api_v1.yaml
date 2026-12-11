@@ -12945,7 +12945,7 @@ paths:
                             minimum: 1
                           local_kernel:
                             type: boolean
-                            description: Started as the Android local kernel (local_kernel.py).
+                            description: Started as the Android local kernel.
                           capabilities:
                             type: object
                             additionalProperties: false
@@ -13166,7 +13166,7 @@ paths:
                             minimum: 1
                           local_kernel:
                             type: boolean
-                            description: Started as the Android local kernel (local_kernel.py).
+                            description: Started as the Android local kernel.
                           capabilities:
                             type: object
                             additionalProperties: false
@@ -14480,7 +14480,7 @@ paths:
       - billing
       summary: 'Admin: set the relay margin'
       description: 'Persist ONLY the relay profit margin (``{"default_margin": 0.20}``) and hot-reload.
-        Per-model RATES are NOT editable here: they are authoritative in ``lib/pricing.py`` (the single
+        Per-model RATES are NOT editable here: they are authoritative in ``packages/tofu-core-utils/src/pricing/`` (the single
         cost engine) — a second writable rate table would just drift. Billing-gated: 404 on agent-only
         relays.'
       parameters: []
@@ -21668,7 +21668,7 @@ paths:
       tags:
       - orchestrations
       summary: Validate a definition without saving
-      description: Runs lib.orchestration.validate_definition and returns a versioned inspection with
+      description: Runs `tofu_orchestration` definition validation and returns a versioned inspection with
         diagnostics, contract and rolling-client errors/warnings fields.
       parameters: []
       responses:
@@ -27997,7 +27997,7 @@ paths:
       tags:
       - orchestrations
       summary: Auto-layout a definition (tidy node positions)
-      description: 'Runs lib.orchestration.layout_definition — BFS layering + barycenter crossing-minimization
+      description: 'Runs `tofu_orchestration` graph layout — BFS layering + barycenter crossing-minimization
         — and returns the same definition with every node''s pos recomputed into clean top-down lanes.
         Pure: no agents run, nothing is stored. Accepts an inline "definition" or a stored "id".'
       parameters: []
@@ -32926,7 +32926,7 @@ paths:
       description: 'POST starts a single-flight background build of the desktop app from the COMMITTED
         tree (git archive HEAD → PyInstaller → boot smoke), recorded in the artifact store with ``source
         == "built"``. The default (or ``{"os": "linux"}``) builds the server''s own platform natively.
-        ``{"os": "windows"}`` drives the userspace Wine toolchain (lib/desktop_dist/winbuilder.py — payload
+        ``{"os": "windows"}`` drives the userspace Wine toolchain (packages/tofu-runtime-ops — payload
         cached per (git_sha, deps), then the NSIS wrapper). Build selectors are validated rather than
         defaulted on typos. macOS cannot be built on Linux (documented permanent boundary — the mirror
         serves it). GET returns both builders'' persisted states.'
@@ -33009,7 +33009,7 @@ paths:
       description: 'POST starts a single-flight background build of the desktop app from the COMMITTED
         tree (git archive HEAD → PyInstaller → boot smoke), recorded in the artifact store with ``source
         == "built"``. The default (or ``{"os": "linux"}``) builds the server''s own platform natively.
-        ``{"os": "windows"}`` drives the userspace Wine toolchain (lib/desktop_dist/winbuilder.py — payload
+        ``{"os": "windows"}`` drives the userspace Wine toolchain (packages/tofu-runtime-ops — payload
         cached per (git_sha, deps), then the NSIS wrapper). Build selectors are validated rather than
         defaulted on typos. macOS cannot be built on Linux (documented permanent boundary — the mirror
         serves it). GET returns both builders'' persisted states.'
@@ -34070,7 +34070,7 @@ paths:
                               maxLength: 256
                             home:
                               description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
-                                (tests/desktop/test_device_routing.py pins the equality).
+                                (packages/tofu-contracts/tests/api_contract.rs pins the equality).
                               type: object
                               required:
                               - read
@@ -34096,7 +34096,7 @@ paths:
                             device:
                               oneOf:
                               - description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
-                                  (tests/desktop/test_device_routing.py pins the equality).
+                                  (packages/tofu-contracts/tests/api_contract.rs pins the equality).
                                 type: object
                                 required:
                                 - read
@@ -34124,7 +34124,7 @@ paths:
                                 the node.
                             effective:
                               description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
-                                (tests/desktop/test_device_routing.py pins the equality).
+                                (packages/tofu-contracts/tests/api_contract.rs pins the equality).
                               type: object
                               required:
                               - read
@@ -34215,7 +34215,7 @@ paths:
                         minLength: 1
                         maxLength: 256
                       home:
-                        description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (tests/desktop/test_device_routing.py
+                        description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-contracts/tests/api_contract.rs
                           pins the equality).
                         type: object
                         required:
@@ -34242,7 +34242,7 @@ paths:
                       device:
                         oneOf:
                         - description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
-                            (tests/desktop/test_device_routing.py pins the equality).
+                            (packages/tofu-contracts/tests/api_contract.rs pins the equality).
                           type: object
                           required:
                           - read
@@ -34267,7 +34267,7 @@ paths:
                           additionalProperties: false
                         - type: 'null'
                       effective:
-                        description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (tests/desktop/test_device_routing.py
+                        description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-contracts/tests/api_contract.rs
                           pins the equality).
                         type: object
                         required:
@@ -41248,7 +41248,7 @@ paths:
         MCP servers), grouped by category, with tool rows (name, description, required params, and write/handler
         metadata). The payload scope is ``global_registry``: registered families and tools are always
         listed. ``gate`` / ``gate_state`` are retained only as reference-context diagnostics and are not
-        global availability. Computed fresh per call from the registry SSOT (``lib.tools.registry``);
+        global availability. Computed fresh per call from the registry SSOT (``packages/tofu-core-rs/src/tools_catalog/``);
         uncached so it always reflects the live process state.'
       parameters: []
       responses:
@@ -52456,7 +52456,7 @@ paths:
                     - attachmentId
                     - name
                     description: 'One admitted lead attachment: a retained owner-scoped media attachment
-                      (lib.media_attachments); the recipient''s Turn carries its canonical TurnMediaAttachment.'
+                      (`packages/tofu-core-rs/` media attachment pipeline); the recipient''s Turn carries its canonical TurnMediaAttachment.'
                     properties:
                       attachmentId:
                         type: string
@@ -55095,7 +55095,7 @@ paths:
                           - attachmentId
                           - name
                           description: 'One admitted lead attachment: a retained owner-scoped media attachment
-                            (lib.media_attachments); the recipient''s Turn carries its canonical TurnMediaAttachment.'
+                            (`packages/tofu-core-rs/` media attachment pipeline); the recipient''s Turn carries its canonical TurnMediaAttachment.'
                           properties:
                             attachmentId:
                               type: string
@@ -58030,7 +58030,7 @@ paths:
                   maxLength: 512
                   pattern: \S
                   default: 7,37 * * * *
-                  description: Five-field local-time cron of the periodic review (lib/scheduler/cron.py).
+                  description: Five-field local-time cron of the periodic review (packages/tofu-scheduler/src/cron.rs).
                     The default reviews every 30 minutes at :07 and :37, off the :00/:30 contention minutes.
                     Omitted, an existing review keeps its cadence and a new one uses the default.
       security:
@@ -85958,7 +85958,7 @@ paths:
       - logs
       summary: LLM-facing differential log digest (NEW/ESCALATING/RECURRING/RESOLVED)
       description: 'The bounded, LLM-consumable answer to "what needs fixing right now" (layer ③ of the
-        log-signal design, lib/logging_pkg/log_signals.py). Built on the log_aggregates fingerprint table
+        log-signal design, packages/tofu-front-rs/host/src/routes/logs/). Built on the log_aggregates fingerprint table
         plus an hourly count baseline (data/config/log_digest_baseline.json): each fingerprint is labelled
         NEW (first seen inside ``window_hours``), ESCALATING (recent rate > escalate_factor × lifetime
         rate), RECURRING (still firing) or RESOLVED (silent for 24h). Every entry carries ``rid``/``grep_hint``
@@ -86145,7 +86145,7 @@ paths:
         + git pull --ff-only (refuses, without mutating anything, on a dirty tracked-source tree; never
         auto-stashes or force-resets). A non-git deployment downloads the official release tarball and
         overlays tracked source onto the project root, backing up replaced files to .update_backup/. Either
-        way user settings/data/memories live outside tracked code and are never touched. If requirements.txt
+        way user settings/data/memories live outside tracked code and are never touched. If Cargo.lock
         changed, runs pip install against the running interpreter so the update is self-contained. Returns
         needs_restart=true when files changed; the caller must POST /api/v1/update/restart.
       parameters: []
@@ -89162,7 +89162,7 @@ components:
           description: Tofu-specific. Useful for follow-up polling/abort.
     TofuConfig:
       type: object
-      description: Typed Tofu agent-run options.  See lib/agent_loop/agent_options.py for the canonical field list.  Unknown keys are tolerated and round-trip through the server unchanged.
+      description: Typed Tofu agent-run options.  See packages/tofu-contracts/ and packages/tofu-core-rs/ for the canonical field list.  Unknown keys are tolerated and round-trip through the server unchanged.
       additionalProperties: true
       properties:
         model:
@@ -89277,7 +89277,7 @@ components:
         profile:
           type: string
           default: ''
-          description: Capability profile name (lib/agent_core/profiles.py). Supplies cfg defaults that explicit keys override. Empty / "default" = no-op.
+          description: Capability profile name (packages/tofu-core-rs/src/engine/). Supplies cfg defaults that explicit keys override. Empty / "default" = no-op.
         autopilot:
           type: boolean
           default: false

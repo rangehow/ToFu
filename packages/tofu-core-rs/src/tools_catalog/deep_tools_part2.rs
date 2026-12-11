@@ -614,7 +614,7 @@ pub fn env_caps_section_schema() -> Value {
             "revision": {"type": "integer", "minimum": 1},
             "local_kernel": {
                 "type": "boolean",
-                "description": "Started as the Android local kernel (local_kernel.py).",
+                "description": "Started as the Android local kernel.",
             },
             "capabilities": {
                 "type": "object",

@@ -7,8 +7,8 @@
  * readiness plus conversation/folder bootstrap requests before publication.
  * No network, user storage, or running Tofu process is used.
  *
- * Replaces `scripts/frontend_bundle_canary.py`. It speaks CDP directly so the
- * build keeps working without a Python Playwright environment.
+ * Speaks CDP directly in Node so the frontend build validates bundles in a
+ * real Chromium instance without external driver wrappers.
  */
 
 import { spawn } from 'node:child_process';

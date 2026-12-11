@@ -9,7 +9,7 @@
  * Names/descriptions follow DOM ownership in the existing panel/tab markup,
  * resolving data-i18n, data-i18n-html, and literal label text. Ambiguous or
  * missing associations fail generation; freshness is not semantic proof.
- * The backend context-composer block (lib/tasks_pkg/context_composer/_providers.py)
+ * The backend context-composer block (`packages/tofu-core-rs/src/engine/context_composer.rs`)
  * renders this file into the system prompt; the model answers with links
  * like `[打开调试模式](setting:debug-mode)` / `[打开记忆](page:memory)`.
  *

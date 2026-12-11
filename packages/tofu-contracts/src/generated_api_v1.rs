@@ -15358,7 +15358,7 @@ pub struct ChatCompletionResponseUsage {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Typed Tofu agent-run options. See lib/agent_loop/agent_options.py for the canonical field list. Unknown keys are tolerated and round-trip through the server unchanged.
+/// Typed Tofu agent-run options. See packages/tofu-contracts/ and packages/tofu-core-rs/ for the canonical field list. Unknown keys are tolerated and round-trip through the server unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TofuConfig {
     /// Model id (e.g. claude-opus-4-7).
@@ -15502,7 +15502,7 @@ pub struct TofuConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub tool_history: Option<Vec<serde_json::Value>>,
-    /// Capability profile name (lib/agent_core/profiles.py). Supplies cfg defaults that explicit keys override. Empty / "default" = no-op.
+    /// Capability profile name (packages/tofu-core-rs/src/engine/). Supplies cfg defaults that explicit keys override. Empty / "default" = no-op.
     #[serde(rename = "profile", default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     /// Goal mode (virtual-user autonomous loop).

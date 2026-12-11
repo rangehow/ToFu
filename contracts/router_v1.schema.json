@@ -406,7 +406,7 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "schedule": {"type": "string", "minLength": 9, "maxLength": 512, "pattern": "\\S", "default": "7,37 * * * *",
-                     "description": "Five-field local-time cron of the periodic review (lib/scheduler/cron.py). The default reviews every 30 minutes at :07 and :37, off the :00/:30 contention minutes. Omitted, an existing review keeps its cadence and a new one uses the default."}
+                     "description": "Five-field local-time cron of the periodic review (packages/tofu-scheduler/src/cron.rs). The default reviews every 30 minutes at :07 and :37, off the :00/:30 contention minutes. Omitted, an existing review keeps its cadence and a new one uses the default."}
       }
     },
     "ownerQuestionConfirmRequest": {
@@ -605,7 +605,7 @@
     "ownerDelegationReason": {"type": "string", "minLength": 1, "maxLength": 2000, "pattern": "\\S",
       "description": "Why you act for the owner, naming what they asked for; it is kept in the owner's audit log."},
     "ownerDelegationTrigger": {
-      "description": "The owner trigger of an action under the owner's delegation (docs/ROUTER.md R9): exactly one of source_turn_id or source_steer_id names the owner's message, or instruction_id names an active standing instruction together with exactly one of event_id or source_turn_id for what triggered it, or under_delegation=true alone acts on the lead's own judgment under the owner's full delegation (owner decision 2026-11-18). Provider tool schemas cannot carry this cross-field rule, so the delegated tools state it in their descriptions and lib.router.owner_delegation.resolve_trigger validates it before any effect; a violation is a recorded refusal (owner_delegation_trigger_missing when no trigger is named, else owner_delegation_trigger_malformed).",
+      "description": "The owner trigger of an action under the owner's delegation (docs/ROUTER.md R9): exactly one of source_turn_id or source_steer_id names the owner's message, or instruction_id names an active standing instruction together with exactly one of event_id or source_turn_id for what triggered it, or under_delegation=true alone acts on the lead's own judgment under the owner's full delegation (owner decision 2026-11-18). Provider tool schemas cannot carry this cross-field rule, so the delegated tools state it in their descriptions and packages/tofu-channels-router/src/router/ validates it before any effect; a violation is a recorded refusal (owner_delegation_trigger_missing when no trigger is named, else owner_delegation_trigger_malformed).",
       "type": "object",
       "properties": {
         "source_turn_id": {"$ref": "#/$defs/ownerDelegationAuthority/properties/source_turn_id"},
@@ -646,7 +646,7 @@
       }
     },
     "restartServer": {
-      "description": "restart_server arguments (docs/ROUTER.md R9). The trigger fields follow ownerDelegationTrigger, which lib.router.owner_delegation.resolve_trigger enforces before anything runs.",
+      "description": "restart_server arguments (docs/ROUTER.md R9). The trigger fields follow ownerDelegationTrigger, which packages/tofu-channels-router/src/router/ enforces before anything runs.",
       "type": "object",
       "additionalProperties": false,
       "required": ["reason", "idempotency_key"],
@@ -717,7 +717,7 @@
       }
     },
     "ownerDelegationProvenance": {
-      "description": "Who made an owner decision (lib/lifecycle_approval.py). human-ui comes only from the owner's same-origin browser request; authenticated-request is any other authenticated owner request (revocation only).",
+      "description": "Who made an owner decision (packages/tofu-front-rs/host/src/routes/router.rs). human-ui comes only from the owner's same-origin browser request; authenticated-request is any other authenticated owner request (revocation only).",
       "type": "object",
       "additionalProperties": false,
       "required": ["kind"],
@@ -758,7 +758,7 @@
         "coverage": {"enum": ["full", "enumerated"],
                      "description": "full: every scope the delegation can cover, including one added later; the standing delegation is full. enumerated: a legacy stored grant that listed exactly those scopes; it no longer narrows the standing delegation."},
         "scopes": {"type": "array", "items": {"enum": ["restart", "conversation_control", "owner_settings", "project_lifecycle", "project_repair", "scheduler", "lead_authority"]},
-                   "description": "The scopes this grant covers now (lib.lifecycle_approval.covered_scopes): restart, conversation_control (Continue, checkpoint resume and Stop of an exact Attempt), owner_settings (reversible owner settings, R11), project_lifecycle (creating and configuring projects, R12), project_repair (one repair conversation in a project whose Project Router cannot run), scheduler (pause or resume an owner, service or system scheduled task) and lead_authority (a lead's Turn without an owner message of its own dispatches and controls Workers, owner decision 2026-11-18)."},
+                   "description": "The scopes this grant covers now (packages/tofu-front-rs/host/src/routes/router.rs): restart, conversation_control (Continue, checkpoint resume and Stop of an exact Attempt), owner_settings (reversible owner settings, R11), project_lifecycle (creating and configuring projects, R12), project_repair (one repair conversation in a project whose Project Router cannot run), scheduler (pause or resume an owner, service or system scheduled task) and lead_authority (a lead's Turn without an owner message of its own dispatches and controls Workers, owner decision 2026-11-18)."},
         "grantee": {"anyOf": [{"$ref": "#/$defs/ownerDelegationRouter"}, {"type": "null"}]},
         "grantedAt": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]},
         "grantedBy": {"anyOf": [{"$ref": "#/$defs/ownerDelegationProvenance"}, {"type": "null"}]},

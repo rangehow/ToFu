@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "tofu.desktop-node/v1",
   "title": "Tofu node control protocol: pairing, permission tiers, node listing",
-  "description": "Every Tofu desktop install is a node. A node dials OUT to each server it joined (bridge transport: contracts/desktop_bridge_v3.schema.json, POST /api/desktop/poll) so NAT, ssh tunnels and reverse proxies need no inbound route. A node joins a server by redeeming a one-time pairing link; the server lists nodes per owner and tools address one by node id or name. Trust: a redeemed pairing creates a node the Home's owner confirms before it receives work; the Home's durable node registry is contracts/desktop_node_registry_v1.schema.json. Owner: lib/desktop_wire/node_protocol.py; design: docs/modules/remote_execution.md#nodes-and-pairing.",
+  "description": "Every Tofu desktop install is a node. A node dials OUT to each server it joined (bridge transport: contracts/desktop_bridge_v3.schema.json, POST /api/desktop/poll) so NAT, ssh tunnels and reverse proxies need no inbound route. A node joins a server by redeeming a one-time pairing link; the server lists nodes per owner and tools address one by node id or name. Trust: a redeemed pairing creates a node the Home's owner confirms before it receives work; the Home's durable node registry is contracts/desktop_node_registry_v1.schema.json. Owner: packages/tofu-node/src/ and packages/tofu-contracts/; design: docs/modules/remote_execution.md#nodes-and-pairing.",
   "type": "object",
   "x-protocol-version": 1,
   "x-transport": {
@@ -20,7 +20,7 @@
     "short_code_digits": 6,
     "ttl_seconds": 300,
     "code_join": "A pairing can also be joined as '<server-url> <6-digit code>' (the code form of the same one-shot pairing); that URL is the only route tried.",
-    "headless_command": "python -m lib.desktop_agent --join <shell-quoted pairing link>"
+    "headless_command": "tofu node --join <shell-quoted pairing link>"
   },
   "x-routes": {
     "description": "How a node reaches a Home. Every route is opened by the node (outbound only). The Home records which route kind a node's latest admitted poll used, for display only; it never selects routes.",

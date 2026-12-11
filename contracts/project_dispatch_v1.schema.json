@@ -2924,7 +2924,7 @@
         "attachmentId",
         "name"
       ],
-      "description": "One admitted lead attachment: a retained owner-scoped media attachment (lib.media_attachments); the recipient's Turn carries its canonical TurnMediaAttachment.",
+      "description": "One admitted lead attachment: a retained owner-scoped media attachment (packages/tofu-core-rs/ media attachment pipeline); the recipient's Turn carries its canonical TurnMediaAttachment.",
       "properties": {
         "attachmentId": {
           "type": "string",

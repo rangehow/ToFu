@@ -262,9 +262,6 @@
       "path": "contracts/model_context_v1.schema.json"
     },
     {
-      "path": "contracts/storage_harness_certification_v1.json"
-    },
-    {
       "path": "contracts/api_v1.yaml"
     },
     {

@@ -26,7 +26,6 @@ pub struct RouteRegistration {
     pub owner: &'static str,
     pub handler: &'static str,
     pub native_owner: &'static [&'static str],
-    pub legacy_owner: Option<&'static str>,
 }
 
 pub static ROUTES: &[RouteRegistration] = &[
@@ -48,7 +47,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "index_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -68,7 +66,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "admin_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -88,7 +85,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "admin_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -108,7 +104,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "api_download_artifact",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs", "packages/tofu-front-rs/host/src/routes/response_surfaces.rs"],
-        legacy_owner: Some("routes/artifacts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -128,7 +123,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "api_export_artifact",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs", "packages/tofu-front-rs/host/src/routes/response_surfaces.rs"],
-        legacy_owner: Some("routes/artifacts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -148,7 +142,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "api_get_artifact_raw",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs", "packages/tofu-front-rs/host/src/routes/response_surfaces.rs"],
-        legacy_owner: Some("routes/artifacts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -168,7 +161,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "api_get_artifact_view",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs", "packages/tofu-front-rs/host/src/routes/response_surfaces.rs"],
-        legacy_owner: Some("routes/artifacts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -188,7 +180,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs",
         handler: "browser_download",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "DELETE",
@@ -208,7 +199,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_file_transfer_abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-        legacy_owner: Some("routes/browser.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -228,7 +218,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_file_transfer_chunk",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-        legacy_owner: Some("routes/browser.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -248,7 +237,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_file_transfer_complete",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-        legacy_owner: Some("routes/browser.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -268,7 +256,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_file_transfer_start",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-        legacy_owner: Some("routes/browser.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -288,7 +275,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_poll",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-        legacy_owner: Some("routes/browser.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -308,7 +294,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser/ws.rs",
         handler: "handle_upgrade",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -328,7 +313,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "client_error",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -348,7 +332,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_pair",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -368,7 +351,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_poll",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/desktop.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -388,7 +370,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs",
         handler: "peer_public_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -408,7 +389,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/tcp.rs",
         handler: "open",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/tcp.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -428,7 +408,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs",
         handler: "stream",
         native_owner: &["packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "PUT",
@@ -448,7 +427,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs",
         handler: "stream",
         native_owner: &["packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -468,7 +446,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "parse_document",
         native_owner: &["packages/tofu-front-rs/host/src/routes/uploads.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/upload.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -488,7 +465,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "swagger_ui",
         native_owner: &["packages/tofu-front-rs/host/src/routes/meta.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs"],
-        legacy_owner: Some("routes/api_docs.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -508,7 +484,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "health_check",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -528,7 +503,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "serve_image",
         native_owner: &["packages/tofu-front-rs/host/src/routes/uploads.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/upload.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -548,7 +522,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "upload_image",
         native_owner: &["packages/tofu-front-rs/host/src/routes/uploads.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/upload.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -568,7 +541,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_callback",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -588,7 +560,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_callback",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/oauth.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -608,7 +579,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_login",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -628,7 +598,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_login",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/oauth.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -648,7 +617,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_logout",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -668,7 +636,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_logout",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -688,7 +655,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_store_token",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/oauth.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -708,7 +674,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "openapi_json",
         native_owner: &["packages/tofu-front-rs/host/src/routes/meta.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs"],
-        legacy_owner: Some("routes/api_docs.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -728,7 +693,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "openapi_refresh",
         native_owner: &["packages/tofu-front-rs/host/src/routes/meta.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs"],
-        legacy_owner: Some("routes/api_docs.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -748,7 +712,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "openapi_yaml",
         native_owner: &["packages/tofu-front-rs/host/src/routes/meta.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs"],
-        legacy_owner: Some("routes/api_docs.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -768,7 +731,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/documents.rs",
         handler: "fetch_arxiv_stream",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/documents.rs", "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs"],
-        legacy_owner: Some("routes/paper_pkg/_arxiv.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -788,7 +750,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "serve_paper_image",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_assets_review.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -808,7 +769,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/documents_open.rs",
         handler: "serve_paper_pdf",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/documents_open.rs", "packages/tofu-front-rs/host/src/routes/paper/synctex.rs"],
-        legacy_owner: Some("routes/paper_pkg/_pdf.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -828,7 +788,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "upload_paper",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/paper_pkg/_library.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -848,7 +807,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "parse_pdf",
         native_owner: &["packages/tofu-front-rs/host/src/routes/uploads.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/upload.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -868,7 +826,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "pdf_vlm_parse",
         native_owner: &["packages/tofu-front-rs/host/src/routes/uploads.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/upload.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -888,7 +845,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/push/hub.rs",
         handler: "push_ws",
         native_owner: &["packages/tofu-front-rs/host/src/push/hub.rs"],
-        legacy_owner: Some("routes/push.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -908,7 +864,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/push/hub.rs",
         handler: "debug_presence",
         native_owner: &["packages/tofu-front-rs/host/src/push/hub.rs"],
-        legacy_owner: Some("routes/push.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -928,7 +883,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/push/hub.rs",
         handler: "push_front_door_bridge",
         native_owner: &["packages/tofu-front-rs/host/src/push/hub.rs"],
-        legacy_owner: Some("routes/push.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -948,7 +902,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "readiness_check",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -968,7 +921,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "redoc_ui",
         native_owner: &["packages/tofu-front-rs/host/src/routes/meta.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs"],
-        legacy_owner: Some("routes/api_docs.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -988,7 +940,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
         handler: "response_asset",
         native_owner: &["packages/tofu-front-rs/host/src/routes/response_surfaces.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs"],
-        legacy_owner: Some("routes/response_assets.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1008,7 +959,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
         handler: "response_artifact",
         native_owner: &["packages/tofu-front-rs/host/src/routes/response_surfaces.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs"],
-        legacy_owner: Some("routes/response_assets.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1028,7 +978,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
         handler: "response_providers",
         native_owner: &["packages/tofu-front-rs/host/src/routes/response_surfaces.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs"],
-        legacy_owner: Some("routes/response_assets.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1048,7 +997,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
         handler: "response_resources",
         native_owner: &["packages/tofu-front-rs/host/src/routes/response_surfaces.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs"],
-        legacy_owner: Some("routes/response_assets.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1068,7 +1016,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_pptx_upload",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs"],
-        legacy_owner: Some("routes/translate.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1088,7 +1035,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_pptx_download",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs"],
-        legacy_owner: Some("routes/translate.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1108,7 +1054,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/activity.rs",
         handler: "background_activity",
         native_owner: &["packages/tofu-front-rs/host/src/routes/activity.rs"],
-        legacy_owner: Some("routes/api_v1/activity.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -1128,7 +1073,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_account_delete_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/adapter.rs"],
-        legacy_owner: Some("routes/api_v1/adapter.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1148,7 +1092,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_ensure_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/adapter.rs"],
-        legacy_owner: Some("routes/api_v1/adapter.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1168,7 +1111,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_oauth_callback_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/adapter.rs"],
-        legacy_owner: Some("routes/api_v1/adapter.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1188,7 +1130,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_oauth_start_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/adapter.rs"],
-        legacy_owner: Some("routes/api_v1/adapter.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1208,7 +1149,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_oauth_status_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/adapter.rs"],
-        legacy_owner: Some("routes/api_v1/adapter.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1228,7 +1168,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_status_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/adapter.rs"],
-        legacy_owner: Some("routes/api_v1/adapter.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1248,7 +1187,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/adapter.rs",
         handler: "adapter_stop_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/adapter.rs"],
-        legacy_owner: Some("routes/api_v1/adapter.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1268,7 +1206,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "agent_run",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agent_run.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1288,7 +1225,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "browser_fetch",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1308,7 +1244,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "image_gen",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1328,7 +1263,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "memory_search",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1348,7 +1282,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "paper_report_start",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1368,7 +1301,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "paper_report_poll_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1388,7 +1320,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "paper_translate_start",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1408,7 +1339,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "paper_translate_poll_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1428,7 +1358,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "search_run",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1448,7 +1377,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "search_run_async",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1468,7 +1396,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "swarm_abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1488,7 +1415,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "swarm_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1508,7 +1434,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "translate_start",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1528,7 +1453,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "translate_poll_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1548,7 +1472,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "translate_poll_batch_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/swarm.rs", "packages/tofu-front-rs/host/src/routes/llm_live.rs"],
-        legacy_owner: Some("routes/api_v1/agents.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1568,7 +1491,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "list_artifacts_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-        legacy_owner: Some("routes/api_v1/artifacts.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -1588,7 +1510,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "delete_artifact_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-        legacy_owner: Some("routes/api_v1/artifacts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1608,7 +1529,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "get_artifact_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-        legacy_owner: Some("routes/api_v1/artifacts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1628,7 +1548,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "presentation_pages_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-        legacy_owner: Some("routes/api_v1/artifacts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1648,7 +1567,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "presentation_page_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-        legacy_owner: Some("routes/api_v1/artifacts.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1668,7 +1586,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "toggle_pin_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-        legacy_owner: Some("routes/api_v1/artifacts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1688,7 +1605,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "read_artifact_review_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-        legacy_owner: Some("routes/api_v1/artifacts.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1708,7 +1624,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "update_artifact_review_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-        legacy_owner: Some("routes/api_v1/artifacts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1728,7 +1643,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "list_versions_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-        legacy_owner: Some("routes/api_v1/artifacts.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1748,7 +1662,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
         handler: "scan_conv_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-        legacy_owner: Some("routes/api_v1/artifacts.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1768,7 +1681,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_attempt_abort_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1788,7 +1700,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/audio.rs",
         handler: "audio_capabilities_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/audio.rs"],
-        legacy_owner: Some("routes/api_v1/audio.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1808,7 +1719,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/audio.rs",
         handler: "transcribe_audio_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/audio.rs"],
-        legacy_owner: Some("routes/api_v1/audio.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1828,7 +1738,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "list_auth_sources",
         native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-        legacy_owner: Some("routes/api_v1/auth_sources.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1848,7 +1757,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "upsert_auth_source",
         native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-        legacy_owner: Some("routes/api_v1/auth_sources.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -1868,7 +1776,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "delete_auth_source",
         native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-        legacy_owner: Some("routes/api_v1/auth_sources.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1888,7 +1795,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "auth_source_live_session",
         native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-        legacy_owner: Some("routes/api_v1/auth_sources.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1908,7 +1814,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "interactive_login",
         native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-        legacy_owner: Some("routes/api_v1/auth_sources.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -1928,7 +1833,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
         handler: "toggle_auth_source",
         native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-        legacy_owner: Some("routes/api_v1/auth_sources.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1948,7 +1852,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/auth_mode.rs",
         handler: "get_auth_mode",
         native_owner: &["packages/tofu-front-rs/host/src/auth_mode.rs"],
-        legacy_owner: Some("routes/api_v1/auth_mode.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -1968,7 +1871,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/auth_mode.rs",
         handler: "put_auth_mode",
         native_owner: &["packages/tofu-front-rs/host/src/auth_mode.rs"],
-        legacy_owner: Some("routes/api_v1/auth_mode.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -1988,7 +1890,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "actions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2008,7 +1909,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "presentations",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2028,7 +1928,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "definitions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -2048,7 +1947,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "retire",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2068,7 +1966,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "definition",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -2088,7 +1985,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "publish",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2108,7 +2004,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "pause",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2128,7 +2023,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "history",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2148,7 +2042,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "start",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2168,7 +2061,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "projects",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -2188,7 +2080,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "update_project",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2208,7 +2099,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "project",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2228,7 +2118,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "run",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2248,7 +2137,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "approve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2268,7 +2156,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "cancel",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2288,7 +2175,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "skill_source",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -2308,7 +2194,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/automations/mod.rs",
         handler: "update_skill_source",
         native_owner: &["packages/tofu-front-rs/host/src/routes/automations/mod.rs", "packages/tofu-front-rs/host/src/routes/automations/definitions.rs", "packages/tofu-front-rs/host/src/routes/automations/runs.rs", "packages/tofu-front-rs/host/src/routes/automations/skill_sources.rs"],
-        legacy_owner: Some("routes/api_v1/automations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2328,7 +2213,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "create_checkout_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2348,7 +2232,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "debit_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2368,7 +2251,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "deposit_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2388,7 +2270,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "get_ledger_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2408,7 +2289,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "list_payments_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2428,7 +2308,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "get_pricing",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -2448,7 +2327,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "put_pricing_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2468,7 +2346,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "redeem_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2488,7 +2365,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "list_codes_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2508,7 +2384,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "mint_codes_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2528,7 +2403,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "get_wallet_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2548,7 +2422,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "alipay_notify_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2568,7 +2441,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
         handler: "stripe_webhook_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-        legacy_owner: Some("routes/api_v1/billing.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2588,7 +2460,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "boot_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/api_v4/bootstrap.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2608,7 +2479,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "boot_retry",
         native_owner: &["packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/api_v4/bootstrap.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2628,7 +2498,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_access_get",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-        legacy_owner: Some("routes/api_v1/browser.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -2648,7 +2517,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_access_put",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-        legacy_owner: Some("routes/api_v1/browser.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2668,7 +2536,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_adapters",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-        legacy_owner: Some("routes/api_v1/browser.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2688,7 +2555,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_clients",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-        legacy_owner: Some("routes/api_v1/browser.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2708,7 +2574,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_credit_hub_quota",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-        legacy_owner: Some("routes/api_v1/browser.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2728,7 +2593,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_open_extensions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-        legacy_owner: Some("routes/api_v1/browser.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2748,7 +2612,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-        legacy_owner: Some("routes/api_v1/browser.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2768,7 +2631,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
         handler: "browser_test",
         native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-        legacy_owner: Some("routes/api_v1/browser.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2788,7 +2650,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/capabilities.rs",
         handler: "capabilities",
         native_owner: &["packages/tofu-front-rs/host/src/routes/capabilities.rs"],
-        legacy_owner: Some("routes/api_v1/capabilities.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2808,7 +2669,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/capabilities.rs",
         handler: "refresh_environment_capabilities",
         native_owner: &["packages/tofu-front-rs/host/src/routes/capabilities.rs"],
-        legacy_owner: Some("routes/api_v1/capabilities.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2828,7 +2688,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "list_channel_audit_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2848,7 +2707,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "get_dx_account_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -2868,7 +2726,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_dx_account_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -2888,7 +2745,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "create_dx_command_chat_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2908,7 +2764,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "list_dx_threads_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -2928,7 +2783,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_dx_thread_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2948,7 +2802,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "get_github_account_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -2968,7 +2821,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_github_account_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -2988,7 +2840,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "list_github_threads_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -3008,7 +2859,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_github_thread_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3028,7 +2878,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "list_channel_outbox_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3048,7 +2897,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "approve_channel_outbox_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3068,7 +2916,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "channel_outbox_attachment_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3088,7 +2935,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "discard_channel_outbox_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3108,7 +2954,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "account_qq_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -3128,7 +2973,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_account_qq_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3148,7 +2992,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "threads_qq_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -3168,7 +3011,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_thread_qq_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3188,7 +3030,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "account_wechat_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -3208,7 +3049,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_account_wechat_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3228,7 +3068,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "threads_wechat_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -3248,7 +3087,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_thread_wechat_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3268,7 +3106,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "account_wecom_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -3288,7 +3125,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_account_wecom_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3308,7 +3144,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "threads_wecom_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -3328,7 +3163,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/channels.rs",
         handler: "update_thread_wecom_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/channels.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat.rs", "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"],
-        legacy_owner: Some("routes/api_v1/channels.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3348,7 +3182,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
         handler: "chat_abort_conv",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs", "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs"],
-        legacy_owner: Some("routes/chat_poll_abort.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3368,7 +3201,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
         handler: "chat_abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs", "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs"],
-        legacy_owner: Some("routes/chat_poll_abort.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3388,7 +3220,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_autopilot_arm",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/chat_queue.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3408,7 +3239,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_autopilot_disarm",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/chat_queue.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3428,7 +3258,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_autopilot_kick",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/chat_queue.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3448,7 +3277,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_autopilot_report",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/chat_queue.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3468,7 +3296,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
         handler: "chat_background_command",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs", "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs"],
-        legacy_owner: Some("routes/chat_poll_abort.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3488,7 +3315,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/llm_live.rs",
         handler: "chat_completions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/llm_live.rs", "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs"],
-        legacy_owner: Some("routes/api_v1/chat.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3508,7 +3334,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
         handler: "chat_flow_trace",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs", "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs"],
-        legacy_owner: Some("routes/chat_poll_abort.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3528,7 +3353,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/live_guidance.rs",
         handler: "chat_human_response",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations_ext/live_guidance.rs", "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs"],
-        legacy_owner: Some("routes/chat_human_io.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3548,7 +3372,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs",
         handler: "chat_interrupt_command",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations_ext/stop.rs", "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs"],
-        legacy_owner: Some("routes/chat_poll_abort.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -3568,7 +3391,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_queue_clear",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/chat_queue.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3588,7 +3410,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_queue_get",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/chat_queue.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -3608,7 +3429,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs",
         handler: "chat_queue_remove",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/queue_and_branches.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/chat_queue.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3628,7 +3448,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations_ext/live_guidance.rs",
         handler: "chat_stdin_response",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations_ext/live_guidance.rs", "packages/tofu-front-rs/host/src/routes/conversations/chat_control.rs"],
-        legacy_owner: Some("routes/chat_human_io.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3648,7 +3467,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/llm_live.rs",
         handler: "chat_stream_direct",
         native_owner: &["packages/tofu-front-rs/host/src/routes/llm_live.rs", "packages/tofu-front-rs/host/src/routes/llm_live/direct_chat_billing.rs"],
-        legacy_owner: Some("routes/api_v1/chat_direct.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -3668,7 +3486,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/llm_live.rs",
         handler: "chat_tool_state",
         native_owner: &["packages/tofu-front-rs/host/src/routes/llm_live.rs", "packages/tofu-front-rs/host/src/routes/tasks.rs"],
-        legacy_owner: Some("routes/chat_tool_state.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3688,7 +3505,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/client_support.rs",
         handler: "client_browser_reports_post_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/client_support.rs"],
-        legacy_owner: Some("routes/api_v1/client_support.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3708,7 +3524,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/client_support.rs",
         handler: "client_crash_report_post_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/client_support.rs"],
-        legacy_owner: Some("routes/api_v1/client_support.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3728,7 +3543,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "get_user_context_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3748,7 +3562,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "create_user_context_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -3768,7 +3581,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "put_user_context_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -3788,7 +3600,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "delete_user_context_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -3808,7 +3619,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "update_user_context_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3828,7 +3638,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "undo_user_context_change_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3848,7 +3657,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_sync_multiplexed_events",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3868,7 +3676,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "list_convs",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -3888,7 +3695,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "delete_conv",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3908,7 +3714,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "get_conv",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3928,7 +3733,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "clone_conv",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -3948,7 +3752,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
         handler: "compact_conversation",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs"],
-        legacy_owner: Some("routes/conversations_compaction.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -3968,7 +3771,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
         handler: "cancel_scheduled_compaction",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs"],
-        legacy_owner: Some("routes/conversations_compaction.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -3988,7 +3790,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
         handler: "list_compactions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs"],
-        legacy_owner: Some("routes/conversations_compaction.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4008,7 +3809,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs",
         handler: "get_compaction",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/lifecycle_mutations.rs"],
-        legacy_owner: Some("routes/conversations_compaction.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4028,7 +3828,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "debug_messages",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4048,7 +3847,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "get_conv_diagnostic",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4068,7 +3866,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "export_conv",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4088,7 +3885,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "generate_conv_title",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4108,7 +3904,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "get_message_activity",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4128,7 +3923,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "conv_preview",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4148,7 +3942,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "restore_conv",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -4168,7 +3961,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "patch_conv_settings",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -4188,7 +3980,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "patch_resolved_conv_settings",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -4208,7 +3999,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "rename_conv",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4228,7 +4018,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
         handler: "read_working_facts_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/working_facts.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4248,7 +4037,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
         handler: "update_working_facts_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/working_facts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4268,7 +4056,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs",
         handler: "read_working_fact_consumers_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/working_facts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4288,7 +4075,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_sync_events",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -4308,7 +4094,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_queue_cancel_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4328,7 +4113,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_sync_snapshot",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4348,7 +4132,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_create_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4368,7 +4151,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -4388,7 +4170,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_update_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4408,7 +4189,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_attempt_create_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4428,7 +4208,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_file_changes_redo_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4448,7 +4227,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_file_changes_undo_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4468,7 +4246,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_image",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4488,7 +4265,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_lane_create_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -4508,7 +4284,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_lane_delete_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4528,7 +4303,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_perception_record_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4548,7 +4322,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_plan_execute_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4568,7 +4341,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/turn_review.rs",
         handler: "read_turn_review_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/turn_review.rs"],
-        legacy_owner: Some("routes/api_v1/turn_review.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4588,7 +4360,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/turn_review.rs",
         handler: "update_turn_review_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/turn_review.rs"],
-        legacy_owner: Some("routes/api_v1/turn_review.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4608,7 +4379,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_tool_effect_inspection",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4628,7 +4398,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_tool_result",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4648,7 +4417,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_usage_recovery_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4668,7 +4436,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_recover_usage_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4688,7 +4455,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turns_delete_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4708,7 +4474,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_turn_history_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4728,7 +4493,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_round_directory",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4748,7 +4512,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs",
         handler: "conversation_settled_turn_append_v3",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/sync_projection.rs", "packages/tofu-front-rs/host/src/conversation_sse.rs"],
-        legacy_owner: Some("routes/conversation_sync_v3.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4768,7 +4531,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "classify_branch",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs"],
-        legacy_owner: Some("routes/api_v1/conversations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4788,7 +4550,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "resolve_config_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs"],
-        legacy_owner: Some("routes/api_v1/conversations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4808,7 +4569,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "list_pending_resume",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4828,7 +4588,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "dismiss_pending_resume_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs", "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"],
-        legacy_owner: Some("routes/conversations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4848,7 +4607,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations/read_list.rs",
         handler: "search_convs",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations/read_list.rs"],
-        legacy_owner: Some("routes/conversations_search.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4868,7 +4626,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/conversations.rs",
         handler: "resolve_settings_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/conversations.rs"],
-        legacy_owner: Some("routes/api_v1/conversations.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4888,7 +4645,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "cost_experiment_report",
         native_owner: &["packages/tofu-front-rs/host/src/routes/config_surface.rs", "packages/tofu-front-rs/host/src/routes/server_config.rs"],
-        legacy_owner: Some("routes/config.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -4908,7 +4664,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "list_credentials",
         native_owner: &["packages/tofu-front-rs/host/src/routes/credentials.rs"],
-        legacy_owner: Some("routes/api_v1/credentials.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4928,7 +4683,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "upsert_credential",
         native_owner: &["packages/tofu-front-rs/host/src/routes/credentials.rs"],
-        legacy_owner: Some("routes/api_v1/credentials.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -4948,7 +4702,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "delete_credential",
         native_owner: &["packages/tofu-front-rs/host/src/routes/credentials.rs"],
-        legacy_owner: Some("routes/api_v1/credentials.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4968,7 +4721,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "reveal_credential",
         native_owner: &["packages/tofu-front-rs/host/src/routes/credentials.rs"],
-        legacy_owner: Some("routes/api_v1/credentials.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -4988,7 +4740,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "generate_daily_report",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5008,7 +4759,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "get_cached_report",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5028,7 +4778,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "backfill_report",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5048,7 +4797,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "get_calendar_month",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5068,7 +4816,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "get_conv_count",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5088,7 +4835,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "start_generation",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -5108,7 +4854,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "delete_inherited_todo",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5128,7 +4873,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "delete_inherited_todo",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -5148,7 +4892,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "toggle_inherited_todo",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5168,7 +4911,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "get_generation_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -5188,7 +4930,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "delete_manual_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5208,7 +4949,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "add_manual_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -5228,7 +4968,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "update_task_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -5248,7 +4987,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/daily_report.rs",
         handler: "toggle_tomorrow_todo",
         native_owner: &["packages/tofu-front-rs/host/src/routes/daily_report.rs"],
-        legacy_owner: Some("routes/api_v1/daily_report.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5268,7 +5006,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_backend_switch",
         native_owner: &["packages/tofu-front-rs/host/src/routes/database_panel.rs"],
-        legacy_owner: Some("routes/api_v1/database_panel.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5288,7 +5025,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_backup_now",
         native_owner: &["packages/tofu-front-rs/host/src/routes/database_panel.rs"],
-        legacy_owner: Some("routes/api_v1/database_panel.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5308,7 +5044,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_migration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/database_panel.rs"],
-        legacy_owner: Some("routes/api_v1/database_panel.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5328,7 +5063,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_migration_cancel",
         native_owner: &["packages/tofu-front-rs/host/src/routes/database_panel.rs"],
-        legacy_owner: Some("routes/api_v1/database_panel.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5348,7 +5082,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_paths",
         native_owner: &["packages/tofu-front-rs/host/src/routes/database_panel.rs"],
-        legacy_owner: Some("routes/api_v1/database_panel.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5368,7 +5101,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_paths_apply",
         native_owner: &["packages/tofu-front-rs/host/src/routes/database_panel.rs"],
-        legacy_owner: Some("routes/api_v1/database_panel.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5388,7 +5120,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_preferences",
         native_owner: &["packages/tofu-front-rs/host/src/routes/database_panel.rs"],
-        legacy_owner: Some("routes/api_v1/database_panel.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5408,7 +5139,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/database_panel.rs",
         handler: "database_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/database_panel.rs"],
-        legacy_owner: Some("routes/api_v1/database_panel.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5428,7 +5158,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_build",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5448,7 +5177,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_build",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5468,7 +5196,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_client_diag_list",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5488,7 +5215,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_client_diag_submit",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5508,7 +5234,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_device_waits",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5528,7 +5253,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_device_wait_cancel",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5548,7 +5272,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_devices",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5568,7 +5291,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_download",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5588,7 +5310,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_nodes",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -5608,7 +5329,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_node_remove",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -5628,7 +5348,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_node_rename",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5648,7 +5367,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_node_confirm",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5668,7 +5386,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_node_reject",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5688,7 +5405,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_pair_code_mint",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5708,7 +5424,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5728,7 +5443,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_stream",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5748,7 +5462,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_token_mint",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -5768,7 +5481,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "desktop_token_revoke",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/desktop.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -5788,7 +5500,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "device_ceiling",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs"],
-        legacy_owner: Some("routes/api_v1/devices.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5808,7 +5519,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "device_defaults",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs"],
-        legacy_owner: Some("routes/api_v1/devices.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -5828,7 +5538,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "update_device_defaults",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs"],
-        legacy_owner: Some("routes/api_v1/devices.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5848,7 +5557,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "get",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "PUT",
@@ -5868,7 +5576,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "put",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -5888,7 +5595,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "discover_ssh_host",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -5908,7 +5614,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
         handler: "device_permissions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices.rs"],
-        legacy_owner: Some("routes/api_v1/devices.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5928,7 +5633,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dispatch_endpoint_metrics",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -5948,7 +5652,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dispatch_key_override",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5968,7 +5671,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dispatch_key_stats",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -5988,7 +5690,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dispatch_model_health",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6008,7 +5709,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dispatch_quota",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6028,7 +5728,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "experiment_capabilities",
         native_owner: &["packages/tofu-front-rs/host/src/routes/config_surface.rs", "packages/tofu-front-rs/host/src/routes/server_config.rs"],
-        legacy_owner: Some("routes/config.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6048,7 +5747,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "features",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6068,7 +5766,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "save_features",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6088,7 +5785,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "feishu_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/config_surface.rs", "packages/tofu-front-rs/host/src/routes/server_config.rs"],
-        legacy_owner: Some("routes/config.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6108,7 +5804,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/folders.rs",
         handler: "list_folders",
         native_owner: &["packages/tofu-front-rs/host/src/routes/folders.rs"],
-        legacy_owner: Some("routes/api_v1/folders.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6128,7 +5823,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/folders.rs",
         handler: "create_folder",
         native_owner: &["packages/tofu-front-rs/host/src/routes/folders.rs"],
-        legacy_owner: Some("routes/api_v1/folders.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -6148,7 +5842,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/folders.rs",
         handler: "delete_folder",
         native_owner: &["packages/tofu-front-rs/host/src/routes/folders.rs"],
-        legacy_owner: Some("routes/api_v1/folders.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -6168,7 +5861,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/folders.rs",
         handler: "update_folder",
         native_owner: &["packages/tofu-front-rs/host/src/routes/folders.rs"],
-        legacy_owner: Some("routes/api_v1/folders.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6188,7 +5880,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/folders.rs",
         handler: "reorder_folders",
         native_owner: &["packages/tofu-front-rs/host/src/routes/folders.rs"],
-        legacy_owner: Some("routes/api_v1/folders.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6208,7 +5899,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "generate_image_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/uploads.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/upload.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6228,7 +5918,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "list_image_models",
         native_owner: &["packages/tofu-front-rs/host/src/routes/uploads.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/upload.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6248,7 +5937,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "list_keys_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/credentials.rs"],
-        legacy_owner: Some("routes/api_v1/keys.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6268,7 +5956,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "create_key_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/credentials.rs"],
-        legacy_owner: Some("routes/api_v1/keys.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -6288,7 +5975,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "delete_key_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/credentials.rs"],
-        legacy_owner: Some("routes/api_v1/keys.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6308,7 +5994,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "get_key_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/credentials.rs"],
-        legacy_owner: Some("routes/api_v1/keys.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -6328,7 +6013,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "update_key_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/credentials.rs"],
-        legacy_owner: Some("routes/api_v1/keys.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6348,7 +6032,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/credentials.rs",
         handler: "whoami",
         native_owner: &["packages/tofu-front-rs/host/src/routes/credentials.rs"],
-        legacy_owner: Some("routes/api_v1/keys.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6368,7 +6051,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_status_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/knowledge.rs", "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs", "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs"],
-        legacy_owner: Some("routes/api_v1/knowledge.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6388,7 +6070,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_activity_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/knowledge.rs", "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs", "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs"],
-        legacy_owner: Some("routes/api_v1/knowledge.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6408,7 +6089,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_asset_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/knowledge.rs", "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs", "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs"],
-        legacy_owner: Some("routes/api_v1/knowledge.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6428,7 +6108,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_upload_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/knowledge.rs", "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs", "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs"],
-        legacy_owner: Some("routes/api_v1/knowledge.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -6448,7 +6127,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_delete_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/knowledge.rs", "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs", "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs"],
-        legacy_owner: Some("routes/api_v1/knowledge.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6468,7 +6146,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_content_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/knowledge.rs", "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs", "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs"],
-        legacy_owner: Some("routes/api_v1/knowledge.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6488,7 +6165,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_reindex_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/knowledge.rs", "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs", "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs"],
-        legacy_owner: Some("routes/api_v1/knowledge.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6508,7 +6184,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_search_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/knowledge.rs", "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs", "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs"],
-        legacy_owner: Some("routes/api_v1/knowledge.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6528,7 +6203,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
         handler: "knowledge_settings_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/knowledge.rs", "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs", "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs"],
-        legacy_owner: Some("routes/api_v1/knowledge.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -6548,7 +6222,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_deactivate",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -6568,7 +6241,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_activate",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -6588,7 +6260,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_admin_init_key",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -6608,7 +6279,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_admin_mint",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -6628,7 +6298,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_admin_overview",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -6648,7 +6317,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_admin_set_revoked",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -6668,7 +6336,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_admin_set_revoked",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -6688,7 +6355,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_certificate",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -6708,7 +6374,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_check",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "DELETE",
@@ -6728,7 +6393,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_revoke_device",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -6748,7 +6412,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_list_devices",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -6768,7 +6431,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_register_device",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -6788,7 +6450,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_export_gate",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -6808,7 +6469,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_ledger",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -6828,7 +6488,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
         handler: "handle_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -6848,7 +6507,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/local_serve.rs",
         handler: "get_local_serve_deployments",
         native_owner: &["packages/tofu-front-rs/host/src/routes/local_serve.rs", "packages/tofu-front-rs/host/src/routes/local_serve_reconcile.rs"],
-        legacy_owner: Some("routes/api_v1/local_serve.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6868,7 +6526,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/local_serve.rs",
         handler: "get_local_serve_hardware",
         native_owner: &["packages/tofu-front-rs/host/src/routes/local_serve.rs", "packages/tofu-front-rs/host/src/routes/local_serve_reconcile.rs"],
-        legacy_owner: Some("routes/api_v1/local_serve.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6888,7 +6545,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/local_serve.rs",
         handler: "get_local_serve_recommendations",
         native_owner: &["packages/tofu-front-rs/host/src/routes/local_serve.rs", "packages/tofu-front-rs/host/src/routes/local_serve_reconcile.rs"],
-        legacy_owner: Some("routes/api_v1/local_serve.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6908,7 +6564,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "log_aggregates_view",
         native_owner: &["packages/tofu-front-rs/host/src/routes/logs/mod.rs", "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs", "packages/tofu-front-rs/host/src/routes/logs/diagnose.rs"],
-        legacy_owner: Some("routes/api_v1/logs.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6928,7 +6583,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "logs_clean",
         native_owner: &["packages/tofu-front-rs/host/src/routes/logs/mod.rs", "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs", "packages/tofu-front-rs/host/src/routes/logs/diagnose.rs"],
-        legacy_owner: Some("routes/api_v1/logs.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6948,7 +6602,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "client_logs_relay",
         native_owner: &["packages/tofu-front-rs/host/src/routes/logs/mod.rs", "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs", "packages/tofu-front-rs/host/src/routes/logs/diagnose.rs"],
-        legacy_owner: Some("routes/api_v1/logs.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -6968,7 +6621,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "log_compress",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -6988,7 +6640,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "log_diagnostics_view",
         native_owner: &["packages/tofu-front-rs/host/src/routes/logs/mod.rs", "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs", "packages/tofu-front-rs/host/src/routes/logs/diagnose.rs"],
-        legacy_owner: Some("routes/api_v1/logs.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7008,7 +6659,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "log_digest_view",
         native_owner: &["packages/tofu-front-rs/host/src/routes/logs/mod.rs", "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs", "packages/tofu-front-rs/host/src/routes/logs/diagnose.rs"],
-        legacy_owner: Some("routes/api_v1/logs.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7028,7 +6678,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "get_catalog_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7048,7 +6697,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "install_from_catalog_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7068,7 +6716,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "install_status_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7088,7 +6735,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "uninstall_from_catalog_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7108,7 +6754,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "connect_servers_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7128,7 +6773,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "disconnect_servers_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7148,7 +6792,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "list_servers_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7168,7 +6811,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "upsert_server_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -7188,7 +6830,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "delete_server_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -7208,7 +6849,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "set_server_tools_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7228,7 +6868,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "list_tools_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7248,7 +6887,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "check_updates_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7268,7 +6906,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
         handler: "apply_update_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-        legacy_owner: Some("routes/api_v1/mcp.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7288,7 +6925,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/media.rs",
         handler: "upload_media_attachment_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/media.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/api_v1/media.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -7308,7 +6944,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/media.rs",
         handler: "delete_media_attachment_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/media.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/api_v1/media.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7328,7 +6963,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/media.rs",
         handler: "media_attachment_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/media.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/api_v1/media.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7348,7 +6982,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/media.rs",
         handler: "media_attachment_source_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/media.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/api_v1/media.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7368,7 +7001,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/media.rs",
         handler: "store_archive_attachment_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/media.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/api_v1/media.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7388,7 +7020,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "list_memories_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7408,7 +7039,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "create_memory_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -7428,7 +7058,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "delete_memory_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7448,7 +7077,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "get_memory_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -7468,7 +7096,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "update_memory_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7488,7 +7115,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "toggle_memory_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7508,7 +7134,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "preview_clear_memories_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7528,7 +7153,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "clear_memories_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7548,7 +7172,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "merge_memories_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7568,7 +7191,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "message_cost",
         native_owner: &["packages/tofu-front-rs/host/src/routes/logs/mod.rs", "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs", "packages/tofu-front-rs/host/src/routes/logs/diagnose.rs"],
-        legacy_owner: Some("routes/api_v1/logs.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7588,7 +7210,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "message_cost_batch",
         native_owner: &["packages/tofu-front-rs/host/src/routes/logs/mod.rs", "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs", "packages/tofu-front-rs/host/src/routes/logs/diagnose.rs"],
-        legacy_owner: Some("routes/api_v1/logs.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7608,7 +7229,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "extract_file_changes_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/logs/mod.rs", "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs", "packages/tofu-front-rs/host/src/routes/logs/diagnose.rs"],
-        legacy_owner: Some("routes/api_v1/logs.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7628,7 +7248,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "extract_file_changes_batch_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/logs/mod.rs", "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs", "packages/tofu-front-rs/host/src/routes/logs/diagnose.rs"],
-        legacy_owner: Some("routes/api_v1/logs.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7648,7 +7267,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "api_meta",
         native_owner: &["packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/api_v4/bootstrap.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7668,7 +7286,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
         handler: "mobile_android_page_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mobile.rs"],
-        legacy_owner: Some("routes/api_v1/mobile.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7688,7 +7305,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
         handler: "mobile_android_apk_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mobile.rs"],
-        legacy_owner: Some("routes/api_v1/mobile.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7708,7 +7324,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
         handler: "mobile_android_link_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mobile.rs"],
-        legacy_owner: Some("routes/api_v1/mobile.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7728,7 +7343,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/client_support.rs",
         handler: "mobile_client_report_list_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/client_support.rs"],
-        legacy_owner: Some("routes/api_v1/client_support.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7748,7 +7362,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/client_support.rs",
         handler: "mobile_client_report_post_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/client_support.rs"],
-        legacy_owner: Some("routes/api_v1/client_support.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7768,7 +7381,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
         handler: "mobile_connect_page_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mobile.rs"],
-        legacy_owner: Some("routes/api_v1/mobile.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7788,7 +7400,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
         handler: "mobile_connect_link_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/mobile.rs"],
-        legacy_owner: Some("routes/api_v1/mobile.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7808,7 +7419,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/model_intelligence.rs",
         handler: "get_aa_scores",
         native_owner: &["packages/tofu-front-rs/host/src/routes/model_intelligence.rs"],
-        legacy_owner: Some("routes/api_v1/model_intelligence.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -7828,7 +7438,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/model_intelligence.rs",
         handler: "put_aa_key",
         native_owner: &["packages/tofu-front-rs/host/src/routes/model_intelligence.rs"],
-        legacy_owner: Some("routes/api_v1/model_intelligence.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7848,7 +7457,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/model_intelligence.rs",
         handler: "refresh_aa_scores",
         native_owner: &["packages/tofu-front-rs/host/src/routes/model_intelligence.rs"],
-        legacy_owner: Some("routes/api_v1/model_intelligence.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7868,7 +7476,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/model_intelligence.rs",
         handler: "get_openrouter_pricing",
         native_owner: &["packages/tofu-front-rs/host/src/routes/model_intelligence.rs"],
-        legacy_owner: Some("routes/api_v1/model_intelligence.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7888,7 +7495,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/model_intelligence.rs",
         handler: "refresh_openrouter_pricing",
         native_owner: &["packages/tofu-front-rs/host/src/routes/model_intelligence.rs"],
-        legacy_owner: Some("routes/api_v1/model_intelligence.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -7908,7 +7514,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "get_model_routing",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -7928,7 +7533,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "put_model_routing",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -7948,7 +7552,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "replace_credential_secret",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7968,7 +7571,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "reveal_credential_secret",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -7988,7 +7590,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "migration_commit_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8008,7 +7609,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "migration_plan_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8028,7 +7628,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "motion_audio_contract",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8048,7 +7647,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
         handler: "cinema_approve_quote",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -8068,7 +7666,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
         handler: "cinema_file",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -8088,7 +7685,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
         handler: "cinema_taste",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -8108,7 +7704,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
         handler: "cinema_workspace",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -8128,7 +7723,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "motion_shot_recipes",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8148,7 +7742,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "motion_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8168,7 +7761,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "start_motion_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8188,7 +7780,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "serve_motion_file",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8208,7 +7799,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "list_motion_scenes",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8228,7 +7818,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "edit_scene",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8248,7 +7837,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "serve_scene_file",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8268,7 +7856,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "regen_scene",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8288,7 +7875,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "revert_scene",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8308,7 +7894,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
         handler: "set_subtitle_style_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/motion.rs", "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-        legacy_owner: Some("routes/api_v1/motion.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8328,7 +7913,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8348,7 +7932,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._poll",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8368,7 +7951,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goals_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8388,7 +7970,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_create",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -8408,7 +7989,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_update",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8428,7 +8008,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_decompose",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8448,7 +8027,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_item_add",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -8468,7 +8046,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_item_remove",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -8488,7 +8065,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_item_update",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -8508,7 +8084,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_unlink",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8528,7 +8103,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_link",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8548,7 +8122,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_goal_suggestions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8568,7 +8141,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/myday.rs",
         handler: "myday_requests_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/myday.rs", "packages/tofu-front-rs/host/src/routes/myday/decomposition.rs"],
-        legacy_owner: Some("routes/api_v1/myday.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8588,7 +8160,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "test_network_proxy",
         native_owner: &["packages/tofu-front-rs/host/src/routes/config_surface.rs", "packages/tofu-front-rs/host/src/routes/server_config.rs"],
-        legacy_owner: Some("routes/config.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8608,7 +8179,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_accounts_inventory",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth_accounts.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs"],
-        legacy_owner: Some("routes/api_v1/oauth_accounts.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8628,7 +8198,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_accounts_command",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth_accounts.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs"],
-        legacy_owner: Some("routes/api_v1/oauth_accounts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8648,7 +8217,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_accounts_flow",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth_accounts.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs"],
-        legacy_owner: Some("routes/api_v1/oauth_accounts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8668,7 +8236,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8688,7 +8255,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_prompt",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8708,7 +8274,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_install",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8728,7 +8293,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_opencode_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8748,7 +8312,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_opencode_install",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8768,7 +8331,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_login",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8788,7 +8350,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_logout",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8808,7 +8369,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_antigravity_verify",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8828,7 +8388,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_device_login",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8848,7 +8407,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_device_login",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8868,7 +8426,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_egress_agent_get",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8888,7 +8445,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_egress_agent_set",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -8908,7 +8464,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_reset_offer_consume",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8928,7 +8483,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8948,7 +8502,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_subscription_directory",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth_accounts.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs"],
-        legacy_owner: Some("routes/api_v1/oauth_accounts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8968,7 +8521,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
         handler: "oauth_test",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth.rs", "packages/tofu-front-rs/host/src/routes/oauth_ext.rs", "packages/tofu-front-rs/host/src/routes/oauth_device.rs"],
-        legacy_owner: Some("routes/api_v1/oauth.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -8988,7 +8540,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_subscription_usage",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth_accounts.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs"],
-        legacy_owner: Some("routes/api_v1/oauth_accounts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9008,7 +8559,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
         handler: "register_accounts.<locals>.oauth_subscription_plan_quotas",
         native_owner: &["packages/tofu-front-rs/host/src/routes/oauth_accounts.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs", "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs"],
-        legacy_owner: Some("routes/api_v1/oauth_accounts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9028,7 +8578,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "api_v4_openapi",
         native_owner: &["packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/api_v4/bootstrap.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9048,7 +8597,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations.rs",
         handler: "register_orchestration_definition_routes.<locals>.list_orchestrations",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_definition_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9068,7 +8616,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations.rs",
         handler: "register_orchestration_definition_routes.<locals>.create_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_definition_routes.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -9088,7 +8635,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations.rs",
         handler: "register_orchestration_definition_routes.<locals>.delete_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_definition_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9108,7 +8654,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations.rs",
         handler: "register_orchestration_definition_routes.<locals>.get_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_definition_routes.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -9128,7 +8673,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations.rs",
         handler: "register_orchestration_definition_routes.<locals>.update_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_definition_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9148,7 +8692,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_authoring_routes.<locals>.authoring_contract_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_authoring_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9168,7 +8711,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_authoring_routes.<locals>.builtin_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_authoring_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9188,7 +8730,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_authoring_routes.<locals>.compose_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_authoring_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9208,7 +8749,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_authoring_routes.<locals>.layout_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_authoring_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9228,7 +8768,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext/live_replay.rs",
         handler: "register_orchestration_runtime_routes.<locals>.plan_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext/live_replay.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_runtime_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9248,7 +8787,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext/live_replay.rs",
         handler: "register_orchestration_runtime_routes.<locals>.run_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext/live_replay.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_runtime_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9268,7 +8806,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9288,7 +8825,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_mutation_routes.<locals>.orchestration_human_approve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_mutation_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9308,7 +8844,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_mutation_routes.<locals>.orchestration_human_input",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_mutation_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9328,7 +8863,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._poll",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9348,7 +8882,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_task_routes.<locals>.list_run_tasks",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs", "packages/tofu-front-rs/host/src/routes/orchestrations_ext/control_start.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_task_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9368,7 +8901,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_task_routes.<locals>.create_run_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs", "packages/tofu-front-rs/host/src/routes/orchestrations_ext/control_start.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_task_routes.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -9388,7 +8920,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_mutation_routes.<locals>.delete_run_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_mutation_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9408,7 +8939,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_task_routes.<locals>.get_run_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs", "packages/tofu-front-rs/host/src/routes/orchestrations_ext/control_start.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_task_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9428,7 +8958,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_mutation_routes.<locals>.abort_run_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_mutation_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9448,7 +8977,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_task_routes.<locals>.get_run_task_events",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs", "packages/tofu-front-rs/host/src/routes/orchestrations_ext/control_start.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_task_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9468,7 +8996,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_task_routes.<locals>.resume_run_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs", "packages/tofu-front-rs/host/src/routes/orchestrations_ext/control_start.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_task_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9488,7 +9015,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs",
         handler: "register_orchestration_authoring_routes.<locals>.validate_orchestration",
         native_owner: &["packages/tofu-front-rs/host/src/routes/orchestrations_ext.rs"],
-        legacy_owner: Some("routes/api_v1/orchestration_authoring_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9508,7 +9034,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "search_owner_memory_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9528,7 +9053,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "explain_owner_memory_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9548,7 +9072,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "list_paper_folders",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/api_v1/paper_folders.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9568,7 +9091,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "create_paper_folder",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/api_v1/paper_folders.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -9588,7 +9110,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "delete_paper_folder",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/api_v1/paper_folders.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -9608,7 +9129,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "update_paper_folder",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/api_v1/paper_folders.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9628,7 +9148,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "reorder_paper_folders",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/api_v1/paper_folders.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9648,7 +9167,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "start_paper_build",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9668,7 +9186,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "read_paper_build_artifact",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9688,7 +9205,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "paper_build_layout",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9708,7 +9224,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "locate_paper_build",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9728,7 +9243,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "locate_paper_build_inverse",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9748,7 +9262,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "update_paper_build_viewer",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9768,7 +9281,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "paper_task_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9788,7 +9300,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "detach_paper_build",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9808,7 +9319,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "renew_paper_build",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9828,7 +9338,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -9848,7 +9357,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._poll",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9868,7 +9376,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "start_deepen_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_deepen_notes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9888,7 +9395,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "save_paper_reading",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9908,7 +9414,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "import_arxiv_paper_source",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9928,7 +9433,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "discover_paper_documents",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9948,7 +9452,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "open_paper_document",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9968,7 +9471,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "remove_overleaf_source",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -9988,7 +9490,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "select_overleaf_source",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10008,7 +9509,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "open_research_paper_reading",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10028,7 +9528,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "select_paper_document",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10048,7 +9547,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "read_paper_document_source",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10068,7 +9566,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "edit_paper_document_source",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10088,7 +9585,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "extract_images",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_assets_review.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10108,7 +9604,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/documents.rs",
         handler: "fetch_arxiv",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/documents.rs", "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs"],
-        legacy_owner: Some("routes/paper_pkg/_arxiv.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10128,7 +9623,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "list_library",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/paper_pkg/_library.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -10148,7 +9642,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "delete_library_entry",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/paper_pkg/_library.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10168,7 +9661,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "get_library_entry",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/paper_pkg/_library.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -10188,7 +9680,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "upsert_library_entry",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/paper_pkg/_library.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10208,7 +9699,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "prune_broken_library_rows",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/paper_pkg/_library.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10228,7 +9718,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/folders_library.rs",
         handler: "list_library_summaries",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/folders_library.rs"],
-        legacy_owner: Some("routes/paper_pkg/_library.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10248,7 +9737,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "list_paper_notes",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_deepen_notes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10268,7 +9756,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "create_paper_note",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_deepen_notes.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -10288,7 +9775,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "delete_paper_note",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_deepen_notes.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -10308,7 +9794,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "update_paper_note",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_deepen_notes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10328,7 +9813,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs",
         handler: "openreview_autofill",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_assets_review.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10348,7 +9832,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10368,7 +9851,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "serve_podcast_audio",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-        legacy_owner: Some("routes/paper_pkg/_podcast.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10388,7 +9870,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "lookup_podcast",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-        legacy_owner: Some("routes/paper_pkg/_podcast.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10408,7 +9889,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "poll_podcast_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-        legacy_owner: Some("routes/paper_pkg/_podcast.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10428,7 +9908,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "get_podcast_script",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-        legacy_owner: Some("routes/paper_pkg/_podcast.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10448,7 +9927,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "start_podcast_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-        legacy_owner: Some("routes/paper_pkg/_podcast.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10468,7 +9946,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "podcast_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-        legacy_owner: Some("routes/paper_pkg/_podcast.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10488,7 +9965,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "accept_paper_edit_proposal",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10508,7 +9984,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "get_paper_edit_proposal",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10528,7 +10003,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/builds.rs",
         handler: "reject_paper_edit_proposal",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/builds.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/api_v1/paper_builds.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10548,7 +10022,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10568,7 +10041,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "poll_qa_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_qa_translate.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10588,7 +10060,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "start_qa_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_qa_translate.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10608,7 +10079,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "recommend_papers_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/paper_pkg/_recommend.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10628,7 +10098,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "abort_recommend_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/paper_pkg/_recommend.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10648,7 +10117,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "poll_recommend_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/paper_pkg/_recommend.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10668,7 +10136,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "start_recommend_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/paper_pkg/_recommend.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10688,7 +10155,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper/documents_open.rs",
         handler: "reparse_paper",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper/documents_open.rs", "packages/tofu-front-rs/host/src/routes/paper/synctex.rs"],
-        legacy_owner: Some("routes/paper_pkg/_pdf.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10708,7 +10174,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10728,7 +10193,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "get_report_cache",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/paper_pkg/_report.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10748,7 +10212,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "export_report",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/paper_pkg/_report.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10768,7 +10231,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "lookup_report_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/paper_pkg/_report.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10788,7 +10250,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "poll_report_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/paper_pkg/_report.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10808,7 +10269,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "start_report_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/paper_pkg/_report.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10828,7 +10288,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline.rs",
         handler: "list_review_venues",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline.rs", "packages/tofu-front-rs/host/src/routes/paper_builds_ext.rs"],
-        legacy_owner: Some("routes/paper_pkg/_report.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10848,7 +10307,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "search_arxiv_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/paper_pkg/_recommend.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10868,7 +10326,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10888,7 +10345,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "get_translate_cache",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_qa_translate.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10908,7 +10364,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "lookup_translate_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_qa_translate.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10928,7 +10383,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_paper_pdf",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/paper/synctex.rs"],
-        legacy_owner: Some("routes/paper_pkg/_pdf_translation.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10948,7 +10402,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "paper_pdf_translation_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/paper/synctex.rs"],
-        legacy_owner: Some("routes/paper_pkg/_pdf_translation.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -10968,7 +10421,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "poll_translate_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_qa_translate.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -10988,7 +10440,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "start_translate_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/paper/notes_review.rs"],
-        legacy_owner: Some("routes/paper_pkg/_qa_translate.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11008,7 +10459,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "lookup_video_abstract",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-        legacy_owner: Some("routes/paper_pkg/_podcast.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11028,7 +10478,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs",
         handler: "start_video_abstract_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/paper_pipeline/podcast.rs"],
-        legacy_owner: Some("routes/paper_pkg/_podcast.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -11048,7 +10497,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "pdf_vlm_cancel",
         native_owner: &["packages/tofu-front-rs/host/src/routes/uploads.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/upload.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11068,7 +10516,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "pdf_vlm_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/uploads.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/upload.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11088,7 +10535,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
         handler: "pdf_vlm_find_tasks",
         native_owner: &["packages/tofu-front-rs/host/src/routes/uploads.rs", "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"],
-        legacy_owner: Some("routes/upload.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11108,7 +10554,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "pricing_data",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11128,7 +10573,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "pricing_data",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11148,7 +10592,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "pricing_refresh",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11168,7 +10611,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "list_private_hosts",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs", "packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs"],
-        legacy_owner: Some("routes/api_v1/private_hosts.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11188,7 +10630,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "upsert_private_host",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs", "packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs"],
-        legacy_owner: Some("routes/api_v1/private_hosts.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -11208,7 +10649,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "delete_private_host",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs", "packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs"],
-        legacy_owner: Some("routes/api_v1/private_hosts.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11228,7 +10668,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "toggle_private_host",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs", "packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs"],
-        legacy_owner: Some("routes/api_v1/private_hosts.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11248,7 +10687,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "get_user_profile_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -11268,7 +10706,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "put_user_profile_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11288,7 +10725,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/memory.rs",
         handler: "resolve_profile_pending_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/memory.rs", "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs", "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"],
-        legacy_owner: Some("routes/api_v1/memory.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -11308,7 +10744,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_clear",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11328,7 +10763,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_board",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11348,7 +10782,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_checkers",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11368,7 +10801,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_checker_register",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11388,7 +10820,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_checker_run",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11408,7 +10839,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11428,7 +10858,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_summary",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11448,7 +10877,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_watch",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11468,7 +10896,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_watch_add",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11488,7 +10915,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_watch_delete",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11508,7 +10934,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_watch_update",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11528,7 +10953,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_browse",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11548,7 +10972,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_charter",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11568,7 +10991,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_decision_promote",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11588,7 +11010,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordination_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11608,7 +11029,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_list",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11628,7 +11048,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_create",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11648,7 +11067,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_dispatch",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11668,7 +11086,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_publish",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11688,7 +11105,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_review",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11708,7 +11124,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_assignment_revoke",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11728,7 +11143,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/dispatch_dag.rs",
         handler: "project_batch_receipt",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/dispatch_dag.rs"],
-        legacy_owner: Some("routes/api_v1/project_dispatch_batches.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11748,7 +11162,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/dispatch_dag.rs",
         handler: "project_batch_create",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/dispatch_dag.rs"],
-        legacy_owner: Some("routes/api_v1/project_dispatch_batches.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11768,7 +11181,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/dispatch_dag.rs",
         handler: "project_batch_dispatch",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/dispatch_dag.rs"],
-        legacy_owner: Some("routes/api_v1/project_dispatch_batches.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11788,7 +11200,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordination_bind",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11808,7 +11219,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_budget_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11828,7 +11238,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordination_conversations",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11848,7 +11257,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordination_create",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11868,7 +11276,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_lead_deliverables_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11888,7 +11295,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "getProjectFollowUp",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -11908,7 +11314,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "changeProjectFollowUp",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -11928,7 +11333,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_message_receipts",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11948,7 +11352,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_progress_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -11968,7 +11371,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_progress_history_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -11988,7 +11390,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_report_links_write",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12008,7 +11409,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_report_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12028,7 +11428,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_coordinator_report_ack",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12048,7 +11447,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_list",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12068,7 +11466,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_create",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12088,7 +11485,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_cancel",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12108,7 +11504,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_pause",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12128,7 +11523,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12148,7 +11542,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_responsibility_reconcile",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12168,7 +11561,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_scope_change_list",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12188,7 +11580,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_scope_change_create",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12208,7 +11599,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_scope_change_retry",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12228,7 +11618,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_shared_files_list",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12248,7 +11637,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_shared_file_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12268,7 +11656,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_shared_file_refresh",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12288,7 +11675,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_shared_file_register",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12308,7 +11694,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/brain.rs",
         handler: "project_brain_feed",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/brain.rs"],
-        legacy_owner: Some("routes/api_v1/project_brain.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12328,7 +11713,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_git_root_hint",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12348,7 +11732,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_gitignore_accept",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12368,7 +11751,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_gitignore_dismiss",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12388,7 +11770,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_gitignore_suggestions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12408,7 +11789,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_checkpoint_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs", "packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/integration.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12428,7 +11808,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_create_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs", "packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/integration.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12448,7 +11827,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_discard_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs", "packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/integration.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12468,7 +11846,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_promote_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs", "packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/integration.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12488,7 +11865,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_prune_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs", "packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/integration.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12508,7 +11884,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_reconcile_head_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs", "packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/integration.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12528,7 +11903,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_register_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs", "packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/integration.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12548,7 +11922,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_retry_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs", "packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/integration.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12568,7 +11941,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_status_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs", "packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/integration.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12588,7 +11960,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs",
         handler: "integration_submit_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace/integration.rs", "packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/integration.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12608,7 +11979,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/memory.rs",
         handler: "handle_project_memory_get",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/memory.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -12628,7 +11998,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/memory.rs",
         handler: "handle_project_memory_mutate",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/memory.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -12648,7 +12017,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/memory.rs",
         handler: "handle_project_memory_export",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/memory.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -12668,7 +12036,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/memory.rs",
         handler: "handle_project_memory_import",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/memory.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -12688,7 +12055,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects/memory.rs",
         handler: "handle_project_memory_sync",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects/memory.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -12708,7 +12074,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_mkdir",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -12728,7 +12093,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_paths",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -12748,7 +12112,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_recent",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12768,7 +12131,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_recent",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12788,7 +12150,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_recent",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12808,7 +12169,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_recent_relink",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12828,7 +12188,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -12848,7 +12207,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_rescan",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12868,7 +12226,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_rmdir",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12888,7 +12245,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_set",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -12908,7 +12264,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12928,7 +12283,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/project_workspace.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -12948,7 +12302,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_upload",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12968,7 +12321,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_upload_archive",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -12988,7 +12340,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_write",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13008,7 +12359,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "project_write_approval",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: Some("routes/api_v1/project.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13028,7 +12378,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "admitProjectDag",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -13048,7 +12397,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "verifyProjectDagNode",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -13068,7 +12416,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "resolveProjectDecision",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -13088,7 +12435,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "revokeProjectDirective",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -13108,7 +12454,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "reworkProjectMemo",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -13128,7 +12473,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/projects.rs",
         handler: "getProjectsTopologyBoard",
         native_owner: &["packages/tofu-front-rs/host/src/routes/projects.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -13148,7 +12492,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/proof.rs",
         handler: "proof_verify",
         native_owner: &["packages/tofu-front-rs/host/src/routes/proof.rs"],
-        legacy_owner: Some("routes/api_v1/proof.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13168,7 +12511,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "list_providers_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13188,7 +12530,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "create_provider_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -13208,7 +12549,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "delete_provider_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13228,7 +12568,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "get_provider_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -13248,7 +12587,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "update_provider_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13268,7 +12606,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "import_listed_provider_models_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13288,7 +12625,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "probe_provider_cells_start",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13308,7 +12644,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "probe_provider_cells_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13328,7 +12663,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "catpaw_local_import_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13348,7 +12682,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "catpaw_local_import_apply",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13368,7 +12701,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "catpaw_local_import_login",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13388,7 +12720,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "probe_provider_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13408,7 +12739,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "list_provider_templates_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13428,7 +12758,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
         handler: "compile_provider_template_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/providers.rs", "packages/tofu-front-rs/host/src/routes/providers_ext.rs"],
-        legacy_owner: Some("routes/api_v1/providers.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13448,7 +12777,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_action_effects",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13468,7 +12796,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_model_calls",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13488,7 +12815,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_action_observations",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13508,7 +12834,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_action_observation_original",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13528,7 +12853,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_action_resume",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13548,7 +12872,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_action_terminal",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13568,7 +12891,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_unfinished_actions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13588,7 +12910,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_capabilities_get",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13608,7 +12929,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_list",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13628,7 +12948,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_lookup",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13648,7 +12967,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_manuscript_scaffold",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13668,7 +12986,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_manuscript_export",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13688,7 +13005,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_records_list",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13708,7 +13024,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_record_get",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13728,7 +13043,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_record_resume",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13748,7 +13062,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_workspace_get",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -13768,7 +13081,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_workspace_put",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -13788,7 +13100,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/research.rs",
         handler: "research_workspace_draft_protocol",
         native_owner: &["packages/tofu-front-rs/host/src/routes/research.rs", "packages/tofu-front-rs/host/src/routes/research/workspace_read.rs"],
-        legacy_owner: Some("routes/api_v1/research.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -13808,7 +13119,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "get",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -13828,7 +13138,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
         handler: "create",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -13848,7 +13157,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
         handler: "view",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -13868,7 +13176,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
         handler: "confirm",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -13888,7 +13195,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
         handler: "prepare",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "DELETE",
@@ -13908,7 +13214,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -13928,7 +13233,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -13948,7 +13252,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "PUT",
@@ -13968,7 +13271,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -13988,7 +13290,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14008,7 +13309,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "DELETE",
@@ -14028,7 +13328,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14048,7 +13347,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "PUT",
@@ -14068,7 +13366,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14088,7 +13385,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -14108,7 +13404,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -14128,7 +13423,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14148,7 +13442,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14168,7 +13461,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14188,7 +13480,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -14208,7 +13499,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "DELETE",
@@ -14228,7 +13518,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14248,7 +13537,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "PATCH",
@@ -14268,7 +13556,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -14288,7 +13575,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14308,7 +13594,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "get_network_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14328,7 +13613,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "get_observations",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14348,7 +13632,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "PUT",
@@ -14368,7 +13651,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -14388,7 +13670,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -14408,7 +13689,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -14428,7 +13708,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -14448,7 +13727,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
         handler: "serve",
         native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14468,7 +13746,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "workspace_move_preflight",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -14488,7 +13765,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "workspace_move_preflight",
         native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -14508,7 +13784,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14528,7 +13803,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_ensure",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14548,7 +13822,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_instructions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14568,7 +13841,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_instruction_cancel",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14588,7 +13860,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_instruction_pause",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14608,7 +13879,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_instruction_resume",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14628,7 +13898,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_office_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14648,7 +13917,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_owner_delegation_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14668,7 +13936,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_owner_delegation",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14688,7 +13955,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_owner_delegation_history",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14708,7 +13974,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_portfolio_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14728,7 +13993,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_portfolio_review",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14748,7 +14012,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_projects_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14768,7 +14031,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_question_confirm_default",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14788,7 +14050,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_session_model",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14808,7 +14069,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_watchdog_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14828,7 +14088,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_watchdog_ensure",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14848,7 +14107,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_watchdog_review",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14868,7 +14126,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_worker_model_read",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -14888,7 +14145,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/router.rs",
         handler: "router_worker_model",
         native_owner: &["packages/tofu-front-rs/host/src/routes/router.rs", "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"],
-        legacy_owner: Some("routes/api_v1/router.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14908,7 +14164,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "proactive_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14928,7 +14183,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "list_tasks",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -14948,7 +14202,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "delete_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14968,7 +14221,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "get_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -14988,7 +14240,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "task_history",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15008,7 +14259,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "pause_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15028,7 +14278,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "proactive_poll_log",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15048,7 +14297,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "resume_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15068,7 +14316,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "trigger_proactive_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15088,7 +14335,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "get_server_config",
         native_owner: &["packages/tofu-front-rs/host/src/routes/config_surface.rs", "packages/tofu-front-rs/host/src/routes/server_config.rs"],
-        legacy_owner: Some("routes/config.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15108,7 +14354,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
         handler: "save_server_config",
         native_owner: &["packages/tofu-front-rs/host/src/routes/config_surface.rs", "packages/tofu-front-rs/host/src/routes/server_config.rs"],
-        legacy_owner: Some("routes/config.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15128,7 +14373,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/site_packs.rs",
         handler: "list_site_packs",
         native_owner: &["packages/tofu-front-rs/host/src/routes/site_packs.rs"],
-        legacy_owner: Some("routes/api_v1/site_packs.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15148,7 +14392,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/site_packs.rs",
         handler: "install_site_pack",
         native_owner: &["packages/tofu-front-rs/host/src/routes/site_packs.rs"],
-        legacy_owner: Some("routes/api_v1/site_packs.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -15168,7 +14411,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/site_packs.rs",
         handler: "delete_site_pack",
         native_owner: &["packages/tofu-front-rs/host/src/routes/site_packs.rs"],
-        legacy_owner: Some("routes/api_v1/site_packs.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15188,7 +14430,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "list_skills_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -15208,7 +14449,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "uninstall_skill_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15228,7 +14468,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_env_status_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -15248,7 +14487,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_env_set_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -15268,7 +14506,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_env_delete_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15288,7 +14525,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_files_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15308,7 +14544,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_scope_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15328,7 +14563,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "toggle_skill_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15348,7 +14582,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_catalog_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15368,7 +14601,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_catalog_install_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15388,7 +14620,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "skill_catalog_search_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15408,7 +14639,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
         handler: "install_skill_package_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-        legacy_owner: Some("routes/api_v1/skills.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15428,7 +14658,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "serve_deck_file",
         native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-        legacy_owner: Some("routes/api_v1/slides.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15448,7 +14677,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "serve_page_html",
         native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-        legacy_owner: Some("routes/api_v1/slides.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15468,7 +14696,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "serve_page_preview",
         native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-        legacy_owner: Some("routes/api_v1/slides.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15488,7 +14715,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "list_page_elements",
         native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-        legacy_owner: Some("routes/api_v1/slides.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15508,7 +14734,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "patch_page_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-        legacy_owner: Some("routes/api_v1/slides.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15528,7 +14753,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
         handler: "import_template_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-        legacy_owner: Some("routes/api_v1/slides.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15548,7 +14772,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/swarm.rs",
         handler: "swarm_abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/swarm.rs"],
-        legacy_owner: Some("routes/api_v1/swarm.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15568,7 +14791,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/swarm.rs",
         handler: "swarm_config",
         native_owner: &["packages/tofu-front-rs/host/src/routes/swarm.rs"],
-        legacy_owner: Some("routes/api_v1/swarm.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15588,7 +14810,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/swarm.rs",
         handler: "swarm_agent_stop",
         native_owner: &["packages/tofu-front-rs/host/src/routes/swarm.rs"],
-        legacy_owner: Some("routes/api_v1/swarm.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15608,7 +14829,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/swarm.rs",
         handler: "swarm_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/swarm.rs"],
-        legacy_owner: Some("routes/api_v1/swarm.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15628,7 +14848,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/capabilities.rs",
         handler: "system_prompt_blocks",
         native_owner: &["packages/tofu-front-rs/host/src/routes/capabilities.rs"],
-        legacy_owner: Some("routes/api_v1/capabilities.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15648,7 +14867,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/capabilities.rs",
         handler: "system_prompt_default",
         native_owner: &["packages/tofu-front-rs/host/src/routes/capabilities.rs"],
-        legacy_owner: Some("routes/api_v1/capabilities.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15668,7 +14886,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "list_tasks",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -15688,7 +14905,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_delete",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15708,7 +14924,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "get_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15728,7 +14943,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15748,7 +14962,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_events",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15768,7 +14981,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/proof.rs",
         handler: "task_proof_export",
         native_owner: &["packages/tofu-front-rs/host/src/routes/proof.rs"],
-        legacy_owner: Some("routes/api_v1/proof.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15788,7 +15000,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_raw_archive_chunk",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15808,7 +15019,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_requests",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15828,7 +15038,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_request_payload",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15848,7 +15057,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_stream",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15868,7 +15076,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_tool_result",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15888,7 +15095,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "task_trace",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15908,7 +15114,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "tasks_by_conv",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -15928,7 +15133,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "tasks_conv_wire",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15948,7 +15152,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "start_task",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/api_v1/tasks.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15968,7 +15171,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/logs/mod.rs",
         handler: "detect_text_language",
         native_owner: &["packages/tofu-front-rs/host/src/routes/logs/mod.rs", "packages/tofu-front-rs/host/src/routes/logs/aggregates.rs", "packages/tofu-front-rs/host/src/routes/logs/diagnose.rs"],
-        legacy_owner: Some("routes/api_v1/logs.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -15988,7 +15190,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "timer_cancel",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16008,7 +15209,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "timer_check",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16028,7 +15228,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "timer_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16048,7 +15247,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "timer_trigger",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16068,7 +15266,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/scheduler.rs",
         handler: "timer_list",
         native_owner: &["packages/tofu-front-rs/host/src/routes/scheduler.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_check.rs", "packages/tofu-front-rs/host/src/routes/scheduler/timer_workspace.rs"],
-        legacy_owner: Some("routes/api_v1/scheduler.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16088,7 +15285,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/agents.rs",
         handler: "list_tools_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/agents.rs", "packages/tofu-front-rs/host/src/routes/mcp.rs"],
-        legacy_owner: Some("routes/api_v1/tools.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16108,7 +15304,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_cash.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_cash.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -16128,7 +15323,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_cash.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_cash.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16148,7 +15342,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_holdings.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_holdings.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -16168,7 +15361,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "DELETE",
@@ -16188,7 +15380,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "PUT",
@@ -16208,7 +15399,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "DELETE",
@@ -16228,7 +15418,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_holdings_clear.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_holdings_clear.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16248,7 +15437,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_provider_history.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_provider_history.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16268,7 +15456,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_nav_history.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_nav_history.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16288,7 +15475,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16308,7 +15494,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -16328,7 +15513,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -16348,7 +15532,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16368,7 +15551,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_replays.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16388,7 +15570,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_replays.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16408,7 +15589,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_replays.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16428,7 +15608,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_replays.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16448,7 +15627,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_asset_search.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_asset_search.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16468,7 +15646,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -16488,7 +15665,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16508,7 +15684,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16528,7 +15703,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16548,7 +15722,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_asset_search.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_asset_search.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16568,7 +15741,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16588,7 +15760,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16608,7 +15779,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_strategy_archive.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_strategy_archive.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "GET",
@@ -16628,7 +15798,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/trading_transactions.rs",
         handler: "handle",
         native_owner: &["packages/tofu-front-rs/host/src/routes/trading_transactions.rs"],
-        legacy_owner: None,
     },
     RouteRegistration {
         method: "POST",
@@ -16648,7 +15817,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_text_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs"],
-        legacy_owner: Some("routes/api_v1/translate.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16668,7 +15836,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
         handler: "register_task_routes.<locals>._abort",
         native_owner: &["packages/tofu-front-rs/host/src/routes/tasks.rs", "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs"],
-        legacy_owner: Some("routes/_task_routes.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16688,7 +15855,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "mt_test_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs"],
-        legacy_owner: Some("routes/api_v1/translate.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16708,7 +15874,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_poll_batch_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs"],
-        legacy_owner: Some("routes/api_v1/translate.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16728,7 +15893,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_poll_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs"],
-        legacy_owner: Some("routes/api_v1/translate.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16748,7 +15912,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_previews_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs"],
-        legacy_owner: Some("routes/api_v1/translate.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16768,7 +15931,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/translate.rs",
         handler: "translate_start_v1",
         native_owner: &["packages/tofu-front-rs/host/src/routes/translate.rs", "packages/tofu-front-rs/host/src/routes/translate_agents_ext.rs"],
-        legacy_owner: Some("routes/api_v1/translate.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16788,7 +15950,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "update_apply",
         native_owner: &["packages/tofu-front-rs/host/src/routes/update.rs", "packages/tofu-front-rs/host/src/routes/lifecycle_restart.rs"],
-        legacy_owner: Some("routes/api_v1/update.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16808,7 +15969,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "update_check",
         native_owner: &["packages/tofu-front-rs/host/src/routes/update.rs", "packages/tofu-front-rs/host/src/routes/lifecycle_restart.rs"],
-        legacy_owner: Some("routes/api_v1/update.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16828,7 +15988,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "lifecycle_approvals_list",
         native_owner: &["packages/tofu-front-rs/host/src/routes/update.rs", "packages/tofu-front-rs/host/src/routes/lifecycle_restart.rs"],
-        legacy_owner: Some("routes/api_v1/update.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16848,7 +16007,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "lifecycle_approval_get",
         native_owner: &["packages/tofu-front-rs/host/src/routes/update.rs", "packages/tofu-front-rs/host/src/routes/lifecycle_restart.rs"],
-        legacy_owner: Some("routes/api_v1/update.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16868,7 +16026,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "lifecycle_approval_decide",
         native_owner: &["packages/tofu-front-rs/host/src/routes/update.rs", "packages/tofu-front-rs/host/src/routes/lifecycle_restart.rs"],
-        legacy_owner: Some("routes/api_v1/update.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16888,7 +16045,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "update_restart",
         native_owner: &["packages/tofu-front-rs/host/src/routes/update.rs", "packages/tofu-front-rs/host/src/routes/lifecycle_restart.rs"],
-        legacy_owner: Some("routes/api_v1/update.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16908,7 +16064,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/update.rs",
         handler: "update_shutdown",
         native_owner: &["packages/tofu-front-rs/host/src/routes/update.rs", "packages/tofu-front-rs/host/src/routes/lifecycle_restart.rs"],
-        legacy_owner: Some("routes/api_v1/update.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16928,7 +16083,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/usage.rs",
         handler: "get_usage",
         native_owner: &["packages/tofu-front-rs/host/src/routes/usage.rs"],
-        legacy_owner: Some("routes/api_v1/usage.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16948,7 +16102,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/usage.rs",
         handler: "get_summary",
         native_owner: &["packages/tofu-front-rs/host/src/routes/usage.rs"],
-        legacy_owner: Some("routes/api_v1/usage.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -16968,7 +16121,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "list_users_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -16988,7 +16140,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "admin_create_user_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17008,7 +16159,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "get_user_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "PATCH",
@@ -17028,7 +16178,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "patch_user_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17048,7 +16197,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "mint_user_key_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17068,7 +16216,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "login_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17088,7 +16235,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "logout_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17108,7 +16254,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "me_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17128,7 +16273,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "read_ui_language",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17148,7 +16292,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "initialize_ui_language",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "PUT",
@@ -17168,7 +16311,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "set_ui_language",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17188,7 +16330,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/users.rs",
         handler: "signup_route",
         native_owner: &["packages/tofu-front-rs/host/src/routes/users.rs", "packages/tofu-front-rs/host/src/routes/owner_auth.rs"],
-        legacy_owner: Some("routes/api_v1/users.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17208,7 +16349,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/video_upload.rs",
         handler: "video_status",
         native_owner: &["packages/tofu-front-rs/host/src/routes/video_upload.rs"],
-        legacy_owner: Some("routes/api_v1/videos.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17228,7 +16368,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/video_upload.rs",
         handler: "upload_video",
         native_owner: &["packages/tofu-front-rs/host/src/routes/video_upload.rs"],
-        legacy_owner: Some("routes/api_v1/videos.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17248,7 +16387,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/webhooks.rs",
         handler: "list_subs",
         native_owner: &["packages/tofu-front-rs/host/src/routes/webhooks.rs"],
-        legacy_owner: Some("routes/api_v1/webhooks.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17268,7 +16406,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/webhooks.rs",
         handler: "create_sub",
         native_owner: &["packages/tofu-front-rs/host/src/routes/webhooks.rs"],
-        legacy_owner: Some("routes/api_v1/webhooks.py"),
     },
     RouteRegistration {
         method: "DELETE",
@@ -17288,7 +16425,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/webhooks.rs",
         handler: "delete_sub",
         native_owner: &["packages/tofu-front-rs/host/src/routes/webhooks.rs"],
-        legacy_owner: Some("routes/api_v1/webhooks.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17308,7 +16444,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/video_upload.rs",
         handler: "serve_video",
         native_owner: &["packages/tofu-front-rs/host/src/routes/video_upload.rs"],
-        legacy_owner: Some("routes/api_v1/videos.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17328,7 +16463,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dashboard_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17348,7 +16482,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "dashboard_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17368,7 +16501,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "favicon",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17388,7 +16520,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "favicon",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17408,7 +16539,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "liveness_check",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17428,7 +16558,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "quiescence_check",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17448,7 +16577,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "orchestrator_readiness_check",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17468,7 +16596,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "startup_check",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17488,7 +16615,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "login_signup_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17508,7 +16634,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "login_signup_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17528,7 +16653,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/meta.rs",
         handler: "metrics",
         native_owner: &["packages/tofu-front-rs/host/src/routes/meta.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs"],
-        legacy_owner: Some("routes/metrics.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17548,7 +16672,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "login_signup_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17568,7 +16691,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
         handler: "login_signup_page",
         native_owner: &["packages/tofu-front-rs/host/src/routes/pages.rs", "packages/tofu-front-rs/host/src/routes/non_v4.rs", "packages/tofu-front-rs/host/src/routes/meta.rs"],
-        legacy_owner: Some("routes/common.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17588,7 +16710,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         handler: "chat_completions",
         native_owner: &["packages/tofu-front-rs/host/src/routes/compat_llm.rs", "packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs"],
-        legacy_owner: Some("routes/compat_openai.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17608,7 +16729,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         handler: "embeddings",
         native_owner: &["packages/tofu-front-rs/host/src/routes/compat_llm.rs", "packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs"],
-        legacy_owner: Some("routes/compat_openai.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17628,7 +16748,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         handler: "messages",
         native_owner: &["packages/tofu-front-rs/host/src/routes/compat_llm.rs"],
-        legacy_owner: Some("routes/compat_anthropic.py"),
     },
     RouteRegistration {
         method: "POST",
@@ -17648,7 +16767,6 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         handler: "count_tokens",
         native_owner: &["packages/tofu-front-rs/host/src/routes/compat_llm.rs"],
-        legacy_owner: Some("routes/compat_anthropic.py"),
     },
     RouteRegistration {
         method: "GET",
@@ -17668,6 +16786,5 @@ pub static ROUTES: &[RouteRegistration] = &[
         owner: "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         handler: "models",
         native_owner: &["packages/tofu-front-rs/host/src/routes/compat_llm.rs", "packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs"],
-        legacy_owner: Some("routes/compat_openai.py"),
     },
 ];

@@ -2141,7 +2141,7 @@
     "maximum_key_bytes": 128,
     "protocol": "responses",
     "profile": "codex",
-    "source": "lib.llm.cache_affinity.cache_affinity_key"
+    "source": "packages/tofu-core-rs/src/engine/provider_wire.rs"
   },
   "actor_account_checkpoint": "Explicit checkpoint_actor_account requires shared model-control checkpoints. actor_task_id equals the executor and differs from root_task_id; tokens/tool counters are this participant observation from the one shared account. Root checkpoint and handoff reject actor scope. Application restore requires separate accepted aggregate recovery authority."
 }

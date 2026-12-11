@@ -1160,7 +1160,7 @@ SHA-256, rejects skipped/xfail/deselected coverage, missing required cases,
 executable replacement or changing verification sources, and includes
 abort, reload, multiple turns, new conversation, settings and pending-tool
 browser journeys on both databases. The required scenarios and uncovered claims
-live in `contracts/storage_harness_certification_v1.json`. Use `--report-dir
+live in `packages/tofu-db/tests/` and `packages/tofu-sql-authority/tests/`. Use `--report-dir
 NEW_DIR` to retain node inventories, phase outcomes, source fingerprints and
 the machine-readable summary. A green report certifies only that named profile. Native `cargo test` remains the separate
 physical durability and fault-injection gate.

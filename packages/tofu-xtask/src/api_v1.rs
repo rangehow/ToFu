@@ -923,9 +923,8 @@ pub fn render_rust(contract: &Value, routes: &[RouteRegistration]) -> Result<Str
 }
 
 /// The endpoint index: every route record as `{method, path: rule, ...}`,
-/// sorted by (path, method, transport). `owner` is rewritten to the first
-/// native module; `legacyOwner` keeps the historical YAML path and
-/// `nativeOwner` lists every relevant module.
+/// sorted by (path, method, transport). `owner` is the primary native Rust
+/// module and `nativeOwner` lists every relevant Rust module.
 pub fn render_index(contract: &Value, routes: &[RouteRegistration]) -> Result<String, String> {
     let mut endpoints = Vec::new();
     let mut ordered: Vec<&RouteRegistration> = routes.iter().collect();
@@ -1007,9 +1006,6 @@ pub fn render_index(contract: &Value, routes: &[RouteRegistration]) -> Result<St
                     .collect(),
             ),
         );
-        if let Some(legacy) = route.legacy_owner {
-            entry.insert("legacyOwner".into(), Value::String(legacy.to_owned()));
-        }
         endpoints.push(entry);
     }
     let contract_map = object(contract, CONTRACT)?;
@@ -1068,7 +1064,6 @@ mod tests {
                 owner: "packages/tofu-front-rs/host/src/routes/example.rs",
                 handler: "example::get",
                 native_owner: &["packages/tofu-front-rs/host/src/routes/example.rs"],
-                legacy_owner: Some("routes/example.py"),
             },
             RouteRegistration {
                 method: "GET",
@@ -1088,7 +1083,6 @@ mod tests {
                 owner: "packages/tofu-front-rs/host/src/routes/trading.rs",
                 handler: "trading::history",
                 native_owner: &["packages/tofu-front-rs/host/src/routes/trading.rs"],
-                legacy_owner: None,
             },
         ]
     }
@@ -1120,7 +1114,7 @@ mod tests {
         let index = render_index(&contract(json!({})), &test_routes()).unwrap();
         assert!(index.contains("/api/v4/example/<id>"));
         assert!(index.contains("packages/tofu-front-rs/host/src/routes/example.rs"));
-        assert!(index.contains("routes/example.py"));
+        assert!(!index.contains("legacyOwner"));
     }
 
     #[test]

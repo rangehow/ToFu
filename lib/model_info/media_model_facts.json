@@ -1,6 +1,6 @@
 {
   "contract_version": "tofu.media-model-facts/v1",
-  "description": "Developer-maintained official media facts per exact Creator/Model identity, validated by lib/model_info/media_facts.py against contracts/model_routing_v2.schema.json (mediaPricing, mediaProfile). Read-only projections only: public_projection stamps official_media_pricing / official_media_profile while an owner registered none. Prices are USD list prices; estimated=true marks a per-unit amount the creator publishes while billing by tokens. Retired or shut-down models are not listed.",
+  "description": "Developer-maintained official media facts per exact Creator/Model identity, validated by packages/tofu-core-utils/src/pricing/ against contracts/model_routing_v2.schema.json (mediaPricing, mediaProfile). Read-only projections only: public_projection stamps official_media_pricing / official_media_profile while an owner registered none. Prices are USD list prices; estimated=true marks a per-unit amount the creator publishes while billing by tokens. Retired or shut-down models are not listed.",
   "models": [
     {
       "creator_id": "openai",

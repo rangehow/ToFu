@@ -807,9 +807,66 @@ pub(super) async fn abort_attempt(
         );
     }
 
-    let Some(task_id) = attempt["taskId"].as_str().filter(|id| !id.is_empty()) else {
-        return conflict();
+    let recover_orphaned_non_worker = |attempt: &Value| {
+        let created_before_ms = attempt["createdAt"]
+            .as_u64()
+            .map(|ts| ts.saturating_add(1))
+            .unwrap_or_else(|| u64::try_from(now_millis()).unwrap_or(1));
+        let query_clone = query.clone();
+        async move {
+            let now = now_millis();
+            for batch in 0..16usize {
+                let payload = Map::from_iter([
+                    ("user_id".into(), json!(owner)),
+                    ("max_rows".into(), json!(8)),
+                    ("created_before_ms".into(), json!(created_before_ms)),
+                    ("exclude_task_ids".into(), json!([])),
+                ]);
+                let cmd_id = format!("attempt-orphan-recover:{owner}:{attempt_id}:{now}:{batch}");
+                let Ok(reply) = routes.command("turn.recover", payload, Some(cmd_id)).await else {
+                    break;
+                };
+                let recovered = reply["recovered"].as_u64().unwrap_or(0);
+                let remaining = reply["remaining"].as_u64().unwrap_or(0);
+                if recovered == 0 || remaining == 0 {
+                    break;
+                }
+            }
+            match routes.query("turn.attempt.get", query_clone).await {
+                Ok(latest) if expected_task(&latest) => {
+                    if let Some(status) = latest["status"].as_str().filter(|status| {
+                        matches!(
+                            *status,
+                            "completed" | "interrupted" | "truncated" | "failed" | "superseded"
+                        )
+                    }) {
+                        routes.notify_conv_changed(owner, conversation_id, None, false);
+                        success(
+                            json!({
+                                "attemptId": attempt_id,
+                                "status": status,
+                                "recovered": true,
+                            }),
+                            true,
+                            false,
+                        )
+                    } else {
+                        conflict()
+                    }
+                }
+                Ok(_) => not_found(),
+                Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+            }
+        }
     };
+
+    let task_id = attempt["taskId"].as_str().unwrap_or("");
+    if task_id.is_empty() {
+        if routes.task_execution().is_some() {
+            return recover_orphaned_non_worker(&attempt).await;
+        }
+        return conflict();
+    }
     if task_id == format!("conversation-attempt:{attempt_id}") {
         let now = now_millis();
         let payload = Map::from_iter([
@@ -854,7 +911,21 @@ pub(super) async fn abort_attempt(
         match abort_res {
             Ok(Ok(_)) => {}
             Ok(Err(error)) if error.status == StatusCode::NOT_FOUND => {
-                return latest_terminal().await;
+                // Check if the attempt already settled; otherwise recover the
+                // confirmed-orphaned non-worker attempt so legacy/pre-restart
+                // pending turns cannot permanently brick the conversation.
+                match routes.query("turn.attempt.get", query.clone()).await {
+                    Ok(latest) if expected_task(&latest) => {
+                        if let Some(resp) = terminal_response(&latest) {
+                            return resp;
+                        }
+                        return recover_orphaned_non_worker(&latest).await;
+                    }
+                    Ok(_) => return not_found(),
+                    Err(error) => {
+                        return v4_storage_problem(method, &error, path, request_id, false)
+                    }
+                }
             }
             Ok(Err(error)) => {
                 return v4_problem(
@@ -878,6 +949,81 @@ pub(super) async fn abort_attempt(
         true,
         false,
     )
+}
+
+impl NativeRoutes {
+    /// Recover orphaned non-worker attempts (e.g. legacy `sched-wake:*` or
+    /// pre-restart in-process turns) for every active owner before serving
+    /// traffic. `turn.recover` inside TofuDB skips `conversation-attempt:*`
+    /// jobs owned by the durable worker queue, so live engine executions are
+    /// never disturbed.
+    pub async fn recover_orphaned_turns_on_boot(
+        &self,
+        storage_owner_id: Option<u64>,
+    ) -> Vec<(i64, Result<usize, crate::routes::RouteStorageError>)> {
+        let boot_ms = u64::try_from(now_millis()).unwrap_or(0);
+        if boot_ms == 0 {
+            return Vec::new();
+        }
+        let mut owners: Vec<i64> = Vec::new();
+        if let Some(owner) = storage_owner_id.and_then(|id| i64::try_from(id).ok()) {
+            if owner > 0 {
+                owners.push(owner);
+            }
+        }
+        let mut list_payload = Map::new();
+        list_payload.insert("limit".to_owned(), json!(500));
+        list_payload.insert("offset".to_owned(), json!(0));
+        list_payload.insert("status".to_owned(), json!("active"));
+        if let Ok(Value::Array(rows)) = self.query("tenant.user.list", list_payload).await {
+            for row in rows {
+                if let Some(uid) = row
+                    .get("id")
+                    .or_else(|| row.get("user_id"))
+                    .and_then(Value::as_i64)
+                    .filter(|&id| id > 0)
+                {
+                    if !owners.contains(&uid) {
+                        owners.push(uid);
+                    }
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(owners.len());
+        for owner in owners {
+            let mut total_recovered = 0usize;
+            let mut err_out: Option<crate::routes::RouteStorageError> = None;
+            for batch in 0..128usize {
+                let payload = Map::from_iter([
+                    ("user_id".into(), json!(owner)),
+                    ("max_rows".into(), json!(8)),
+                    ("created_before_ms".into(), json!(boot_ms)),
+                    ("exclude_task_ids".into(), json!([])),
+                ]);
+                let cmd_id = format!("server-boot-turn-recover:{owner}:{boot_ms}:{batch}");
+                match self.command("turn.recover", payload, Some(cmd_id)).await {
+                    Ok(reply) => {
+                        let recovered = reply["recovered"].as_u64().unwrap_or(0) as usize;
+                        let remaining = reply["remaining"].as_u64().unwrap_or(0);
+                        total_recovered = total_recovered.saturating_add(recovered);
+                        if recovered == 0 || remaining == 0 {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        err_out = Some(error);
+                        break;
+                    }
+                }
+            }
+            match err_out {
+                Some(error) => results.push((owner, Err(error))),
+                None => results.push((owner, Ok(total_recovered))),
+            }
+        }
+        results
+    }
 }
 
 /// Admit a bound channel owner's command-chat message as a human Turn.

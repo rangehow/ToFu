@@ -180,6 +180,51 @@ const RESTART_HISTORY_FILE: &str = "engine_restart_history.json";
 const RESTART_STORM_WINDOW_MS: u64 = 120_000;
 const RESTART_STORM_THRESHOLD: usize = 4;
 
+/// Settle any orphaned non-worker attempts (e.g. legacy `sched-wake:*` or
+/// pre-restart in-process tasks) created before this engine booted.
+///
+/// `tofu-db`'s `turn.recover` explicitly preserves `conversation-attempt:*`
+/// jobs owned by the durable worker queue, so this never interferes with
+/// worker-managed attempts.
+pub(super) fn recover_orphaned_non_worker_turns(
+    client: &StorageV2Client,
+    owner: u64,
+    created_before_ms: u64,
+) -> usize {
+    let mut total_recovered = 0usize;
+    for batch in 0..128usize {
+        let payload = json!({
+            "user_id": owner,
+            "max_rows": 8,
+            "created_before_ms": created_before_ms,
+            "exclude_task_ids": [],
+        });
+        let cmd_id = format!("engine-boot-turn-recover:{owner}:{created_before_ms}:{batch}");
+        match client.command("turn.recover", payload.as_object(), Some(&cmd_id), None) {
+            Ok(reply) => {
+                let recovered = reply["recovered"].as_u64().unwrap_or(0) as usize;
+                let remaining = reply["remaining"].as_u64().unwrap_or(0);
+                total_recovered = total_recovered.saturating_add(recovered);
+                if recovered == 0 || remaining == 0 {
+                    break;
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "tofu-engine serve: startup turn.recover for owner {owner} failed: {error}"
+                );
+                break;
+            }
+        }
+    }
+    if total_recovered > 0 {
+        eprintln!(
+            "tofu-engine serve: recovered {total_recovered} orphaned non-worker turn attempt(s) for owner {owner}"
+        );
+    }
+    total_recovered
+}
+
 /// Load the previous run's shutdown/crash history, evaluate the
 /// `tofu_turn_lifecycle::restart_session::pause_reason` guard (detecting both
 /// crash-loop restart storms and clean manual owner shutdowns), and atomically
@@ -898,6 +943,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         && !shutdown.load(Ordering::SeqCst)
     {
         coordinator_deadline_recovery::recover(&ctx.client, ctx.owner_user_id, &ctx.data_root);
+    }
+    if !shutdown.load(Ordering::SeqCst) {
+        let _ = recover_orphaned_non_worker_turns(&ctx.client, ctx.owner_user_id, started_at_ms);
     }
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
     let claim_incarnation = random_hex(16);

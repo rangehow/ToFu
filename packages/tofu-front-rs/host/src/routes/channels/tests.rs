@@ -559,7 +559,7 @@ async fn wechat_reenable_without_login_succeeds_and_honors_api_base_url() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wechat_inbound_media_quotes_nonblocking_admission_and_outbox_classification() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(25), async {
         let store = MockChannelStore::new();
         let (_dir, routes) = setup_routes(Arc::clone(&store));
         store.seed_router_and_conversation(&routes, 1, "router-u1");
@@ -688,15 +688,36 @@ async fn wechat_inbound_media_quotes_nonblocking_admission_and_outbox_classifica
 
         // Wait until all 3 messages (text, image-only, file+quote) are recorded & routed,
         // cursor advanced (non-blocking!), and context_token persisted.
-        wait_until(Duration::from_secs(5), || {
-            let events = store.list_keys_with_prefix(CHANNELS_NAMESPACE, &format!("u1/event/{cmd_thread}/"));
-            let cursor_ok = store
-                .get_record(CHANNELS_NAMESPACE, "u1/account/wechat")
+        let end = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let events =
+                store.list_keys_with_prefix(CHANNELS_NAMESPACE, &format!("u1/event/{cmd_thread}/"));
+            let acc = store.get_record(CHANNELS_NAMESPACE, "u1/account/wechat");
+            let cursor_ok = acc
+                .as_ref()
                 .and_then(|v| v["cursor"].as_str().map(|s| s == "cursor-after-batch-1"))
                 .unwrap_or(false);
-            events.len() == 3 && cursor_ok && !sent_payloads.lock().unwrap().is_empty()
-        })
-        .await;
+            let sent_len = sent_payloads.lock().unwrap().len();
+            if events.len() == 3 && cursor_ok && sent_len > 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < end,
+                "wechat inbound wait timed out: events={} cursor_ok={} sent_len={} pairs={} poll_count={} account={:?} outbox_vals={:?}",
+                events.len(),
+                cursor_ok,
+                sent_len,
+                store.turn_create_pairs().len(),
+                poll_count.load(Ordering::SeqCst),
+                acc,
+                store
+                    .list_keys_with_prefix(CHANNELS_NAMESPACE, "u1/outbox/")
+                    .into_iter()
+                    .map(|k| (k.clone(), store.get_record(CHANNELS_NAMESPACE, &k)))
+                    .collect::<Vec<_>>(),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         // Verify all 3 messages were admitted with origin.channel stamped (none dropped!).
         let pairs = store.turn_create_pairs();

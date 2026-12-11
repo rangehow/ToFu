@@ -33,6 +33,7 @@ pub struct ControllerEndpoint {
     pub host: String,
     pub port: u16,
     pub secret: Option<String>,
+    pub config_path: Option<String>,
 }
 
 impl ControllerEndpoint {
@@ -56,7 +57,14 @@ impl ControllerEndpoint {
             host,
             port,
             secret: secret.filter(|s| !s.trim().is_empty()),
+            config_path: None,
         })
+    }
+
+    pub fn with_config_path(mut self, path: impl Into<String>) -> Self {
+        let path = path.into();
+        self.config_path = (!path.trim().is_empty()).then_some(path);
+        self
     }
 }
 
@@ -357,17 +365,32 @@ impl LoopbackControllerClient {
         }
     }
 
-    pub fn put_configs_in_memory(&self, config_json: &Value) -> Result<(), String> {
-        let body = serde_json::to_vec(&json!({
-            "payload": serde_json::to_string(config_json).unwrap_or_default()
-        }))
-        .map_err(|e| format!("encode put_configs failed: {e}"))?;
+    pub fn patch_configs(&self, patch: &Value) -> Result<(), String> {
+        let body =
+            serde_json::to_vec(patch).map_err(|e| format!("encode patch_configs failed: {e}"))?;
+        let (status, _) = self.request("PATCH", "/configs", Some(&body))?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!("PATCH /configs returned HTTP {status}"))
+        }
+    }
+
+    pub fn put_configs_yaml_in_memory(&self, yaml_payload: &str) -> Result<(), String> {
+        let body = serde_json::to_vec(&json!({ "payload": yaml_payload }))
+            .map_err(|e| format!("encode put_configs failed: {e}"))?;
         let (status, _) = self.request("PUT", "/configs?force=true", Some(&body))?;
         if (200..300).contains(&status) {
             Ok(())
         } else {
             Err(format!("PUT /configs?force=true returned HTTP {status}"))
         }
+    }
+
+    pub fn put_configs_in_memory(&self, config_json: &Value) -> Result<(), String> {
+        let payload = serde_json::to_string(config_json)
+            .map_err(|e| format!("serialize mihomo config failed: {e}"))?;
+        self.put_configs_yaml_in_memory(&payload)
     }
 }
 
@@ -406,8 +429,67 @@ fn parse_controller_from_yaml_text(yaml: &str) -> (Option<String>, Option<String
     (controller, secret)
 }
 
+/// Extract config file paths from `http_transport.discover_mihomo_configs` output.
+/// Accepts both the canonical object shape (`{"pid": ..., "config_path": "..."}`)
+/// and plain string entries.
+fn extract_discovered_config_paths(discovered: &Value) -> Vec<String> {
+    let Some(entries) = discovered.get("configs").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let path = entry
+            .as_str()
+            .or_else(|| entry.get("config_path").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(p) = path {
+            if !out.iter().any(|existing| existing == p) {
+                out.push(p.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn discover_endpoints_from_proc_configs() -> Vec<ControllerEndpoint> {
+    let Ok(Some(discovered)) =
+        proxy_control::dispatch("http_transport.discover_mihomo_configs", &json!({}))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for config_path in extract_discovered_config_paths(&discovered) {
+        if let Ok(yaml) = std::fs::read_to_string(&config_path) {
+            let (ctrl, secret) = parse_controller_from_yaml_text(&yaml);
+            if let Some(addr) = ctrl {
+                if let Ok(ep) = ControllerEndpoint::parse_loopback(&addr, secret) {
+                    out.push(ep.with_config_path(config_path));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Discover a live loopback Mihomo / Clash Verge / sing-box REST controller.
 pub fn discover_controller() -> Option<ControllerEndpoint> {
+    let proc_endpoints = discover_endpoints_from_proc_configs();
+    let attach_proc_metadata = |mut ep: ControllerEndpoint| -> ControllerEndpoint {
+        if let Some(matched) = proc_endpoints
+            .iter()
+            .find(|cand| cand.host == ep.host && cand.port == ep.port)
+        {
+            if ep.secret.is_none() {
+                ep.secret = matched.secret.clone();
+            }
+            if ep.config_path.is_none() {
+                ep.config_path = matched.config_path.clone();
+            }
+        }
+        ep
+    };
+
     // 1. Explicit env override.
     for key in [
         "MIHOMO_CONTROLLER",
@@ -420,6 +502,7 @@ pub fn discover_controller() -> Option<ControllerEndpoint> {
                     .or_else(|_| std::env::var("CLASH_SECRET"))
                     .ok();
                 if let Ok(ep) = ControllerEndpoint::parse_loopback(&raw, secret) {
+                    let ep = attach_proc_metadata(ep);
                     if LoopbackControllerClient::new(ep.clone())
                         .get_version()
                         .is_ok()
@@ -432,25 +515,12 @@ pub fn discover_controller() -> Option<ControllerEndpoint> {
     }
 
     // 2. Discover running Mihomo/Clash config paths via `/proc`.
-    if let Ok(Some(discovered)) =
-        proxy_control::dispatch("http_transport.discover_mihomo_configs", &json!({}))
-    {
-        if let Some(paths) = discovered.get("configs").and_then(Value::as_array) {
-            for p in paths.iter().filter_map(Value::as_str) {
-                if let Ok(yaml) = std::fs::read_to_string(p) {
-                    let (ctrl, secret) = parse_controller_from_yaml_text(&yaml);
-                    if let Some(addr) = ctrl {
-                        if let Ok(ep) = ControllerEndpoint::parse_loopback(&addr, secret) {
-                            if LoopbackControllerClient::new(ep.clone())
-                                .get_version()
-                                .is_ok()
-                            {
-                                return Some(ep);
-                            }
-                        }
-                    }
-                }
-            }
+    for ep in &proc_endpoints {
+        if LoopbackControllerClient::new(ep.clone())
+            .get_version()
+            .is_ok()
+        {
+            return Some(ep.clone());
         }
     }
 
@@ -458,8 +528,14 @@ pub fn discover_controller() -> Option<ControllerEndpoint> {
     let secret = std::env::var("MIHOMO_SECRET")
         .or_else(|_| std::env::var("CLASH_SECRET"))
         .ok();
-    for addr in ["127.0.0.1:9090", "127.0.0.1:9097", "127.0.0.1:9099"] {
+    for addr in [
+        "127.0.0.1:9090",
+        "127.0.0.1:9097",
+        "127.0.0.1:9099",
+        "127.0.0.1:19090",
+    ] {
         if let Ok(ep) = ControllerEndpoint::parse_loopback(addr, secret.clone()) {
+            let ep = attach_proc_metadata(ep);
             let client =
                 LoopbackControllerClient::new(ep.clone()).with_timeout(Duration::from_millis(500));
             if client.get_version().is_ok() {
@@ -470,14 +546,313 @@ pub fn discover_controller() -> Option<ControllerEndpoint> {
     None
 }
 
+fn is_direct_or_reject(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "" | "DIRECT" | "REJECT" | "REJECT-DROP" | "REJECT-TINYGIF"
+    )
+}
+
+/// Follow `proxies[cur]["now"]` transitively (up to 8 hops, cycle-safe) to find
+/// the effective leaf proxy behind nested Selector/URLTest/Fallback groups.
+fn resolve_proxy_chain(proxies: &Value, start: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let trimmed = start.trim();
+    if trimmed.is_empty() {
+        return chain;
+    }
+    let mut current = trimmed.to_owned();
+    chain.push(current.clone());
+    let Some(proxy_map) = proxies.as_object() else {
+        return chain;
+    };
+    for _ in 0..8 {
+        let Some(next) = proxy_map
+            .get(&current)
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("now"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            break;
+        };
+        if chain.iter().any(|seen| seen == next) {
+            break;
+        }
+        current = next.to_owned();
+        chain.push(current.clone());
+    }
+    chain
+}
+
+fn resolves_to_direct_or_reject(proxies: &Value, proxy_name: &str) -> bool {
+    if is_direct_or_reject(proxy_name) {
+        return true;
+    }
+    let chain = resolve_proxy_chain(proxies, proxy_name);
+    chain.last().is_none_or(|leaf| is_direct_or_reject(leaf))
+}
+
+fn config_has_full_routing_table(cfg: &Value) -> bool {
+    cfg.as_object().is_some_and(|obj| {
+        obj.contains_key("proxies")
+            || obj.contains_key("proxy-groups")
+            || obj.contains_key("proxy-providers")
+            || obj.contains_key("rules")
+    })
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        if let Ok(parsed) = serde_json::from_str::<String>(trimmed) {
+            return parsed;
+        }
+        return trimmed[1..trimmed.len() - 1].to_owned();
+    }
+    trimmed.split('#').next().unwrap_or("").trim().to_owned()
+}
+
+fn is_top_level_yaml_mapping_key(line: &str) -> bool {
+    if line.is_empty()
+        || line.starts_with('#')
+        || line.starts_with('-')
+        || line.starts_with([' ', '\t'])
+    {
+        return false;
+    }
+    line.contains(':')
+}
+
+/// Extract top-level `authentication:` entries from a Mihomo/Clash YAML file
+/// (supporting indented `- ...`, zero-indent `- ...`, and inline `[...]` lists).
+fn parse_authentication_from_yaml_text(yaml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_auth = false;
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if !in_auth {
+            if is_top_level_yaml_mapping_key(line) {
+                if let Some(rest) = line.strip_prefix("authentication:") {
+                    let val = rest.trim();
+                    if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                        for part in inner.split(',') {
+                            let item = unquote_yaml_scalar(part);
+                            if !item.is_empty() {
+                                out.push(item);
+                            }
+                        }
+                        break;
+                    }
+                    in_auth = true;
+                }
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if is_top_level_yaml_mapping_key(line) {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            let item = unquote_yaml_scalar(rest);
+            if !item.is_empty() {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+/// Inject or replace a named mixed listener inside a verbatim Mihomo YAML
+/// config string without disturbing anchors, comments, proxies, or rules.
+fn inject_listener_into_yaml_text(
+    yaml: &str,
+    listener_name: &str,
+    listen_address: &str,
+    listener_port: u64,
+    group: &str,
+) -> String {
+    let name_lit =
+        serde_json::to_string(listener_name).unwrap_or_else(|_| "\"tofu-egress\"".into());
+    let listen_lit =
+        serde_json::to_string(listen_address).unwrap_or_else(|_| "\"127.0.0.1\"".into());
+    let group_lit = serde_json::to_string(group).unwrap_or_else(|_| "\"PROXY\"".into());
+    let format_entry = |indent: &str| {
+        format!(
+            "{indent}- name: {name_lit}\n\
+             {indent}  type: mixed\n\
+             {indent}  listen: {listen_lit}\n\
+             {indent}  port: {listener_port}\n\
+             {indent}  proxy: {group_lit}"
+        )
+    };
+
+    let lines: Vec<&str> = yaml.lines().collect();
+    let listeners_idx = lines
+        .iter()
+        .position(|line| is_top_level_yaml_mapping_key(line) && line.starts_with("listeners:"));
+
+    let Some(start) = listeners_idx else {
+        let mut out = yaml.to_owned();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("\nlisteners:\n");
+        out.push_str(&format_entry("  "));
+        out.push('\n');
+        return out;
+    };
+
+    // Find end of the top-level `listeners:` section.
+    let mut end = start + 1;
+    while end < lines.len() {
+        if is_top_level_yaml_mapping_key(lines[end]) {
+            break;
+        }
+        end += 1;
+    }
+
+    let header_rest = lines[start].strip_prefix("listeners:").unwrap_or("").trim();
+
+    let mut out_lines: Vec<String> = lines[..start].iter().map(|s| (*s).to_owned()).collect();
+    out_lines.push("listeners:".to_owned());
+
+    // Preserve any existing block-style listener items other than `listener_name`.
+    let mut item_indent = "  ";
+    if header_rest.is_empty() || header_rest == "[]" || header_rest == "null" || header_rest == "~"
+    {
+        let mut items: Vec<Vec<&str>> = Vec::new();
+        let mut current: Option<Vec<&str>> = None;
+        for &line in &lines[start + 1..end] {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                if let Some(ref mut cur) = current {
+                    cur.push(line);
+                }
+                continue;
+            }
+            let leading_ws = line.len() - line.trim_start_matches(' ').len();
+            let starts_item = trimmed == "-" || trimmed.starts_with("- ");
+            let is_top_list_item = starts_item
+                && match current.as_ref().and_then(|c| c.first()) {
+                    Some(first) => leading_ws <= first.len() - first.trim_start_matches(' ').len(),
+                    None => true,
+                };
+            if is_top_list_item {
+                if let Some(prev) = current.take() {
+                    items.push(prev);
+                }
+                item_indent = &line[..leading_ws];
+                current = Some(vec![line]);
+            } else if let Some(ref mut cur) = current {
+                cur.push(line);
+            }
+        }
+        if let Some(last) = current {
+            items.push(last);
+        }
+        for item in items {
+            let is_same_name = item.iter().any(|l| {
+                let t = l.trim().trim_start_matches('-').trim();
+                t.strip_prefix("name:")
+                    .is_some_and(|v| unquote_yaml_scalar(v) == listener_name)
+            });
+            if !is_same_name {
+                for l in item {
+                    out_lines.push(l.to_owned());
+                }
+            }
+        }
+    }
+
+    out_lines.push(format_entry(item_indent));
+    for &line in &lines[end..] {
+        out_lines.push(line.to_owned());
+    }
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    out
+}
+
+enum ReloadPayload {
+    Yaml { yaml: String, listener_url: String },
+    Json { config: Value, listener_url: String },
+}
+
+fn build_egress_reload_payload(
+    endpoint: &ControllerEndpoint,
+    runtime_cfg: &Value,
+    group: &str,
+) -> Result<ReloadPayload, String> {
+    if let Some(ref config_path) = endpoint.config_path {
+        let raw_yaml = std::fs::read_to_string(config_path)
+            .map_err(|e| format!("failed reading mihomo config {config_path}: {e}"))?;
+        let mut auth = parse_authentication_from_yaml_text(&raw_yaml);
+        if auth.is_empty() {
+            if let Some(arr) = runtime_cfg.get("authentication").and_then(Value::as_array) {
+                auth = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
+        let url_meta = proxy_control::egress_transform_config(&json!({
+            "config": { "authentication": auth },
+            "group": group,
+            "listener_name": "tofu-egress",
+            "listen_address": "127.0.0.1",
+            "listener_port": DEFAULT_EGRESS_PORT,
+        }))?;
+        let listener_url = url_meta["listener_url"]
+            .as_str()
+            .unwrap_or("http://127.0.0.1:17895")
+            .to_owned();
+        let yaml = inject_listener_into_yaml_text(
+            &raw_yaml,
+            "tofu-egress",
+            "127.0.0.1",
+            DEFAULT_EGRESS_PORT,
+            group,
+        );
+        return Ok(ReloadPayload::Yaml { yaml, listener_url });
+    }
+    if config_has_full_routing_table(runtime_cfg) {
+        let transformed = proxy_control::egress_transform_config(&json!({
+            "config": runtime_cfg,
+            "group": group,
+            "listener_name": "tofu-egress",
+            "listen_address": "127.0.0.1",
+            "listener_port": DEFAULT_EGRESS_PORT,
+        }))?;
+        let listener_url = transformed["listener_url"]
+            .as_str()
+            .unwrap_or("http://127.0.0.1:17895")
+            .to_owned();
+        return Ok(ReloadPayload::Json {
+            config: transformed["updated_config"].clone(),
+            listener_url,
+        });
+    }
+    Err("mihomo config_path unavailable; refusing partial runtime config reload".to_owned())
+}
+
 /// Self-heal a failing external origin using a loopback Mihomo/Clash/sing-box
 /// controller:
 /// 1. If the target matches a `Selector` group with a dead/blackholed active
 ///    node, measure leaf delays, switch to the fastest alive node, verify via
 ///    `verify_target`, and roll back cleanly if verification fails.
-/// 2. If the target matches a misrouted `DIRECT` rule, inject an in-memory
-///    `tofu-egress` loopback mixed listener pointing at the healthiest proxy
-///    group (zero disk mutation!) and restore every `Selector` selection.
+/// 2. If the target matches a misrouted `DIRECT` rule (either directly or
+///    transitively through a selector such as `🇨🇳 国内网站 -> DIRECT`), inject an
+///    in-memory `tofu-egress` loopback mixed listener from the full YAML config
+///    pointing at the healthiest non-DIRECT proxy group (zero disk mutation!)
+///    and restore every `Selector` selection and runtime mode.
 pub fn heal_origin<F>(
     client: &LoopbackControllerClient,
     target_url: &str,
@@ -503,36 +878,72 @@ where
         }
     };
 
-    let rule_match = match proxy_control::dispatch(
-        "http_transport.resolve_target_rule",
-        &json!({ "target_url": target_url, "rules": rules }),
-    ) {
-        Ok(Some(v)) => v,
-        _ => {
-            return HealOutcome::NoAction {
-                reason: "failed resolving target rule".into(),
-            };
+    let host = url::Url::parse(target_url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    if host.is_empty() {
+        return HealOutcome::NoAction {
+            reason: "target URL has no host".into(),
+        };
+    }
+
+    // Prefer `egress_match_rules` so real Mihomo rule lists containing IPCIDR /
+    // DstPort / GeoIP / RuleSet entries still match domain rules accurately and
+    // surface the trailing `Match` rule's `fallback_group`.
+    let egress_match = proxy_control::dispatch(
+        "http_transport.egress_match_rules",
+        &json!({ "rules": rules, "proxies": proxies, "host": host }),
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| json!({}));
+
+    let mut matched_proxy = egress_match
+        .pointer("/rule/proxy")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let fallback_group = egress_match
+        .get("fallback_group")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    if matched_proxy.is_empty() {
+        if let Ok(Some(rule_match)) = proxy_control::dispatch(
+            "http_transport.resolve_target_rule",
+            &json!({ "target_url": target_url, "rules": rules }),
+        ) {
+            if let Some(p) = rule_match.get("proxy").and_then(Value::as_str) {
+                matched_proxy = p.to_owned();
+            } else if rule_match.get("ok").and_then(Value::as_bool) == Some(false)
+                && rule_match["error"].as_str().is_some_and(|e| {
+                    e.contains("is routed to DIRECT")
+                        || e.contains("is routed to 'DIRECT'")
+                        || e.contains("is routed to \"DIRECT\"")
+                        || e.contains("is routed to REJECT")
+                })
+            {
+                matched_proxy = "DIRECT".to_owned();
+            }
         }
-    };
+    }
 
-    let host = rule_match["host"].as_str().unwrap_or("");
-    let matched_proxy = rule_match["proxy"].as_str().unwrap_or("");
-    let routed_direct = matched_proxy.eq_ignore_ascii_case("DIRECT")
-        || (rule_match.get("ok").and_then(Value::as_bool) == Some(false)
-            && rule_match["error"].as_str().is_some_and(|e| {
-                e.contains("is routed to DIRECT")
-                    || e.contains("is routed to 'DIRECT'")
-                    || e.contains("is routed to \"DIRECT\"")
-                    || e.contains("is routed to REJECT")
-            }));
+    let routed_direct = is_direct_or_reject(&matched_proxy)
+        || resolves_to_direct_or_reject(&proxies, &matched_proxy);
 
-    // Case A: Misrouted DIRECT rule for a blocked external destination -> inject
-    // in-memory `tofu-egress` listener without modifying config.yaml.
+    // Case A: Misrouted DIRECT/REJECT rule (directly or via a selector chain
+    // such as `🇨🇳 国内网站 -> DIRECT`) -> inject an in-memory `tofu-egress`
+    // listener from the full YAML config without touching config.yaml on disk.
     if routed_direct {
-        let best_group = select_best_egress_group(&proxies);
-        let Some(group) = best_group else {
+        let Some(group) = select_best_egress_group(client, &proxies, &fallback_group, target_url)
+        else {
             return HealOutcome::NoAction {
-                reason: "target routed DIRECT and no healthy proxy group found".into(),
+                reason: "target routed DIRECT and no healthy non-DIRECT proxy group found".into(),
             };
         };
         let runtime_cfg = match client.get_configs() {
@@ -543,6 +954,13 @@ where
                 };
             }
         };
+        let reload_payload =
+            match build_egress_reload_payload(client.endpoint(), &runtime_cfg, &group) {
+                Ok(p) => p,
+                Err(reason) => {
+                    return HealOutcome::NoAction { reason };
+                }
+            };
         let restore_plan = proxy_control::dispatch(
             "http_transport.egress_extract_runtime_restore",
             &json!({ "proxies": proxies, "runtime": runtime_cfg }),
@@ -550,32 +968,28 @@ where
         .ok()
         .flatten()
         .unwrap_or_else(|| json!({}));
-        let transformed = match proxy_control::egress_transform_config(&json!({
-            "config": runtime_cfg,
-            "group": group,
-            "listener_name": "tofu-egress",
-            "listen_address": "127.0.0.1",
-            "listener_port": DEFAULT_EGRESS_PORT,
-        })) {
-            Ok(v) => v,
-            Err(err) => {
-                return HealOutcome::NoAction {
-                    reason: format!("egress transform failed: {err}"),
-                };
+        let (put_res, listener_url) = match reload_payload {
+            ReloadPayload::Yaml { yaml, listener_url } => {
+                (client.put_configs_yaml_in_memory(&yaml), listener_url)
             }
+            ReloadPayload::Json {
+                config,
+                listener_url,
+            } => (client.put_configs_in_memory(&config), listener_url),
         };
-        let updated = &transformed["updated_config"];
-        let listener_url = transformed["listener_url"]
-            .as_str()
-            .unwrap_or("http://127.0.0.1:17895")
-            .to_owned();
-        if let Err(err) = client.put_configs_in_memory(updated) {
+        if let Err(err) = put_res {
             return HealOutcome::NoAction {
                 reason: format!("in-memory listener injection failed: {err}"),
             };
         }
-        // Restore every user Selector choice so reloading runtime config never
-        // disturbs manual node selections.
+        // Restore runtime mode/log-level and every user Selector choice so
+        // reloading runtime config never disturbs manual selections.
+        if let Some(patch_fields) = restore_plan
+            .get("patch_fields")
+            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        {
+            let _ = client.patch_configs(patch_fields);
+        }
         if let Some(selections) = restore_plan["selections"].as_object() {
             for (sel_group, chosen) in selections {
                 if let Some(node) = chosen.as_str() {
@@ -590,11 +1004,43 @@ where
     }
 
     // Case B: Active proxy group is a Selector -> rotate dead leaf with
-    // verification and automatic rollback.
-    let group_info = proxies.get(matched_proxy).cloned().unwrap_or(Value::Null);
+    // verification and automatic rollback. If the matched Selector delegates to
+    // a nested Selector that owns the leaf nodes, follow the chain to it.
+    let mut target_group = matched_proxy.clone();
+    let chain = resolve_proxy_chain(&proxies, &matched_proxy);
+    for candidate_group in &chain {
+        let info = proxies.get(candidate_group).cloned().unwrap_or(Value::Null);
+        let validation = proxy_control::dispatch(
+            "http_transport.validate_selector_group",
+            &json!({ "host": host, "proxy": candidate_group, "group_info": info }),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({}));
+        if validation.get("ok").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let prev = info["now"].as_str().unwrap_or("");
+        let cands = proxy_control::dispatch(
+            "http_transport.filter_leaf_candidates",
+            &json!({ "proxies": proxies, "group_info": info, "previous": prev }),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({}));
+        if cands["candidates"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            target_group = candidate_group.clone();
+            break;
+        }
+    }
+
+    let group_info = proxies.get(&target_group).cloned().unwrap_or(Value::Null);
     let validation = proxy_control::dispatch(
         "http_transport.validate_selector_group",
-        &json!({ "host": host, "proxy": matched_proxy, "group_info": group_info }),
+        &json!({ "host": host, "proxy": target_group, "group_info": group_info }),
     )
     .ok()
     .flatten()
@@ -603,6 +1049,7 @@ where
         return HealOutcome::NoAction {
             reason: validation["reason"]
                 .as_str()
+                .or_else(|| validation["error"].as_str())
                 .unwrap_or("matched proxy is not a rotatable Selector")
                 .to_owned(),
         };
@@ -632,7 +1079,7 @@ where
         .unwrap_or_default();
     if leaf_names.is_empty() {
         return HealOutcome::NoAction {
-            reason: format!("selector '{matched_proxy}' has no alternative leaf nodes"),
+            reason: format!("selector '{target_group}' has no alternative leaf nodes"),
         };
     }
 
@@ -650,12 +1097,12 @@ where
     let mut tried = 0usize;
     for (candidate, delay_ms) in measured.into_iter().take(MAX_ROTATION_CANDIDATES) {
         tried += 1;
-        if client.select_proxy(matched_proxy, &candidate).is_err() {
+        if client.select_proxy(&target_group, &candidate).is_err() {
             continue;
         }
         if verify_target(target_url) {
             return HealOutcome::NodeRotated {
-                group: matched_proxy.to_owned(),
+                group: target_group,
                 previous,
                 selected: candidate,
                 delay_ms: Some(delay_ms),
@@ -665,37 +1112,83 @@ where
 
     // Every candidate failed end-to-end verification -> roll back cleanly!
     if !previous.is_empty() && tried > 0 {
-        let _ = client.select_proxy(matched_proxy, &previous);
+        let _ = client.select_proxy(&target_group, &previous);
         return HealOutcome::RolledBack {
-            group: matched_proxy.to_owned(),
+            group: target_group,
             restored: previous,
             tried,
         };
     }
     HealOutcome::NoAction {
-        reason: format!("no live candidate found in selector '{matched_proxy}'"),
+        reason: format!("no live candidate found in selector '{target_group}'"),
     }
 }
 
-fn select_best_egress_group(proxies: &Value) -> Option<String> {
+fn select_best_egress_group(
+    client: &LoopbackControllerClient,
+    proxies: &Value,
+    fallback_group: &str,
+    target_url: &str,
+) -> Option<String> {
     let obj = proxies.as_object()?;
-    // Prefer standard Selector/URLTest/Fallback groups that hold non-DIRECT leaves.
-    for preferred in ["PROXY", "Proxy", "GLOBAL", "节点选择", "自动选择"] {
-        if let Some(info) = obj.get(preferred).and_then(Value::as_object) {
-            let ty = info.get("type").and_then(Value::as_str).unwrap_or("");
-            if matches!(ty, "Selector" | "URLTest" | "Fallback") {
-                return Some(preferred.to_owned());
-            }
+    let is_usable_group = |name: &str| -> bool {
+        let Some(info) = obj.get(name).and_then(Value::as_object) else {
+            return false;
+        };
+        let ty = info.get("type").and_then(Value::as_str).unwrap_or("");
+        matches!(ty, "Selector" | "URLTest" | "Fallback" | "LoadBalance")
+            && !resolves_to_direct_or_reject(proxies, name)
+    };
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_unique = |name: &str| {
+        if is_usable_group(name) && !candidates.iter().any(|existing| existing == name) {
+            candidates.push(name.to_owned());
+        }
+    };
+
+    // 1. Prefer the Match rule's fallback group when it resolves through a real proxy.
+    if !fallback_group.is_empty() {
+        push_unique(fallback_group);
+    }
+
+    // 2. Standard proxy selector/auto groups (strictly excluding any resolving to DIRECT/REJECT).
+    for preferred in [
+        "PROXY",
+        "Proxy",
+        "节点选择",
+        "🔰 选择节点",
+        "自动选择",
+        "漏网之鱼",
+        "🐟 漏网之鱼",
+        "GLOBAL",
+    ] {
+        push_unique(preferred);
+    }
+
+    // 3. Any remaining non-DIRECT proxy groups in deterministic order.
+    let mut others: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|name| is_usable_group(name))
+        .collect();
+    others.sort_unstable();
+    for name in others {
+        push_unique(name);
+    }
+
+    // Probe candidate groups via controller delay check so we prefer a verified
+    // working proxy group (falling back to priority order if the controller does
+    // not support delay probing for groups).
+    for candidate in candidates.iter().take(MAX_ROTATION_CANDIDATES) {
+        if client
+            .probe_proxy_delay(candidate, target_url, DELAY_TEST_TIMEOUT_MS)
+            .is_some()
+        {
+            return Some(candidate.clone());
         }
     }
-    obj.iter().find_map(|(name, info)| {
-        let map = info.as_object()?;
-        let ty = map.get("type").and_then(Value::as_str).unwrap_or("");
-        let now = map.get("now").and_then(Value::as_str).unwrap_or("");
-        (matches!(ty, "Selector" | "URLTest" | "Fallback")
-            && !matches!(now, "" | "DIRECT" | "REJECT" | "REJECT-DROP"))
-        .then(|| name.clone())
-    })
+    candidates.into_iter().next()
 }
 
 /// Best-effort synchronous auto-heal helper suitable for registering as
@@ -721,8 +1214,10 @@ mod tests {
 
     struct MockMihomoState {
         selected: String,
+        proxies_override: Option<Value>,
         rules: Value,
         configs_put: Vec<Value>,
+        configs_patch: Vec<Value>,
         selections_log: Vec<(String, String)>,
         delays: std::collections::HashMap<String, Option<u64>>,
     }
@@ -734,7 +1229,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(false).unwrap();
         let handle = thread::spawn(move || {
-            for stream in listener.incoming().take(32) {
+            for stream in listener.incoming().take(64) {
                 let Ok(mut stream) = stream else { break };
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
@@ -769,27 +1264,24 @@ mod tests {
                     } else if method == "GET" && path == "/rules" {
                         (200, json!({"rules": st.rules}).to_string())
                     } else if method == "GET" && path == "/proxies" {
-                        (
-                            200,
+                        let proxies = st.proxies_override.clone().unwrap_or_else(|| {
                             json!({
-                                "proxies": {
-                                    "PROXY": {
-                                        "type": "Selector",
-                                        "now": st.selected,
-                                        "all": ["dead-hk", "🇯🇵 东京-02", "us-west-03"]
-                                    },
-                                    "dead-hk": {"type": "Shadowsocks"},
-                                    "🇯🇵 东京-02": {"type": "Trojan"},
-                                    "us-west-03": {"type": "Vmess"},
-                                    "DIRECT": {"type": "Direct"}
-                                }
+                                "PROXY": {
+                                    "type": "Selector",
+                                    "now": st.selected,
+                                    "all": ["dead-hk", "🇯🇵 东京-02", "us-west-03"]
+                                },
+                                "dead-hk": {"type": "Shadowsocks"},
+                                "🇯🇵 东京-02": {"type": "Trojan"},
+                                "us-west-03": {"type": "Vmess"},
+                                "DIRECT": {"type": "Direct"}
                             })
-                            .to_string(),
-                        )
+                        });
+                        (200, json!({ "proxies": proxies }).to_string())
                     } else if method == "GET" && path == "/configs" {
                         (
                             200,
-                            json!({"mode": "rule", "mixed-port": 7890, "listeners": []})
+                            json!({"mode": "rule", "mixed-port": 7890, "log-level": "info"})
                                 .to_string(),
                         )
                     } else if method == "GET"
@@ -823,6 +1315,10 @@ mod tests {
                         let req_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                         st.configs_put.push(req_json);
                         (204, String::new())
+                    } else if method == "PATCH" && path == "/configs" {
+                        let req_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        st.configs_patch.push(req_json);
+                        (204, String::new())
                     } else {
                         (404, json!({"error": "not found"}).to_string())
                     }
@@ -838,11 +1334,43 @@ mod tests {
         (ep, handle)
     }
 
+    fn write_temp_yaml(tag: &str, content: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-mihomo-healer-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
     #[test]
     fn refuses_non_loopback_controller_url() {
         assert!(ControllerEndpoint::parse_loopback("http://192.168.1.5:9090", None).is_err());
         assert!(ControllerEndpoint::parse_loopback("http://evil.example:9090", None).is_err());
         assert!(ControllerEndpoint::parse_loopback("127.0.0.1:9090", None).is_ok());
+    }
+
+    #[test]
+    fn extracts_config_paths_from_both_object_and_string_discoveries() {
+        let discovered = json!({
+            "configs": [
+                {"pid": 7983, "config_path": "/mnt/rangehow/mihomo/config/config.yaml"},
+                "/etc/mihomo/config.yaml",
+                {"pid": 7984, "config_path": "/mnt/rangehow/mihomo/config/config.yaml"},
+                {"pid": 7985, "config_path": "   "}
+            ]
+        });
+        assert_eq!(
+            extract_discovered_config_paths(&discovered),
+            vec![
+                "/mnt/rangehow/mihomo/config/config.yaml".to_owned(),
+                "/etc/mihomo/config.yaml".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -852,10 +1380,12 @@ mod tests {
         delays.insert("us-west-03".to_owned(), Some(210));
         let state = Arc::new(Mutex::new(MockMihomoState {
             selected: "dead-hk".to_owned(),
+            proxies_override: None,
             rules: json!([
                 {"type": "DomainSuffix", "payload": "openai.com", "proxy": "PROXY"}
             ]),
             configs_put: Vec::new(),
+            configs_patch: Vec::new(),
             selections_log: Vec::new(),
             delays,
         }));
@@ -889,17 +1419,60 @@ mod tests {
     }
 
     #[test]
-    fn injects_in_memory_tofu_egress_listener_when_rule_misroutes_direct() {
+    fn refuses_partial_runtime_reload_when_config_path_is_missing() {
         let state = Arc::new(Mutex::new(MockMihomoState {
             selected: "🇯🇵 东京-02".to_owned(),
+            proxies_override: None,
             rules: json!([
                 {"type": "DomainSuffix", "payload": "chatgpt.com", "proxy": "DIRECT"}
             ]),
             configs_put: Vec::new(),
+            configs_patch: Vec::new(),
             selections_log: Vec::new(),
             delays: std::collections::HashMap::new(),
         }));
         let (ep, _handle) = spawn_mock_mihomo(Arc::clone(&state));
+        let client = LoopbackControllerClient::new(ep);
+
+        let outcome = heal_origin(&client, "https://chatgpt.com/backend-api", |_| true);
+        assert!(matches!(outcome, HealOutcome::NoAction { .. }));
+        assert!(state.lock().unwrap().configs_put.is_empty());
+    }
+
+    #[test]
+    fn injects_in_memory_tofu_egress_listener_when_rule_misroutes_direct() {
+        let yaml = "\
+mixed-port: 7890
+mode: rule
+proxies:
+  - name: 🇯🇵 东京-02
+    type: trojan
+    server: jp.example.net
+    port: 443
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - 🇯🇵 东京-02
+rules:
+  - DOMAIN-SUFFIX,chatgpt.com,DIRECT
+  - MATCH,PROXY
+";
+        let cfg_path = write_temp_yaml("direct", yaml);
+        let state = Arc::new(Mutex::new(MockMihomoState {
+            selected: "🇯🇵 东京-02".to_owned(),
+            proxies_override: None,
+            rules: json!([
+                {"type": "DomainSuffix", "payload": "chatgpt.com", "proxy": "DIRECT"},
+                {"type": "Match", "payload": "", "proxy": "PROXY"}
+            ]),
+            configs_put: Vec::new(),
+            configs_patch: Vec::new(),
+            selections_log: Vec::new(),
+            delays: std::collections::HashMap::new(),
+        }));
+        let (ep, _handle) = spawn_mock_mihomo(Arc::clone(&state));
+        let ep = ep.with_config_path(cfg_path.to_string_lossy().into_owned());
         let client = LoopbackControllerClient::new(ep);
 
         let outcome = heal_origin(&client, "https://chatgpt.com/backend-api", |_| true);
@@ -915,9 +1488,150 @@ mod tests {
         let payload_str = st.configs_put[0]["payload"].as_str().unwrap();
         assert!(payload_str.contains("tofu-egress"));
         assert!(payload_str.contains("17895"));
-        // Verify user Selector selection was restored after in-memory reload.
+        assert!(payload_str.contains("proxies:"));
+        assert!(payload_str.contains("rules:"));
+        // Verify user Selector selection and runtime mode were restored after in-memory reload.
         assert!(st
             .selections_log
             .contains(&("PROXY".to_owned(), "🇯🇵 东京-02".to_owned())));
+        assert_eq!(st.configs_patch.len(), 1);
+        assert_eq!(st.configs_patch[0]["mode"], "rule");
+        // Verify disk config was never modified.
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), yaml);
+        let _ = std::fs::remove_dir_all(cfg_path.parent().unwrap());
+    }
+
+    #[test]
+    fn detects_transitive_selector_to_direct_and_skips_direct_global_group() {
+        let yaml = "\
+mixed-port: 17890
+external-controller: 127.0.0.1:19090
+secret: test-secret
+authentication:
+  - 'tofu:p@ss:word'
+mode: rule
+proxies:
+  - name: 🇺🇲 美国W01 | IEPL | x1.5
+    type: trojan
+    server: us.example.net
+    port: 443
+proxy-groups:
+  - name: 🔰 选择节点
+    type: select
+    proxies:
+      - 🇺🇸 美国
+  - name: 🇺🇸 美国
+    type: url-test
+    proxies:
+      - 🇺🇲 美国W01 | IEPL | x1.5
+  - name: 🇨🇳 国内网站
+    type: select
+    proxies:
+      - DIRECT
+      - 🔰 选择节点
+  - name: 🐟 漏网之鱼
+    type: select
+    proxies:
+      - 🔰 选择节点
+      - DIRECT
+rules:
+  - DST-PORT,53,DIRECT
+  - IP-CIDR,10.0.0.0/8,DIRECT
+  - DOMAIN-SUFFIX,qq.com,🇨🇳 国内网站
+  - MATCH,🐟 漏网之鱼
+";
+        let cfg_path = write_temp_yaml("transitive-direct", yaml);
+        let mut delays = std::collections::HashMap::new();
+        delays.insert("🐟 漏网之鱼".to_owned(), Some(120));
+        let state = Arc::new(Mutex::new(MockMihomoState {
+            selected: "DIRECT".to_owned(),
+            proxies_override: Some(json!({
+                "GLOBAL": {
+                    "type": "Selector",
+                    "now": "DIRECT",
+                    "all": ["DIRECT", "🔰 选择节点"]
+                },
+                "🇨🇳 国内网站": {
+                    "type": "Selector",
+                    "now": "DIRECT",
+                    "all": ["DIRECT", "🔰 选择节点"]
+                },
+                "🐟 漏网之鱼": {
+                    "type": "Selector",
+                    "now": "🔰 选择节点",
+                    "all": ["🔰 选择节点", "DIRECT"]
+                },
+                "🔰 选择节点": {
+                    "type": "Selector",
+                    "now": "🇺🇸 美国",
+                    "all": ["🇺🇸 美国"]
+                },
+                "🇺🇸 美国": {
+                    "type": "URLTest",
+                    "now": "🇺🇲 美国W01 | IEPL | x1.5",
+                    "all": ["🇺🇲 美国W01 | IEPL | x1.5"]
+                },
+                "🇺🇲 美国W01 | IEPL | x1.5": {"type": "Trojan"},
+                "DIRECT": {"type": "Direct"},
+                "REJECT": {"type": "Reject"}
+            })),
+            rules: json!([
+                {"type": "DstPort", "payload": "53", "proxy": "DIRECT"},
+                {"type": "IPCIDR", "payload": "10.0.0.0/8", "proxy": "DIRECT"},
+                {"type": "DomainSuffix", "payload": "qq.com", "proxy": "🇨🇳 国内网站"},
+                {"type": "Match", "payload": "", "proxy": "🐟 漏网之鱼"}
+            ]),
+            configs_put: Vec::new(),
+            configs_patch: Vec::new(),
+            selections_log: Vec::new(),
+            delays,
+        }));
+        let (ep, _handle) = spawn_mock_mihomo(Arc::clone(&state));
+        let ep = ep.with_config_path(cfg_path.to_string_lossy().into_owned());
+        let client = LoopbackControllerClient::new(ep);
+
+        let outcome = heal_origin(&client, "https://openws.work.weixin.qq.com/", |_| true);
+        assert_eq!(
+            outcome,
+            HealOutcome::EgressBypassInjected {
+                group: "🐟 漏网之鱼".into(),
+                listener_url: "http://tofu:p%40ss%3Aword@127.0.0.1:17895".into(),
+            }
+        );
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.configs_put.len(), 1);
+        let payload_str = st.configs_put[0]["payload"].as_str().unwrap();
+        assert!(payload_str.contains("proxies:"));
+        assert!(payload_str.contains("rules:"));
+        assert!(payload_str.contains("listeners:"));
+        assert!(payload_str.contains("name: \"tofu-egress\""));
+        assert!(payload_str.contains("listen: \"127.0.0.1\""));
+        assert!(payload_str.contains("port: 17895"));
+        assert!(payload_str.contains("proxy: \"🐟 漏网之鱼\""));
+        // Verify zero-indent authentication list was also preserved & parsed cleanly.
+        let zero_indent_auth =
+            parse_authentication_from_yaml_text("authentication:\n- alice:p@ss\nmode: rule\n");
+        assert_eq!(zero_indent_auth, vec!["alice:p@ss".to_owned()]);
+        // Verify re-injecting into a YAML that already contains listeners replaces only `tofu-egress`.
+        let reinjected = inject_listener_into_yaml_text(
+            payload_str,
+            "tofu-egress",
+            "127.0.0.1",
+            17895,
+            "🔰 选择节点",
+        );
+        assert_eq!(reinjected.matches("name: \"tofu-egress\"").count(), 1);
+        assert!(reinjected.contains("proxy: \"🔰 选择节点\""));
+        // Must have restored user selectors including 🇨🇳 国内网站 -> DIRECT and 🐟 漏网之鱼 -> 🔰 选择节点.
+        assert!(st
+            .selections_log
+            .contains(&("🇨🇳 国内网站".to_owned(), "DIRECT".to_owned())));
+        assert!(st
+            .selections_log
+            .contains(&("🐟 漏网之鱼".to_owned(), "🔰 选择节点".to_owned())));
+        // Disk config must remain untouched.
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), yaml);
+        let _ = std::fs::remove_dir_all(cfg_path.parent().unwrap());
     }
 }

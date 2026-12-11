@@ -1,10 +1,15 @@
 //! Owner-scoped subscription analytics from native conversation projections.
-//! Storage reads are pipelined through the shared route storage port.
+//! Storage reads are chunked into bounded pipeline batches through the shared route storage port.
 
 use super::NativeRoutes;
 use crate::routes::now_millis;
 use serde_json::{json, Map, Value};
 use tofu_oauth::account_usage::{compile_conversation_turns, MAX_CONVERSATIONS};
+
+/// Fixed protocol pipeline batch size matching the storage framing budget so
+/// scanning hundreds of conversations never saturates `tofu-db` with one giant
+/// simultaneous burst of `conversation.turn_usage` queries.
+pub(crate) const TURN_USAGE_BATCH_SIZE: usize = 64;
 
 pub(super) struct ConversationUsage {
     pub(super) compiled: Vec<Value>,
@@ -54,22 +59,48 @@ pub(super) async fn load_conversation_usage(
             ]))
         })
         .collect::<Option<Vec<_>>>()?;
-    let projections = routes
-        .query_many("conversation.turn_usage", requests)
-        .await
-        .ok()?;
-    let compiled = projections
-        .iter()
-        .filter(|projection| !projection.is_null())
-        .map(|projection| {
-            projection
-                .get("turns")?
-                .as_array()
-                .map(|turns| compile_conversation_turns(turns))
-        })
-        .collect::<Option<Vec<_>>>()?;
+
+    if requests.is_empty() {
+        return Some(ConversationUsage {
+            compiled: Vec::new(),
+            conversations_scanned: 0,
+        });
+    }
+
+    let mut compiled = Vec::with_capacity(requests.len());
+    let mut conversations_scanned = 0usize;
+
+    for chunk in requests.chunks(TURN_USAGE_BATCH_SIZE) {
+        match routes
+            .query_many("conversation.turn_usage", chunk.to_vec())
+            .await
+        {
+            Ok(projections) => {
+                for projection in projections {
+                    if projection.is_null() {
+                        continue;
+                    }
+                    let turns = projection.get("turns")?.as_array()?;
+                    compiled.push(compile_conversation_turns(turns));
+                }
+                conversations_scanned += chunk.len();
+            }
+            Err(err)
+                if err.code == "deadline_elapsed"
+                    || err.code.contains("timeout")
+                    || err.retryable =>
+            {
+                if conversations_scanned == 0 {
+                    return None;
+                }
+                break;
+            }
+            Err(_) => return None,
+        }
+    }
+
     Some(ConversationUsage {
         compiled,
-        conversations_scanned: rows.len(),
+        conversations_scanned,
     })
 }

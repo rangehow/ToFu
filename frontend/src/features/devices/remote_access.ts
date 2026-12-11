@@ -6,6 +6,7 @@
  * FRP (`frpc`), or an existing custom public URL—always with token auth
  * enforced and 1-scan mobile QR login + instant revocation.
  */
+import { resolvePath } from '../../api/transport';
 import { t } from '../../i18n';
 import { createAlert, createButton, createDialog, createSpinner, toast } from '../../ui';
 import type { DevicesClient } from './client';
@@ -317,9 +318,11 @@ export function openRemoteAccess(
     error = '';
     render();
     try {
+      const activeUrl = status?.connect?.url?.trim() || status?.runtime.public_url?.trim() || undefined;
       latestMobileLink = await client.mintMobileLink({
         label: mobileLabelInput.trim() || 'Phone',
         ttl_days: mobileTtlDays,
+        ...(activeUrl ? { url: activeUrl } : {}),
       });
       qrTab = 'browser';
       toast(t('devicesPage.remote.mobileQrReady'), { variant: 'success' });
@@ -631,7 +634,7 @@ export function openRemoteAccess(
         }),
       );
       const apkLink = document.createElement('a');
-      apkLink.href = '/api/v4/mobile/android';
+      apkLink.href = resolvePath('/api/v4/mobile/android');
       apkLink.target = '_blank';
       apkLink.rel = 'noopener noreferrer';
       apkLink.className = 'rh-colab__ext-link';

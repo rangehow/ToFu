@@ -1,31 +1,24 @@
-//! Native Rust handlers for API v4 Global Router read & mutation routes
-//! (mirrors `routes/api_v1/router.py` + `lib/router/*` +
-//! `lib/conversations/{project_coordination,session_model}.py`):
+//! Native Rust handlers for API v4 Global Router read & mutation routes:
 //! - `GET` / `HEAD` `/api/v4/router`
+//! - `POST` `/api/v4/router` (idempotent router home, Watchdog & scheduler provisioning)
 //! - `GET` / `HEAD` `/api/v4/router/worker-model`
-//! - `POST` `/api/v4/router/worker-model` (null clears & `workerThinkingDepth`
-//!   updates native; non-null model names fall through for model-catalog admission)
-//! - `POST` `/api/v4/router/session-model` (null clears & set-to-value replays
-//!   native; new non-null model names fall through for route admission)
-//! - `GET` / `HEAD` `/api/v4/router/office` (Coordinator report baseline)
+//! - `POST` `/api/v4/router/worker-model`
+//! - `POST` `/api/v4/router/session-model`
+//! - `GET` / `HEAD` `/api/v4/router/office` (full Office facts projection)
 //! - `GET` / `HEAD` `/api/v4/router/instructions`
 //! - `POST` `/api/v4/router/instructions/cancel`
 //! - `POST` `/api/v4/router/instructions/pause`
 //! - `POST` `/api/v4/router/instructions/resume`
 //! - `GET` / `HEAD` `/api/v4/router/watchdog`
+//! - `POST` `/api/v4/router/watchdog` (idempotent Watchdog & review task provisioning)
 //! - `POST` `/api/v4/router/watchdog/review`
 //! - `GET` / `HEAD` `/api/v4/router/portfolio`
 //! - `POST` `/api/v4/router/portfolio/review`
 //! - `GET` / `HEAD` `/api/v4/router/projects` (owned binding pages and execution health)
 //! - `POST` `/api/v4/router/questions/confirm-default`
-//! - `GET` / `HEAD` `/api/v4/router/owner-delegation` (falls through when any
-//!   owner action has `status == "restarting"` with finite `acceptedAt`)
-//! - `GET` / `HEAD` `/api/v4/router/owner-delegation/history` (same fallthrough)
-//!
-//! Intentionally kept proxied to Python:
-//! - `POST /api/v4/router`, `POST /api/v4/router/watchdog` (provisions git home,
-//!   conversations, and scheduler tasks).
-//! - `POST /api/v4/router/owner-delegation`.
+//! - `GET` / `HEAD` `/api/v4/router/owner-delegation`
+//! - `POST` `/api/v4/router/owner-delegation`
+//! - `GET` / `HEAD` `/api/v4/router/owner-delegation/history`
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -51,6 +44,14 @@ const INSTRUCTION_NAMESPACE: &str = "router.instruction.v1";
 const APPLICATION_NAMESPACE: &str = "router.instruction.application.v1";
 const PORTFOLIO_OPPORTUNITY_NAMESPACE: &str = "router.portfolio.opportunity.v1";
 const QUESTIONS_NAMESPACE: &str = "router.proactive.questions.v1";
+const WATCHDOG_SIGNALS_NAMESPACE: &str = "watchdog.signals.v1";
+const WATCHDOG_OPEN_SIGNALS_NAMESPACE: &str = "router.watchdog.open.v1";
+const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+const DISPATCH_CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v1";
+const DISPATCH_LEGACY_NAMESPACE: &str = "project.dispatch.v1";
+const PROVISION_SETTING: &str = "_coordinatorProvision";
+const PROVISION_CAS_ATTEMPTS: usize = 8;
+const DISPATCH_INDEX_PAGE_ROWS: usize = 64;
 
 const PAGE_ROWS: usize = 32;
 const WATCHDOG_SYSTEM_KEY: &str = "router-watchdog-review";
@@ -320,6 +321,10 @@ pub(super) fn watchdog_location(routes: &NativeRoutes, owner_id: i64) -> String 
     normalize_project_path(&format!("{home}/.tofu-watchdog"))
 }
 
+pub(crate) fn watchdog_home_location(routes: &NativeRoutes, owner_id: i64) -> String {
+    watchdog_location(routes, owner_id)
+}
+
 pub(crate) struct CoordinationBinding {
     pub project_path: String,
     pub conversation_id: String,
@@ -339,8 +344,8 @@ impl CoordinationBinding {
             "revision": self.revision,
             "availability": self.availability,
             "capabilities": {
-                "assign": false,
-                "sendMessage": false,
+                "assign": true,
+                "sendMessage": true,
                 "steerSubagent": true,
             },
             "workerModel": self.worker_model,
@@ -367,7 +372,7 @@ impl CoordinationBinding {
         );
         m.insert(
             "capabilities".to_owned(),
-            json!({"assign": false, "sendMessage": false, "steerSubagent": true}),
+            json!({"assign": true, "sendMessage": true, "steerSubagent": true}),
         );
         m
     }
@@ -654,7 +659,7 @@ async fn handle_worker_model(
     }
 }
 
-const WORKER_THINKING_DEPTHS: [&str; 5] = ["off", "low", "medium", "high", "max"];
+const WORKER_THINKING_DEPTHS: [&str; 6] = ["off", "low", "medium", "high", "xhigh", "max"];
 
 async fn owner_catalog_has_model(
     routes: &NativeRoutes,
@@ -813,7 +818,7 @@ async fn handle_set_worker_model(
             if !WORKER_THINKING_DEPTHS.contains(&trimmed) {
                 return Some(v4_bad_request(
                     method,
-                    "workerThinkingDepth must be one of high, low, max, medium, off, or null to inherit the Coordinator thinkingDepth",
+                    "workerThinkingDepth must be one of off, low, medium, high, xhigh, max, or null to inherit the Coordinator thinkingDepth",
                     path,
                     request_id,
                 ));
@@ -2038,8 +2043,27 @@ async fn handle_watchdog_ensure(
     if let Err(msg) = parse_json_body(body, headers, false, true, Some(&[])) {
         return Some(v4_bad_request(method, &msg, path, request_id));
     }
-    let location = watchdog_location(routes, owner_id);
-    let binding = match read_coordination_binding(routes, owner_id, &location).await {
+    let (_, wd_location) = match provision_router_home_fs(routes, owner_id).await {
+        Ok(paths) => paths,
+        Err(detail) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                &detail,
+                path,
+                request_id,
+            ));
+        }
+    };
+    let binding = match ensure_coordinator_binding(
+        routes,
+        owner_id,
+        &wd_location,
+        CoordinatorRoleKind::Watchdog,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(BindingError::BadRequest(msg)) => {
             return Some(v4_bad_request(method, &msg, path, request_id));
@@ -2048,81 +2072,7 @@ async fn handle_watchdog_ensure(
             return Some(v4_storage_problem(method, &err, path, request_id, false));
         }
     };
-    if binding.availability != "available" {
-        return Some(v4_problem_with_code(
-            method,
-            StatusCode::CONFLICT,
-            "watchdog_unavailable",
-            "The watchdog workspace is not provisioned for this router home",
-            path,
-            request_id,
-        ));
-    }
-    let state = match read_watchdog_state_value(routes, owner_id, &binding).await {
-        Ok(s) => s,
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    };
-    if state
-        .get("review")
-        .and_then(|r| r.get("taskId"))
-        .is_some_and(|v| !v.is_null())
-    {
-        return Some(v4_json_response(method, StatusCode::OK, &state, request_id));
-    }
-    // Install periodic review task natively with `reconcile_enabled = false`.
-    let now_iso = local_iso_now();
-    let suffix = random_hex(16).unwrap_or_else(|_| format!("{}", now_millis()));
-    let mut ensure_payload = Map::new();
-    ensure_payload.insert(
-        "system_key".to_owned(),
-        Value::String(WATCHDOG_SYSTEM_KEY.to_owned()),
-    );
-    ensure_payload.insert(
-        "task_id".to_owned(),
-        Value::String(format!("system-{owner_id}-{WATCHDOG_SYSTEM_KEY}")),
-    );
-    ensure_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    ensure_payload.insert(
-        "name".to_owned(),
-        Value::String("Watchdog review".to_owned()),
-    );
-    ensure_payload.insert(
-        "schedule".to_owned(),
-        Value::String(WATCHDOG_DEFAULT_SCHEDULE.to_owned()),
-    );
-    ensure_payload.insert(
-        "task_type".to_owned(),
-        Value::String(WATCHDOG_TASK_TYPE.to_owned()),
-    );
-    ensure_payload.insert(
-        "command".to_owned(),
-        Value::String(
-            "Periodic Router Watchdog review (docs/ROUTER.md R7). Informational: the handler builds the health snapshot and wakes the Watchdog when something needs judgment.".to_owned(),
-        ),
-    );
-    ensure_payload.insert(
-        "description".to_owned(),
-        Value::String(
-            "Wakes the Router Watchdog when a lead is stalled or a fault is open.".to_owned(),
-        ),
-    );
-    ensure_payload.insert("enabled".to_owned(), Value::Bool(true));
-    ensure_payload.insert("reconcile_enabled".to_owned(), Value::Bool(false));
-    ensure_payload.insert("notify_on_failure".to_owned(), Value::Bool(true));
-    ensure_payload.insert("notify_on_success".to_owned(), Value::Bool(false));
-    ensure_payload.insert("max_runtime".to_owned(), Value::from(REVIEW_MAX_RUNTIME_S));
-    ensure_payload.insert("created_at".to_owned(), Value::String(now_iso.clone()));
-    ensure_payload.insert("updated_at".to_owned(), Value::String(now_iso));
-    ensure_payload.insert("tools_config".to_owned(), json!({}));
-    ensure_payload.insert("condition_kind".to_owned(), Value::String("llm".to_owned()));
-    if let Err(err) = routes
-        .command(
-            "scheduler.task.ensure",
-            ensure_payload,
-            Some(format!("scheduler.ensure:{WATCHDOG_SYSTEM_KEY}:{suffix}")),
-        )
-        .await
-    {
+    if let Err(err) = ensure_default_watchdog_review_task(routes, owner_id).await {
         return Some(v4_storage_problem(method, &err, path, request_id, false));
     }
     match read_watchdog_state_value(routes, owner_id, &binding).await {
@@ -3872,19 +3822,390 @@ async fn handle_confirm_default(
     )
 }
 
-fn router_provisioning_unavailable(
-    method: &Method,
-    path: &str,
-    request_id: &str,
-) -> Response<BoxBody> {
-    v4_problem_with_code(
-        method,
-        StatusCode::CONFLICT,
-        "router_provisioning_unavailable",
-        "Router provisioning needs the native project coordinator runtime",
-        path,
-        request_id,
-    )
+const ROUTER_HOME_AGENTS_MD: &str = "# Global Router home\n\n\
+This workspace is the owner's Global Router home (`docs/ROUTER.md`).\n\
+- `RESOURCES.md` lists owner-wide compute, queues, and storage resources without secrets.\n\
+- `HOPE_QUEUE_POLICY.json` records off-limits Hope queues (`contracts/hope_queue_policy_v1.schema.json`).\n\
+- Non-project delegated Workers execute in isolated worktrees and publish reviewed results here.\n\
+- Do not commit credentials or runtime caches into this repository.\n";
+
+const HOPE_QUEUE_POLICY_SEED: &str = "{\n  \"version\": 1,\n  \"off_limits\": [\n    {\n      \"id\": \"m17\",\n      \"queue\": \"root.hldy_training_cluster.your-user.h910c_m17_public\",\n      \"since\": \"2026-11-13T11:01+08:00\",\n      \"reason\": \"queue admin 杨睿 asked for release; owner decision\"\n    }\n  ]\n}\n";
+
+#[derive(Clone, Copy)]
+enum CoordinatorRoleKind {
+    GlobalRouter,
+    Watchdog,
+}
+
+impl CoordinatorRoleKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::GlobalRouter => "Global Router",
+            Self::Watchdog => "Router Watchdog",
+        }
+    }
+
+    fn command_tag(self) -> &'static str {
+        match self {
+            Self::GlobalRouter => "global-router-ensure",
+            Self::Watchdog => "router-watchdog-ensure",
+        }
+    }
+
+    fn apply_role_settings(self, settings: &mut Map<String, Value>) {
+        match self {
+            Self::GlobalRouter => {
+                settings.insert("_globalRouter".to_owned(), Value::Bool(true));
+                settings.insert(
+                    "sessionRole".to_owned(),
+                    Value::String("global_router_l0".to_owned()),
+                );
+            }
+            Self::Watchdog => {
+                settings.insert("_watchdog".to_owned(), Value::Bool(true));
+                settings.insert(
+                    "sessionRole".to_owned(),
+                    Value::String("watchdog".to_owned()),
+                );
+            }
+        }
+    }
+}
+
+fn write_seed_once(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(content.as_bytes()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+async fn provision_router_home_fs(
+    routes: &NativeRoutes,
+    owner_id: i64,
+) -> Result<(String, String), String> {
+    let data_dir = routes.data_dir();
+    let home_dir = data_dir.join("router").join(owner_id.to_string());
+    let watchdog_dir = home_dir.join(".tofu-watchdog");
+    let home_for_fs = home_dir.clone();
+    let watchdog_for_fs = watchdog_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        std::fs::create_dir_all(&home_for_fs)
+            .map_err(|e| format!("Failed to create router home directory: {e}"))?;
+        std::fs::create_dir_all(&watchdog_for_fs)
+            .map_err(|e| format!("Failed to create watchdog directory: {e}"))?;
+        if !home_for_fs.join(".git").exists() {
+            let _ = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&home_for_fs)
+                .status();
+        }
+        if !watchdog_for_fs.join(".git").exists() {
+            let _ = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&watchdog_for_fs)
+                .status();
+        }
+        let seeds = tofu_channels_router::router::owner_ops::dispatch_projects_misc(
+            "home.seeds",
+            &json!({}),
+        )
+        .map_err(|e| format!("Failed to load router home seeds: {e:?}"))?;
+        if let Some(readme) = seeds.get("readme").and_then(Value::as_str) {
+            write_seed_once(&home_for_fs.join("README.md"), readme)
+                .map_err(|e| format!("Failed to seed README.md: {e}"))?;
+        }
+        if let Some(gitignore) = seeds.get("gitignore").and_then(Value::as_str) {
+            write_seed_once(&home_for_fs.join(".gitignore"), gitignore)
+                .map_err(|e| format!("Failed to seed .gitignore: {e}"))?;
+        }
+        if let Some(resources) = seeds.get("resources").and_then(Value::as_str) {
+            write_seed_once(&home_for_fs.join("RESOURCES.md"), resources)
+                .map_err(|e| format!("Failed to seed RESOURCES.md: {e}"))?;
+        }
+        write_seed_once(
+            &home_for_fs.join("HOPE_QUEUE_POLICY.json"),
+            HOPE_QUEUE_POLICY_SEED,
+        )
+        .map_err(|e| format!("Failed to seed HOPE_QUEUE_POLICY.json: {e}"))?;
+        write_seed_once(&home_for_fs.join("AGENTS.md"), ROUTER_HOME_AGENTS_MD)
+            .map_err(|e| format!("Failed to seed AGENTS.md: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Router home provisioning task failed: {e}"))??;
+    Ok((
+        router_home_location(routes, owner_id),
+        watchdog_location(routes, owner_id),
+    ))
+}
+
+async fn ensure_coordinator_binding(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    location: &str,
+    role: CoordinatorRoleKind,
+) -> Result<CoordinationBinding, BindingError> {
+    for _ in 0..PROVISION_CAS_ATTEMPTS {
+        let current = read_coordination_binding(routes, owner_id, location).await?;
+        if current.availability == "available" {
+            return Ok(current);
+        }
+        let key = format!("{owner_id}:{}", sha256_hex(current.project_path.as_bytes()));
+        let identity_full =
+            sha256_hex(format!("{key}\0{}\0{}", current.revision, role.command_tag()).as_bytes());
+        let identity = &identity_full[..32];
+        let conv_id = format!("coordinator-{identity}");
+
+        let mut get_p = Map::new();
+        get_p.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+        get_p.insert("user_id".to_owned(), Value::from(owner_id));
+        get_p.insert("derive_messages".to_owned(), Value::Bool(false));
+        let mut existing = match routes.query("conversation.get", get_p.clone()).await {
+            Ok(v) => v,
+            Err(err) if err.code == "database_not_found" => Value::Null,
+            Err(err) => return Err(BindingError::Storage(err)),
+        };
+        if existing.is_null() {
+            let now = now_millis();
+            let mut settings = Map::new();
+            settings.insert(
+                "projectPath".to_owned(),
+                Value::String(current.project_path.clone()),
+            );
+            settings.insert(
+                PROVISION_SETTING.to_owned(),
+                Value::String(identity.to_owned()),
+            );
+            role.apply_role_settings(&mut settings);
+            let mut create_p = Map::new();
+            create_p.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
+            create_p.insert("user_id".to_owned(), Value::from(owner_id));
+            create_p.insert("title".to_owned(), Value::String(role.title().to_owned()));
+            create_p.insert("created_at".to_owned(), Value::from(now));
+            create_p.insert("updated_at".to_owned(), Value::from(now));
+            create_p.insert("settings".to_owned(), Value::Object(settings));
+            routes
+                .command(
+                    "conversation.create",
+                    create_p,
+                    Some(format!("coordinator-provision:{identity}")),
+                )
+                .await
+                .map_err(BindingError::Storage)?;
+            existing = routes
+                .query("conversation.get", get_p)
+                .await
+                .map_err(BindingError::Storage)?;
+        }
+
+        let actual_settings = existing
+            .get("settings")
+            .and_then(Value::as_object)
+            .or_else(|| {
+                existing
+                    .get("metadata")
+                    .and_then(|m| m.get("settings"))
+                    .and_then(Value::as_object)
+            });
+        let valid_target = actual_settings.is_some_and(|s| {
+            normalize_project_path(s.get("projectPath").and_then(Value::as_str).unwrap_or(""))
+                == current.project_path
+                && !json_truthy(s.get("archived"))
+                && !json_truthy(s.get("readOnly"))
+        });
+        if !valid_target {
+            return Err(BindingError::Storage(RouteStorageError::new(
+                "database_conflict",
+                "Provisioned coordinator conversation is unavailable",
+                false,
+                None,
+                None,
+            )));
+        }
+
+        let receipt_key = sha256_hex(format!("{key}\0provision:{identity}").as_bytes());
+        let mut put_p = Map::new();
+        put_p.insert(
+            "namespace".to_owned(),
+            Value::String(COORDINATION_BINDING_NAMESPACE.to_owned()),
+        );
+        put_p.insert("key".to_owned(), Value::String(key));
+        put_p.insert("user_id".to_owned(), Value::from(owner_id));
+        put_p.insert(
+            "value".to_owned(),
+            json!({
+                "user_id": owner_id,
+                "projectPath": current.project_path,
+                "conversationId": conv_id,
+            }),
+        );
+        put_p.insert("expected_version".to_owned(), Value::from(current.revision));
+        match routes
+            .command(
+                "record.put",
+                put_p,
+                Some(format!("project-coordination:{receipt_key}")),
+            )
+            .await
+        {
+            Ok(_) => {
+                routes.notify_conv_changed(owner_id, &conv_id, None, true);
+                return read_coordination_binding(routes, owner_id, location).await;
+            }
+            Err(err) if matches!(err.code.as_str(), "database_conflict" | "version_conflict") => {
+                continue;
+            }
+            Err(err) => return Err(BindingError::Storage(err)),
+        }
+    }
+    read_coordination_binding(routes, owner_id, location).await
+}
+
+async fn ensure_default_watchdog_review_task(
+    routes: &NativeRoutes,
+    owner_id: i64,
+) -> Result<(), RouteStorageError> {
+    let task_id = format!("system-{owner_id}-{WATCHDOG_SYSTEM_KEY}");
+    let mut get_p = Map::new();
+    get_p.insert("task_id".to_owned(), Value::String(task_id.clone()));
+    get_p.insert("user_id".to_owned(), Value::from(owner_id));
+    let existing = match routes.query("scheduler.task.get", get_p).await {
+        Ok(v) => v,
+        Err(err) if err.code == "database_not_found" => Value::Null,
+        Err(err) => return Err(err),
+    };
+    if existing.as_object().is_some_and(|obj| {
+        obj.get("system_key").and_then(Value::as_str) == Some(WATCHDOG_SYSTEM_KEY)
+    }) {
+        return Ok(());
+    }
+    let now_iso = local_iso_now();
+    let suffix = random_hex(16).unwrap_or_else(|_| format!("{}", now_millis()));
+    let mut ensure_payload = Map::new();
+    ensure_payload.insert(
+        "system_key".to_owned(),
+        Value::String(WATCHDOG_SYSTEM_KEY.to_owned()),
+    );
+    ensure_payload.insert("task_id".to_owned(), Value::String(task_id));
+    ensure_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    ensure_payload.insert(
+        "name".to_owned(),
+        Value::String("Watchdog review".to_owned()),
+    );
+    ensure_payload.insert(
+        "schedule".to_owned(),
+        Value::String(WATCHDOG_DEFAULT_SCHEDULE.to_owned()),
+    );
+    ensure_payload.insert(
+        "task_type".to_owned(),
+        Value::String(WATCHDOG_TASK_TYPE.to_owned()),
+    );
+    ensure_payload.insert(
+        "command".to_owned(),
+        Value::String(
+            "Periodic Router Watchdog review (docs/ROUTER.md R7). Informational: the handler builds the health snapshot and wakes the Watchdog when something needs judgment.".to_owned(),
+        ),
+    );
+    ensure_payload.insert(
+        "description".to_owned(),
+        Value::String(
+            "Wakes the Router Watchdog when a lead is stalled or a fault is open.".to_owned(),
+        ),
+    );
+    ensure_payload.insert("enabled".to_owned(), Value::Bool(true));
+    ensure_payload.insert("reconcile_enabled".to_owned(), Value::Bool(false));
+    ensure_payload.insert("notify_on_failure".to_owned(), Value::Bool(true));
+    ensure_payload.insert("notify_on_success".to_owned(), Value::Bool(false));
+    ensure_payload.insert("max_runtime".to_owned(), Value::from(REVIEW_MAX_RUNTIME_S));
+    ensure_payload.insert("created_at".to_owned(), Value::String(now_iso.clone()));
+    ensure_payload.insert("updated_at".to_owned(), Value::String(now_iso));
+    ensure_payload.insert("tools_config".to_owned(), json!({}));
+    ensure_payload.insert("condition_kind".to_owned(), Value::String("llm".to_owned()));
+    routes
+        .command(
+            "scheduler.task.ensure",
+            ensure_payload,
+            Some(format!("scheduler.ensure:{WATCHDOG_SYSTEM_KEY}:{suffix}")),
+        )
+        .await?;
+    write_watchdog_heartbeat(routes, owner_id, WATCHDOG_DEFAULT_SCHEDULE, true);
+    Ok(())
+}
+
+async fn ensure_default_portfolio_review_task(
+    routes: &NativeRoutes,
+    owner_id: i64,
+) -> Result<(), RouteStorageError> {
+    let task_id = format!("system-{owner_id}-{PORTFOLIO_SYSTEM_KEY}");
+    let mut get_p = Map::new();
+    get_p.insert("task_id".to_owned(), Value::String(task_id.clone()));
+    get_p.insert("user_id".to_owned(), Value::from(owner_id));
+    let existing = match routes.query("scheduler.task.get", get_p).await {
+        Ok(v) => v,
+        Err(err) if err.code == "database_not_found" => Value::Null,
+        Err(err) => return Err(err),
+    };
+    if existing.as_object().is_some_and(|obj| {
+        obj.get("system_key").and_then(Value::as_str) == Some(PORTFOLIO_SYSTEM_KEY)
+    }) {
+        return Ok(());
+    }
+    let now_iso = local_iso_now();
+    let suffix = random_hex(16).unwrap_or_else(|_| format!("{}", now_millis()));
+    let mut ensure_payload = Map::new();
+    ensure_payload.insert(
+        "system_key".to_owned(),
+        Value::String(PORTFOLIO_SYSTEM_KEY.to_owned()),
+    );
+    ensure_payload.insert("task_id".to_owned(), Value::String(task_id));
+    ensure_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    ensure_payload.insert(
+        "name".to_owned(),
+        Value::String("Portfolio review".to_owned()),
+    );
+    ensure_payload.insert(
+        "schedule".to_owned(),
+        Value::String(PORTFOLIO_DEFAULT_SCHEDULE.to_owned()),
+    );
+    ensure_payload.insert(
+        "task_type".to_owned(),
+        Value::String(PORTFOLIO_TASK_TYPE.to_owned()),
+    );
+    ensure_payload.insert(
+        "command".to_owned(),
+        Value::String(
+            "Deterministic portfolio review (docs/ROUTER.md R10): closes killed or expired initiatives and starts every opportunity the owner already authorized whose resources are available.".to_owned(),
+        ),
+    );
+    ensure_payload.insert(
+        "description".to_owned(),
+        Value::String(
+            "Reviews the opportunity registry and starts owner-authorized initiatives whose resources are available; no model request. Pausing stops starts, not started work.".to_owned(),
+        ),
+    );
+    ensure_payload.insert("enabled".to_owned(), Value::Bool(true));
+    ensure_payload.insert("reconcile_enabled".to_owned(), Value::Bool(false));
+    ensure_payload.insert("notify_on_failure".to_owned(), Value::Bool(true));
+    ensure_payload.insert("notify_on_success".to_owned(), Value::Bool(false));
+    ensure_payload.insert("max_runtime".to_owned(), Value::from(REVIEW_MAX_RUNTIME_S));
+    ensure_payload.insert("created_at".to_owned(), Value::String(now_iso.clone()));
+    ensure_payload.insert("updated_at".to_owned(), Value::String(now_iso));
+    ensure_payload.insert("tools_config".to_owned(), json!({}));
+    ensure_payload.insert("condition_kind".to_owned(), Value::String("llm".to_owned()));
+    routes
+        .command(
+            "scheduler.task.ensure",
+            ensure_payload,
+            Some(format!("scheduler.ensure:{PORTFOLIO_SYSTEM_KEY}:{suffix}")),
+        )
+        .await?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3906,8 +4227,27 @@ async fn handle_router_ensure(
     if let Err(msg) = parse_json_body(body, headers, false, true, Some(&[])) {
         return Some(v4_bad_request(method, &msg, path, request_id));
     }
-    let location = router_home_location(routes, owner_id);
-    let binding = match read_coordination_binding(routes, owner_id, &location).await {
+    let (home_location, wd_location) = match provision_router_home_fs(routes, owner_id).await {
+        Ok(paths) => paths,
+        Err(detail) => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                &detail,
+                path,
+                request_id,
+            ));
+        }
+    };
+    let router_binding = match ensure_coordinator_binding(
+        routes,
+        owner_id,
+        &home_location,
+        CoordinatorRoleKind::GlobalRouter,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(BindingError::BadRequest(msg)) => {
             return Some(v4_bad_request(method, &msg, path, request_id));
@@ -3916,23 +4256,31 @@ async fn handle_router_ensure(
             return Some(v4_storage_problem(method, &err, path, request_id, false));
         }
     };
-    if binding.availability != "available" {
-        return Some(router_provisioning_unavailable(method, path, request_id));
+    if let Err(err) = ensure_coordinator_binding(
+        routes,
+        owner_id,
+        &wd_location,
+        CoordinatorRoleKind::Watchdog,
+    )
+    .await
+    {
+        return Some(match err {
+            BindingError::BadRequest(msg) => v4_bad_request(method, &msg, path, request_id),
+            BindingError::Storage(err) => v4_storage_problem(method, &err, path, request_id, false),
+        });
     }
-    let wd_loc = watchdog_location(routes, owner_id);
-    let wd_binding = match read_coordination_binding(routes, owner_id, &wd_loc).await {
-        Ok(b) => b,
-        Err(BindingError::BadRequest(msg)) => {
-            return Some(v4_bad_request(method, &msg, path, request_id));
-        }
-        Err(BindingError::Storage(err)) => {
-            return Some(v4_storage_problem(method, &err, path, request_id, false));
-        }
-    };
-    if wd_binding.availability != "available" {
-        return Some(router_provisioning_unavailable(method, path, request_id));
+    if let Err(err) = ensure_default_watchdog_review_task(routes, owner_id).await {
+        return Some(v4_storage_problem(method, &err, path, request_id, false));
     }
-    Some(handle_router_state(routes, &Method::GET, path, headers, principal, request_id).await)
+    if let Err(err) = ensure_default_portfolio_review_task(routes, owner_id).await {
+        return Some(v4_storage_problem(method, &err, path, request_id, false));
+    }
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &router_binding.to_router_state(),
+        request_id,
+    ))
 }
 
 async fn handle_router_office(
@@ -3981,10 +4329,157 @@ impl OfficeFactGroup {
 }
 
 struct OfficeProjection {
+    busy: OfficeFactGroup,
     reports: OfficeFactGroup,
+    decisions: OfficeFactGroup,
+    documents: OfficeFactGroup,
     boards: OfficeFactGroup,
+    alarms: OfficeFactGroup,
     board_bindings: BTreeMap<String, i64>,
     coordinator_convs: std::collections::BTreeSet<String>,
+}
+
+async fn list_namespace_records(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    namespace: &'static str,
+    prefix: &str,
+) -> Result<Vec<Value>, RouteStorageError> {
+    let mut out = Vec::new();
+    let mut after_key = String::new();
+    loop {
+        let mut payload = Map::new();
+        payload.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
+        payload.insert("prefix".to_owned(), Value::String(prefix.to_owned()));
+        payload.insert("after_key".to_owned(), Value::String(after_key.clone()));
+        payload.insert("limit".to_owned(), Value::from(PAGE_ROWS as i64));
+        payload.insert("user_id".to_owned(), Value::from(owner_id));
+        let raw = routes.query("record.list", payload).await?;
+        let rows = match raw {
+            Value::Array(rows) => rows,
+            Value::Null => break,
+            _ => {
+                return Err(RouteStorageError::new(
+                    "database_integrity",
+                    format!("Invalid {namespace} record list"),
+                    false,
+                    None,
+                    None,
+                ));
+            }
+        };
+        let count = rows.len();
+        let mut last_key = String::new();
+        for row in rows {
+            if let Some(k) = row.get("key").and_then(Value::as_str) {
+                last_key = k.to_owned();
+            }
+            out.push(row);
+        }
+        if count < PAGE_ROWS || last_key.is_empty() || last_key == after_key {
+            break;
+        }
+        after_key = last_key;
+    }
+    Ok(out)
+}
+
+async fn read_project_dispatch_assignments_for_office(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    project: &str,
+) -> Result<Vec<Value>, RouteStorageError> {
+    let mut head_p = Map::new();
+    head_p.insert("user_id".to_owned(), Value::from(owner_id));
+    head_p.insert("project_path".to_owned(), Value::String(project.to_owned()));
+    head_p.insert("collection".to_owned(), Value::String("head".to_owned()));
+    head_p.insert("id".to_owned(), Value::String("root".to_owned()));
+    let head = routes.query("project.dispatch.get", head_p).await?;
+    let segmented_ready = head
+        .get("value")
+        .and_then(|v| v.get("state"))
+        .and_then(Value::as_object)
+        .is_some_and(|st| {
+            st.get("format").and_then(Value::as_str) == Some(DISPATCH_CUTOVER_FORMAT)
+                && matches!(
+                    st.get("phase").and_then(Value::as_str),
+                    Some("ready" | "copied")
+                )
+        });
+    if segmented_ready {
+        let mut list_p = Map::new();
+        list_p.insert("user_id".to_owned(), Value::from(owner_id));
+        list_p.insert("project_path".to_owned(), Value::String(project.to_owned()));
+        list_p.insert("collection".to_owned(), Value::String("indexes".to_owned()));
+        list_p.insert(
+            "prefix".to_owned(),
+            Value::String("assignments:order:".to_owned()),
+        );
+        list_p.insert("reverse".to_owned(), Value::Bool(true));
+        list_p.insert(
+            "limit".to_owned(),
+            Value::from(DISPATCH_INDEX_PAGE_ROWS as i64),
+        );
+        let entries = match routes.query("project.dispatch.list", list_p).await? {
+            Value::Array(arr) => arr,
+            Value::Null => Vec::new(),
+            _ => return Ok(Vec::new()),
+        };
+        let mut rows = Vec::new();
+        for entry in entries {
+            let Some(aid) = entry
+                .get("value")
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let mut get_p = Map::new();
+            get_p.insert("user_id".to_owned(), Value::from(owner_id));
+            get_p.insert("project_path".to_owned(), Value::String(project.to_owned()));
+            get_p.insert(
+                "collection".to_owned(),
+                Value::String("assignments".to_owned()),
+            );
+            get_p.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
+            let doc = routes.query("project.dispatch.get", get_p).await?;
+            if let Some(rec) = doc
+                .get("value")
+                .and_then(|v| v.get("record"))
+                .filter(|v| v.is_object())
+            {
+                rows.push(rec.clone());
+            }
+        }
+        return Ok(rows);
+    }
+
+    let legacy_key = format!("{owner_id}:{}", sha256_hex(project.as_bytes()));
+    let mut legacy_p = Map::new();
+    legacy_p.insert(
+        "namespace".to_owned(),
+        Value::String(DISPATCH_LEGACY_NAMESPACE.to_owned()),
+    );
+    legacy_p.insert("key".to_owned(), Value::String(legacy_key));
+    legacy_p.insert("user_id".to_owned(), Value::from(owner_id));
+    let raw = routes.query("record.get", legacy_p).await?;
+    let Some(val) = raw.get("value").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    let doc = if val.get("format").and_then(Value::as_str) == Some(DISPATCH_CUTOVER_FORMAT) {
+        val.get("original").and_then(Value::as_object)
+    } else {
+        Some(val)
+    };
+    let Some(doc) = doc else {
+        return Ok(Vec::new());
+    };
+    Ok(doc
+        .get("assignments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
 }
 
 async fn read_office_facts(
@@ -3992,16 +4487,36 @@ async fn read_office_facts(
     owner_id: i64,
 ) -> Result<OfficeProjection, RouteStorageError> {
     let watchdog = watchdog_location(routes, owner_id);
+    let mut busy = OfficeFactGroup {
+        facts: BTreeMap::new(),
+        coverage: "complete",
+    };
     let mut reports = OfficeFactGroup {
         facts: BTreeMap::new(),
-        coverage: "unsupported",
+        coverage: "complete",
+    };
+    let mut decisions = OfficeFactGroup {
+        facts: BTreeMap::new(),
+        coverage: "complete",
+    };
+    let mut documents = OfficeFactGroup {
+        facts: BTreeMap::new(),
+        coverage: "complete",
     };
     let mut boards = OfficeFactGroup {
         facts: BTreeMap::new(),
         coverage: "complete",
     };
+    let mut alarms = OfficeFactGroup {
+        facts: BTreeMap::new(),
+        coverage: "complete",
+    };
     let mut board_bindings = BTreeMap::new();
     let mut coordinator_convs = std::collections::BTreeSet::new();
+    let mut leads_by_conv: HashMap<String, Value> = HashMap::new();
+    let mut watchdog_conv_id = String::new();
+    let mut placements: Map<String, Value> = Map::new();
+
     let mut after_key = String::new();
     loop {
         let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
@@ -4015,12 +4530,11 @@ async fn read_office_facts(
                     .as_str()
                     .filter(|s| !s.is_empty())
                 {
+                    watchdog_conv_id = conv_id.to_owned();
                     coordinator_convs.insert(conv_id.to_owned());
                 }
                 continue;
             }
-            // Reuse the binding row already returned by `coordination_binding_page`
-            // instead of issuing a redundant `record.get` per project.
             let binding =
                 match resolve_coordination_binding_row(routes, owner_id, project, row).await {
                     Ok(binding) if binding.availability == "available" => binding,
@@ -4033,12 +4547,17 @@ async fn read_office_facts(
                     Err(_) => {
                         reports.coverage = "unavailable";
                         boards.coverage = "unavailable";
+                        documents.coverage = "unavailable";
                         continue;
                     }
                 };
             coordinator_convs.insert(binding.conversation_id.clone());
-            let lead = json!({"conversationId":binding.conversation_id,"projectPath":binding.project_path});
-            let (head_res, report_res) = tokio::join!(
+            let lead = json!({
+                "conversationId": binding.conversation_id,
+                "projectPath": binding.project_path,
+            });
+            leads_by_conv.insert(binding.conversation_id.clone(), lead.clone());
+            let (head_res, report_res, assignments_res) = tokio::join!(
                 super::projects::read_progress_head(
                     routes,
                     owner_id,
@@ -4047,6 +4566,11 @@ async fn read_office_facts(
                     binding.revision,
                 ),
                 super::projects::coordinator_report_metadata(routes, owner_id, &binding),
+                read_project_dispatch_assignments_for_office(
+                    routes,
+                    owner_id,
+                    &binding.project_path
+                ),
             );
             match head_res {
                 Ok(Some(head)) => {
@@ -4054,7 +4578,7 @@ async fn read_office_facts(
                         .get("board")
                         .and_then(|board| board["revision"].as_u64());
                     if let Some(revision) = revision.filter(|revision| *revision > 0) {
-                        let wire = json!({"lead":lead,"revision":revision});
+                        let wire = json!({"lead": lead, "revision": revision});
                         if let Some(key) = boards.record("office_facts.board_fact", &wire) {
                             board_bindings.insert(key, binding.revision);
                         }
@@ -4071,11 +4595,108 @@ async fn read_office_facts(
                     pointer["unread"] = report["unread"].clone();
                     reports.record(
                         "office_facts.report_fact",
-                        &json!({"lead":lead,"pointer":pointer}),
+                        &json!({"lead": lead, "pointer": pointer}),
                     );
                 }
                 Ok(_) => {}
                 Err(_) => reports.coverage = "unavailable",
+            }
+            match assignments_res {
+                Ok(assignments) => {
+                    for asgn in assignments {
+                        let aid = asgn.get("id").and_then(Value::as_str).unwrap_or("");
+                        if aid.is_empty() {
+                            continue;
+                        }
+                        let req = &asgn["request"];
+                        let grant = &asgn["grant"];
+                        if grant.get("owner").and_then(is_strict_int) != Some(owner_id)
+                            || req.get("coordinatorId").and_then(Value::as_str)
+                                != Some(binding.conversation_id.as_str())
+                        {
+                            continue;
+                        }
+                        let recipient =
+                            req.get("recipientId").and_then(Value::as_str).unwrap_or("");
+                        if let Some(attempt_id) = asgn
+                            .pointer("/execution/attemptId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            placements.insert(
+                                format!("conversation-attempt:{attempt_id}"),
+                                json!({
+                                    "projectPath": binding.project_path,
+                                    "coordinatorId": binding.conversation_id,
+                                    "assignmentId": aid,
+                                }),
+                            );
+                        }
+                        let turn_id = asgn.pointer("/execution/turnId").and_then(Value::as_str);
+                        let review = asgn.get("review").and_then(Value::as_object);
+                        if let Some(rev_obj) = review {
+                            if rev_obj.get("decision").and_then(Value::as_str) == Some("accept")
+                                && !recipient.is_empty()
+                            {
+                                let rev = rev_obj
+                                    .get("resultRevision")
+                                    .and_then(is_strict_int)
+                                    .or_else(|| grant.get("revision").and_then(is_strict_int))
+                                    .unwrap_or(1);
+                                let mut doc_in = Map::new();
+                                doc_in.insert("assignmentId".to_owned(), json!(aid));
+                                doc_in.insert("conversationId".to_owned(), json!(recipient));
+                                doc_in
+                                    .insert("projectPath".to_owned(), json!(binding.project_path));
+                                doc_in.insert(
+                                    "coordinatorId".to_owned(),
+                                    json!(binding.conversation_id),
+                                );
+                                doc_in.insert("revision".to_owned(), json!(rev));
+                                if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
+                                    doc_in.insert("turnId".to_owned(), json!(tid));
+                                }
+                                documents.record(
+                                    "office_facts.document_fact",
+                                    &json!({ "result": Value::Object(doc_in) }),
+                                );
+                            }
+                        } else if !asgn["execution"].is_null()
+                            && !recipient.is_empty()
+                            && grant.get("revoked") != Some(&Value::Bool(true))
+                        {
+                            let status = asgn
+                                .pointer("/execution/status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if status == "completed" {
+                                let rev = asgn
+                                    .pointer("/execution/resultRevision")
+                                    .and_then(is_strict_int)
+                                    .or_else(|| grant.get("revision").and_then(is_strict_int))
+                                    .unwrap_or(1);
+                                let mut res_in = Map::new();
+                                res_in.insert("assignmentId".to_owned(), json!(aid));
+                                res_in.insert("conversationId".to_owned(), json!(recipient));
+                                res_in
+                                    .insert("projectPath".to_owned(), json!(binding.project_path));
+                                res_in.insert(
+                                    "coordinatorId".to_owned(),
+                                    json!(binding.conversation_id),
+                                );
+                                res_in.insert("revision".to_owned(), json!(rev));
+                                if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
+                                    res_in.insert("turnId".to_owned(), json!(tid));
+                                }
+                                reports.record(
+                                    "office_facts.result_fact",
+                                    &json!({ "result": Value::Object(res_in) }),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(_) => documents.coverage = "unavailable",
             }
         }
         if rows.len() <= PAGE_ROWS {
@@ -4086,9 +4707,344 @@ async fn read_office_facts(
             .expect("validated binding key")
             .to_owned();
     }
+
+    // Also include published/completed worker assignments from `project.worker.assignment.v1`.
+    if let Ok(worker_rows) =
+        list_namespace_records(routes, owner_id, WORKER_ASSIGNMENT_NAMESPACE, "").await
+    {
+        for row in worker_rows {
+            let Some(val) = row.get("value").and_then(Value::as_object) else {
+                continue;
+            };
+            let aid = val
+                .get("assignment_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let worker_conv = val
+                .get("worker_conversation_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let parent_conv = val
+                .get("parent_conversation_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let proj_path = val
+                .get("project_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if aid.is_empty() || worker_conv.is_empty() || proj_path.is_empty() {
+                continue;
+            }
+            if let Some(task_id) = val
+                .get("task_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let mut pl = Map::new();
+                pl.insert(
+                    "projectPath".to_owned(),
+                    json!(normalize_project_path(proj_path)),
+                );
+                pl.insert("assignmentId".to_owned(), json!(aid));
+                if !parent_conv.is_empty() {
+                    pl.insert("coordinatorId".to_owned(), json!(parent_conv));
+                }
+                placements
+                    .entry(task_id.to_owned())
+                    .or_insert(Value::Object(pl));
+            }
+            let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+            let review_decision = val
+                .get("review_decision")
+                .or_else(|| val.get("decision"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if matches!(status, "published" | "accepted")
+                || review_decision == "accept"
+                || val.get("accepted").and_then(Value::as_bool) == Some(true)
+                || (status == "completed" && val.get("published_at").is_some_and(|v| !v.is_null()))
+            {
+                let mut doc_in = Map::new();
+                doc_in.insert("assignmentId".to_owned(), json!(aid));
+                doc_in.insert("conversationId".to_owned(), json!(worker_conv));
+                doc_in.insert(
+                    "projectPath".to_owned(),
+                    json!(normalize_project_path(proj_path)),
+                );
+                if !parent_conv.is_empty() {
+                    doc_in.insert("coordinatorId".to_owned(), json!(parent_conv));
+                }
+                doc_in.insert("revision".to_owned(), json!(1));
+                if let Some(tid) = val
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    doc_in.insert("turnId".to_owned(), json!(tid));
+                }
+                documents.record(
+                    "office_facts.document_fact",
+                    &json!({ "result": Value::Object(doc_in) }),
+                );
+            }
+        }
+    }
+
+    // 1. Live busy jobs via `worker_job.active.list`.
+    let mut busy_q = Map::new();
+    busy_q.insert("user_id".to_owned(), Value::from(owner_id));
+    busy_q.insert(
+        "task_kinds".to_owned(),
+        json!(["conversation-attempt", "conversation-plan"]),
+    );
+    match routes.query("worker_job.active.list", busy_q).await {
+        Ok(Value::Array(jobs)) => {
+            let mut running = Map::new();
+            for job in jobs {
+                let job_owner = job
+                    .get("userId")
+                    .or_else(|| job.get("user_id"))
+                    .and_then(is_strict_int);
+                if job_owner.is_some_and(|u| u != owner_id) {
+                    continue;
+                }
+                let conv_id = job
+                    .get("conversationId")
+                    .or_else(|| job.get("conversation_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let task_id = job
+                    .get("taskId")
+                    .or_else(|| job.get("task_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if conv_id.is_empty() || task_id.is_empty() {
+                    continue;
+                }
+                if let Some(lead) = leads_by_conv.get(conv_id) {
+                    if let Some(proj) = lead.get("projectPath").and_then(Value::as_str) {
+                        placements
+                            .entry(task_id.to_owned())
+                            .or_insert_with(|| json!({ "projectPath": proj }));
+                    }
+                }
+                running.insert(conv_id.to_owned(), Value::String(task_id.to_owned()));
+            }
+            match tofu_channels_router::router::dispatch(
+                "office_facts.build_busy_facts",
+                &json!({
+                    "running": Value::Object(running),
+                    "placements": Value::Object(placements),
+                    "previous": [],
+                }),
+            ) {
+                Ok(res) => {
+                    if let Some(map) = res.get("facts").and_then(Value::as_object) {
+                        for (k, v) in map {
+                            busy.facts.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                Err(_) => busy.coverage = "unavailable",
+            }
+        }
+        Ok(Value::Null) => {}
+        Ok(_) | Err(_) => busy.coverage = "unavailable",
+    }
+
+    // 2. Open owner decisions/questions via `router.proactive.questions.v1`.
+    let q_prefix = format!("{owner_id}:");
+    match list_namespace_records(routes, owner_id, QUESTIONS_NAMESPACE, &q_prefix).await {
+        Ok(rows) => {
+            for row in rows {
+                let Some(val) = row.get("value").and_then(Value::as_object) else {
+                    continue;
+                };
+                if val
+                    .get("owner")
+                    .and_then(is_strict_int)
+                    .is_some_and(|o| o != owner_id)
+                {
+                    continue;
+                }
+                if json_truthy(val.get("answeredAt"))
+                    || json_truthy(val.get("withdrawnAt"))
+                    || json_truthy(val.get("defaultAcceptedAt"))
+                    || val
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !matches!(s, "open" | "pending"))
+                {
+                    continue;
+                }
+                let cid = val
+                    .get("coordinatorId")
+                    .or_else(|| val.get("conversationId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let gid = val
+                    .get("guidanceId")
+                    .or_else(|| val.get("questionId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if cid.is_empty() || gid.is_empty() {
+                    continue;
+                }
+                let proj = val
+                    .get("projectPath")
+                    .and_then(Value::as_str)
+                    .map(normalize_project_path)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        leads_by_conv
+                            .get(cid)
+                            .and_then(|l| l.get("projectPath"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+                let mut lead = Map::new();
+                lead.insert("conversationId".to_owned(), json!(cid));
+                if let Some(p) = proj {
+                    lead.insert("projectPath".to_owned(), json!(p));
+                }
+                let mut q_fact_in = Map::new();
+                q_fact_in.insert("guidanceId".to_owned(), json!(gid));
+                q_fact_in.insert(
+                    "blocking".to_owned(),
+                    Value::Bool(json_truthy(val.get("blocking"))),
+                );
+                if let Some(tid) = val
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    q_fact_in.insert("turnId".to_owned(), json!(tid));
+                }
+                decisions.record(
+                    "office_facts.question_fact",
+                    &json!({
+                        "lead": Value::Object(lead),
+                        "question": Value::Object(q_fact_in),
+                    }),
+                );
+            }
+        }
+        Err(_) => decisions.coverage = "unavailable",
+    }
+
+    // 3. Open Watchdog signals via `watchdog.signals.v1` and `router.watchdog.open.v1`.
+    let owner_prefix = format!("{owner_id}:");
+    let (live_sigs, contract_sigs) = tokio::join!(
+        list_namespace_records(routes, owner_id, WATCHDOG_SIGNALS_NAMESPACE, "sig:"),
+        list_namespace_records(
+            routes,
+            owner_id,
+            WATCHDOG_OPEN_SIGNALS_NAMESPACE,
+            &owner_prefix,
+        ),
+    );
+    let mut alarm_inputs: Vec<Value> = Vec::new();
+    let mut seen_signal_ids = std::collections::HashSet::new();
+    match live_sigs {
+        Ok(rows) => {
+            for row in rows {
+                let Some(val) = row.get("value").and_then(Value::as_object) else {
+                    continue;
+                };
+                if val.get("status").and_then(Value::as_str) != Some("open") {
+                    continue;
+                }
+                let sid = val
+                    .get("id")
+                    .or_else(|| val.get("signalId"))
+                    .and_then(Value::as_str)
+                    .or_else(|| row.get("key").and_then(Value::as_str))
+                    .unwrap_or("");
+                if sid.is_empty() || !seen_signal_ids.insert(sid.to_owned()) {
+                    continue;
+                }
+                let cid = val
+                    .get("conversation_id")
+                    .or_else(|| val.get("conversationId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                alarm_inputs.push(json!({
+                    "signalId": sid,
+                    "conversationId": cid,
+                }));
+            }
+        }
+        Err(_) => alarms.coverage = "unavailable",
+    }
+    match contract_sigs {
+        Ok(rows) => {
+            for row in rows {
+                let Some(val) = row.get("value").and_then(Value::as_object) else {
+                    continue;
+                };
+                if val
+                    .get("owner")
+                    .and_then(is_strict_int)
+                    .is_some_and(|u| u != owner_id)
+                {
+                    continue;
+                }
+                if json_truthy(val.get("resolvedAt"))
+                    || matches!(
+                        val.get("status").and_then(Value::as_str),
+                        Some("resolved" | "closed")
+                    )
+                {
+                    continue;
+                }
+                let sid = val
+                    .get("signalId")
+                    .or_else(|| val.get("id"))
+                    .and_then(Value::as_str)
+                    .or_else(|| row.get("key").and_then(Value::as_str))
+                    .unwrap_or("");
+                if sid.is_empty() || !seen_signal_ids.insert(sid.to_owned()) {
+                    continue;
+                }
+                let cid = val
+                    .get("conversationId")
+                    .or_else(|| val.get("conversation_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                alarm_inputs.push(json!({
+                    "signalId": sid,
+                    "conversationId": cid,
+                }));
+            }
+        }
+        Err(_) => alarms.coverage = "unavailable",
+    }
+    if alarms.coverage == "complete" {
+        match tofu_channels_router::router::dispatch(
+            "office_facts.build_alarm_facts",
+            &json!({
+                "alarms": alarm_inputs,
+                "fallback": watchdog_conv_id,
+            }),
+        ) {
+            Ok(res) => {
+                if let Some(map) = res.get("facts").and_then(Value::as_object) {
+                    for (k, v) in map {
+                        alarms.facts.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Err(_) => alarms.coverage = "unavailable",
+        }
+    }
+
     Ok(OfficeProjection {
+        busy,
         reports,
+        decisions,
+        documents,
         boards,
+        alarms,
         board_bindings,
         coordinator_convs,
     })

@@ -1201,6 +1201,586 @@ pub(super) async fn handle_coordination_report_links(
     )
 }
 
+const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+const PROGRESS_EVIDENCE_ASSIGNMENT_LIMIT: usize = 64;
+
+#[derive(Clone)]
+struct ProgressAssignmentRow {
+    assignment_id: String,
+    conversation_id: String,
+    request_id: String,
+    source_turn_id: String,
+    board_task_keys: Vec<String>,
+    phase: String,
+    last_evidence_at: Option<i64>,
+    order_ts: i64,
+}
+
+fn epoch_to_ms(value: Option<&Value>) -> Option<i64> {
+    let raw = value?;
+    let num = if let Some(i) = is_strict_int(raw) {
+        if i < 0 {
+            return None;
+        }
+        i
+    } else if let Some(f) = raw.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
+        f as i64
+    } else {
+        return None;
+    };
+    if num == 0 {
+        return None;
+    }
+    if num < 10_000_000_000 {
+        num.checked_mul(1000)
+    } else {
+        Some(num)
+    }
+}
+
+fn newest_evidence_ms(attempt: &Value, turn: &Value) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    for obj in [attempt, turn] {
+        for key in ["completedAt", "updatedAt", "startedAt", "createdAt"] {
+            if let Some(ts) = epoch_to_ms(obj.get(key)) {
+                best = Some(best.map_or(ts, |prev| prev.max(ts)));
+            }
+        }
+    }
+    best
+}
+
+fn active_job_phase(status: &str) -> &'static str {
+    match status {
+        "running" | "in_progress" | "claimed" => "active",
+        "pending" | "queued" => "queued",
+        _ => "active",
+    }
+}
+
+async fn load_active_worker_jobs(
+    routes: &NativeRoutes,
+    owner: i64,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut by_task = HashMap::new();
+    let mut by_conv = HashMap::new();
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert(
+        "task_kinds".to_owned(),
+        json!(["conversation-attempt", "conversation-plan"]),
+    );
+    let Ok(Value::Array(jobs)) = routes.query("worker_job.active.list", payload).await else {
+        return (by_task, by_conv);
+    };
+    for job in jobs {
+        let status = job
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("running")
+            .to_owned();
+        if let Some(tid) = job
+            .get("task_id")
+            .or_else(|| job.get("taskId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            by_task.insert(tid.to_owned(), status.clone());
+        }
+        if let Some(cid) = job
+            .get("conversation_id")
+            .or_else(|| job.get("conversationId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            by_conv.insert(cid.to_owned(), status);
+        }
+    }
+    (by_task, by_conv)
+}
+
+async fn load_dispatch_assignment_records(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+) -> Vec<Value> {
+    use tofu_contracts::project_dispatch::{DispatchDocument, CUTOVER_FORMAT, LEGACY_NAMESPACE};
+    use tofu_project::dispatch_repo_ext::seg_key;
+
+    let head = routes
+        .query(
+            "project.dispatch.get",
+            Map::from_iter([
+                ("user_id".to_owned(), json!(owner)),
+                ("project_path".to_owned(), json!(project)),
+                ("collection".to_owned(), json!("head")),
+                ("id".to_owned(), json!("root")),
+            ]),
+        )
+        .await
+        .ok()
+        .unwrap_or(Value::Null);
+    let segmented = matches!(
+        head["value"]["state"]["phase"].as_str(),
+        Some("copied" | "ready")
+    );
+    let mut records = Vec::new();
+    if segmented {
+        let index_list = routes
+            .query(
+                "project.dispatch.list",
+                Map::from_iter([
+                    ("user_id".to_owned(), json!(owner)),
+                    ("project_path".to_owned(), json!(project)),
+                    ("collection".to_owned(), json!("indexes")),
+                    ("prefix".to_owned(), json!("assignments:order:")),
+                    ("reverse".to_owned(), json!(true)),
+                    (
+                        "limit".to_owned(),
+                        json!(PROGRESS_EVIDENCE_ASSIGNMENT_LIMIT),
+                    ),
+                ]),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        for entry in index_list {
+            let Some(id) = entry["value"]["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let hashed = seg_key(id);
+            let direct = routes
+                .query(
+                    "project.dispatch.get",
+                    Map::from_iter([
+                        ("user_id".to_owned(), json!(owner)),
+                        ("project_path".to_owned(), json!(project)),
+                        ("collection".to_owned(), json!("assignments")),
+                        ("id".to_owned(), json!(id)),
+                    ]),
+                )
+                .await
+                .ok()
+                .unwrap_or(Value::Null);
+            let seg = routes
+                .query(
+                    "project.dispatch.get",
+                    Map::from_iter([
+                        ("user_id".to_owned(), json!(owner)),
+                        ("project_path".to_owned(), json!(project)),
+                        ("collection".to_owned(), json!("assignments")),
+                        ("id".to_owned(), json!(hashed)),
+                    ]),
+                )
+                .await
+                .ok()
+                .unwrap_or(Value::Null);
+            if let Ok(Some(doc)) = DispatchDocument::resolve_envelopes(id, &hashed, direct, seg) {
+                records.push(doc.into_record());
+            }
+        }
+    }
+    if records.is_empty() {
+        let direct_list = routes
+            .query(
+                "project.dispatch.list",
+                Map::from_iter([
+                    ("user_id".to_owned(), json!(owner)),
+                    ("project_path".to_owned(), json!(project)),
+                    ("collection".to_owned(), json!("assignments")),
+                    (
+                        "limit".to_owned(),
+                        json!(PROGRESS_EVIDENCE_ASSIGNMENT_LIMIT),
+                    ),
+                ]),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        for entry in direct_list {
+            let val = entry.get("value").unwrap_or(&Value::Null);
+            let row = if val.get("record").is_some_and(Value::is_object) {
+                val["record"].clone()
+            } else {
+                val.clone()
+            };
+            if row.is_object() && row.get("id").and_then(Value::as_str).is_some() {
+                records.push(row);
+            }
+        }
+    }
+    if records.is_empty() {
+        let legacy = routes
+            .query(
+                "record.get",
+                Map::from_iter([
+                    ("namespace".to_owned(), json!(LEGACY_NAMESPACE)),
+                    (
+                        "key".to_owned(),
+                        json!(dispatch_project_key(owner, project)),
+                    ),
+                    ("user_id".to_owned(), json!(owner)),
+                ]),
+            )
+            .await
+            .ok()
+            .unwrap_or(Value::Null);
+        let value = &legacy["value"];
+        let snapshot = if value["format"] == CUTOVER_FORMAT {
+            &value["original"]
+        } else {
+            value
+        };
+        if let Some(arr) = snapshot.get("assignments").and_then(Value::as_array) {
+            records.extend(arr.iter().cloned());
+        }
+    }
+    records
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_progress_assignments(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant_val: &Value,
+    project: &str,
+    binding: &CoordinationBinding,
+    active_by_task: &HashMap<String, String>,
+    active_by_conv: &HashMap<String, String>,
+) -> Vec<ProgressAssignmentRow> {
+    use tofu_contracts::project_dispatch::result_revision;
+    use tofu_project::dispatch_continuation_delegation::cont_execution_status;
+    use tofu_turn_lifecycle::continuation::{owned_assignment, work_evidence_phase};
+
+    let scope = json!({
+        "coordinatorId": binding.conversation_id,
+        "bindingRevision": binding.revision,
+    });
+    let mut rows = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    // 1. Canonical project.dispatch records (segmented or legacy).
+    let dispatch_records = load_dispatch_assignment_records(routes, owner, project).await;
+    for (idx, row) in dispatch_records.into_iter().enumerate() {
+        if !owned_assignment(&row, owner, project, &scope, tenant_val) {
+            continue;
+        }
+        let req = &row["request"];
+        if req["profile"]["mode"].as_str() == Some("coordinator") {
+            continue;
+        }
+        let Some(aid) = row["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !seen_ids.insert(aid.clone()) {
+            continue;
+        }
+        let recipient_id = req["recipientId"].as_str().unwrap_or_default().to_owned();
+        let revoked = row["grant"]["revoked"].as_bool().unwrap_or(false);
+        let mut last_evidence_at: Option<i64> = None;
+
+        let exec_obj = &row["execution"];
+        let phase = if let (Some(attempt_id), Some(turn_id)) = (
+            exec_obj["attemptId"].as_str().filter(|s| !s.is_empty()),
+            exec_obj["turnId"].as_str().filter(|s| !s.is_empty()),
+        ) {
+            let attempt = routes
+                .query(
+                    "turn.attempt.get",
+                    Map::from_iter([
+                        ("user_id".to_owned(), json!(owner)),
+                        ("attempt_id".to_owned(), json!(attempt_id)),
+                        ("include_execution_config".to_owned(), json!(false)),
+                    ]),
+                )
+                .await
+                .ok()
+                .unwrap_or(Value::Null);
+            let turn = routes
+                .query(
+                    "turn.get",
+                    Map::from_iter([
+                        ("user_id".to_owned(), json!(owner)),
+                        ("conversation_id".to_owned(), json!(recipient_id)),
+                        ("turn_id".to_owned(), json!(turn_id)),
+                        ("include_projection".to_owned(), json!(false)),
+                    ]),
+                )
+                .await
+                .ok()
+                .unwrap_or(Value::Null);
+            let task_id = format!("conversation-attempt:{attempt_id}");
+            if attempt.is_object() && turn.is_object() {
+                last_evidence_at = newest_evidence_ms(&attempt, &turn);
+                let mut status = cont_execution_status(&attempt, &turn, "lead_hold");
+                if matches!(status.as_str(), "pending" | "queued") {
+                    if let Some(live) = active_by_task
+                        .get(&task_id)
+                        .or_else(|| active_by_conv.get(&recipient_id))
+                    {
+                        if live == "running" {
+                            status = "running".to_owned();
+                        }
+                    }
+                }
+                let view = json!({
+                    "revoked": revoked,
+                    "grantRevision": row["grant"]["revision"],
+                    "review": row["review"],
+                    "publication": row["publication"],
+                    "delivery": row["delivery"],
+                    "canonicalDelivery": row["canonicalDelivery"],
+                    "execution": {
+                        "status": status,
+                        "resultRevision": result_revision(&turn),
+                    },
+                });
+                work_evidence_phase(&view).to_owned()
+            } else if revoked {
+                "ended".to_owned()
+            } else if let Some(live) = active_by_task
+                .get(&task_id)
+                .or_else(|| active_by_conv.get(&recipient_id))
+            {
+                active_job_phase(live).to_owned()
+            } else {
+                "unknown".to_owned()
+            }
+        } else if revoked {
+            "ended".to_owned()
+        } else if let Some(live) = active_by_conv.get(&recipient_id) {
+            active_job_phase(live).to_owned()
+        } else {
+            "queued".to_owned()
+        };
+
+        let source_turn_id = req["authorizationSource"]["turnId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&aid)
+            .to_owned();
+        let request_id = req["delegation"]["policy"]["requestBudgetId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&source_turn_id)
+            .to_owned();
+        let board_task_keys: Vec<String> = req
+            .get("boardTaskKeys")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let order_ts = epoch_to_ms(row["grant"].get("createdAt"))
+            .unwrap_or_else(|| (PROGRESS_EVIDENCE_ASSIGNMENT_LIMIT as i64) - (idx as i64));
+
+        rows.push(ProgressAssignmentRow {
+            assignment_id: aid,
+            conversation_id: recipient_id,
+            request_id,
+            source_turn_id,
+            board_task_keys,
+            phase,
+            last_evidence_at,
+            order_ts,
+        });
+    }
+
+    // 2. Delegated worker assignments from `project.worker.assignment.v1`.
+    let worker_records = routes
+        .query(
+            "record.list",
+            Map::from_iter([
+                (
+                    "namespace".to_owned(),
+                    Value::String(WORKER_ASSIGNMENT_NAMESPACE.to_owned()),
+                ),
+                ("user_id".to_owned(), Value::from(owner)),
+                ("limit".to_owned(), Value::from(200)),
+            ]),
+        )
+        .await
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+
+    for entry in worker_records {
+        let Some(val) = entry.get("value").and_then(Value::as_object) else {
+            continue;
+        };
+        let row_proj = val
+            .get("project_path")
+            .or_else(|| val.get("projectPath"))
+            .and_then(Value::as_str)
+            .map(normalize_project_path)
+            .unwrap_or_default();
+        let parent_conv = val
+            .get("parent_conversation_id")
+            .or_else(|| val.get("parentConversationId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if row_proj != project && parent_conv != binding.conversation_id {
+            continue;
+        }
+        let Some(aid) = val
+            .get("assignment_id")
+            .or_else(|| val.get("assignmentId"))
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("key").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if !seen_ids.insert(aid.clone()) {
+            continue;
+        }
+        let conv_id = val
+            .get("worker_conversation_id")
+            .or_else(|| val.get("workerConversationId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let task_id = val
+            .get("task_id")
+            .or_else(|| val.get("taskId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let phase = if let Some(live) = active_by_task
+            .get(task_id)
+            .or_else(|| active_by_conv.get(&conv_id))
+        {
+            active_job_phase(live).to_owned()
+        } else {
+            match val.get("status").and_then(Value::as_str).unwrap_or("") {
+                "running" | "active" => "active".to_owned(),
+                "queued" | "pending" => "queued".to_owned(),
+                "held" | "paused" => "held".to_owned(),
+                "completed" | "done" => {
+                    let accepted = val.get("accepted").and_then(Value::as_bool) == Some(true)
+                        || val
+                            .get("review")
+                            .and_then(|r| r.get("decision"))
+                            .and_then(Value::as_str)
+                            == Some("accept");
+                    if accepted {
+                        "delivered".to_owned()
+                    } else {
+                        "awaiting_review".to_owned()
+                    }
+                }
+                "failed" | "cancelled" | "aborted" | "revoked" | "rejected" => "ended".to_owned(),
+                _ => "unknown".to_owned(),
+            }
+        };
+        let last_evidence_at = epoch_to_ms(
+            val.get("updated_at_ms")
+                .or_else(|| val.get("completed_at_ms"))
+                .or_else(|| val.get("created_at_ms")),
+        );
+        let source_turn_id = val
+            .get("source_turn_id")
+            .or_else(|| val.get("sourceTurnId"))
+            .or_else(|| val.get("turn_id"))
+            .or_else(|| val.get("turnId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&aid)
+            .to_owned();
+        let request_id = val
+            .get("request_id")
+            .or_else(|| val.get("requestId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&source_turn_id)
+            .to_owned();
+        let board_task_keys = val
+            .get("boardTaskKeys")
+            .or_else(|| val.get("board_task_keys"))
+            .or_else(|| val.get("taskKeys"))
+            .or_else(|| val.get("task_keys"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let order_ts = last_evidence_at.unwrap_or(0);
+
+        rows.push(ProgressAssignmentRow {
+            assignment_id: aid,
+            conversation_id: conv_id,
+            request_id,
+            source_turn_id,
+            board_task_keys,
+            phase,
+            last_evidence_at,
+            order_ts,
+        });
+    }
+
+    rows.sort_by(|a, b| {
+        b.order_ts
+            .cmp(&a.order_ts)
+            .then_with(|| a.assignment_id.cmp(&b.assignment_id))
+    });
+    rows
+}
+
+async fn load_history_last_assignments(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    binding: &CoordinationBinding,
+) -> HashMap<String, String> {
+    let prefix =
+        task_history_scope_prefix(owner, project, &binding.conversation_id, binding.revision);
+    let mut map = HashMap::new();
+    let Ok(Value::Array(rows)) = routes
+        .query(
+            "record.list",
+            Map::from_iter([
+                (
+                    "namespace".to_owned(),
+                    Value::String(PROGRESS_HISTORY_NAMESPACE.to_owned()),
+                ),
+                ("prefix".to_owned(), Value::String(prefix.clone())),
+                ("user_id".to_owned(), Value::from(owner)),
+                ("limit".to_owned(), Value::from(1000)),
+            ]),
+        )
+        .await
+    else {
+        return map;
+    };
+    for row in rows {
+        let rkey = row.get("key").and_then(Value::as_str).unwrap_or("");
+        let short_key = rkey.strip_prefix(&prefix).unwrap_or(rkey);
+        if let Some(aid) = row
+            .get("value")
+            .and_then(|v| v.get("lastAssignmentId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert(short_key.to_owned(), aid.to_owned());
+        }
+    }
+    map
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_progress(
     routes: &NativeRoutes,
@@ -1211,6 +1791,11 @@ pub(super) async fn handle_coordination_progress(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
+    use tofu_turn_lifecycle::continuation::{
+        phase_for_unlinked, progress_stalled_and_unverified, unknown_work_evidence,
+    };
+    use tofu_turn_lifecycle::mailbox_progress_ops::finalize_progress_read_state;
+
     let owner = match require_scope_owner(method, path, principal, "conversations", request_id) {
         Ok(id) => id,
         Err(resp) => return Some(*resp),
@@ -1228,7 +1813,7 @@ pub(super) async fn handle_coordination_progress(
         Err(err) => return Some(project_error_response(method, path, request_id, err)),
     };
     let mut data = Map::new();
-    data.insert("projectPath".to_owned(), Value::String(project));
+    data.insert("projectPath".to_owned(), Value::String(project.clone()));
     data.insert(
         "conversationId".to_owned(),
         Value::String(state.binding.conversation_id.clone()),
@@ -1237,32 +1822,273 @@ pub(super) async fn handle_coordination_progress(
         "bindingRevision".to_owned(),
         Value::from(state.binding.revision),
     );
-    // The head already carries the validated board and its display metadata;
-    // `data.board` is the board itself, with commitments/taskKeys/translation
-    // beside it, matching the Python route. `workEvidence` stays explicit so
-    // the office can distinguish unknown evidence from an absent field.
     let head = state.head.as_ref();
-    data.insert(
-        "board".to_owned(),
-        head.and_then(|h| h.get("board"))
-            .cloned()
-            .unwrap_or(Value::Null),
-    );
+    let board = head
+        .and_then(|h| h.get("board"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    data.insert("board".to_owned(), board.clone());
     for key in ["commitments", "taskKeys", "translation"] {
         if let Some(value) = head.and_then(|h| h.get(key)) {
             data.insert(key.to_owned(), value.clone());
         }
     }
-    data.insert(
-        "workEvidence".to_owned(),
-        json!({
-            "scope": "latest_request",
-            "coverage": "unknown",
-            "requestId": Value::Null,
-            "sourceTurnId": Value::Null,
-            "rows": [],
-        }),
-    );
+
+    let Some(head_map) = head.filter(|_| board.is_object()) else {
+        data.insert("workEvidence".to_owned(), unknown_work_evidence());
+        let data = Value::Object(data);
+        return Some(v4_conditional_read_response(
+            method, headers, &data, request_id,
+        ));
+    };
+
+    let tasks = board
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let task_keys: Vec<String> = match head_map
+        .get("taskKeys")
+        .and_then(Value::as_array)
+        .filter(|arr| arr.len() == tasks.len())
+    {
+        Some(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        None => tofu_turn_lifecycle::task_history::plan_transition_in_memory(
+            &Value::Null,
+            &[],
+            &board,
+            &Map::new(),
+            false,
+        ),
+    };
+    if !data.contains_key("taskKeys") && task_keys.len() == tasks.len() {
+        data.insert(
+            "taskKeys".to_owned(),
+            Value::Array(task_keys.iter().cloned().map(Value::String).collect()),
+        );
+    }
+
+    let evidence_allowed = principal.is_some_and(|p| p.has_scope("chat"));
+    let tenant_val = principal
+        .and_then(|p| p.tenant_id.as_deref())
+        .map(|s| Value::String(s.to_owned()))
+        .unwrap_or(Value::Null);
+    let (active_by_task, active_by_conv) = if evidence_allowed {
+        load_active_worker_jobs(routes, owner).await
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
+    let assignments = if evidence_allowed {
+        load_progress_assignments(
+            routes,
+            owner,
+            &tenant_val,
+            &project,
+            &state.binding,
+            &active_by_task,
+            &active_by_conv,
+        )
+        .await
+    } else {
+        Vec::new()
+    };
+    let history_links =
+        load_history_last_assignments(routes, owner, &project, &state.binding).await;
+
+    let board_key_set: HashSet<&str> = task_keys.iter().map(String::as_str).collect();
+    let assignment_by_id: HashMap<&str, &ProgressAssignmentRow> = assignments
+        .iter()
+        .map(|a| (a.assignment_id.as_str(), a))
+        .collect();
+
+    // Map each task key -> newest assignment that explicitly listed it in boardTaskKeys.
+    let mut board_key_link: HashMap<&str, &ProgressAssignmentRow> = HashMap::new();
+    for assignment in &assignments {
+        for key in &assignment.board_task_keys {
+            if board_key_set.contains(key.as_str()) {
+                board_key_link.entry(key.as_str()).or_insert(assignment);
+            }
+        }
+    }
+
+    // Also map assignment_id -> task keys linked via active_dispatch blockers.
+    let mut blocker_keys_by_assignment: HashMap<&str, Vec<String>> = HashMap::new();
+    for (task, tkey) in tasks.iter().zip(task_keys.iter()) {
+        if task["blocker"]["kind"].as_str() == Some("active_dispatch") {
+            if let Some(aid) = task["blocker"]["assignmentId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                blocker_keys_by_assignment
+                    .entry(aid)
+                    .or_default()
+                    .push(tkey.clone());
+            }
+        }
+    }
+
+    // Build workEvidence grouped by (request_id, source_turn_id), newest request first.
+    let work_evidence = if evidence_allowed && !assignments.is_empty() {
+        let mut group_order: Vec<(String, String)> = Vec::new();
+        let mut groups: HashMap<String, Vec<Value>> = HashMap::new();
+        for assignment in &assignments {
+            let mut matched_keys: Vec<String> = Vec::new();
+            let mut seen_k = HashSet::new();
+            for k in &assignment.board_task_keys {
+                if board_key_set.contains(k.as_str()) && seen_k.insert(k.clone()) {
+                    matched_keys.push(k.clone());
+                }
+            }
+            if let Some(bk) = blocker_keys_by_assignment.get(assignment.assignment_id.as_str()) {
+                for k in bk {
+                    if seen_k.insert(k.clone()) {
+                        matched_keys.push(k.clone());
+                    }
+                }
+            }
+            if !groups.contains_key(&assignment.request_id) {
+                group_order.push((
+                    assignment.request_id.clone(),
+                    assignment.source_turn_id.clone(),
+                ));
+            }
+            groups
+                .entry(assignment.request_id.clone())
+                .or_default()
+                .push(json!({
+                    "assignmentId": assignment.assignment_id,
+                    "conversationId": assignment.conversation_id,
+                    "taskKeys": matched_keys,
+                    "phase": assignment.phase,
+                }));
+        }
+        let (latest_req, latest_turn) = group_order.remove(0);
+        let latest_rows = groups.remove(&latest_req).unwrap_or_default();
+        let mut work = Map::from_iter([
+            ("scope".to_owned(), json!("latest_request")),
+            ("coverage".to_owned(), json!("unknown")),
+            ("requestId".to_owned(), json!(latest_req)),
+            ("sourceTurnId".to_owned(), json!(latest_turn)),
+            ("rows".to_owned(), Value::Array(latest_rows)),
+        ]);
+        if !group_order.is_empty() {
+            let additional: Vec<Value> = group_order
+                .into_iter()
+                .map(|(req_id, src_turn)| {
+                    json!({
+                        "requestId": req_id,
+                        "sourceTurnId": src_turn,
+                        "rows": groups.remove(&req_id).unwrap_or_default(),
+                    })
+                })
+                .collect();
+            work.insert("additionalRequests".to_owned(), Value::Array(additional));
+        }
+        Value::Object(work)
+    } else {
+        unknown_work_evidence()
+    };
+
+    // Build progressEvidence rows in board order.
+    let mut projected_rows = Vec::with_capacity(tasks.len());
+    for (task, tkey) in tasks.iter().zip(task_keys.iter()) {
+        let status = task
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        let is_open = matches!(status, "pending" | "in_progress");
+
+        let linked: Option<(&str, &'static str)> =
+            if let Some(a) = board_key_link.get(tkey.as_str()) {
+                Some((a.assignment_id.as_str(), "board_key"))
+            } else if task["blocker"]["kind"].as_str() == Some("active_dispatch") {
+                task["blocker"]["assignmentId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|aid| (aid, "active_dispatch"))
+            } else if let Some(aid) = history_links.get(tkey) {
+                Some((aid.as_str(), "history"))
+            } else {
+                None
+            };
+
+        let mut row = Map::new();
+        row.insert("taskKey".to_owned(), Value::String(tkey.clone()));
+        row.insert("status".to_owned(), Value::String(status.to_owned()));
+        if let Some((aid, source)) = linked {
+            row.insert("assignmentId".to_owned(), Value::String(aid.to_owned()));
+            row.insert("source".to_owned(), Value::String(source.to_owned()));
+            let resolved = if evidence_allowed {
+                assignment_by_id.get(aid).copied()
+            } else {
+                None
+            };
+            let phase = if !is_open {
+                match status {
+                    "completed" => "completed",
+                    "cancelled" => "cancelled",
+                    _ => "unknown",
+                }
+            } else if let Some(a) = resolved {
+                a.phase.as_str()
+            } else {
+                "unknown"
+            };
+            row.insert("phase".to_owned(), Value::String(phase.to_owned()));
+            if let Some(a) = resolved {
+                if !a.conversation_id.is_empty() {
+                    row.insert(
+                        "conversationId".to_owned(),
+                        Value::String(a.conversation_id.clone()),
+                    );
+                }
+                if let Some(ts) = a.last_evidence_at.filter(|&v| v >= 0) {
+                    row.insert("lastEvidenceAt".to_owned(), Value::from(ts));
+                }
+            }
+        } else {
+            row.insert(
+                "phase".to_owned(),
+                Value::String(phase_for_unlinked(task).to_owned()),
+            );
+        }
+        projected_rows.push(Value::Object(row));
+    }
+
+    let finalized = finalize_progress_read_state(&json!({
+        "head": Value::Object(head_map.clone()),
+        "task_keys": task_keys,
+        "stable": true,
+        "evidence_allowed": evidence_allowed,
+        "latest_valid": true,
+        "older_valid": true,
+        "progress_valid": true,
+        "has_witness": false,
+        "work_evidence": work_evidence,
+        "projected_rows": projected_rows,
+    }));
+
+    data.insert("workEvidence".to_owned(), finalized["workEvidence"].clone());
+    if let Some(rows) = finalized.get("projected_rows").and_then(Value::as_array) {
+        data.insert("progressEvidence".to_owned(), Value::Array(rows.clone()));
+        let (stalled, unverified) = progress_stalled_and_unverified(rows);
+        data.insert(
+            "stalledTaskKeys".to_owned(),
+            Value::Array(stalled.into_iter().map(Value::String).collect()),
+        );
+        data.insert(
+            "unverifiedTaskKeys".to_owned(),
+            Value::Array(unverified.into_iter().map(Value::String).collect()),
+        );
+    }
+    if let Some(idle) = finalized.get("idleTaskKeys").and_then(Value::as_array) {
+        data.insert("idleTaskKeys".to_owned(), Value::Array(idle.clone()));
+    }
+
     let data = Value::Object(data);
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,

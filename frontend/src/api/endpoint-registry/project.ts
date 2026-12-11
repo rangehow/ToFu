@@ -18,6 +18,13 @@ import type { RouterOfficeFacts, RouterOwnerQuestionConfirmation, RouterOwnerQue
 const COORDINATION_READ_TIMEOUT_MS = 12_000;
 
 export type FollowUpAction = 'pause' | 'archive' | 'resume';
+export type RouterWorkerThinkingDepth = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export interface RouterWorkerPolicyOptions {
+  workerModel?: string | null;
+  fastWorkerModel?: string | null;
+  reviewerModel?: string | null;
+  workerThinkingDepth?: RouterWorkerThinkingDepth | null;
+}
 export interface ProjectFollowUp {
   state: 'active' | 'paused' | 'archiving' | 'archived';
   revision: number;
@@ -160,9 +167,23 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     // Worker model of any bound Router (Global or Project); null returns to the owner default.
     routerWorkerModel: (path: string, signal?: AbortSignal) =>
       get<RouterState>('/api/v4/router/worker-model', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
-    setRouterWorkerModel: (path: string, workerModel: string | null) =>
-      post<RouterState>('/api/v4/router/worker-model', { path, workerModel },
-        { headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' }),
+    setRouterWorkerModel: (
+      path: string,
+      workerModel: string | null | RouterWorkerPolicyOptions,
+      options?: Omit<RouterWorkerPolicyOptions, 'workerModel'>,
+    ) => {
+      const policy: RouterWorkerPolicyOptions =
+        workerModel !== null && typeof workerModel === 'object'
+          ? { ...workerModel, ...options }
+          : { workerModel, ...options };
+      const body: JsonObject = { path };
+      if (policy.workerModel !== undefined) body.workerModel = policy.workerModel;
+      if (policy.fastWorkerModel !== undefined) body.fastWorkerModel = policy.fastWorkerModel;
+      if (policy.reviewerModel !== undefined) body.reviewerModel = policy.reviewerModel;
+      if (policy.workerThinkingDepth !== undefined) body.workerThinkingDepth = policy.workerThinkingDepth;
+      return post<RouterState>('/api/v4/router/worker-model', body,
+        { headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' });
+    },
     routerInstructions: (cursor?: string, signal?: AbortSignal) =>
       get<RouterInstructionPage>('/api/v4/router/instructions',
         { query: cursor ? { cursor } : {}, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),

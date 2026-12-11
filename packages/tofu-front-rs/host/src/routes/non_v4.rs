@@ -63,6 +63,12 @@ pub(super) fn boot_id() -> &'static str {
     crate::process_boot_id()
 }
 
+static BOOTED_AT_SECONDS: OnceLock<f64> = OnceLock::new();
+
+fn booted_at_seconds() -> f64 {
+    *BOOTED_AT_SECONDS.get_or_init(now_seconds)
+}
+
 static EXECUTABLE_DIGEST: OnceLock<Option<String>> = OnceLock::new();
 
 fn compute_executable_digest() -> Option<String> {
@@ -899,20 +905,51 @@ pub(crate) async fn handle(
             // last exact storage outcome observed by a route call, so a busy
             // authority is reported truthfully without holding the probe.
             let storage = routes.storage_health_snapshot();
+            let (mobile_client_url, mobile_client_version, ios_client_url) =
+                crate::routes::mobile::mobile_client_health_fields(routes);
+            let mut health = Map::from_iter([
+                ("ok".to_owned(), Value::Bool(true)),
+                ("ts".to_owned(), Value::from(now_millis())),
+                (
+                    "version".to_owned(),
+                    Value::String(routes.server_build().to_owned()),
+                ),
+                ("pid".to_owned(), Value::from(std::process::id())),
+                ("bootId".to_owned(), Value::String(boot_id().to_owned())),
+                (
+                    "codeFingerprint".to_owned(),
+                    executable_digest()
+                        .await
+                        .map(|digest| json!({"kind": "executable", "digest": digest}))
+                        .unwrap_or(Value::Null),
+                ),
+                (
+                    "service".to_owned(),
+                    Value::String("tofu-front-host".to_owned()),
+                ),
+                ("storage".to_owned(), storage),
+                (
+                    "boot".to_owned(),
+                    json!({ "ready": true, "phase": "ready", "status": "ready" }),
+                ),
+                (
+                    "bootProfile".to_owned(),
+                    json!({ "booted_at": booted_at_seconds() }),
+                ),
+            ]);
+            if let Some(url) = mobile_client_url {
+                health.insert("mobile_client_url".to_owned(), Value::String(url));
+            }
+            if let Some(version) = mobile_client_version {
+                health.insert("mobile_client_version".to_owned(), Value::String(version));
+            }
+            if let Some(url) = ios_client_url {
+                health.insert("ios_client_url".to_owned(), Value::String(url));
+            }
             return Some(raw_json_response(
                 method,
                 StatusCode::OK,
-                &json!({
-                    "ok": true,
-                    "ts": now_millis(),
-                    "version": routes.server_build(),
-                    "pid": std::process::id(),
-                    "bootId": boot_id(),
-                    "codeFingerprint": executable_digest().await.map(|digest| json!({"kind": "executable", "digest": digest})),
-                    "service": "tofu-front-host",
-                    "storage": storage,
-                    "boot": { "ready": true, "phase": "ready", "status": "ready" },
-                }),
+                &Value::Object(health),
             ));
         }
         (&Method::GET | &Method::HEAD, "/api/ready" | "/health/ready" | "/health/startup") => {

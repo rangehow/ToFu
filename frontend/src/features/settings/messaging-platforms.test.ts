@@ -175,4 +175,15 @@ describe('消息平台 tab', () => {
     expect(chip('github').textContent).toBe('');
     expect(chip('github').dataset.state).toBe('unknown');
   });
+
+  it('renders an explicit unavailable badge when a channel returns 409 unavailable (e.g. dx)', async () => {
+    const api = fakeApi();
+    const unavailable = Object.assign(new Error('DX runtime unavailable'), { status: 409, code: 'dx_unavailable' });
+    api.channels.dxAccount = vi.fn(async () => { throw unavailable; }) as never;
+    runtime.Api = api;
+    populateMessagingTab();
+    await settle();
+    expect(chip('dx').dataset.state).toBe('unavailable');
+    expect(chip('dx').textContent).toBe('settings.dbStateDown');
+  });
 });

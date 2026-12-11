@@ -1037,17 +1037,10 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         let workspace_opt = workspace.is_dir().then_some(workspace.as_path());
         if let (Some(client), Some(ws)) = (self.config.storage_client.as_deref(), workspace_opt) {
             if matches!(
-                role_str,
-                Some(
-                    "project_coordinator_l1"
-                        | "l1"
-                        | "project_coordinator"
-                        | "attended_coordinator"
-                        | "attended_project_coordinator"
-                        | "global_router_l0"
-                        | "global_router"
-                        | "l0"
-                )
+                role,
+                SessionRole::ProjectCoordinatorL1
+                    | SessionRole::AttendedCoordinator
+                    | SessionRole::GlobalRouterL0
             ) {
                 tofu_core_rs::engine::ledger_runtime::bootstrap_online_coordinator_memory(
                     client,

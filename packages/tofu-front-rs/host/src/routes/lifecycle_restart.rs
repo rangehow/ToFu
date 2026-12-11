@@ -195,8 +195,27 @@ pub(super) async fn project_outcome(routes: &NativeRoutes, record: &mut Value) {
         && restart["requestedAt"]
             .as_f64()
             .is_some_and(|recorded| (recorded - requested_at).abs() < 0.000001)
-        && restart["outcome"] == "refused"
     {
-        record["restartFailure"] = restart["message"].clone();
+        if restart["outcome"] == "refused" {
+            record["restartFailure"] = restart["message"].clone();
+        } else if restart["outcome"] == "started" {
+            if let Some(preparation) = restart
+                .get("preparation")
+                .filter(|value| value.is_object() && value["phase"].is_string())
+            {
+                record["preparation"] = preparation.clone();
+            } else {
+                let now_ts = now_seconds();
+                let elapsed = restart["startedAt"]
+                    .as_f64()
+                    .map(|started| (now_ts - started).max(0.0) as u64)
+                    .unwrap_or(0);
+                record["preparation"] = json!({
+                    "phase": "checking",
+                    "elapsedSeconds": elapsed,
+                    "updatedAt": now_ts,
+                });
+            }
+        }
     }
 }

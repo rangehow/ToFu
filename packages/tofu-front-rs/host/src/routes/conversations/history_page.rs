@@ -38,9 +38,12 @@ pub(super) fn adapt_turn_read(turn: &mut Value) {
             last_round.remove(key);
         }
     }
-    // 3. Fold any legacy top-level `initiator` into `origin` so stored turns
-    //    never violate `ConversationSyncSnapshot` / `ConversationTurnPage`.
+    // 3. Fold any legacy top-level `initiator` into `origin` and enforce wire
+    //    hygiene (`origin.initiator` vocabulary, `_userSteerInjects[].author.text`,
+    //    `TurnToolRejection` bounds, and undeclared queue envelope fields) so stored
+    //    turns never violate `ConversationSyncSnapshot` / `ConversationTurnPage`.
     crate::conversation_sse::fold_legacy_projection_initiator(projection);
+    tofu_contracts::turn_steer::normalize_projection_wire_hygiene(projection);
 }
 
 /// Normalize one Turn for public read (`public_turn_with_stable_segments`).

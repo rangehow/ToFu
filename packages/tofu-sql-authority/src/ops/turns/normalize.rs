@@ -305,8 +305,13 @@ fn normalize_origin(projection: &Obj) -> OpResult<Option<Obj>> {
         origin.insert("forwardedFrom".into(), Value::Object(forwarded));
     }
     let declared = get(&origin, "initiator").clone();
-    let initiator =
-        if value_in(&declared, VALID_INITIATORS)? { python_str(&declared) } else { legacy_initiator(projection)? };
+    let initiator = if value_in(&declared, VALID_INITIATORS)? {
+        python_str(&declared)
+    } else if declared.as_str().is_some_and(|raw| !raw.trim().is_empty()) {
+        tofu_contracts::turn_steer::normalize_origin_initiator(declared.as_str().unwrap_or("")).to_owned()
+    } else {
+        legacy_initiator(projection)?
+    };
     let has_legacy_origin = [
         "_initiator",
         "_peerMessage",
@@ -970,6 +975,13 @@ pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
     let plan_execution = plan_execution_document(get(&source, "planExecution"));
     if let Some(origin) = origin {
         result.insert("origin".into(), Value::Object(origin));
+    } else if let Some(author_origin) = source
+        .get("author")
+        .and_then(Value::as_object)
+        .and_then(|author| author.get("origin"))
+        .filter(|v| v.is_object())
+    {
+        result.insert("origin".into(), author_origin.clone());
     }
     // The wire contract declares `initiator` only inside `origin`; historical
     // producers also wrote it at the projection top level.
@@ -1018,7 +1030,10 @@ pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
             result.shift_remove("rolledBack");
         }
     }
-    Ok(result.into_iter().filter(|(key, _)| PUBLIC_PROJECTION_FIELDS.contains(&key.as_str())).collect())
+    let mut public: Obj =
+        result.into_iter().filter(|(key, _)| PUBLIC_PROJECTION_FIELDS.contains(&key.as_str())).collect();
+    tofu_contracts::turn_steer::normalize_projection_wire_hygiene(&mut public);
+    Ok(public)
 }
 
 // ── turn_activity_timeline.py::normalize_activity_timeline ───────────────
@@ -1491,5 +1506,40 @@ mod forwarded_fields_tests {
             "top-level operator initiator must not leak: {operator_only:?}"
         );
         assert_eq!(operator_only.get("origin"), Some(&json!({"blockId": "origin", "initiator": "operator"})));
+    }
+
+    #[test]
+    fn projection_normalization_enforces_wire_hygiene_for_steers_rejections_and_initiators() {
+        let long_attempted = "a".repeat(320);
+        let normalized = normalize_projection_document(&json!({
+            "text": "fallback text",
+            "author": {"actor": "virtual_user", "origin": {"initiator": "coordinator_wake"}},
+            "_steerFallback": true,
+            "origin": {"blockId": "origin", "initiator": "coordinator_wake"},
+            "_userSteerInjects": [{
+                "blockId": "user-steer:cmd-1",
+                "commandId": "cmd-1",
+                "count": 1,
+                "previews": [{"text": "please stop"}],
+                "author": {"actor": "human", "origin": {"initiator": "coordinator_wake"}}
+            }],
+            "toolRounds": [{
+                "id": "r1",
+                "_rejected": {"toolName": "edit_file", "reason": "bad", "attempted": long_attempted}
+            }]
+        }))
+        .expect("normalizes");
+        assert_eq!(normalized.get("content"), Some(&json!("fallback text")));
+        assert!(!normalized.contains_key("text"));
+        assert!(!normalized.contains_key("author"));
+        assert!(!normalized.contains_key("_steerFallback"));
+        assert_eq!(normalized.get("origin").and_then(|o| o.get("initiator")), Some(&json!("proactive")));
+        let steer_author = &normalized["_userSteerInjects"][0]["author"];
+        assert_eq!(steer_author["text"], json!("please stop"));
+        assert_eq!(steer_author["origin"]["initiator"], json!("proactive"));
+        assert_eq!(
+            normalized["toolRounds"][0]["_rejected"]["attempted"].as_str().unwrap().chars().count(),
+            tofu_contracts::turn_steer::TOOL_REJECTION_ATTEMPTED_MAX_CHARS
+        );
     }
 }

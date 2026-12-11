@@ -1638,7 +1638,7 @@ fn stored_lineage(stored: &Map<String, Value>) -> Result<(String, String), SyncS
         _ => {
             return Err(SyncStorageError::protocol(
                 "turn.sync.changes result carries no replay lineage",
-            ))
+            ));
         }
     };
     Ok((epoch, head_digest))
@@ -2058,6 +2058,7 @@ pub(crate) fn fold_legacy_projection_initiator(projection: &mut Map<String, Valu
 fn fold_projection_value_initiator(projection: &mut Value) {
     if let Some(map) = projection.as_object_mut() {
         fold_legacy_projection_initiator(map);
+        tofu_contracts::turn_steer::normalize_projection_wire_hygiene(map);
     }
 }
 
@@ -2122,6 +2123,7 @@ fn fold_patch_projection_initiator(patch: &mut Value) {
         }
         true
     });
+    tofu_contracts::turn_steer::normalize_patch_wire_hygiene(patch);
 }
 
 fn fold_payload_projection_initiator(payload: &mut Map<String, Value>) {
@@ -3160,5 +3162,130 @@ mod tests {
             json!({"blockId": "origin", "initiator": "operator"})
         );
         assert_eq!(ops[1]["path"], json!(["content"]));
+    }
+
+    #[test]
+    fn build_changes_page_enforces_wire_hygiene_across_upserts_and_patches() {
+        let long_attempted = "x".repeat(320);
+        let stored = json!({
+            "head": 2,
+            "authorityEpoch": EPOCH,
+            "headDigest": DIGEST,
+            "anchorDigest": Value::Null,
+            "hasMore": false,
+            "changeDigests": [DIGEST, DIGEST],
+            "events": [
+                {
+                    "type": "turn.upsert",
+                    "syncSeq": 1,
+                    "payload": {
+                        "turns": [{
+                            "turnId": "t-legacy",
+                            "projection": {
+                                "text": "steer fallback",
+                                "author": {"actor": "virtual_user"},
+                                "_steerFallback": true,
+                                "origin": {"blockId": "origin", "initiator": "coordinator_wake"},
+                                "_userSteerInjects": [{
+                                    "blockId": "user-steer:cmd-1",
+                                    "commandId": "cmd-1",
+                                    "count": 1,
+                                    "previews": [{"text": "redirect"}],
+                                    "author": {"actor": "human", "origin": {"initiator": "coordinator_wake"}}
+                                }],
+                                "toolRounds": [{
+                                    "id": "r1",
+                                    "_rejected": {
+                                        "toolName": "edit_file",
+                                        "reason": "no match",
+                                        "attempted": long_attempted
+                                    }
+                                }]
+                            }
+                        }]
+                    }
+                },
+                {
+                    "type": "attempt.event",
+                    "syncSeq": 2,
+                    "payload": {
+                        "event": {
+                            "payload": {
+                                "projectionPatch": {
+                                    "version": 1,
+                                    "baseRevision": 1,
+                                    "targetRevision": 2,
+                                    "operations": [
+                                        {"op": "set", "path": ["text"], "value": "legacy"},
+                                        {"op": "set", "path": ["author"], "value": {"actor": "human"}},
+                                        {"op": "set", "path": ["_steerFallback"], "value": true},
+                                        {"op": "set", "path": ["origin", "initiator"], "value": "coordinator_wake"},
+                                        {"op": "set", "path": ["toolRounds", 0, "_rejected", "attempted"], "value": "z".repeat(400)},
+                                        {"op": "set", "path": ["_userSteerInjects", 0], "value": {
+                                            "blockId": "user-steer:cmd-2",
+                                            "commandId": "cmd-2",
+                                            "count": 1,
+                                            "previews": [{"text": "patch steer"}],
+                                            "author": {"actor": "human"}
+                                        }}
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        let page = build_changes_page(
+            "conv-1",
+            7,
+            &ReplayPosition::start(),
+            &stored,
+            PayloadOptions::default(),
+            &EmptySyncStore,
+        )
+        .expect("builds page");
+        let upsert_proj = &page.events[0]["payload"]["turns"][0]["projection"];
+        assert_eq!(upsert_proj["content"], json!("steer fallback"));
+        assert!(upsert_proj.get("text").is_none());
+        assert!(upsert_proj.get("author").is_none());
+        assert!(upsert_proj.get("_steerFallback").is_none());
+        assert_eq!(upsert_proj["origin"]["initiator"], json!("proactive"));
+        assert_eq!(
+            upsert_proj["_userSteerInjects"][0]["author"]["text"],
+            json!("redirect")
+        );
+        assert_eq!(
+            upsert_proj["_userSteerInjects"][0]["author"]["origin"]["initiator"],
+            json!("proactive")
+        );
+        assert_eq!(
+            upsert_proj["toolRounds"][0]["_rejected"]["attempted"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            tofu_contracts::turn_steer::TOOL_REJECTION_ATTEMPTED_MAX_CHARS
+        );
+
+        let ops = page.events[1]["payload"]["event"]["payload"]["projectionPatch"]["operations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            ops.len(),
+            3,
+            "undeclared text/author/_steerFallback ops must be dropped: {ops:?}"
+        );
+        assert_eq!(ops[0]["path"], json!(["origin", "initiator"]));
+        assert_eq!(ops[0]["value"], json!("proactive"));
+        assert_eq!(
+            ops[1]["path"],
+            json!(["toolRounds", 0, "_rejected", "attempted"])
+        );
+        assert_eq!(
+            ops[1]["value"].as_str().unwrap().chars().count(),
+            tofu_contracts::turn_steer::TOOL_REJECTION_ATTEMPTED_MAX_CHARS
+        );
+        assert_eq!(ops[2]["value"]["author"]["text"], json!("patch steer"));
     }
 }

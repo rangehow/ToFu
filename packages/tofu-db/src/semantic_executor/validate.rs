@@ -472,8 +472,11 @@ pub(super) fn normalized_turn_projection(mut projection: Map<String, Value>) -> 
                 content
             },
         );
+    } else {
+        projection.remove("text");
     }
     crate::turn::fold_projection_initiator(&mut projection);
+    tofu_contracts::turn_steer::normalize_projection_wire_hygiene(&mut projection);
     projection
 }
 
@@ -526,6 +529,23 @@ pub(super) fn normalized_turn_projection_raw(
             Some(text) => text,
         };
         projection.insert("content".to_owned(), content);
+    } else {
+        projection.remove("text");
+    }
+    projection.remove("_steerFallback");
+    if let Some(raw_author) = projection.remove("author") {
+        if !projection.contains_key("origin") {
+            if let Ok(Value::Object(author)) = serde_json::from_str::<Value>(raw_author.get()) {
+                if let Some(Value::Object(mut origin)) = author.get("origin").cloned() {
+                    tofu_contracts::turn_steer::normalize_origin_object(&mut origin);
+                    if let Ok(encoded) = serde_json::to_string(&Value::Object(origin)) {
+                        if let Ok(raw) = serde_json::value::RawValue::from_string(encoded) {
+                            projection.insert("origin".to_owned(), raw);
+                        }
+                    }
+                }
+            }
+        }
     }
     if projection.contains_key("initiator") {
         let mut origin_subset = Map::new();

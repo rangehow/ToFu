@@ -18,6 +18,13 @@ import type { RouterOfficeFacts, RouterOwnerQuestionConfirmation, RouterOwnerQue
 const COORDINATION_READ_TIMEOUT_MS = 12_000;
 
 export type FollowUpAction = 'pause' | 'archive' | 'resume';
+export type RouterWorkerThinkingDepth = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export interface RouterWorkerPolicyOptions {
+  workerModel?: string | null;
+  fastWorkerModel?: string | null;
+  reviewerModel?: string | null;
+  workerThinkingDepth?: RouterWorkerThinkingDepth | null;
+}
 export interface ProjectFollowUp {
   state: 'active' | 'paused' | 'archiving' | 'archived';
   revision: number;
@@ -25,6 +32,120 @@ export interface ProjectFollowUp {
   openNodes: { nodeId: string; title: string }[];
   openDecisionIds: string[];
   openAssignmentIds: string[];
+}
+
+export type ProjectMemoryKind = 'decision' | 'lesson' | 'context' | 'digest';
+export type ProjectMemoryStatus = 'active' | 'superseded' | 'disproved' | 'deleted';
+export type ProjectMemoryTrust = 'owner-stated' | 'verified' | 'inferred' | 'disproved';
+export type ProjectMemoryReviewState = 'confirmed' | 'pending' | 'rejected';
+export type ProjectMemoryGitMode = 'tracked' | 'local_untracked' | 'shadow_repo';
+
+export interface ProjectMemoryCard {
+  id: string;
+  kind: ProjectMemoryKind;
+  title: string;
+  summary: string;
+  status: ProjectMemoryStatus;
+  status_reason?: string | null;
+  trust: ProjectMemoryTrust;
+  review_state: ProjectMemoryReviewState;
+  revision: number;
+  owner_locked: boolean;
+  created_at: string;
+  updated_at: string;
+  superseded_by?: string | null;
+  tags: string[];
+  related_paths: string[];
+  recurrence_count: number;
+  author_agent: string;
+  body: string;
+}
+
+export interface ProjectMemoryRule {
+  key: string;
+  value: string;
+  trust: ProjectMemoryTrust;
+  owner_locked: boolean;
+  revision: number;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface ProjectMemoryStateDoc {
+  revision: number;
+  updated_at: string;
+  updated_by: string;
+  objective: string;
+  active_focus: string[];
+  open_threads: string[];
+  blockers: string[];
+  recent_milestones: string[];
+  compaction_snapshot: string;
+}
+
+export interface ProjectMemoryStaleAnchor {
+  path: string;
+  reason: string;
+}
+
+export interface ProjectMemorySnapshotResponse {
+  projectPath: string;
+  initialized: boolean;
+  boundCoordinatorConversationId: string | null;
+  counts: {
+    active: number;
+    pendingReview: number;
+    inactive: number;
+    rules: number;
+    trash: number;
+    stale: number;
+  };
+  manifest: {
+    project_uid: string;
+    project_name: string;
+    git_mode: ProjectMemoryGitMode;
+    revision: number;
+    content_digest: string;
+    updated_at: string;
+  };
+  state: ProjectMemoryStateDoc;
+  rules: ProjectMemoryRule[];
+  items: ProjectMemoryCard[];
+  trashItems: ProjectMemoryCard[];
+  staleAnchorsById: Record<string, ProjectMemoryStaleAnchor[]>;
+}
+
+export interface ProjectMemoryMutationResponse {
+  action: string;
+  result: unknown;
+  snapshot: ProjectMemorySnapshotResponse;
+}
+
+export interface ProjectMemorySyncResponse {
+  conversationId: string | null;
+  report: {
+    created_ids: string[];
+    skipped_tombstoned: number;
+    skipped_duplicate: number;
+    skipped_secret: number;
+    rules_synced: number;
+    rules_skipped_locked: number;
+    state_updated: boolean;
+  };
+  snapshot: ProjectMemorySnapshotResponse;
+}
+
+export interface ProjectMemoryImportResponse {
+  report: {
+    project_uid: string;
+    items_imported: number;
+    items_updated: number;
+    items_skipped_unchanged: number;
+    items_skipped_tombstoned: number;
+    rules_imported: number;
+    state_imported: boolean;
+  };
+  snapshot: ProjectMemorySnapshotResponse;
 }
 
 export function createProjectEndpoints(ports: EndpointPorts) {
@@ -160,9 +281,23 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     // Worker model of any bound Router (Global or Project); null returns to the owner default.
     routerWorkerModel: (path: string, signal?: AbortSignal) =>
       get<RouterState>('/api/v4/router/worker-model', { query: { path }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
-    setRouterWorkerModel: (path: string, workerModel: string | null) =>
-      post<RouterState>('/api/v4/router/worker-model', { path, workerModel },
-        { headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' }),
+    setRouterWorkerModel: (
+      path: string,
+      workerModel: string | null | RouterWorkerPolicyOptions,
+      options?: Omit<RouterWorkerPolicyOptions, 'workerModel'>,
+    ) => {
+      const policy: RouterWorkerPolicyOptions =
+        workerModel !== null && typeof workerModel === 'object'
+          ? { ...workerModel, ...options }
+          : { workerModel, ...options };
+      const body: JsonObject = { path };
+      if (policy.workerModel !== undefined) body.workerModel = policy.workerModel;
+      if (policy.fastWorkerModel !== undefined) body.fastWorkerModel = policy.fastWorkerModel;
+      if (policy.reviewerModel !== undefined) body.reviewerModel = policy.reviewerModel;
+      if (policy.workerThinkingDepth !== undefined) body.workerThinkingDepth = policy.workerThinkingDepth;
+      return post<RouterState>('/api/v4/router/worker-model', body,
+        { headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' });
+    },
     routerInstructions: (cursor?: string, signal?: AbortSignal) =>
       get<RouterInstructionPage>('/api/v4/router/instructions',
         { query: cursor ? { cursor } : {}, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
@@ -220,6 +355,23 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     brainSummary:  (path: string) =>
       get('/api/v4/project/brain/summary',
           { query: { path }, onError: 'null' }),
+    // Portable repo-native project memory (.tofu/memory/) + online compaction sync.
+    projectMemory: (path: string, signal?: AbortSignal) =>
+      get<ProjectMemorySnapshotResponse>('/api/v4/project/memory',
+        { query: { path, staleness: '1' }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+    mutateProjectMemory: (body: Record<string, unknown>) =>
+      post<ProjectMemoryMutationResponse>('/api/v4/project/memory', body,
+        { headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' }),
+    syncProjectMemory: (path: string, conversationId?: string) =>
+      post<ProjectMemorySyncResponse>('/api/v4/project/memory/sync',
+        { path, ...(conversationId ? { conversationId } : {}) },
+        { headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' }),
+    exportProjectMemory: (path: string, sourceLabel?: string) =>
+      get<{ bundle: Record<string, unknown> }>('/api/v4/project/memory/export',
+        { query: { path, ...(sourceLabel ? { sourceLabel } : {}) }, onError: 'throw' }),
+    importProjectMemory: (path: string, bundle: Record<string, unknown>) =>
+      post<ProjectMemoryImportResponse>('/api/v4/project/memory/import', { path, bundle },
+        { headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' }),
     // Token-free Git integration control plane. These endpoints never ask an
     // agent to inspect or repair changes: immutable checkpoints are merged by
     // Git, and conflicts/gate failures are surfaced as quarantine records.

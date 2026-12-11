@@ -231,16 +231,45 @@ fn execute(
             "The external runtime requires a text prompt",
         )
     })?;
+    let project_workspace_for_handoff = config["_delegatedWorkerScope"]["workspace"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            config["projectPath"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let project_memory_handoff = project_workspace_for_handoff
+        .map(std::path::Path::new)
+        .and_then(HandoffSummary::from_project_memory_dir);
     let handoff = if input["handoff"].is_null() {
-        String::new()
+        project_memory_handoff
+            .as_ref()
+            .map(|pm| render_handoff(pm, Some(4_000)))
+            .unwrap_or_default()
     } else {
-        let summary: HandoffSummary =
-            serde_json::from_value(input["handoff"].clone()).map_err(|_| {
+        let mut summary: HandoffSummary = serde_json::from_value(input["handoff"].clone())
+            .map_err(|_| {
                 failure(
                     "external_runtime_context_unavailable",
                     "Invalid ACP context handoff",
                 )
             })?;
+        if let Some(pm) = project_memory_handoff {
+            if summary.objective.trim().is_empty() {
+                summary.objective = pm.objective;
+            }
+            for c in pm.constraints {
+                if !summary.constraints.contains(&c) {
+                    summary.constraints.push(c);
+                }
+            }
+            for e in pm.evidence {
+                if !summary.evidence.contains(&e) {
+                    summary.evidence.push(e);
+                }
+            }
+        }
         render_handoff(&summary, None)
     };
     let text = if handoff.is_empty() {
@@ -397,7 +426,10 @@ pub(super) fn run(
             created_at_ms: now_unix_ms(),
         },
         projection,
-        Arc::new(NoopRequeue),
+        Arc::new(StorageQueueSteerRequeue::new(
+            Arc::clone(&ctx.client),
+            Value::Object(config.clone()),
+        )),
     )?
     .with_publication_fence(claim.to_json(), None);
     let sink = ConversationWakeSink::new(

@@ -289,10 +289,109 @@ fn run(
         "blocker_payloads":blocker_payloads, "pending_help":progress::pending_help(),
     }))
     .map_err(|error| reject(error.message))?;
-    if checks.as_array().is_some_and(|checks| !checks.is_empty()) {
-        return Err(reject(
-            "Assignment blockers require a verified current project assignment",
-        ));
+    if let Some(check_list) = checks.as_array() {
+        for check in check_list {
+            let Some(aid) = check
+                .get("assignment_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(reject(
+                    "Assignment blockers require a verified current project assignment",
+                ));
+            };
+            let kind = check.get("kind").and_then(Value::as_str).unwrap_or("");
+            let expected_rev = check.get("revision").and_then(Value::as_u64);
+            let norm_project =
+                super::coordination_runtime::normalize_project_path(&binding.scope.project_path);
+
+            let mut verified = false;
+            // 1. Check canonical `project.worker.assignment.v1`.
+            if let Ok(Some((_, doc, ver))) =
+                super::coordination_runtime::find_assignment(ctx.client, binding.scope.owner, aid)
+            {
+                let doc_project = super::coordination_runtime::normalize_project_path(
+                    doc["project_path"].as_str().unwrap_or(""),
+                );
+                if doc_project == norm_project {
+                    let rev_ok = match (kind, expected_rev) {
+                        ("blocked_by_dependency", Some(exp)) => {
+                            let stored_rev = doc
+                                .get("revision")
+                                .and_then(Value::as_u64)
+                                .or(ver)
+                                .unwrap_or(1);
+                            exp == stored_rev
+                        }
+                        _ => true,
+                    };
+                    if rev_ok {
+                        verified = true;
+                    }
+                }
+            }
+            // 2. Check canonical `project.dispatch` (`assignments` and `task_nodes` collections).
+            if !verified {
+                if let Ok(row) = super::coordination_runtime::project_dispatch_get(
+                    ctx.client,
+                    binding.scope.owner,
+                    &binding.scope.project_path,
+                    "assignments",
+                    aid,
+                ) {
+                    if row.get("value").is_some_and(Value::is_object) {
+                        let rev_ok = match (kind, expected_rev) {
+                            ("blocked_by_dependency", Some(exp)) => {
+                                let stored_rev = row["value"]
+                                    .pointer("/record/revision")
+                                    .or_else(|| row["value"].get("revision"))
+                                    .or_else(|| row.get("version"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                exp == stored_rev
+                            }
+                            _ => true,
+                        };
+                        if rev_ok {
+                            verified = true;
+                        }
+                    }
+                }
+            }
+            if !verified {
+                if let Ok(row) = super::coordination_runtime::project_dispatch_get(
+                    ctx.client,
+                    binding.scope.owner,
+                    &binding.scope.project_path,
+                    "task_nodes",
+                    aid,
+                ) {
+                    if row.get("value").is_some_and(Value::is_object) {
+                        let rev_ok = match (kind, expected_rev) {
+                            ("blocked_by_dependency", Some(exp)) => {
+                                let stored_rev = row["value"]
+                                    .get("dagRevision")
+                                    .or_else(|| row["value"].get("dag_revision"))
+                                    .or_else(|| row.get("version"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                exp == stored_rev
+                            }
+                            _ => true,
+                        };
+                        if rev_ok {
+                            verified = true;
+                        }
+                    }
+                }
+            }
+            if !verified {
+                return Err(reject(
+                    "Assignment blockers require a verified current project assignment",
+                ));
+            }
+        }
     }
     if board["summary"] == old_board["summary"] && board["tasks"] == old_board["tasks"] {
         adopt(checklist, old_board);

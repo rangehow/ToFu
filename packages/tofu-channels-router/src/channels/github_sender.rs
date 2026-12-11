@@ -437,15 +437,15 @@ impl GitHubOutbox {
         state: &mut PassState,
     ) -> StorageResult<Step> {
         let item = &row["value"];
-        let text = outbox::dispatch(
+        let text_check = outbox::dispatch(
             "channels.outbox.delivery_text_check",
             &json!({"record": item}),
         )
         .map_err(|_| protocol_error("GitHub outbox delivery text check failed"))?;
-        if text["translate"] == true {
-            // The host must provide the same delivery rendition as the other adapters.
-            return Ok(Step::Blocked);
-        }
+        // Per docs/CHANNELS.md C5: when no translator is configured (or
+        // translation is unavailable), preserve the original text and deliver
+        // immediately rather than permanently blocking the thread.
+        let preserved_untranslated = text_check["translate"] == true;
         let reply = ["replyTo", "replyToExternalId"]
             .iter()
             .any(|field| !item[field].is_null() && item[field] != "");
@@ -482,6 +482,9 @@ impl GitHubOutbox {
         )?["record"]
             .clone();
         claimed["githubDeliveryBinding"] = account.binding();
+        if preserved_untranslated {
+            claimed["deliveryTextReady"] = json!(true);
+        }
         let Some(claim) = self.compare_put(key, row, claimed)? else {
             return Ok(Step::Blocked);
         };

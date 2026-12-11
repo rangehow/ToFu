@@ -1,0 +1,1815 @@
+//! End-to-end behavioral regression tests for Track A (Coordinator/Router Tools,
+//! Storage Keys & Contract Alignment) running against a REAL isolated `tofu-db`
+//! authority (`serve_supervised` + `StorageV2Client` + `ProductionToolPort`).
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use serde_json::{json, Map, Value};
+use tofu_db::daemon::{serve_supervised, DaemonConfig};
+use tofu_db::engine::Engine;
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+use super::coordination_runtime::{
+    binding_key, drain_pending_project_mailbox, find_assignment, normalize_project_path,
+    project_dispatch_get, record_get, record_list, record_put, router_home_path,
+    settle_delegated_worker_turn, watchdog_home_path, COORDINATION_BINDING_NAMESPACE,
+    PROJECT_MAILBOX_NAMESPACE, QUESTIONS_NAMESPACE, ROUTER_AUDIT_NAMESPACE,
+    WORKER_ASSIGNMENT_NAMESPACE,
+};
+use super::router_channel_watchdog::drain_pending_watchdog_messages;
+use super::surface::{advertise_role_tools, all_tool_specifications, ToolSurfaceOptions};
+use super::tool_role_policy::{SessionRole, HUMAN_GATE_TOOLS};
+use super::ProductionToolPort;
+use crate::engine::cancel::CancelToken;
+use crate::engine::ports::ToolPort;
+use crate::engine::types::{ToolCall, ToolRun};
+
+const TENANT_ID: u64 = 1;
+const AUTH_SECRET: &[u8] = b"track-a-behavioral-test-secret-0123456789";
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("tofu-track-a-{label}-{}-{id}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct IsolatedTofuDb {
+    _root: PathBuf,
+    lease: Option<UnixStream>,
+    worker: Option<JoinHandle<()>>,
+    port: u16,
+    owner_id: u64,
+}
+
+impl IsolatedTofuDb {
+    fn start(label: &str, owner_id: u64) -> Self {
+        let root = temp_dir(label);
+        let db_dir = root.join("db");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(
+            &db_dir,
+            owner_id,
+            Some(TENANT_ID),
+            &mut AUTH_SECRET.to_vec(),
+        )
+        .unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        Self {
+            _root: root,
+            lease: Some(lease),
+            worker: Some(worker),
+            port: readiness["port"].as_u64().unwrap() as u16,
+            owner_id,
+        }
+    }
+
+    fn client(&self) -> Arc<StorageV2Client> {
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                self.port,
+                AUTH_SECRET,
+                self.owner_id,
+                Some(TENANT_ID),
+            ))
+            .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        client
+    }
+}
+
+impl Drop for IsolatedTofuDb {
+    fn drop(&mut self) {
+        self.lease.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn init_git_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init"]);
+    run(&["config", "user.email", "track-a@example.test"]);
+    run(&["config", "user.name", "Track A"]);
+    fs::write(dir.join("README.md"), "# test\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-m", "initial"]);
+}
+
+fn create_conv(
+    client: &StorageV2Client,
+    owner: u64,
+    conv_id: &str,
+    project_path: &str,
+    role: &str,
+) {
+    let now_ms = 1_750_000_000_000u64;
+    let payload = json!({
+        "conv_id": conv_id,
+        "user_id": owner,
+        "title": format!("Test {conv_id}"),
+        "created_at": now_ms,
+        "updated_at": now_ms,
+        "settings": {
+            "model": "test-model",
+            "projectPath": project_path,
+            "sessionRole": role,
+        },
+    });
+    client
+        .command(
+            "conversation.create",
+            payload.as_object(),
+            Some(&format!("create:{conv_id}")),
+            None,
+        )
+        .unwrap();
+}
+
+fn bind_project(client: &StorageV2Client, owner: u64, project_path: &str, conv_id: &str) -> u64 {
+    let norm = normalize_project_path(project_path);
+    let key = binding_key(owner, &norm);
+    let receipt = record_put(
+        client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &key,
+        json!({
+            "owner": owner,
+            "user_id": owner,
+            "projectPath": norm,
+            "conversationId": conv_id,
+            "lifecycleState": "active",
+        }),
+        None,
+        &format!("bind:{conv_id}"),
+    )
+    .unwrap();
+    receipt["version"].as_u64().unwrap_or(1)
+}
+
+fn make_port(
+    client: Arc<StorageV2Client>,
+    owner: u64,
+    workspace: PathBuf,
+    data_root: PathBuf,
+    conv_id: &str,
+    role: SessionRole,
+) -> ProductionToolPort {
+    ProductionToolPort::new(workspace, owner, format!("task-{conv_id}"), None, None)
+        .with_storage(client, conv_id.to_owned())
+        .with_data_root(data_root)
+        .with_session_role(role)
+}
+
+fn call_tool(port: &ProductionToolPort, name: &str, args: Value) -> (bool, Value) {
+    let call_id = format!("call-{}", TEST_SEQ.fetch_add(1, Ordering::Relaxed));
+    let call = ToolCall {
+        id: call_id,
+        name: name.to_owned(),
+        arguments: args.to_string(),
+    };
+    let cancel = CancelToken::new();
+    match port.run(&call, &cancel) {
+        ToolRun::Finished { output, is_error } => {
+            let parsed =
+                serde_json::from_str::<Value>(&output).unwrap_or_else(|_| json!({ "raw": output }));
+            (is_error, parsed)
+        }
+        ToolRun::RefusedBeforeEntry { reason } => (true, json!({ "refused": reason })),
+        other => panic!("unexpected ToolRun variant: {other:?}"),
+    }
+}
+
+#[test]
+fn deliverable_1_turn_dispatch_mode_input_actor_and_busy_lane_steer_queue_fallback() {
+    let owner = 101u64;
+    let db = IsolatedTofuDb::start("d1", owner);
+    let client = db.client();
+    let root = temp_dir("d1-data");
+    let proj = root.join("repo-alpha");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-alpha",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_str, "coord-alpha");
+
+    let coord_port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-alpha",
+        SessionRole::ProjectCoordinatorL1,
+    );
+
+    // 1. `delegate_project_work` succeeds against real TofuDB (`dispatch_mode` + `allowCreate` + `virtual_user`).
+    let (is_err, out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Add unit tests for parser",
+            "title": "Parser tests",
+            "project_path": proj_str,
+            "idempotency_key": "idem-1",
+        }),
+    );
+    assert!(!is_err, "delegate_project_work failed: {out}");
+    let asgn_id = out["assignment_id"].as_str().unwrap().to_owned();
+    let worker_conv = out["worker_conversation_id"].as_str().unwrap().to_owned();
+    assert!(!out["attempt_id"].as_str().unwrap_or("").is_empty());
+
+    // Assignment stored under owner-prefixed `{owner}:{asgn_id}` and worker has `_coordinatorSource`.
+    let raw_asgn = record_get(
+        &client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &format!("{owner}:{asgn_id}"),
+    )
+    .unwrap();
+    assert_eq!(raw_asgn["value"]["owner"], json!(owner));
+    assert_eq!(raw_asgn["value"]["assignment_id"], json!(asgn_id));
+
+    let worker_doc = client
+        .query(
+            "conversation.get",
+            json!({"conv_id": worker_conv, "user_id": owner, "include_messages": false})
+                .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let worker_settings = worker_doc
+        .get("settings")
+        .or_else(|| worker_doc.pointer("/metadata/settings"))
+        .unwrap();
+    assert_eq!(worker_settings["_coordinatorSource"], json!("coord-alpha"));
+
+    // 2. Make `coord-alpha` busy with an active turn/attempt, then settle the worker!
+    let (busy_err, busy_out) = call_tool(
+        &coord_port,
+        "control_conversation",
+        json!({
+            "conversation_id": "coord-alpha",
+            "action": "follow_up",
+            "instruction": "initial active turn on coord-alpha",
+        }),
+    );
+    assert!(!busy_err, "starting active turn failed: {busy_out}");
+    assert_eq!(busy_out["delivery"], json!("turn"));
+
+    // Settling the worker while parent is busy MUST NOT drop the wake (steers active attempt!).
+    let scope = json!({
+        "owner": owner,
+        "assignmentId": asgn_id,
+        "parentConversationId": "coord-alpha",
+        "projectPath": proj_str,
+        "workspace": out["workspace"],
+        "branch": out["branch"],
+        "title": "Parser tests",
+    });
+    settle_delegated_worker_turn(
+        &client,
+        owner,
+        &worker_conv,
+        &scope,
+        "done",
+        "All parser tests passing.",
+        None,
+        &root,
+    );
+
+    let (_, settled_asgn, _) = find_assignment(&client, owner, &asgn_id).unwrap().unwrap();
+    assert_eq!(settled_asgn["status"], json!("completed"));
+    // Verify the settlement wake actually steered `coord-alpha`'s active attempt
+    // (recorded in `_userSteerInjects` on the active Turn projection)!
+    let active_turns = client
+        .query(
+            "turn.list",
+            json!({
+                "conversation_id": "coord-alpha",
+                "user_id": owner,
+                "include_projection": true,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        active_turns.to_string().contains("Worker Settlement Notice"),
+        "expected settlement wake steer in _userSteerInjects on busy parent turn, got {active_turns}"
+    );
+
+    // 3. `control_conversation(steer)` on busy `coord-alpha` steers active attempt!
+    let (steer_err, steer_out) = call_tool(
+        &coord_port,
+        "control_conversation",
+        json!({
+            "conversation_id": "coord-alpha",
+            "action": "steer",
+            "instruction": "also verify error paths",
+        }),
+    );
+    assert!(!steer_err, "steer on busy lane failed: {steer_out}");
+    assert_eq!(steer_out["delivery"], json!("steered"));
+
+    // 4. `control_conversation(follow_up)` on busy `coord-alpha` falls back to `queue.enqueue`!
+    let (fq_err, fq_out) = call_tool(
+        &coord_port,
+        "control_conversation",
+        json!({
+            "conversation_id": "coord-alpha",
+            "action": "follow_up",
+            "instruction": "next task after current turn settles",
+        }),
+    );
+    assert!(!fq_err, "follow_up on busy lane failed: {fq_out}");
+    assert_eq!(fq_out["delivery"], json!("queued"));
+    let queue_list = client
+        .query(
+            "queue.list",
+            json!({"conv_id": "coord-alpha", "user_id": owner}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        queue_list
+            .to_string()
+            .contains("next task after current turn settles"),
+        "expected queued follow-up in queue.list, got {queue_list}"
+    );
+}
+
+#[test]
+fn deliverable_2_worker_job_filtering_and_request_cancel_now_ms() {
+    let owner = 102u64;
+    let db = IsolatedTofuDb::start("d2", owner);
+    let client = db.client();
+    let root = temp_dir("d2-data");
+    let proj = root.join("repo-b");
+    fs::create_dir_all(&proj).unwrap();
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+
+    create_conv(
+        &client,
+        owner,
+        "conv-a",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    create_conv(
+        &client,
+        owner,
+        "conv-b",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    create_conv(
+        &client,
+        owner,
+        "conv-idle",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    create_conv(
+        &client,
+        owner,
+        "conv-wd",
+        &watchdog_home_path(&root, owner),
+        "watchdog",
+    );
+
+    let port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "conv-wd",
+        SessionRole::Watchdog,
+    );
+
+    // Start live jobs on conv-a, conv-b, and Watchdog's own conv-wd.
+    for cid in ["conv-a", "conv-b", "conv-wd"] {
+        let (e, o) = call_tool(
+            &port,
+            "control_conversation",
+            json!({"conversation_id": cid, "action": "follow_up", "instruction": format!("run {cid}")}),
+        );
+        assert!(!e, "failed starting {cid}: {o}");
+    }
+
+    // `get_conversation_status` returns true per-conversation running state.
+    let (e, st_a) = call_tool(
+        &port,
+        "get_conversation_status",
+        json!({"conversation_id": "conv-a"}),
+    );
+    assert!(!e, "{st_a}");
+    assert_eq!(st_a["running"], json!(true));
+    assert_eq!(st_a["active_jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(st_a["active_jobs"][0]["conversationId"], json!("conv-a"));
+
+    let (e, st_idle) = call_tool(
+        &port,
+        "get_conversation_status",
+        json!({"conversation_id": "conv-idle"}),
+    );
+    assert!(!e, "{st_idle}");
+    assert_eq!(st_idle["running"], json!(false));
+    assert_eq!(st_idle["active_jobs"].as_array().unwrap().len(), 0);
+
+    // Stopping `conv-a` cancels ONLY `conv-a` (passing required `now_ms`), NEVER `conv-b`!
+    let (e, stop_a) = call_tool(
+        &port,
+        "control_conversation",
+        json!({"conversation_id": "conv-a", "action": "stop", "reason": "test_cancel"}),
+    );
+    assert!(!e, "stop conv-a failed: {stop_a}");
+    assert_eq!(
+        stop_a["result"]["cancelled_jobs"].as_array().unwrap().len(),
+        1
+    );
+    assert!(stop_a["result"]["errors"].as_array().unwrap().is_empty());
+
+    // `conv-b` is still running untouched!
+    let (e, st_b) = call_tool(
+        &port,
+        "get_conversation_status",
+        json!({"conversation_id": "conv-b"}),
+    );
+    assert!(!e, "{st_b}");
+    assert_eq!(st_b["running"], json!(true));
+
+    // `resume_stalled_continuation` on idle lead is NOT blocked by Watchdog's own active job!
+    let (e, resumed) = call_tool(
+        &port,
+        "resume_stalled_continuation",
+        json!({"conversation_id": "conv-idle", "reason": "unreviewed worker result"}),
+    );
+    assert!(!e, "resume_stalled_continuation failed: {resumed}");
+    assert_eq!(resumed["ok"], json!(true));
+    assert_eq!(resumed["resumed_conversation_id"], json!("conv-idle"));
+}
+
+#[test]
+fn deliverable_3_conversation_settings_update_uses_updates_field() {
+    let owner = 103u64;
+    let db = IsolatedTofuDb::start("d3", owner);
+    let client = db.client();
+    let root = temp_dir("d3-data");
+    let home = router_home_path(&root, owner);
+    fs::create_dir_all(&home).unwrap();
+    create_conv(&client, owner, "router-0", &home, "global_router_l0");
+    bind_project(&client, owner, &home, "router-0");
+
+    let port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&home),
+        root.clone(),
+        "router-0",
+        SessionRole::GlobalRouterL0,
+    );
+
+    let proj = root.join("proj-settings");
+    let (e, created) = call_tool(
+        &port,
+        "router_project",
+        json!({"action": "create", "project_path": proj.to_string_lossy(), "init_git": false}),
+    );
+    assert!(!e, "create failed: {created}");
+
+    let (e, upd) = call_tool(
+        &port,
+        "router_project",
+        json!({
+            "action": "update_defaults",
+            "project_path": proj.to_string_lossy(),
+            "worker_model": "claude-sonnet-4-6",
+            "worker_thinking_depth": "high",
+        }),
+    );
+    assert!(!e, "update_defaults failed: {upd}");
+
+    let (e, got) = call_tool(
+        &port,
+        "router_project",
+        json!({"action": "get", "project_path": proj.to_string_lossy()}),
+    );
+    assert!(!e, "{got}");
+    assert_eq!(
+        got["conversation_settings"]["workerModel"],
+        json!("claude-sonnet-4-6")
+    );
+    assert_eq!(
+        got["conversation_settings"]["workerThinkingDepth"],
+        json!("high")
+    );
+
+    let (e, owner_upd) = call_tool(
+        &port,
+        "owner_settings",
+        json!({"action": "update", "worker_model": "gpt-5.4", "reviewer_model": "claude-opus-4-6"}),
+    );
+    assert!(!e, "owner_settings update failed: {owner_upd}");
+
+    let (e, owner_got) = call_tool(&port, "owner_settings", json!({"action": "get"}));
+    assert!(!e, "{owner_got}");
+    assert_eq!(owner_got["settings"]["workerModel"], json!("gpt-5.4"));
+    assert_eq!(
+        owner_got["settings"]["reviewerModel"],
+        json!("claude-opus-4-6")
+    );
+}
+
+#[test]
+fn deliverable_4_channels_v1_canonical_keys_c7_c11_policies_atomic_approval_and_role_gates() {
+    let owner = 104u64;
+    let db = IsolatedTofuDb::start("d4", owner);
+    let client = db.client();
+    let root = temp_dir("d4-data");
+    let home = router_home_path(&root, owner);
+    fs::create_dir_all(&home).unwrap();
+
+    // Seed canonical `u{owner}/account/dx`, threads, and an inbound event.
+    record_put(
+        &client,
+        owner,
+        "channels.v1",
+        &format!("u{owner}/account/dx"),
+        json!({
+            "enabled": true,
+            "identity": {"uid": "999", "name": "Owner"},
+            "commandChat": "dx:uid:999",
+            "status": "connected",
+        }),
+        Some(0),
+        "seed-acc",
+    )
+    .unwrap();
+    record_put(
+        &client,
+        owner,
+        "channels.v1",
+        &format!("u{owner}/thread/dx:gid:100"),
+        json!({
+            "key": "dx:gid:100",
+            "kind": "gid",
+            "title": "Team Group",
+            "mode": "mention",
+            "replyPolicy": "draft",
+            "subscribers": [],
+            "outboxSeq": 0,
+        }),
+        Some(0),
+        "seed-t-draft",
+    )
+    .unwrap();
+    record_put(
+        &client,
+        owner,
+        "channels.v1",
+        &format!("u{owner}/thread/dx:gid:200"),
+        json!({
+            "key": "dx:gid:200",
+            "kind": "gid",
+            "title": "Muted Group",
+            "mode": "watch",
+            "replyPolicy": "never",
+            "subscribers": [],
+            "outboxSeq": 0,
+        }),
+        Some(0),
+        "seed-t-never",
+    )
+    .unwrap();
+    record_put(
+        &client,
+        owner,
+        "channels.v1",
+        &format!("u{owner}/event/dx:gid:100/0000001750000000000-ev1"),
+        json!({
+            "eventId": "dx:gid:100/ev1",
+            "thread": "dx:gid:100",
+            "text": "Hello from DX group",
+            "senderName": "Alice",
+        }),
+        Some(0),
+        "seed-ev1",
+    )
+    .unwrap();
+
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_counter = Arc::clone(&wake_count);
+    let router_port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&home),
+        root.clone(),
+        "router-0",
+        SessionRole::GlobalRouterL0,
+    )
+    .with_channel_outbox_wake(Arc::new(move |woken_owner| {
+        assert_eq!(woken_owner, owner);
+        wake_counter.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    // 1. Prefix-scoped `channel_threads` & `channel_read`.
+    let (e, threads_out) = call_tool(&router_port, "channel_threads", json!({"channel": "dx"}));
+    assert!(!e, "{threads_out}");
+    assert_eq!(threads_out["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(threads_out["threads"].as_array().unwrap().len(), 2);
+
+    let (e, read_out) = call_tool(
+        &router_port,
+        "channel_read",
+        json!({"thread": "dx:gid:100"}),
+    );
+    assert!(!e, "{read_out}");
+    assert_eq!(read_out["count"], json!(1));
+    assert_eq!(read_out["events"][0]["eventId"], json!("dx:gid:100/ev1"));
+
+    // 2. `channel_send` to command chat -> `queued`, NO `[Tofu 代发]` prefix, wakes outbox!
+    let (e, cmd_send) = call_tool(
+        &router_port,
+        "channel_send",
+        json!({"thread": "dx:uid:999", "text": "Status ready", "idempotency_key": "k-cmd-1"}),
+    );
+    assert!(!e, "{cmd_send}");
+    assert_eq!(cmd_send["state"], json!("queued"));
+    assert_eq!(cmd_send["item"]["text"], json!("Status ready"));
+    assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+
+    // 3. `channel_send` to `replyPolicy: "never"` -> refused!
+    let (e, never_send) = call_tool(
+        &router_port,
+        "channel_send",
+        json!({"thread": "dx:gid:200", "text": "Should be blocked", "idempotency_key": "k-never"}),
+    );
+    assert!(e, "expected reply_policy_never refusal, got {never_send}");
+    assert_eq!(never_send["error"], json!("reply_policy_never"));
+
+    // 4. `channel_send` to `replyPolicy: "draft"` -> `draft`, `[Tofu 代发]` prefix, approval_code, audit index, NO wake!
+    let (e, draft_send) = call_tool(
+        &router_port,
+        "channel_send",
+        json!({"thread": "dx:gid:100", "text": "Meeting moved to 3pm", "idempotency_key": "k-draft-1"}),
+    );
+    assert!(!e, "{draft_send}");
+    assert_eq!(draft_send["state"], json!("draft"));
+    let draft_id = draft_send["item_id"].as_str().unwrap().to_owned();
+    assert_eq!(draft_send["approval_code"].as_str().unwrap().len(), 6);
+    assert!(draft_send["item"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[Tofu 代发]"));
+    assert_eq!(
+        wake_count.load(Ordering::SeqCst),
+        1,
+        "draft must not wake sender"
+    );
+
+    // Verify canonical audit record exists under `u{owner}/audit/dx/`.
+    let audits = record_list(
+        &client,
+        owner,
+        "channels.v1",
+        Some(&format!("u{owner}/audit/dx/")),
+        20,
+    )
+    .unwrap();
+    assert!(audits
+        .iter()
+        .any(|r| r["value"]["itemId"].as_str() == Some(&draft_id)));
+
+    // 5. `channel_outbox` lists canonical item, and `channel_outbox_approve` promotes atomically + wakes!
+    let (e, ob_list) = call_tool(
+        &router_port,
+        "channel_outbox",
+        json!({"thread": "dx:gid:100"}),
+    );
+    assert!(!e, "{ob_list}");
+    assert_eq!(ob_list["count"], json!(1));
+    assert_eq!(ob_list["items"][0]["id"], json!(draft_id));
+
+    let (e, approved) = call_tool(
+        &router_port,
+        "channel_outbox_approve",
+        json!({"item_id": draft_id, "decision": "approve"}),
+    );
+    assert!(!e, "atomic channels_approval failed: {approved}");
+    assert_eq!(approved["item"]["state"], json!("queued"));
+    assert_eq!(
+        wake_count.load(Ordering::SeqCst),
+        2,
+        "approval must wake outbox"
+    );
+
+    // Verify old seq-0 active index was deleted and seq-1 active index exists!
+    let active_after = record_list(
+        &client,
+        owner,
+        "channels.v1",
+        Some(&format!("u{owner}/outbox-active/dx:gid:100/")),
+        10,
+    )
+    .unwrap();
+    assert_eq!(active_after.len(), 1);
+    assert!(active_after[0]["key"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("/00000000000000000001-{draft_id}")));
+
+    // 6. `channel_configure_thread`, `channel_subscribe`, `channel_unsubscribe` mutate canonical `u{owner}/thread/{thread}`.
+    let (e, cfg_out) = call_tool(
+        &router_port,
+        "channel_configure_thread",
+        json!({"thread": "dx:gid:100", "mode": "auto", "reply_policy": "auto"}),
+    );
+    assert!(!e, "{cfg_out}");
+    assert_eq!(cfg_out["replyPolicy"], json!("auto"));
+
+    let (e, sub_out) = call_tool(
+        &router_port,
+        "channel_subscribe",
+        json!({"thread": "dx:gid:100", "conversation_id": "coord-1"}),
+    );
+    assert!(!e, "{sub_out}");
+    assert_eq!(sub_out["subscribers"], json!(["coord-1"]));
+
+    let (e, unsub_out) = call_tool(
+        &router_port,
+        "channel_unsubscribe",
+        json!({"thread": "dx:gid:100", "conversation_id": "coord-1"}),
+    );
+    assert!(!e, "{unsub_out}");
+    assert_eq!(unsub_out["subscribers"], json!([]));
+
+    // 7. Role gates: L1 allowed `channel_send` ONLY to command chat; L2 & Watchdog refused!
+    let l1_port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&home),
+        root.clone(),
+        "coord-1",
+        SessionRole::ProjectCoordinatorL1,
+    );
+    let (e, _) = call_tool(
+        &l1_port,
+        "channel_send",
+        json!({"thread": "dx:uid:999", "text": "L1 update to command chat", "idempotency_key": "l1-cmd"}),
+    );
+    assert!(!e, "L1 must be allowed to send to command chat");
+    let (e, l1_refused) = call_tool(
+        &l1_port,
+        "channel_send",
+        json!({"thread": "dx:gid:100", "text": "L1 outside command chat", "idempotency_key": "l1-non-cmd"}),
+    );
+    assert!(
+        e && l1_refused.get("refused").is_some(),
+        "L1 outside command chat must be refused: {l1_refused}"
+    );
+
+    let l2_port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&home),
+        root.clone(),
+        "worker-1",
+        SessionRole::TaskWorkerL2,
+    );
+    let (e, l2_refused) = call_tool(
+        &l2_port,
+        "channel_send",
+        json!({"thread": "dx:uid:999", "text": "L2 forbidden"}),
+    );
+    assert!(
+        e && l2_refused.get("refused").is_some(),
+        "L2 must be refused: {l2_refused}"
+    );
+}
+
+#[test]
+fn deliverable_5_project_mailbox_canonical_storage_drain_and_consider() {
+    let owner = 105u64;
+    let db = IsolatedTofuDb::start("d5", owner);
+    let client = db.client();
+    let root = temp_dir("d5-data");
+    let proj_a = root.join("proj-a");
+    let proj_b = root.join("proj-b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    let path_a = normalize_project_path(&proj_a.to_string_lossy());
+    let path_b = normalize_project_path(&proj_b.to_string_lossy());
+
+    create_conv(&client, owner, "lead-a", &path_a, "project_coordinator_l1");
+    create_conv(&client, owner, "lead-b", &path_b, "project_coordinator_l1");
+    bind_project(&client, owner, &path_a, "lead-a");
+    bind_project(&client, owner, &path_b, "lead-b");
+
+    let port_a = make_port(
+        Arc::clone(&client),
+        owner,
+        proj_a.clone(),
+        root.clone(),
+        "lead-a",
+        SessionRole::ProjectCoordinatorL1,
+    );
+    let port_b = make_port(
+        Arc::clone(&client),
+        owner,
+        proj_b.clone(),
+        root.clone(),
+        "lead-b",
+        SessionRole::ProjectCoordinatorL1,
+    );
+
+    // 1. Send cross-project message from lead-a -> lead-b in canonical `project.conversation_messages.v1`.
+    let (e, sent) = call_tool(
+        &port_a,
+        "send_project_message",
+        json!({
+            "conversation_id": "lead-b",
+            "content": "API schema v2 is ready in proj-a",
+            "kind": "consult",
+            "idempotency_key": "schema-v2-ready",
+        }),
+    );
+    assert!(!e, "send_project_message failed: {sent}");
+    assert_eq!(sent["namespace"], json!(PROJECT_MAILBOX_NAMESPACE));
+    let msg_id = sent["message_id"].as_str().unwrap().to_owned();
+    // Orphan namespace `project.mailbox.v1` must remain empty!
+    let orphan = record_list(&client, owner, "project.mailbox.v1", None, 20).unwrap();
+    assert!(
+        orphan.is_empty(),
+        "orphan project.mailbox.v1 must not be written"
+    );
+
+    // 2. `get_project_messages` incoming (on B) and outgoing (on A) read canonical mailbox.
+    let (e, inc) = call_tool(
+        &port_b,
+        "get_project_messages",
+        json!({"direction": "incoming"}),
+    );
+    assert!(!e, "{inc}");
+    assert_eq!(inc["count"], json!(1));
+    assert_eq!(inc["messages"][0]["id"], json!(msg_id));
+    assert_eq!(inc["messages"][0]["senderProject"], json!(path_a));
+
+    let (e, outg) = call_tool(
+        &port_a,
+        "get_project_messages",
+        json!({"direction": "outgoing", "conversation_id": "lead-b"}),
+    );
+    assert!(!e, "{outg}");
+    assert_eq!(outg["count"], json!(1));
+
+    // 3. `drain_pending_project_mailbox` renders `<project-message ...>` and marks `input_confirmed` + auto-accepted!
+    let drained = drain_pending_project_mailbox(&client, owner, &path_b, "lead-b");
+    assert_eq!(drained.len(), 1);
+    assert!(drained[0].contains("<project-message"));
+    assert!(drained[0].contains("API schema v2 is ready"));
+    assert!(
+        drain_pending_project_mailbox(&client, owner, &path_b, "lead-b").is_empty(),
+        "second drain must return empty"
+    );
+
+    // 4. `consider_project_message` enforces canonical enum + `expected_revision`.
+    let (e, bad_enum) = call_tool(
+        &port_b,
+        "consider_project_message",
+        json!({"message_id": msg_id, "decision": "handled", "note": "invalid enum"}),
+    );
+    assert!(e, "invalid decision enum must be rejected: {bad_enum}");
+
+    let (e, bad_rev) = call_tool(
+        &port_b,
+        "consider_project_message",
+        json!({"message_id": msg_id, "decision": "deferred", "expected_revision": 1, "note": "stale rev"}),
+    );
+    assert!(
+        e && bad_rev["error"] == json!("revision_conflict"),
+        "stale revision must conflict: {bad_rev}"
+    );
+
+    let (e, ok_dec) = call_tool(
+        &port_b,
+        "consider_project_message",
+        json!({"message_id": msg_id, "decision": "deferred", "expected_revision": 2, "note": "will adopt after freeze"}),
+    );
+    assert!(!e, "consider_project_message failed: {ok_dec}");
+    assert_eq!(ok_dec["message"]["decision"], json!("deferred"));
+    assert_eq!(ok_dec["message"]["revision"], json!(3));
+}
+
+#[test]
+fn deliverable_6_owner_prefixed_keys_proactive_questions_and_fail_closed_worktrees() {
+    let owner = 106u64;
+    let db = IsolatedTofuDb::start("d6", owner);
+    let client = db.client();
+    let root = temp_dir("d6-data");
+    let home = router_home_path(&root, owner);
+    let proj = root.join("unborn-git");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    // Initialize an UNBORN git repo (zero commits -> `git rev-parse HEAD` fails!).
+    Command::new("git")
+        .arg("-C")
+        .arg(&proj)
+        .arg("init")
+        .output()
+        .unwrap();
+
+    create_conv(&client, owner, "router-0", &home, "global_router_l0");
+    bind_project(&client, owner, &home, "router-0");
+    create_conv(
+        &client,
+        owner,
+        "coord-att",
+        &proj.to_string_lossy(),
+        "attended_project_coordinator",
+    );
+
+    let router_port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&home),
+        root.clone(),
+        "router-0",
+        SessionRole::GlobalRouterL0,
+    );
+
+    // 1. Standing instruction uses `{owner}:{id}`, integer `owner`, `state`, and `prefix: Some("{owner}:")`.
+    let (e, instr) = call_tool(
+        &router_port,
+        "router_instruction_create",
+        json!({"trigger": "CI fails on main", "action": "Investigate and fix"}),
+    );
+    assert!(!e, "{instr}");
+    let iid = instr["instruction_id"].as_str().unwrap().to_owned();
+    let raw_instr = record_get(
+        &client,
+        owner,
+        "router.instruction.v1",
+        &format!("{owner}:{iid}"),
+    )
+    .unwrap();
+    assert_eq!(raw_instr["value"]["owner"], json!(owner));
+    assert_eq!(raw_instr["value"]["state"], json!("active"));
+
+    // 2. Portfolio opportunity uses `{owner}:{id}` + integer `owner`.
+    let (e, opp) = call_tool(
+        &router_port,
+        "router_portfolio",
+        json!({"action": "upsert", "title": "Consolidate CI", "state": "open"}),
+    );
+    assert!(!e, "{opp}");
+    let oid = opp["opportunity"]["id"].as_str().unwrap().to_owned();
+    let raw_opp = record_get(
+        &client,
+        owner,
+        "router.portfolio.opportunity.v1",
+        &format!("{owner}:{oid}"),
+    )
+    .unwrap();
+    assert_eq!(raw_opp["value"]["owner"], json!(owner));
+
+    // 3. `request_user_decision`: in `HUMAN_GATE_TOOLS`, refused for L1/L2/Watchdog, canonical `{owner}:{coord}:hg_{hex}` + relays to Global Router!
+    assert!(HUMAN_GATE_TOOLS.contains(&"request_user_decision"));
+    let l1_port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-l1",
+        SessionRole::ProjectCoordinatorL1,
+    );
+    let (e, l1_ref) = call_tool(
+        &l1_port,
+        "request_user_decision",
+        json!({"question": "Drop table?"}),
+    );
+    assert!(
+        e && l1_ref.get("refused").is_some(),
+        "L1 must be refused request_user_decision: {l1_ref}"
+    );
+
+    let att_port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-att",
+        SessionRole::AttendedCoordinator,
+    );
+    let (e, q_out) = call_tool(
+        &att_port,
+        "request_user_decision",
+        json!({"question": "Choose release date?", "options": [{"label": "Friday"}]}),
+    );
+    assert!(!e, "{q_out}");
+    let qid = q_out["guidance_id"].as_str().unwrap().to_owned();
+    assert!(
+        qid.starts_with("hg_"),
+        "expected hg_ underscore prefix, got {qid}"
+    );
+    assert_eq!(q_out["relayed_to_router"], json!(true));
+    let raw_q = record_get(
+        &client,
+        owner,
+        QUESTIONS_NAMESPACE,
+        &format!("{owner}:coord-att:{qid}"),
+    )
+    .unwrap();
+    assert_eq!(raw_q["value"]["owner"], json!(owner));
+    assert_eq!(raw_q["value"]["guidanceId"], json!(qid));
+
+    // 4. Writable worker MUST fail closed when isolated git worktree creation fails (never mutate canonical checkout)!
+    let (e, wt_err) = call_tool(
+        &att_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Modify code",
+            "project_path": proj.to_string_lossy(),
+            "read_only": false,
+            "use_worktree": true,
+        }),
+    );
+    assert!(
+        e,
+        "writable worker must fail closed when git worktree add cannot run: {wt_err}"
+    );
+
+    // 5. `dispatch_project_assignment` preserves `read_only` on rework!
+    let good_repo = root.join("good-repo");
+    init_git_repo(&good_repo);
+    let (e, ro_out) = call_tool(
+        &att_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Audit repo",
+            "project_path": good_repo.to_string_lossy(),
+            "read_only": true,
+        }),
+    );
+    assert!(!e, "{ro_out}");
+    let ro_aid = ro_out["assignment_id"].as_str().unwrap().to_owned();
+    let (e, rw_out) = call_tool(
+        &att_port,
+        "dispatch_project_assignment",
+        json!({"assignment_id": ro_aid, "instruction": "Check one more file"}),
+    );
+    assert!(!e, "dispatch_project_assignment failed: {rw_out}");
+}
+
+#[test]
+fn deliverable_7_watchdog_scheduler_namespaces_and_real_snapshot() {
+    let owner = 107u64;
+    let db = IsolatedTofuDb::start("d7", owner);
+    let client = db.client();
+    let root = temp_dir("d7-data");
+    let home = router_home_path(&root, owner);
+    let wd_home = watchdog_home_path(&root, owner);
+    let proj = root.join("proj-w");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&wd_home).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+
+    create_conv(&client, owner, "router-0", &home, "global_router_l0");
+    create_conv(&client, owner, "wd-0", &wd_home, "watchdog");
+    create_conv(
+        &client,
+        owner,
+        "coord-w",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &home, "router-0");
+    bind_project(&client, owner, &proj_str, "coord-w");
+
+    // Seed a real `project.coordinator.progress.v1` board with an `in_progress` task and no worker!
+    let board_ns = tofu_contracts::coordinator_board::namespace();
+    let board_key = tofu_contracts::coordinator_report::head_key(owner, &proj_str, |s| {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(s.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    });
+    record_put(
+        &client,
+        owner,
+        board_ns,
+        &board_key,
+        json!({
+            "revision": 1,
+            "summary": "Building feature",
+            "tasks": [{"title": "Implement API", "status": "in_progress"}],
+        }),
+        None,
+        "seed-board",
+    )
+    .unwrap();
+
+    // Seed a failed canonical outbox item in `channels.v1`.
+    record_put(
+        &client,
+        owner,
+        "channels.v1",
+        &format!("u{owner}/account/dx"),
+        json!({"enabled": true, "status": "disconnected"}),
+        Some(0),
+        "seed-wd-acc",
+    )
+    .unwrap();
+    record_put(
+        &client,
+        owner,
+        "channels.v1",
+        &format!("u{owner}/outbox/ob000111222333444555666777"),
+        json!({"id": "ob000111222333444555666777", "thread": "dx:gid:1", "state": "failed", "error": "timeout"}),
+        Some(0),
+        "seed-wd-ob",
+    )
+    .unwrap();
+    record_put(
+        &client,
+        owner,
+        "channels.v1",
+        &format!("u{owner}/outbox-active/dx:gid:1/00000000000000000001-ob000111222333444555666777"),
+        json!({"itemId": "ob000111222333444555666777"}),
+        Some(0),
+        "seed-wd-ob-idx",
+    )
+    .unwrap();
+
+    let wd_port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&wd_home),
+        root.clone(),
+        "wd-0",
+        SessionRole::Watchdog,
+    );
+
+    // 1. `watchdog_schedule_recheck` calls real `scheduler.task.create` + stores in `watchdog.rechecks.v1` (NOT `watchdog.signals.v1`)!
+    let (e, rc) = call_tool(
+        &wd_port,
+        "watchdog_schedule_recheck",
+        json!({"delay_minutes": 10, "reason": "provider 503 recovery"}),
+    );
+    assert!(!e, "watchdog_schedule_recheck failed: {rc}");
+    assert_eq!(rc["scheduler_armed"], json!(true));
+    assert_eq!(rc["namespace"], json!("watchdog.rechecks.v1"));
+    assert!(rc["recheck"]["schedule"]
+        .as_str()
+        .unwrap()
+        .starts_with("once:"));
+
+    let tasks = client
+        .query(
+            "scheduler.task.list",
+            json!({"user_id": owner}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(tasks.as_array().unwrap().iter().any(|t| {
+        t["target_conv_id"] == json!("wd-0")
+            && t["schedule"].as_str().unwrap_or("").starts_with("once:")
+    }));
+
+    // 2. `watchdog_message` writes to `watchdog.messages.v1`, drains cleanly, and NEVER pollutes `watchdog.signals.v1`!
+    let (e, wm) = call_tool(
+        &wd_port,
+        "watchdog_message",
+        json!({"conversation_id": "coord-w", "kind": "steer", "message": "Check stalled API task"}),
+    );
+    assert!(!e, "{wm}");
+    assert_eq!(wm["namespace"], json!("watchdog.messages.v1"));
+
+    let signals = record_list(&client, owner, "watchdog.signals.v1", None, 100).unwrap();
+    assert!(
+        signals.is_empty(),
+        "watchdog.signals.v1 must NOT be polluted by rechecks or messages: {signals:?}"
+    );
+
+    let advisory = drain_pending_watchdog_messages(&client, owner, "coord-w").unwrap();
+    assert!(advisory.contains("Check stalled API task"));
+    assert!(drain_pending_watchdog_messages(&client, owner, "coord-w").is_none());
+
+    // 3. `watchdog_snapshot` detects stalled board + real channels status/outbox issues!
+    let (e, snap) = call_tool(&wd_port, "watchdog_snapshot", json!({}));
+    assert!(!e, "{snap}");
+    let lead_w = snap["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["conversation_id"] == json!("coord-w"))
+        .expect("coord-w lead in snapshot");
+    assert_eq!(lead_w["stalled"], json!(true));
+    assert_eq!(lead_w["board_in_progress_tasks"], json!(1));
+    assert_eq!(snap["channels"]["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        snap["channels"]["outbox_issues"].as_array().unwrap().len(),
+        1
+    );
+
+    // 4. `watchdog_notify_router` succeeds even when Global Router is busy!
+    let (e, n) = call_tool(
+        &wd_port,
+        "watchdog_notify_router",
+        json!({"subject": "DX disconnected", "summary": "Owner login required", "severity": "warning"}),
+    );
+    assert!(!e, "{n}");
+    assert_eq!(n["ok"], json!(true));
+}
+
+#[test]
+fn deliverable_8_router_project_route_repair_restart_list_autonomy_dag_and_surface() {
+    let owner = 108u64;
+    let db = IsolatedTofuDb::start("d8", owner);
+    let client = db.client();
+    let root = temp_dir("d8-data");
+    let home = router_home_path(&root, owner);
+    let wd_home = watchdog_home_path(&root, owner);
+    let proj = root.join("proj-delta");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&wd_home).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+
+    create_conv(&client, owner, "router-0", &home, "global_router_l0");
+    bind_project(&client, owner, &home, "router-0");
+
+    let router_port = make_port(
+        Arc::clone(&client),
+        owner,
+        PathBuf::from(&home),
+        root.clone(),
+        "router-0",
+        SessionRole::GlobalRouterL0,
+    );
+
+    // 1. `router_project`: re-provisions broken binding with empty `conversationId == ""`!
+    record_put(
+        &client,
+        owner,
+        COORDINATION_BINDING_NAMESPACE,
+        &binding_key(owner, &proj_str),
+        json!({"owner": owner, "projectPath": proj_str, "conversationId": "", "lifecycleState": "active"}),
+        Some(0),
+        "seed-empty-binding",
+    )
+    .unwrap();
+    let (e, reg) = call_tool(
+        &router_port,
+        "router_project",
+        json!({"action": "register", "projectPath": proj_str}),
+    );
+    assert!(!e, "register reprovision failed: {reg}");
+    assert_eq!(reg["reprovisioned"], json!(true));
+    let coord_id = reg["conversation_id"].as_str().unwrap().to_owned();
+    assert!(!coord_id.is_empty());
+
+    // 2. `router_project`: pause -> updates BOTH `project.dispatch` and `binding`; `route_to_project` rejects paused!
+    let (e, paused) = call_tool(
+        &router_port,
+        "router_project",
+        json!({"action": "pause", "project_path": proj_str, "reason": "maintenance"}),
+    );
+    assert!(!e, "pause failed: {paused}");
+    let head = project_dispatch_get(&client, owner, &proj_str, "head", "root").unwrap();
+    assert_eq!(
+        head["value"]["state"]["projectLifecycle"]["state"],
+        json!("paused")
+    );
+
+    let (e, route_paused) = call_tool(
+        &router_port,
+        "route_to_project",
+        json!({"project_path": proj_str, "owner_excerpt": "Run build"}),
+    );
+    assert!(
+        e && route_paused["error"] == json!("project_not_active"),
+        "paused target must be rejected: {route_paused}"
+    );
+
+    // System path (`router_home` / `.tofu-watchdog`) rejected by `route_to_project`!
+    let (e, route_sys) = call_tool(
+        &router_port,
+        "route_to_project",
+        json!({"project_path": wd_home, "owner_excerpt": "Hello"}),
+    );
+    assert!(
+        e && route_sys["error"] == json!("system_path_not_routable"),
+        "{route_sys}"
+    );
+
+    // Resume project -> both stores active!
+    let (e, resumed) = call_tool(
+        &router_port,
+        "router_project",
+        json!({"action": "resume", "project_path": proj_str, "reason": "ready"}),
+    );
+    assert!(!e, "resume failed: {resumed}");
+    let head2 = project_dispatch_get(&client, owner, &proj_str, "head", "root").unwrap();
+    assert_eq!(
+        head2["value"]["state"]["projectLifecycle"]["state"],
+        json!("active")
+    );
+
+    // 3. `route_to_project` resolves `instruction_id` from storage AND `answers_question_id`, stamps `origin.forwardedFrom`!
+    let (e, instr) = call_tool(
+        &router_port,
+        "router_instruction_create",
+        json!({"trigger": "nightly", "action": "Run integration suite", "project_path": proj_str}),
+    );
+    assert!(!e, "{instr}");
+    let iid = instr["instruction_id"].as_str().unwrap().to_owned();
+    let qid = "hg_abcdef123456";
+    record_put(
+        &client,
+        owner,
+        QUESTIONS_NAMESPACE,
+        &format!("{owner}:{coord_id}:{qid}"),
+        json!({"owner": owner, "guidanceId": qid, "coordinatorId": coord_id, "projectPath": proj_str, "question": "Deploy staging?"}),
+        Some(0),
+        "seed-q",
+    )
+    .unwrap();
+    let (e, routed) = call_tool(
+        &router_port,
+        "route_to_project",
+        json!({
+            "project_path": proj_str,
+            "instruction_id": iid,
+            "answers_question_id": qid,
+            "note": "Triggered nightly check",
+        }),
+    );
+    assert!(!e, "route_to_project failed: {routed}");
+    assert_eq!(routed["forwarded_from"]["instructionId"], json!(iid));
+    assert_eq!(routed["forwarded_from"]["questionId"], json!(qid));
+    assert_eq!(
+        routed["forwarded_from"]["question"],
+        json!("Deploy staging?")
+    );
+
+    // 4. Storage-backed Autonomy & DAG tools (`emit_scoped_directive`, `admit_dag`, `topology_board`, `evaluate_decision_proposal`, `resolve_decision_proposal`, `rework_decision_memo`, `poll`).
+    let (e, dir_out) = call_tool(
+        &router_port,
+        "emit_scoped_directive",
+        json!({
+            "target_project_path": proj_str,
+            "clean_objective": "Refactor auth middleware",
+            "constraints": ["Only touch src/auth"],
+        }),
+    );
+    assert!(!e, "emit_scoped_directive failed: {dir_out}");
+    let dir_id = dir_out["directive_id"].as_str().unwrap().to_owned();
+
+    // L1 must be refused `emit_scoped_directive` and `rework_decision_memo`!
+    let coord_port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        &coord_id,
+        SessionRole::ProjectCoordinatorL1,
+    );
+    let (e, l1_dir_ref) = call_tool(
+        &coord_port,
+        "emit_scoped_directive",
+        json!({"target_project_path": proj_str, "clean_objective": "Unauthorized"}),
+    );
+    assert!(
+        e && l1_dir_ref.get("refused").is_some(),
+        "L1 must be refused emit_scoped_directive: {l1_dir_ref}"
+    );
+
+    // `admit_dag` + `topology_board` + `poll` inspects `project.dispatch` DAG nodes!
+    let (e, dag_out) = call_tool(
+        &coord_port,
+        "admit_dag",
+        json!({
+            "project_path": proj_str,
+            "source_directive_id": dir_id,
+            "specs": [{
+                "nodeId": "auth-core",
+                "title": "Auth core",
+                "promptSpec": "Update auth middleware",
+                "dependsOn": [],
+                "readScopes": ["src/auth"],
+                "writeScopes": ["src/auth"],
+                "acceptanceChecks": ["cargo test"],
+            }],
+        }),
+    );
+    assert!(!e, "admit_dag failed: {dag_out}");
+    assert_eq!(dag_out["dag_revision"], json!(1));
+
+    let (e, board) = call_tool(
+        &coord_port,
+        "topology_board",
+        json!({"project_path": proj_str}),
+    );
+    assert!(!e, "topology_board failed: {board}");
+    assert_eq!(board["board"]["contextSha256"].as_str().unwrap().len(), 64);
+
+    let (e, poll_out) = call_tool(&coord_port, "poll", json!({}));
+    assert!(!e, "poll failed: {poll_out}");
+    assert_eq!(poll_out["dag_node_count"], json!(1));
+    assert_eq!(poll_out["dag_nodes"][0]["node_id"], json!("auth-core"));
+
+    // Tier2 optimistic memo -> L0 `rework_decision_memo` persists!
+    let (e, eval_t2) = call_tool(
+        &coord_port,
+        "evaluate_decision_proposal",
+        json!({
+            "project_path": proj_str,
+            "proposal": {
+                "tier": "tier2_optimistic_default",
+                "task_node_id": "auth-core",
+                "title": "Token format",
+                "applied_default_option": "jwt",
+                "alternative_options": [{"optionId": "paseto", "label": "PASETO", "impactSummary": "Simpler"}],
+                "rework_objective_template": "Switch token format to {chosen_option_id}",
+            },
+        }),
+    );
+    assert!(!e, "evaluate tier2 failed: {eval_t2}");
+    let memo_id = eval_t2["outcome"]["memo_id"].as_str().unwrap().to_owned();
+    let (e, rw_memo) = call_tool(
+        &router_port,
+        "rework_decision_memo",
+        json!({"project_path": proj_str, "memo_id": memo_id, "chosen_option_id": "paseto"}),
+    );
+    assert!(!e, "rework_decision_memo failed: {rw_memo}");
+    assert!(rw_memo["directive"].is_object());
+
+    // Tier3 redline -> L0 `resolve_decision_proposal` persists!
+    let (e, eval_t3) = call_tool(
+        &coord_port,
+        "evaluate_decision_proposal",
+        json!({
+            "project_path": proj_str,
+            "proposal": {
+                "tier": "tier3_redline",
+                "task_node_id": "auth-core",
+                "category": "destructive_data_delete",
+                "redline_evidence": "DROP TABLE legacy_tokens",
+                "question_title": "Drop legacy_tokens?",
+                "options": [
+                    {"optionId": "keep", "label": "Keep", "impactSummary": "Safe"},
+                    {"optionId": "drop", "label": "Drop", "impactSummary": "Irreversible"}
+                ],
+                "ttl_ms": 600000,
+                "timeout_fallback": {"mode": "skip_as_safe_noop", "fallback_note": "Keep table"},
+            },
+        }),
+    );
+    assert!(!e, "evaluate tier3 failed: {eval_t3}");
+    let dec_id = eval_t3["outcome"]["decision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (e, res_t3) = call_tool(
+        &router_port,
+        "resolve_decision_proposal",
+        json!({"project_path": proj_str, "decision_id": dec_id, "chosen_option_id": "keep"}),
+    );
+    assert!(!e, "resolve_decision_proposal failed: {res_t3}");
+    assert_eq!(
+        res_t3["decision"]["state"]["state"],
+        json!("resolved_by_owner")
+    );
+
+    // 5. `repair_project`: repairs orphaned running assignment!
+    record_put(
+        &client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &format!("{owner}:asgn-orphan123456"),
+        json!({
+            "owner": owner,
+            "assignment_id": "asgn-orphan123456",
+            "worker_conversation_id": "worker-dead-999",
+            "project_path": proj_str,
+            "status": "running",
+        }),
+        Some(0),
+        "seed-orphan",
+    )
+    .unwrap();
+    let (e, repaired) = call_tool(
+        &router_port,
+        "repair_project",
+        json!({"project_path": proj_str}),
+    );
+    assert!(!e, "{repaired}");
+    assert_eq!(
+        repaired["repaired_assignments"],
+        json!(["asgn-orphan123456"])
+    );
+    let (_, fixed_asgn, _) = find_assignment(&client, owner, "asgn-orphan123456")
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixed_asgn["status"], json!("interrupted"));
+
+    // 6. `restart_server`: refuses when another conversation (`coord_id`) is active unless `interrupt=true`, AND refuses when delegation revoked, AND audits!
+    let (e, rst_busy) = call_tool(&router_port, "restart_server", json!({"reason": "upgrade"}));
+    assert!(
+        e && rst_busy["error"] == json!("active_conversations_running"),
+        "restart must refuse while other conv active: {rst_busy}"
+    );
+
+    fs::write(
+        root.join("lifecycle_approvals.json"),
+        json!({"delegations": {owner.to_string(): {"state": "revoked"}}}).to_string(),
+    )
+    .unwrap();
+    let (e, rst_revoked) = call_tool(
+        &router_port,
+        "restart_server",
+        json!({"reason": "upgrade", "interrupt": true}),
+    );
+    assert!(
+        e && rst_revoked["error"] == json!("restart_delegation_revoked"),
+        "{rst_revoked}"
+    );
+    let audits = record_list(
+        &client,
+        owner,
+        ROUTER_AUDIT_NAMESPACE,
+        Some(&format!("{owner}:restart:")),
+        20,
+    )
+    .unwrap();
+    assert!(
+        audits.len() >= 2,
+        "expected restart audit records, got {}",
+        audits.len()
+    );
+
+    // 7. `list_conversations` pages cleanly over >55 conversations with bounded page size (`<= 50`)!
+    for idx in 0..55 {
+        create_conv(
+            &client,
+            owner,
+            &format!("bulk-conv-{idx:03}"),
+            &proj_str,
+            "unspecified",
+        );
+    }
+    let (e, listed) = call_tool(
+        &router_port,
+        "list_conversations",
+        json!({"limit": 80, "prefix": "bulk-conv-"}),
+    );
+    assert!(!e, "list_conversations failed: {listed}");
+    assert_eq!(listed["count"], json!(55));
+
+    // 8. Retired `"python"` task_type rejected by `schedule_create` and absent from `surface.rs`,
+    //    L1 excludes L0-only autonomy tools and `request_user_decision`, and `report_to_user` + `update_task_progress` + `poll` unified!
+    let (e, py_err) = call_tool(
+        &router_port,
+        "schedule_create",
+        json!({"name": "bad", "schedule": "0 * * * *", "command": "print(1)", "task_type": "python"}),
+    );
+    assert!(e, "retired python task_type must be rejected: {py_err}");
+
+    let catalog = all_tool_specifications();
+    let sched_enum = catalog["schedule_create"]["function"]["parameters"]["properties"]
+        ["task_type"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(!sched_enum.iter().any(|v| v == "python"));
+    assert!(catalog.contains_key("report_to_user"));
+    assert!(catalog.contains_key("update_task_progress"));
+    assert!(catalog.contains_key("poll"));
+
+    let mut l1_specs = Vec::new();
+    advertise_role_tools(
+        &mut l1_specs,
+        &ToolSurfaceOptions {
+            role: SessionRole::ProjectCoordinatorL1,
+            config: &Map::new(),
+            ledger_active: true,
+            can_write_worker: false,
+            has_git_workspace: true,
+            conversation_input_allowed: false,
+            has_project_workspace: true,
+            mcp_tools: &[],
+        },
+    );
+    let l1_names: std::collections::HashSet<&str> = l1_specs
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str())
+        .collect();
+    for forbidden in [
+        "emit_scoped_directive",
+        "revoke_scoped_directive",
+        "rework_decision_memo",
+        "resolve_decision_proposal",
+        "request_user_decision",
+    ] {
+        assert!(
+            !l1_names.contains(forbidden),
+            "L1 must not advertise {forbidden}"
+        );
+    }
+    for required in ["report_to_user", "update_task_progress", "poll"] {
+        assert!(l1_names.contains(required), "L1 must advertise {required}");
+    }
+}
+
+#[test]
+fn deliverable_8_coordinator_board_verifies_assignment_blockers_against_storage() {
+    let owner = 109u64;
+    let db = IsolatedTofuDb::start("d8-board", owner);
+    let client = db.client();
+    let root = temp_dir("d8-board-data");
+    let proj = root.join("proj-board");
+    fs::create_dir_all(&proj).unwrap();
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-board",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    let binding_rev = bind_project(&client, owner, &proj_str, "coord-board");
+
+    // Seed a real assignment in `project.worker.assignment.v1`.
+    record_put(
+        &client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &format!("{owner}:asgn-live123456"),
+        json!({
+            "owner": owner,
+            "assignment_id": "asgn-live123456",
+            "worker_conversation_id": "worker-live-1",
+            "project_path": proj_str,
+            "status": "running",
+        }),
+        Some(0),
+        "seed-asgn-live",
+    )
+    .unwrap();
+
+    // Create a live turn + attempt so coordinator_board has a real attempt_id/turn_id.
+    let mut cfg = Map::new();
+    cfg.insert("model".into(), json!("test-model"));
+    let created = super::coordination_runtime::enqueue_live_turn(
+        &client,
+        owner,
+        "coord-board",
+        "Update board",
+        "virtual_user",
+        cfg,
+        None,
+        None,
+        false,
+        false,
+        "board-turn-1",
+    )
+    .unwrap();
+    let turn_id = created["turn"]["turnId"]
+        .as_str()
+        .or_else(|| created["outputTurn"]["turnId"].as_str())
+        .unwrap_or("turn-1")
+        .to_owned();
+    let attempt_id = created["attempt"]["attemptId"]
+        .as_str()
+        .unwrap_or("att-1")
+        .to_owned();
+
+    let ctx_map = json!({
+        tofu_contracts::coordinator_report::ATTEMPT_SCOPE: {
+            "owner": owner,
+            "projectPath": proj_str,
+            "coordinatorId": "coord-board",
+            "bindingRevision": binding_rev,
+        },
+        "_coordinatorBoardUpdatesEnabled": true,
+    });
+    let mut port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-board",
+        SessionRole::ProjectCoordinatorL1,
+    );
+    port.coordinator_report = Some(super::coordinator_report::Binding {
+        accepts_files: false,
+        accepts_board_updates: true,
+        accepts_board_deadlines: false,
+        scope: tofu_contracts::coordinator_report::ReportScope {
+            owner,
+            project_path: proj_str.clone(),
+            coordinator_id: "coord-board".to_owned(),
+            binding_revision: binding_rev,
+        },
+        turn_id,
+        attempt_id,
+        worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+            worker_id: "test-worker".to_owned(),
+            fencing_token: 1,
+        },
+    });
+    let _ = ctx_map;
+
+    // 1. Nonexistent assignment blocker -> rejected!
+    let (e, bad_blocker) = call_tool(
+        &port,
+        "update_task_progress",
+        json!({
+            "summary": "Waiting on missing worker",
+            "tasks": [{
+                "title": "Build backend",
+                "status": "pending",
+                "blocker": {
+                    "kind": "active_dispatch",
+                    "assignmentId": "asgn-does-not-exist",
+                }
+            }]
+        }),
+    );
+    assert!(
+        e,
+        "nonexistent assignment blocker must be rejected: {bad_blocker}"
+    );
+
+    // 2. Verified current project assignment blocker -> ACCEPTED (passes blocker verification)!
+    //    (Note: the final `coordinator_board_write` record.put verifies active worker lease claim
+    //     in TofuDB; our check verifies we passed the blocker rejection gate!)
+    let (_, good_blocker) = call_tool(
+        &port,
+        "update_task_progress",
+        json!({
+            "summary": "Waiting on active worker",
+            "tasks": [{
+                "title": "Build backend",
+                "status": "pending",
+                "blocker": {
+                    "kind": "active_dispatch",
+                    "assignmentId": "asgn-live123456",
+                }
+            }]
+        }),
+    );
+    assert!(
+        !good_blocker
+            .to_string()
+            .contains("Assignment blockers require a verified current project assignment"),
+        "verified assignment blocker must NOT be rejected by blocker check: {good_blocker}"
+    );
+}

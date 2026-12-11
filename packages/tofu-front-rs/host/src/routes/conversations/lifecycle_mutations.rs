@@ -171,15 +171,16 @@ pub(super) async fn conversation_has_active_worker_job(
 /// abort is best-effort: the durable delete still proceeds if the task already
 /// settled.
 async fn abort_active_conversation_jobs(routes: &NativeRoutes, owner_id: i64, conv_id: &str) {
-    let Some(port) = routes.task_execution() else {
-        return;
-    };
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
+    payload.insert(
+        "task_kinds".to_owned(),
+        json!([CONVERSATION_TASK_KIND, "conversation-plan"]),
+    );
     let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await else {
         return;
     };
+    let now_ms = crate::routes::now_millis();
     for row in rows.iter().filter_map(Value::as_object) {
         let same_conversation = row
             .get("conversationId")
@@ -194,7 +195,26 @@ async fn abort_active_conversation_jobs(routes: &NativeRoutes, owner_id: i64, co
             .or_else(|| row.get("task_id"))
             .and_then(Value::as_str)
         {
-            let _ = port.abort_task(owner_id, task_id);
+            let cancel_payload = Map::from_iter([
+                ("task_id".to_owned(), Value::String(task_id.to_owned())),
+                ("user_id".to_owned(), Value::from(owner_id)),
+                ("now_ms".to_owned(), Value::from(now_ms)),
+                (
+                    "reason".to_owned(),
+                    Value::String("conversation_deleted".to_owned()),
+                ),
+            ]);
+            let cmd_id = format!("conv-delete-cancel:{owner_id}:{task_id}:{now_ms}");
+            let _ = routes
+                .command("worker_job.request_cancel", cancel_payload, Some(cmd_id))
+                .await;
+            if let Some(port) = routes.task_execution().cloned() {
+                let task_id_owned = task_id.to_owned();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = port.abort_task(owner_id, &task_id_owned);
+                })
+                .await;
+            }
         }
     }
 }

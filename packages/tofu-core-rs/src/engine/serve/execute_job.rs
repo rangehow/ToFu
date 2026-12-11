@@ -100,7 +100,12 @@ fn execute_coordinator_deadline_job(ctx: &ServeContext, task_id: &str, claim: &W
     }
 }
 
-fn execute_router_report_notice_job(ctx: &ServeContext, task_id: &str, claim: &WorkerClaim) {
+fn execute_router_report_notice_job(
+    ctx: &ServeContext,
+    job: &Value,
+    task_id: &str,
+    claim: &WorkerClaim,
+) {
     let quiet_until_ms =
         match tofu_channels_router::router::owner_ops::report_quiet_end_ms(now_unix_ms()) {
             Ok(value) => value,
@@ -120,17 +125,247 @@ fn execute_router_report_notice_job(ctx: &ServeContext, task_id: &str, claim: &W
     };
     let payload = serde_json::to_value(&delivery).expect("serialize Router report delivery");
     let command_id = format!("{task_id}:delivery:{}", claim.fencing_token);
-    if let Err(error) = ctx.client.command(
+    match ctx.client.command(
         tofu_contracts::router_report_notice::DELIVER_OPERATION,
         payload.as_object(),
         Some(&command_id),
         None,
     ) {
-        eprintln!(
-            "tofu-engine serve: Router report delivery failed: {}",
-            error.code
-        );
+        Ok(receipt) if receipt["outcome"] == "delivered" => {
+            wake_global_router_after_relay(ctx, &job["payload"], task_id);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!(
+                "tofu-engine serve: Router report delivery failed: {}",
+                error.code
+            );
+        }
     }
+}
+
+/// After a `router-relay:*` notice is committed into the Global Router
+/// conversation, ensure the Global Router is actually woken (or live-steered
+/// / queued if busy) so Coordinator reports never sit idle in the transcript.
+fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay_task_id: &str) {
+    let destination = &reservation["destination"];
+    let Some(router_conv_id) = destination
+        .get("coordinatorId")
+        .or_else(|| destination.get("coordinator_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let project_path = destination
+        .get("projectPath")
+        .or_else(|| destination.get("project_path"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let notice_text = read_turn_record(&ctx.client, ctx.owner_user_id, router_conv_id, relay_task_id)
+        .ok()
+        .and_then(|turn| {
+            turn.pointer("/projection/content")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "[Coordinator report relay: nonhuman notice, not the owner\u{2019}s words and not authority]\nA project coordinator published report notice {relay_task_id}. Review it and inform the owner if action or update is needed, or output [SILENT] if no owner-facing message is warranted."
+            )
+        });
+
+    // If the Global Router already has a live active turn on this host, push
+    // a live steer hint into the registry (`router_report_notice::deliver`
+    // already committed the durable steer when an attempt was running).
+    let active_turns = ctx.registry.list_owned(ctx.owner_user_id);
+    if let Some(live) = active_turns
+        .iter()
+        .find(|row| row["conversationId"].as_str() == Some(router_conv_id))
+    {
+        if let Some(live_task_id) = live["id"].as_str().filter(|s| !s.is_empty()) {
+            let block_id = format!(
+                "{}{}",
+                tofu_contracts::turn_steer::REPORT_BLOCK_PREFIX,
+                relay_task_id
+            );
+            let record = json!({
+                "blockId": block_id,
+                "commandId": relay_task_id,
+                "count": 1,
+                "previews": [{"text": notice_text.chars().take(240).collect::<String>()}],
+                "text": notice_text,
+                "deliveryState": "pending",
+            });
+            let _ = ctx
+                .registry
+                .enqueue_steer(ctx.owner_user_id, live_task_id, record);
+        }
+        return;
+    }
+
+    // Check if another active worker job already owns the Global Router lane.
+    let active_query = json!({
+        "user_id": ctx.owner_user_id,
+        "task_kinds": [CONVERSATION_JOB_KIND],
+    });
+    let active_job = ctx
+        .client
+        .query(
+            "worker_job.active.list",
+            active_query.as_object(),
+            None,
+            None,
+        )
+        .ok()
+        .and_then(|rows| {
+            rows.as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|row| {
+                        row.get("conversationId")
+                            .or_else(|| row.get("convId"))
+                            .and_then(Value::as_str)
+                            == Some(router_conv_id)
+                    })
+                    .cloned()
+            })
+        });
+
+    // Read the Global Router conversation settings to obtain its model and config.
+    let conv_doc = ctx
+        .client
+        .query(
+            "conversation.get",
+            json!({
+                "user_id": ctx.owner_user_id,
+                "conv_id": router_conv_id,
+                "include_messages": false,
+                "derive_messages": false,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .ok()
+        .unwrap_or(Value::Null);
+    let settings = conv_doc
+        .get("settings")
+        .or_else(|| conv_doc.pointer("/metadata/settings"))
+        .and_then(Value::as_object);
+    let model = settings
+        .and_then(|s| s.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let Some(model) = model else {
+        return;
+    };
+    let fallback_model = settings
+        .and_then(|s| s.get("fallbackModel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut wake_config = Map::new();
+    wake_config.insert("model".into(), json!(model));
+    if let Some(fb) = fallback_model {
+        wake_config.insert("fallbackModel".into(), json!(fb));
+    }
+    wake_config.insert("sessionRole".into(), json!("global_router_l0"));
+    wake_config.insert("dagCoordinatorWake".into(), json!(true));
+    if !project_path.is_empty() {
+        wake_config.insert("projectPath".into(), json!(project_path));
+        wake_config.insert("workspace".into(), json!(project_path));
+    }
+
+    let wake_cmd = format!("router-relay-wake:{relay_task_id}");
+    let now_ms = now_unix_ms();
+    if active_job.is_none() {
+        let pair_payload = json!({
+            "conversation_id": router_conv_id,
+            "user_id": ctx.owner_user_id,
+            "command_id": wake_cmd,
+            "lane_id": "main",
+            "actor": "assistant",
+            "kind": "reply",
+            "input_actor": "virtual_user",
+            "input_kind": "notice",
+            "dispatch_worker": true,
+            "dispatch_mode": "conversation_executor",
+            "require_lane_idle": true,
+            "reject_if_human_queued": false,
+            "input_projection": {
+                "role": "user",
+                "content": notice_text,
+                "timestamp": now_ms,
+                "_msgId": wake_cmd,
+                "_isVirtualUser": true,
+                "origin": {
+                    "initiator": "peer",
+                    "sourceTurnId": relay_task_id,
+                },
+            },
+            "config": Value::Object(wake_config.clone()),
+        });
+        match ctx.client.command(
+            "turn.create_pair",
+            pair_payload.as_object(),
+            Some(&wake_cmd),
+            None,
+        ) {
+            Ok(_) => {
+                if let Some(hook) = &ctx.wake_hook {
+                    hook();
+                }
+                return;
+            }
+            Err(err) if err.code == "turn_in_progress" => {}
+            Err(err) => {
+                eprintln!(
+                    "tofu-engine serve: failed waking Global Router for {relay_task_id}: {}: {}",
+                    err.code, err.message
+                );
+                return;
+            }
+        }
+    }
+
+    // Target lane is busy: fall back cleanly to durable queue so the notice is
+    // processed automatically when the running turn settles.
+    let queue_id = format!(
+        "relay-q-{}",
+        &format!("{:x}", Sha256::digest(wake_cmd.as_bytes()))[..32]
+    );
+    let enqueue_payload = json!({
+        "user_id": ctx.owner_user_id,
+        "conv_id": router_conv_id,
+        "queue_id": queue_id,
+        "kind": "peer_msg",
+        "priority": 100,
+        "message": {
+            "role": "user",
+            "content": notice_text,
+            "text": notice_text,
+            "timestamp": now_ms,
+            "_msgId": wake_cmd,
+            "_isVirtualUser": true,
+            "origin": {
+                "initiator": "peer",
+                "sourceTurnId": relay_task_id,
+            },
+        },
+        "config": Value::Object(wake_config),
+        "created_at_ms": now_ms,
+    });
+    let _ = ctx.client.command(
+        "queue.enqueue",
+        enqueue_payload.as_object(),
+        Some(&format!("relay-enqueue:{queue_id}")),
+        None,
+    );
 }
 
 fn dispatch_specialized_job(
@@ -172,7 +407,7 @@ fn dispatch_specialized_job(
         return true;
     }
     if job["taskKind"] == tofu_contracts::router_report_notice::JOB_KIND {
-        execute_router_report_notice_job(ctx, task_id, claim);
+        execute_router_report_notice_job(ctx, job, task_id, claim);
         return true;
     }
     if job["taskKind"]
@@ -786,6 +1021,23 @@ fn execute_conversation_attempt(
                         &ctx.data_root,
                     );
                 }
+                let external_role = super::super::tools::SessionRole::resolve_from_config(
+                    &attempt_config,
+                    Some(&ctx.data_root),
+                    ctx.owner_user_id,
+                );
+                settle_channel_outbox_delivery(
+                    ctx,
+                    conversation_id,
+                    turn_id,
+                    attempt_id,
+                    external_role,
+                    &attempt_config,
+                    status,
+                    &content,
+                    error["message"].as_str().or_else(|| error["code"].as_str()),
+                );
+                drain_next_queued_turn(ctx, conversation_id, &attempt_config);
             }
             Err(error) => {
                 eprintln!("tofu-engine serve: external runtime settlement could not be recorded for {attempt_id}: {}", error.code);
@@ -918,6 +1170,53 @@ fn execute_conversation_attempt(
             })
             .filter(|scope| {
                 scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id
+            })
+            .or_else(|| {
+                if attempt_config.get("dagCoordinatorWake") != Some(&Value::Bool(true)) {
+                    return None;
+                }
+                let project = attempt_config
+                    .get("projectPath")
+                    .or_else(|| attempt_config.get("workspace"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())?;
+                let norm = project.trim_end_matches('/');
+                let digest = format!("{:x}", Sha256::digest(norm.as_bytes()));
+                let key = format!("{}:{digest}", ctx.owner_user_id);
+                let row = ctx
+                    .client
+                    .query(
+                        "record.get",
+                        json!({
+                            "namespace": "project.coordination.binding.v1",
+                            "user_id": ctx.owner_user_id,
+                            "key": key,
+                        })
+                        .as_object(),
+                        None,
+                        None,
+                    )
+                    .ok()?;
+                let version = row
+                    .get("version")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)?;
+                let val = row.get("value")?;
+                if val["conversationId"].as_str() != Some(conversation_id) {
+                    return None;
+                }
+                let project_path = val["projectPath"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(norm)
+                    .to_owned();
+                Some(tofu_contracts::coordinator_report::ReportScope {
+                    owner: ctx.owner_user_id,
+                    project_path,
+                    coordinator_id: conversation_id.to_owned(),
+                    binding_revision: version,
+                })
             })
             .map(|scope| super::super::tools::coordinator_report::Binding {
                 accepts_files: false,
@@ -1715,6 +2014,9 @@ fn execute_conversation_attempt(
     .with_data_root(ctx.data_root.clone())
     .with_disabled_tools(disabled_tools.clone())
     .with_workspace_roots(extra_workspace_roots, read_only_roots);
+    if let Some(ref wake) = ctx.channel_outbox_wake {
+        tools = tools.with_channel_outbox_wake(Arc::clone(wake));
+    }
     if let Some(ref proj) = lifecycle_projection {
         tools = tools.with_lifecycle_projection(proj, &initial_disclosed_tools);
     }
@@ -1945,8 +2247,7 @@ fn execute_conversation_attempt(
         super::super::tools::SessionRole::AttendedCoordinator
             | super::super::tools::SessionRole::ProjectCoordinatorL1
             | super::super::tools::SessionRole::GlobalRouterL0
-    ) || attempt_config.get("dagCoordinatorWake")
-        == Some(&Value::Bool(true));
+    );
 
     // The ledger is an append-only transcript: it cannot rewind to an edited
     // submitted Turn or clobber checkpoint-adopted guidance/tool rounds.
@@ -1992,8 +2293,17 @@ fn execute_conversation_attempt(
         let compaction_handle = ctx
             .build_compaction_summarizer(&attempt_config, &provider, &model, task_id)
             .map(|summarizer| {
-                ctx.shared_compaction_pool()
-                    .scoped_handle(summarizer, None, ledger_cfg)
+                let handle = ctx
+                    .shared_compaction_pool()
+                    .scoped_handle(summarizer, None, ledger_cfg);
+                if require_action_on_open_work
+                    && has_project_workspace
+                    && workspace_preview.is_dir()
+                {
+                    handle.with_project_memory(workspace_preview.clone())
+                } else {
+                    handle
+                }
             });
         Some((ledger_port, compaction_handle))
     } else {
@@ -2075,7 +2385,10 @@ fn execute_conversation_attempt(
                         created_at_ms: now_unix_ms(),
                     },
                     projection,
-                    Arc::new(NoopRequeue),
+                    Arc::new(StorageQueueSteerRequeue::new(
+                        Arc::clone(&ctx.client),
+                        Value::Object(attempt_config.clone()),
+                    )),
                 ) {
                     Err(err) => Err((err.code, err.message)),
                     Ok(base_store) => {
@@ -2264,6 +2577,17 @@ fn execute_conversation_attempt(
                             && !staged_automation_agent
                             && session_role != super::super::tools::SessionRole::Watchdog
                         {
+                            if require_action_on_open_work {
+                                if let Some(ws) = workspace_opt {
+                                    super::super::ledger_runtime::bootstrap_online_coordinator_memory(
+                                        &ctx.client,
+                                        ctx.owner_user_id,
+                                        conversation_id,
+                                        frame_id,
+                                        ws,
+                                    );
+                                }
+                            }
                             if let Some(stable_ctx) =
                                 super::super::memory_index::build_stable_turn1_context(
                                     Some(&ctx.data_root),
@@ -2350,6 +2674,16 @@ fn execute_conversation_attempt(
                             {
                                 tail_notes.push(wd_advisory);
                             }
+                            if let Some(ws) = workspace_opt.and_then(|p| p.to_str()) {
+                                let mailbox_blocks =
+                                    super::super::tools::coordination_runtime::drain_pending_project_mailbox(
+                                        &ctx.client,
+                                        ctx.owner_user_id,
+                                        ws,
+                                        conversation_id,
+                                    );
+                                tail_notes.extend(mailbox_blocks);
+                            }
                             if !tail_notes.is_empty() {
                                 let mut note_msg =
                                     Message::text(Role::User, tail_notes.join("\n\n"));
@@ -2383,7 +2717,10 @@ fn execute_conversation_attempt(
                                 created_at_ms: now_unix_ms(),
                             },
                             projection,
-                            Arc::new(NoopRequeue),
+                            Arc::new(StorageQueueSteerRequeue::new(
+                                Arc::clone(&ctx.client),
+                                Value::Object(attempt_config.clone()),
+                            )),
                         ) {
                             Err(err) => Err((err.code, err.message)),
                             Ok(base_store) => {
@@ -2524,7 +2861,7 @@ fn execute_conversation_attempt(
             let cancelled = (cancel.is_cancelled()
                 && cancel.reason().as_deref() != Some(attended_deadline::EXCEEDED))
                 || session_outcome.finish_reason.as_deref() == Some("aborted");
-            let terminal_status = if !session_outcome.terminal_committed {
+            let mut terminal_status = if !session_outcome.terminal_committed {
                 "failed"
             } else if cancelled {
                 "cancelled"
@@ -2533,7 +2870,7 @@ fn execute_conversation_attempt(
             } else {
                 "succeeded"
             };
-            let error_obj = if let Some(ref kind) = session_outcome.error_kind {
+            let mut error_obj = if let Some(ref kind) = session_outcome.error_kind {
                 let bounded_detail: String = session_outcome
                     .error_detail
                     .as_deref()
@@ -2577,6 +2914,45 @@ fn execute_conversation_attempt(
             } else {
                 json!({})
             };
+            if terminal_status == "succeeded"
+                && attempt_config
+                    .get("dagNodeId")
+                    .and_then(Value::as_str)
+                    .is_some()
+                && attempt_config
+                    .get("writeScopes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|scopes| !scopes.is_empty())
+            {
+                match persist_dag_worker_checkpoint(
+                    ctx,
+                    conversation_id,
+                    turn_id,
+                    attempt_id,
+                    &attempt_config,
+                ) {
+                    Ok(_) => {}
+                    Err(checkpoint_err) => {
+                        eprintln!(
+                            "tofu-engine serve: DAG worker scoped checkpoint failed for {conversation_id}: {checkpoint_err}"
+                        );
+                        record_dag_worker_checkpoint_failure(
+                            ctx,
+                            conversation_id,
+                            turn_id,
+                            attempt_id,
+                            &checkpoint_err,
+                        );
+                        terminal_status = "failed";
+                        error_obj = json!({
+                            "code": "dag_checkpoint_failed",
+                            "kind": "dag_checkpoint_failed",
+                            "message": checkpoint_err,
+                            "detail": checkpoint_err,
+                        });
+                    }
+                }
+            }
             ctx.registry.set_status(task_id, terminal_status);
             if terminal_status == "failed"
                 && session_role != super::super::tools::SessionRole::Watchdog
@@ -2609,9 +2985,15 @@ fn execute_conversation_attempt(
             if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED)
                 || session_outcome.error_kind.as_deref() == Some("budget_exceeded")
             {
-                finish_budget_worker_job(ctx, task_id, &claim, terminal_status, error_obj);
+                finish_budget_worker_job(ctx, task_id, &claim, terminal_status, error_obj.clone());
             } else {
-                finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
+                finish_worker_job(
+                    &ctx.client,
+                    task_id,
+                    &claim,
+                    terminal_status,
+                    error_obj.clone(),
+                );
             }
             if let Some(marker) = scheduled_retirement {
                 marker.retire(&ctx.client);
@@ -2635,6 +3017,19 @@ fn execute_conversation_attempt(
                     &ctx.data_root,
                 );
             }
+            settle_channel_outbox_delivery(
+                ctx,
+                conversation_id,
+                turn_id,
+                attempt_id,
+                session_role,
+                &attempt_config,
+                terminal_status,
+                &session_outcome.content,
+                error_obj["detail"]
+                    .as_str()
+                    .or_else(|| error_obj["message"].as_str()),
+            );
         }
         Err((code, detail)) => {
             eprintln!("tofu-engine serve: attempt {attempt_id} refused/failed: {code}: {detail}");
@@ -2654,6 +3049,17 @@ fn execute_conversation_attempt(
                     &ctx.data_root,
                 );
             }
+            settle_channel_outbox_delivery(
+                ctx,
+                conversation_id,
+                turn_id,
+                attempt_id,
+                session_role,
+                &attempt_config,
+                "failed",
+                "",
+                Some(&detail),
+            );
         }
     }
     if !conversation_id.is_empty() {
@@ -2685,6 +3091,836 @@ fn execute_conversation_attempt(
         &ctx.shutdown,
         Some(conversation_id),
     );
+    if !conversation_id.is_empty() && !ctx.shutdown.load(Ordering::SeqCst) {
+        drain_next_queued_turn(ctx, conversation_id, &attempt_config);
+    }
+}
+
+/// Commit a scoped checkpoint for a writable DAG worker and persist its
+/// `checkpointSha` onto both the turn projection and a durable receipt record so
+/// server restarts never lose the checkpoint proof.
+fn persist_dag_worker_checkpoint(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    attempt_config: &Map<String, Value>,
+) -> Result<String, String> {
+    let checkout = attempt_config
+        .get("workspace")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing DAG worker workspace".to_owned())?;
+    let base = attempt_config
+        .get("dagWorktreeBase")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing DAG worker worktree base".to_owned())?;
+    let scopes: Vec<&str> = attempt_config
+        .get("writeScopes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Missing DAG worker write scopes".to_owned())?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()
+        .ok_or_else(|| "Invalid DAG worker write scopes".to_owned())?;
+    let checkpoint_sha =
+        tofu_project::git_lanes_engine::lanes_scoped_checkpoint(checkout, base, &scopes)
+            .map_err(|err| err.to_string())?;
+
+    // Stamp `checkpointSha` onto the turn projection so `turn.sync.page`
+    // immediately surfaces it to `durable_worker_probe`.
+    if let Ok(turn) = read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id) {
+        if let Some(rev) = turn.get("projectionRevision").and_then(Value::as_u64) {
+            let mut proj = turn
+                .get("projection")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            proj.insert("checkpointSha".into(), json!(checkpoint_sha));
+            let update_payload = json!({
+                "conversation_id": conversation_id,
+                "user_id": ctx.owner_user_id,
+                "turn_id": turn_id,
+                "expected_projection_revision": rev,
+                "projection": Value::Object(proj),
+                "preserve_activity": true,
+            });
+            let _ = ctx.client.command(
+                "turn.projection.update",
+                update_payload.as_object(),
+                Some(&format!("dag-checkpoint-proj:{attempt_id}")),
+                None,
+            );
+        }
+    }
+
+    // Persist a dedicated durable checkpoint receipt record as an additional
+    // restart-proof source of truth.
+    let receipt_key = format!("u{}:{conversation_id}", ctx.owner_user_id);
+    let existing_ver = ctx
+        .client
+        .query(
+            "record.get",
+            json!({
+                "namespace": "dag.worker_checkpoint.v1",
+                "user_id": ctx.owner_user_id,
+                "key": receipt_key,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .ok()
+        .and_then(|r| r.get("version").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let receipt_payload = json!({
+        "namespace": "dag.worker_checkpoint.v1",
+        "user_id": ctx.owner_user_id,
+        "key": receipt_key,
+        "expected_version": existing_ver,
+        "value": {
+            "checkpointSha": checkpoint_sha,
+            "turnId": turn_id,
+            "attemptId": attempt_id,
+            "workspace": checkout,
+            "baseSha": base,
+            "nodeId": attempt_config.get("dagNodeId").cloned().unwrap_or(Value::Null),
+            "dagRevision": attempt_config.get("dagRevision").cloned().unwrap_or(Value::Null),
+            "recordedAtMs": now_unix_ms(),
+        },
+    });
+    let _ = ctx.client.command(
+        "record.put",
+        receipt_payload.as_object(),
+        Some(&format!("dag-checkpoint-rec:{attempt_id}")),
+        None,
+    );
+    Ok(checkpoint_sha)
+}
+
+fn record_dag_worker_checkpoint_failure(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    error: &str,
+) {
+    let receipt_key = format!("u{}:{conversation_id}", ctx.owner_user_id);
+    let existing_ver = ctx
+        .client
+        .query(
+            "record.get",
+            json!({
+                "namespace": "dag.worker_checkpoint.v1",
+                "user_id": ctx.owner_user_id,
+                "key": receipt_key,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .ok()
+        .and_then(|r| r.get("version").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let payload = json!({
+        "namespace": "dag.worker_checkpoint.v1",
+        "user_id": ctx.owner_user_id,
+        "key": receipt_key,
+        "expected_version": existing_ver,
+        "value": {
+            "checkpointError": error,
+            "turnId": turn_id,
+            "attemptId": attempt_id,
+            "recordedAtMs": now_unix_ms(),
+        },
+    });
+    let _ = ctx.client.command(
+        "record.put",
+        payload.as_object(),
+        Some(&format!("dag-checkpoint-err:{attempt_id}")),
+        None,
+    );
+}
+
+/// On terminal settlement of a channel-originated turn or a failed nonhuman
+/// notice turn on the Global Router (docs/CHANNELS.md C5), enqueue the canonical
+/// `channels.v1` outbox record + active index and wake the channel executor.
+#[allow(clippy::too_many_arguments)]
+fn settle_channel_outbox_delivery(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    session_role: super::super::tools::SessionRole,
+    attempt_config: &Map<String, Value>,
+    terminal_status: &str,
+    raw_content: &str,
+    error_detail: Option<&str>,
+) {
+    if conversation_id.is_empty() || turn_id.is_empty() {
+        return;
+    }
+    let turn = read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+        .ok()
+        .unwrap_or(Value::Null);
+    let input_turn = turn
+        .get("parentTurnId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .and_then(|parent_id| {
+            read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, parent_id).ok()
+        })
+        .unwrap_or(Value::Null);
+
+    // Collect channel origin from the input turn, attempt config, or any
+    // genuine human steer injected into this turn.
+    let mut channel_origin = input_turn
+        .pointer("/projection/origin/channel")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| {
+            attempt_config
+                .get("origin")
+                .and_then(|o| o.get("channel"))
+                .filter(|v| v.is_object())
+                .cloned()
+        });
+    let mut steered_human_channel = false;
+    if channel_origin.is_none() {
+        if let Some(steers) = turn
+            .pointer("/projection/_userSteerInjects")
+            .and_then(Value::as_array)
+        {
+            for steer in steers.iter().rev() {
+                if steer.pointer("/author/actor").and_then(Value::as_str) == Some("human") {
+                    if let Some(ch) = steer
+                        .pointer("/author/origin/channel")
+                        .filter(|v| v.is_object())
+                    {
+                        channel_origin = Some(ch.clone());
+                        steered_human_channel = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let is_global_router = session_role == super::super::tools::SessionRole::GlobalRouterL0;
+    if !is_global_router && channel_origin.is_none() {
+        return;
+    }
+
+    let input_content = input_turn
+        .pointer("/projection/content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let initiator = tofu_core_utils::turn_contracts::resolve_turn_initiator(&input_turn);
+    let is_nonhuman_notice = !steered_human_channel
+        && (input_turn["actor"].as_str() == Some("virtual_user")
+            || input_turn.pointer("/projection/_isVirtualUser") == Some(&Value::Bool(true))
+            || tofu_core_utils::turn_contracts::is_nonhuman_notice(input_content)
+            || !matches!(initiator.as_str(), "human" | "unknown"));
+
+    let clean_content = super::super::intent_stall::delivered_answer(raw_content);
+    let trimmed = clean_content.trim();
+    let is_silent = super::super::intent_stall::is_silent_turn(raw_content);
+
+    // Deliberate silence on a succeeded nonhuman notice records no outbox reply.
+    if terminal_status == "succeeded" && is_nonhuman_notice && (is_silent || trimmed.is_empty()) {
+        return;
+    }
+
+    let origin_thread = channel_origin
+        .as_ref()
+        .and_then(|c| c.get("thread"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let target_thread = match origin_thread {
+        Some(thread) => thread,
+        None if is_global_router && is_nonhuman_notice && terminal_status != "succeeded" => {
+            match find_owner_command_chat(&ctx.client, ctx.owner_user_id) {
+                Some(thread) => thread,
+                None => return,
+            }
+        }
+        None => return,
+    };
+
+    let (outbound_text, idempotency_key) = if terminal_status == "succeeded" {
+        if trimmed.is_empty() {
+            return;
+        }
+        (trimmed.to_owned(), turn_id.to_owned())
+    } else if is_nonhuman_notice {
+        let detail = error_detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(terminal_status);
+        (
+            format!(
+                "⚠️ A background Global Router notice review ended ({terminal_status}): {detail}"
+            ),
+            format!("{turn_id}:notice-warning"),
+        )
+    } else {
+        let detail = error_detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(terminal_status);
+        (
+            format!("⚠️ Your request ended ({terminal_status}): {detail}"),
+            format!("{turn_id}:terminal:{terminal_status}"),
+        )
+    };
+
+    // Preserve any deliverable attachments published on the turn projection.
+    let attachments: Vec<Value> = turn
+        .pointer("/projection/attachments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    if enqueue_canonical_channel_outbox(
+        &ctx.client,
+        ctx.owner_user_id,
+        &target_thread,
+        &outbound_text,
+        &idempotency_key,
+        &attachments,
+        json!({
+            "conversationId": conversation_id,
+            "turnId": turn_id,
+            "attemptId": attempt_id,
+            "terminalStatus": terminal_status,
+            "nonhumanNotice": is_nonhuman_notice,
+        }),
+    ) {
+        if let Some(wake) = &ctx.channel_outbox_wake {
+            wake(ctx.owner_user_id);
+        }
+    }
+}
+
+fn find_owner_command_chat(client: &StorageV2Client, owner: u64) -> Option<String> {
+    for channel in tofu_channels_router::channels::model::contract_channels() {
+        let key = format!("u{owner}/account/{channel}");
+        let Ok(row) = client.query(
+            "record.get",
+            json!({"namespace": "channels.v1", "user_id": owner, "key": key}).as_object(),
+            None,
+            None,
+        ) else {
+            continue;
+        };
+        let Some(account) = row.get("value").filter(|v| v.is_object()) else {
+            continue;
+        };
+        if account.get("enabled") != Some(&Value::Bool(true))
+            || account.get("identity").is_none_or(Value::is_null)
+        {
+            continue;
+        }
+        if let Some(chat) = account
+            .get("commandChat")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(chat.to_owned());
+        }
+    }
+    None
+}
+
+fn enqueue_canonical_channel_outbox(
+    client: &StorageV2Client,
+    owner: u64,
+    thread_str: &str,
+    text: &str,
+    idempotency_key: &str,
+    attachments: &[Value],
+    origin: Value,
+) -> bool {
+    use tofu_channels_router::channels::{model, outbox, policy, runtime};
+
+    let Ok(thread_key) = model::ThreadKey::parse(thread_str) else {
+        return false;
+    };
+    let thread_repr = thread_key.as_str_repr();
+    let owner_i64 = i64::try_from(owner).unwrap_or(0);
+    if owner_i64 <= 0 {
+        return false;
+    }
+    let item_id = runtime::outbox_item_id(owner_i64, &thread_repr, idempotency_key);
+    let outbox_key = format!("u{owner}/outbox/{item_id}");
+
+    // Idempotent: never enqueue the same Turn twice.
+    if let Ok(existing) = client.query(
+        "record.get",
+        json!({"namespace": "channels.v1", "user_id": owner, "key": outbox_key}).as_object(),
+        None,
+        None,
+    ) {
+        if existing.get("value").is_some_and(Value::is_object) {
+            return false;
+        }
+    }
+
+    let account_key = format!("u{owner}/account/{}", thread_key.channel);
+    let account = match client.query(
+        "record.get",
+        json!({"namespace": "channels.v1", "user_id": owner, "key": account_key}).as_object(),
+        None,
+        None,
+    ) {
+        Ok(row) => match row.get("value").filter(|v| v.is_object()).cloned() {
+            Some(acc) => acc,
+            None => return false,
+        },
+        Err(_) => return false,
+    };
+    if account.get("enabled") != Some(&Value::Bool(true))
+        || account.get("identity").is_none_or(Value::is_null)
+    {
+        return false;
+    }
+
+    let thread_doc_key = format!("u{owner}/thread/{thread_repr}");
+    let thread_row = client
+        .query(
+            "record.get",
+            json!({"namespace": "channels.v1", "user_id": owner, "key": thread_doc_key})
+                .as_object(),
+            None,
+            None,
+        )
+        .ok();
+    let thread_record = thread_row
+        .as_ref()
+        .and_then(|row| row.get("value"))
+        .filter(|v| v.is_object());
+    let Ok((state, decided_by)) = outbox::admission_decide(
+        &thread_key,
+        thread_record,
+        Some(&account),
+        "owner",
+        &[],
+        None,
+        false,
+    ) else {
+        return false;
+    };
+
+    // Allocate exact per-thread queue position via CAS on `u{owner}/thread/{thread}`
+    // when state == "queued" (drafts use position 0 until approved).
+    let now_ms = now_unix_ms();
+    let queue_seq = if state == "queued" {
+        let mut allocated = None;
+        for attempt in 0..8u32 {
+            let row = client
+                .query(
+                    "record.get",
+                    json!({"namespace": "channels.v1", "user_id": owner, "key": thread_doc_key})
+                        .as_object(),
+                    None,
+                    None,
+                )
+                .ok();
+            let ver = row
+                .as_ref()
+                .and_then(|r| r.get("version"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let mut thread_obj = row
+                .as_ref()
+                .and_then(|r| r.get("value"))
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let mut m = Map::new();
+                    m.insert("key".into(), json!(thread_repr));
+                    m
+                });
+            let next_seq = thread_obj
+                .get("outboxSeq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .saturating_add(1);
+            thread_obj.insert("key".into(), json!(thread_repr));
+            thread_obj.insert("outboxSeq".into(), json!(next_seq));
+            let put = json!({
+                "namespace": "channels.v1",
+                "user_id": owner,
+                "key": thread_doc_key,
+                "expected_version": ver,
+                "value": Value::Object(thread_obj),
+            });
+            let cmd_id = format!("ch-outbox-seq:{item_id}:{attempt}");
+            match client.command("record.put", put.as_object(), Some(&cmd_id), None) {
+                Ok(_) => {
+                    allocated = Some(next_seq);
+                    break;
+                }
+                Err(err) if err.code == "database_conflict" => continue,
+                Err(_) => return false,
+            }
+        }
+        match allocated {
+            Some(seq) => seq,
+            None => return false,
+        }
+    } else {
+        0
+    };
+
+    let command = policy::is_command_chat(&thread_repr, Some(&account));
+    let built = match outbox::dispatch(
+        "channels.outbox.build_enqueue_record",
+        &json!({
+            "item_id": item_id,
+            "thread": thread_repr,
+            "text": text,
+            "idempotency_key": idempotency_key,
+            "state": state,
+            "decided_by": decided_by,
+            "command": command,
+            "origin": origin,
+            "created_at_ms": now_ms,
+            "queue_seq": queue_seq,
+            "authority": "owner",
+            "attachments": attachments,
+            "account": account,
+        }),
+    ) {
+        Ok(val) => match val.get("record").cloned() {
+            Some(rec) => rec,
+            None => return false,
+        },
+        Err(_) => return false,
+    };
+
+    let put_item = json!({
+        "namespace": "channels.v1",
+        "user_id": owner,
+        "key": outbox_key,
+        "expected_version": 0,
+        "value": built,
+    });
+    if client
+        .command(
+            "record.put",
+            put_item.as_object(),
+            Some(&format!("ch-outbox-put:{item_id}")),
+            None,
+        )
+        .is_err()
+    {
+        return false;
+    }
+
+    let active_key = format!("u{owner}/outbox-active/{thread_repr}/{queue_seq:020}-{item_id}");
+    let put_index = json!({
+        "namespace": "channels.v1",
+        "user_id": owner,
+        "key": active_key,
+        "expected_version": 0,
+        "value": {"itemId": item_id},
+    });
+    let _ = client.command(
+        "record.put",
+        put_index.as_object(),
+        Some(&format!("ch-outbox-idx:{item_id}")),
+        None,
+    );
+    true
+}
+
+/// Drain the next queued Turn/message for `conversation_id` after terminal
+/// settlement so queued human, channel, and coordinator turns always execute
+/// automatically once the lane becomes idle.
+fn drain_next_queued_turn(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    settled_config: &Map<String, Value>,
+) {
+    let now_ms = now_unix_ms();
+    let dequeue_payload = json!({
+        "user_id": ctx.owner_user_id,
+        "conv_id": conversation_id,
+        "now_ms": now_ms,
+        "lease_ms": WORKER_LEASE_MS,
+    });
+    let item = match ctx
+        .client
+        .command("queue.dequeue", dequeue_payload.as_object(), None, None)
+    {
+        Ok(val) if val.is_object() => val,
+        _ => return,
+    };
+    let Some(queue_id) = item
+        .get("queueId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+
+    // Case 1: Paired queued turn (has an existing pending attempt bound to `queue_id`).
+    if let Some(attempt_id) = item
+        .get("attemptId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let activate_payload = json!({
+            "conversation_id": conversation_id,
+            "user_id": ctx.owner_user_id,
+            "queue_id": queue_id,
+        });
+        match ctx.client.command(
+            "turn.queue.activate",
+            activate_payload.as_object(),
+            None,
+            None,
+        ) {
+            Ok(_) => {
+                let dispatch_cmd = format!("queue-activate-dispatch:{queue_id}");
+                if let Err(err) = dispatch_attempt_worker(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    attempt_id,
+                    now_unix_ms(),
+                    &dispatch_cmd,
+                ) {
+                    eprintln!(
+                        "tofu-engine serve: failed dispatching activated queue attempt {attempt_id}: {}",
+                        err.message
+                    );
+                } else if let Some(hook) = &ctx.wake_hook {
+                    hook();
+                }
+            }
+            Err(err) if err.code == "turn_in_progress" => {
+                let _ = ctx.client.command(
+                    "queue.lease.release",
+                    json!({"user_id": ctx.owner_user_id, "queue_id": queue_id}).as_object(),
+                    None,
+                    None,
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "tofu-engine serve: turn.queue.activate failed for {queue_id}: {}",
+                    err.message
+                );
+            }
+        }
+        return;
+    }
+
+    // Case 2: Turn-less queued item (created via `queue.enqueue` from steer
+    // fallback, explicit `injectMode: "queue"`, requeued steer, or wake fallback).
+    let payload_obj = item
+        .get("payload")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let text = payload_obj
+        .get("content")
+        .or_else(|| payload_obj.get("text"))
+        .and_then(Value::as_str)
+        .or_else(|| item.get("text").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+    let has_media = payload_obj
+        .get("images")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+        || payload_obj
+            .get("attachments")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        || payload_obj
+            .get("videos")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        || payload_obj
+            .get("convRefs")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+    if text.trim().is_empty() && !has_media {
+        let _ = ctx.client.command(
+            "queue.finalize",
+            json!({
+                "user_id": ctx.owner_user_id,
+                "conv_id": conversation_id,
+                "queue_id": queue_id,
+            })
+            .as_object(),
+            None,
+            None,
+        );
+        return;
+    }
+
+    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("real");
+    let is_human = kind == "real"
+        && payload_obj.get("_isVirtualUser") != Some(&Value::Bool(true))
+        && payload_obj
+            .get("author")
+            .and_then(|author| author.get("actor"))
+            .and_then(Value::as_str)
+            .is_none_or(|actor| actor == "human")
+        && payload_obj
+            .get("origin")
+            .and_then(|origin| origin.get("initiator"))
+            .and_then(Value::as_str)
+            .is_none_or(|init| init == "human");
+
+    let mut next_config = item
+        .get("config")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    // Inherit missing execution config fields from the just-settled turn.
+    for key in [
+        "model",
+        "fallbackModel",
+        "sessionRole",
+        "projectPath",
+        "workspace",
+        "projectPaths",
+        "readOnlyPaths",
+        "_conversationExecutionIdentity",
+        tofu_contracts::coordinator_report::ATTEMPT_SCOPE,
+        tofu_contracts::router_report_notice::ATTEMPT_DESTINATION,
+        tofu_contracts::working_facts_records::ATTEMPT_SCOPE,
+    ] {
+        if !next_config.contains_key(key) {
+            if let Some(val) = settled_config.get(key) {
+                next_config.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    if next_config
+        .get("model")
+        .and_then(Value::as_str)
+        .is_none_or(|m| m.trim().is_empty())
+    {
+        if let Ok(conv) = ctx.client.query(
+            "conversation.get",
+            json!({
+                "user_id": ctx.owner_user_id,
+                "conv_id": conversation_id,
+                "include_messages": false,
+                "derive_messages": false,
+            })
+            .as_object(),
+            None,
+            None,
+        ) {
+            if let Some(model) = conv
+                .pointer("/settings/model")
+                .or_else(|| conv.pointer("/metadata/settings/model"))
+                .and_then(Value::as_str)
+                .filter(|m| !m.trim().is_empty())
+            {
+                next_config.insert("model".into(), json!(model));
+            }
+        }
+    }
+
+    let command_id = payload_obj
+        .get("_msgId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("queue-drain:{queue_id}"));
+    let mut input_projection = payload_obj;
+    input_projection.insert("role".into(), json!("user"));
+    input_projection.insert("content".into(), json!(text));
+    input_projection.insert("timestamp".into(), json!(now_ms));
+    input_projection.insert("_msgId".into(), json!(command_id));
+    if !is_human {
+        input_projection.insert("_isVirtualUser".into(), json!(true));
+    }
+
+    let mut pair_payload = Map::new();
+    pair_payload.insert("conversation_id".into(), json!(conversation_id));
+    pair_payload.insert("user_id".into(), json!(ctx.owner_user_id));
+    pair_payload.insert("command_id".into(), json!(command_id));
+    pair_payload.insert("lane_id".into(), json!("main"));
+    pair_payload.insert("actor".into(), json!("assistant"));
+    pair_payload.insert("kind".into(), json!("reply"));
+    pair_payload.insert(
+        "input_actor".into(),
+        json!(if is_human { "human" } else { "virtual_user" }),
+    );
+    pair_payload.insert("input_kind".into(), json!("input"));
+    pair_payload.insert("input_projection".into(), Value::Object(input_projection));
+    pair_payload.insert("dispatch_worker".into(), json!(true));
+    pair_payload.insert("dispatch_mode".into(), json!("conversation_executor"));
+    pair_payload.insert("require_lane_idle".into(), json!(true));
+    pair_payload.insert("reject_if_human_queued".into(), json!(false));
+    if is_human {
+        if let Some(principal) = next_config
+            .get("_conversationExecutionIdentity")
+            .and_then(|id| id.get("principal"))
+            .filter(|p| p.is_object())
+        {
+            pair_payload.insert("dispatch_principal".into(), principal.clone());
+        }
+    }
+    pair_payload.insert("config".into(), Value::Object(next_config));
+
+    let receipt_cmd = format!("queue-drain:{conversation_id}:{queue_id}");
+    match ctx.client.command(
+        "turn.create_pair",
+        Some(&pair_payload),
+        Some(&receipt_cmd),
+        None,
+    ) {
+        Ok(_) => {
+            let _ = ctx.client.command(
+                "queue.finalize",
+                json!({
+                    "user_id": ctx.owner_user_id,
+                    "conv_id": conversation_id,
+                    "queue_id": queue_id,
+                })
+                .as_object(),
+                Some(&format!("queue-finalize:{queue_id}")),
+                None,
+            );
+            if let Some(hook) = &ctx.wake_hook {
+                hook();
+            }
+        }
+        Err(err) if err.code == "turn_in_progress" => {
+            let _ = ctx.client.command(
+                "queue.lease.release",
+                json!({"user_id": ctx.owner_user_id, "queue_id": queue_id}).as_object(),
+                None,
+                None,
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "tofu-engine serve: failed activating queued item {queue_id} on {conversation_id}: {}: {}",
+                err.code, err.message
+            );
+            let _ = ctx.client.command(
+                "queue.lease.release",
+                json!({"user_id": ctx.owner_user_id, "queue_id": queue_id}).as_object(),
+                None,
+                None,
+            );
+        }
+    }
 }
 
 pub(super) fn interruptible_sleep(wait_state: &(Mutex<bool>, Condvar), duration: Duration) {
@@ -2903,5 +4139,383 @@ pub(super) fn propagate_cancel_hints(
         {
             let _ = registry.cancel_task(task_id, "attempt_stopped_by_user");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod settlement_and_queue_tests {
+    use super::*;
+    use crate::engine::redaction::ExactValueRedactor;
+    use crate::engine::tools::SessionRole;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicUsize;
+    use tofu_db::daemon::{serve_supervised, DaemonConfig};
+    use tofu_db::engine::Engine;
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+
+    fn test_serve_context(
+        client: Arc<StorageV2Client>,
+        data_root: PathBuf,
+        owner: u64,
+        wake_hits: Arc<AtomicUsize>,
+        outbox_hits: Arc<AtomicUsize>,
+    ) -> ServeContext {
+        let web_config = WebToolConfig::default();
+        let oauth_transport = Arc::new(RustlsOAuthRefreshTransport {
+            web_config: web_config.clone(),
+        });
+        let oauth_manager = OAuthTokenManager::new(
+            Arc::new(Arc::clone(&client)),
+            oauth_transport,
+            SecretKeySource::ConfigDir(data_root.join("config")),
+        );
+        ServeContext {
+            client,
+            owner_user_id: owner,
+            data_root: data_root.clone(),
+            provider_base_url: None,
+            research_harvest_available: false,
+            native_swarm: false,
+            automation_execution: false,
+            coordinator_report_available: true,
+            trading_replay: None,
+            coordinator_board_available: false,
+            coordinator_deadline_available: false,
+            coordinator_report_files_available: false,
+            device_wait_available: false,
+            device_wait_selector_available: false,
+            worker_id: "serve-test-worker".into(),
+            registry: ActiveTurnRegistry::new(),
+            swarms: super::super::super::resident::SwarmSessionRegistry::new(),
+            human_gates: PendingHumanGateRegistry::new(),
+            transport: Arc::new(HttpStreamingTransport::new().unwrap()),
+            circuit_breaker: ProviderCircuitBreaker::new(3, Duration::from_secs(30)),
+            oauth_manager,
+            redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
+            mcp_client: None,
+            web_config,
+            domain_cli: DomainCliPool::new(),
+            browser: tofu_browser::bridge::BrowserBridge::new(data_root.join("config")),
+            scratch: None,
+            #[cfg(target_os = "linux")]
+            skill_transfer_scratch: std::sync::OnceLock::new(),
+            compaction_pool: std::sync::OnceLock::new(),
+            auto_resume_pause_guard: None,
+            wake_hook: Some(Arc::new(move || {
+                wake_hits.fetch_add(1, Ordering::SeqCst);
+            })),
+            channel_outbox_wake: Some(Arc::new(move |_| {
+                outbox_hits.fetch_add(1, Ordering::SeqCst);
+            })),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn settlement_enqueues_canonical_channel_outbox_respects_silence_and_drains_queue() {
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let owner = 7u64;
+        let root_path = std::env::temp_dir().join(format!(
+            "tofu-serve-settlement-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(&root_path).unwrap();
+        let db_dir = root_path.join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, owner, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, owner, Some(1)))
+                .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let outbox_hits = Arc::new(AtomicUsize::new(0));
+        let ctx = test_serve_context(
+            Arc::clone(&client),
+            root_path.clone(),
+            owner,
+            Arc::clone(&wake_hits),
+            Arc::clone(&outbox_hits),
+        );
+
+        let cmd_thread = "wechat:uid:mfrggzdfmztwq2lk";
+        // Seed Global Router conversation + enabled WeChat command chat account/thread in `channels.v1`.
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": "conv-router-1",
+                    "user_id": owner,
+                    "settings": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("seed-router-conv"),
+                None,
+            )
+            .unwrap();
+        client
+            .command(
+                "record.put",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": owner,
+                    "key": format!("u{owner}/account/wechat"),
+                    "value": {
+                        "channel": "wechat",
+                        "enabled": true,
+                        "identity": {"accountId": "wx-bot-1"},
+                        "commandChat": cmd_thread,
+                    },
+                    "expected_version": 0,
+                })
+                .as_object(),
+                Some("seed-cmd-account"),
+                None,
+            )
+            .unwrap();
+        client
+            .command(
+                "record.put",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": owner,
+                    "key": format!("u{owner}/thread/{cmd_thread}"),
+                    "value": {
+                        "key": cmd_thread,
+                        "channel": "wechat",
+                        "outboxSeq": 0,
+                    },
+                    "expected_version": 0,
+                })
+                .as_object(),
+                Some("seed-cmd-thread"),
+                None,
+            )
+            .unwrap();
+
+        // 1. Channel-originated human turn -> canonical outbox + active index + wake!
+        let pair1 = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": "conv-router-1",
+                    "user_id": owner,
+                    "command_id": "cmd-ch-1",
+                    "input_actor": "human",
+                    "input_projection": {
+                        "role": "user",
+                        "content": "Status update?",
+                        "origin": {
+                            "initiator": "human",
+                            "channel": {"channel": "wechat", "thread": cmd_thread, "eventIds": ["e1"]},
+                        },
+                    },
+                    "config": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("cmd-ch-1"),
+                None,
+            )
+            .unwrap();
+        let turn1 = pair1["attempt"]["turnId"].as_str().unwrap().to_owned();
+        let att1 = pair1["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let cfg1 = json!({"model": "test-model"}).as_object().cloned().unwrap();
+        settle_channel_outbox_delivery(
+            &ctx,
+            "conv-router-1",
+            &turn1,
+            &att1,
+            SessionRole::GlobalRouterL0,
+            &cfg1,
+            "succeeded",
+            "All systems green [END_TURN: done]",
+            None,
+        );
+        assert_eq!(outbox_hits.load(Ordering::SeqCst), 1);
+        let expected_id1 = tofu_channels_router::channels::runtime::outbox_item_id(
+            owner as i64,
+            cmd_thread,
+            &turn1,
+        );
+        let item1 = client
+            .query(
+                "record.get",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": owner,
+                    "key": format!("u{owner}/outbox/{expected_id1}"),
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(item1["value"]["text"], "All systems green");
+        let active1 = client
+            .query(
+                "record.get",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": owner,
+                    "key": format!("u{owner}/outbox-active/{cmd_thread}/{:020}-{expected_id1}", 1),
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(active1["value"]["itemId"], expected_id1);
+
+        // 2. Deliberate `[SILENT]` on a succeeded nonhuman notice -> NO outbox write!
+        let pair2 = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": "conv-router-1",
+                    "user_id": owner,
+                    "command_id": "cmd-nh-silent",
+                    "input_actor": "virtual_user",
+                    "input_projection": {
+                        "role": "user",
+                        "content": "[Project Report] Background heartbeat",
+                        "_isVirtualUser": true,
+                    },
+                    "config": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("cmd-nh-silent"),
+                None,
+            )
+            .unwrap();
+        let turn2 = pair2["attempt"]["turnId"].as_str().unwrap().to_owned();
+        let att2 = pair2["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        settle_channel_outbox_delivery(
+            &ctx,
+            "conv-router-1",
+            &turn2,
+            &att2,
+            SessionRole::GlobalRouterL0,
+            &cfg1,
+            "succeeded",
+            "[SILENT]",
+            None,
+        );
+        assert_eq!(outbox_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Failed nonhuman notice on Global Router (C5) -> explicit failure warning in outbox!
+        settle_channel_outbox_delivery(
+            &ctx,
+            "conv-router-1",
+            &turn2,
+            &att2,
+            SessionRole::GlobalRouterL0,
+            &cfg1,
+            "failed",
+            "",
+            Some("provider_timeout"),
+        );
+        assert_eq!(outbox_hits.load(Ordering::SeqCst), 2);
+        let expected_id2 = tofu_channels_router::channels::runtime::outbox_item_id(
+            owner as i64,
+            cmd_thread,
+            &format!("{turn2}:notice-warning"),
+        );
+        let item2 = client
+            .query(
+                "record.get",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": owner,
+                    "key": format!("u{owner}/outbox/{expected_id2}"),
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            item2["value"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("provider_timeout"),
+            "{item2}"
+        );
+
+        // 4. `drain_next_queued_turn` dequeues a queued turn, dispatches worker job, and wakes!
+        // Create a fresh idle conversation so `require_lane_idle` succeeds.
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": "conv-drain-1",
+                    "user_id": owner,
+                    "settings": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("seed-drain-conv"),
+                None,
+            )
+            .unwrap();
+        client
+            .command(
+                "queue.enqueue",
+                json!({
+                    "conv_id": "conv-drain-1",
+                    "user_id": owner,
+                    "queue_id": "q-drain-1",
+                    "kind": "real",
+                    "priority": 100,
+                    "message": {
+                        "role": "user",
+                        "content": "Follow-up queued message",
+                        "text": "Follow-up queued message",
+                        "_msgId": "msg-q-1",
+                    },
+                    "config": {"model": "test-model"},
+                    "created_at_ms": now_unix_ms() as i64,
+                })
+                .as_object(),
+                Some("enq-drain-1"),
+                None,
+            )
+            .unwrap();
+        drain_next_queued_turn(&ctx, "conv-drain-1", &cfg1);
+        assert_eq!(wake_hits.load(Ordering::SeqCst), 1);
+        let active_jobs = client
+            .query(
+                "worker_job.active.list",
+                json!({
+                    "user_id": owner,
+                    "task_kinds": ["conversation-attempt"],
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            active_jobs
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["conversationId"] == "conv-drain-1")),
+            "expected drained queued item to dispatch a worker_job: {active_jobs}"
+        );
+
+        drop(ctx);
+        drop(client);
+        drop(lease);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root_path);
     }
 }

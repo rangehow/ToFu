@@ -465,6 +465,28 @@ pub(super) async fn replay_effects(
                 break;
             }
         };
+        let mut retired_fault: Option<String> = None;
+        let has_open_work = snapshot
+            .active_nodes()
+            .into_values()
+            .any(|node| !node.state.is_terminal())
+            || !live_redline_decisions(snapshot, now_millis()).is_empty();
+        if effects.coordinator_wake.is_some()
+            && !has_open_work
+            && lifecycle_from_state(&snapshot.head_state)
+                .ok()
+                .is_some_and(|lifecycle| {
+                    lifecycle.state == tofu_project::project_lifecycle::ProjectFollowUp::Archived
+                })
+        {
+            let fault = format!(
+                "coordinator wake (retired): project '{project}' is archived and no longer accepts wakes"
+            );
+            eprintln!("tofu-front-host: {fault} (effect {id})");
+            result.errors.push(fault.clone());
+            retired_fault = Some(fault);
+            effects.coordinator_wake = None;
+        }
         if effects.coordinator_wake.as_ref().is_some_and(|wake| {
             let revision = match wake {
                 CoordinatorWakeSignal::DagAllTerminal { dag_revision, .. }
@@ -477,14 +499,23 @@ pub(super) async fn replay_effects(
         }) {
             effects.coordinator_wake = None;
         }
+        let active_ids = snapshot.active_node_ids();
         effects.spawn_commands.retain(|spawn| {
-            // An old intent may outlive a cancellation or a watchdog retry.
-            snapshot.nodes.get(&spawn.node_id).is_none_or(|node| {
-                let attempt = spawn.spawn_idempotency_key.strip_prefix("spw:")
+            // An old intent may outlive a cancellation, deletion, or watchdog retry.
+            // Never respawn nodes absent from the current active DAG revision.
+            if !active_ids.is_empty() && !active_ids.contains(&spawn.node_id) {
+                return false;
+            }
+            snapshot.nodes.get(&spawn.node_id).is_some_and(|node| {
+                let attempt = spawn
+                    .spawn_idempotency_key
+                    .strip_prefix("spw:")
                     .unwrap_or(&spawn.spawn_idempotency_key);
-                node.dag_revision == spawn.dag_revision && matches!(
-                    &node.state, TaskNodeState::Running { attempt_id, .. } if attempt_id == attempt
-                )
+                node.dag_revision == spawn.dag_revision
+                    && matches!(
+                        &node.state,
+                        TaskNodeState::Running { attempt_id, .. } if attempt_id == attempt
+                    )
             })
         });
         let mut report =
@@ -493,10 +524,19 @@ pub(super) async fn replay_effects(
         result.spawned.append(&mut report.spawned);
         result.wake = report.wake.or(result.wake);
         result.wake_target = report.wake_target.or(result.wake_target);
+        let wake_fault = retired_fault.or(report.retired_wake_fault.take());
+        if wake_fault.is_some() {
+            result.retired_wake_fault = wake_fault.clone();
+        }
         if !report.errors.is_empty() {
             result.errors.append(&mut report.errors);
+        }
+        if report.has_retryable_errors {
+            result.has_retryable_errors = true;
             continue;
         }
+        let fault_for_head = wake_fault.clone();
+        let effect_id_for_head = id.clone();
         let ack = commit_dag_transition_with_cas(
             routes,
             owner,
@@ -507,6 +547,16 @@ pub(super) async fn replay_effects(
                 current
                     .head_state
                     .insert(PENDING_EFFECTS.into(), json!(pending));
+                if let Some(fault) = &fault_for_head {
+                    current.head_state.insert(
+                        "lastCoordinatorWakeFault".into(),
+                        json!({
+                            "effectId": effect_id_for_head,
+                            "error": fault,
+                            "retiredAtMs": now_millis(),
+                        }),
+                    );
+                }
                 Ok(())
             },
             None,

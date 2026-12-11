@@ -7,12 +7,9 @@ pub const TIMER_LIVE_CAPACITY: i64 = 0;
 
 /// Schedulable task types recognized across contract boundaries.
 ///
-/// Note: `"python"` is retained intentionally for historical stored-row
-/// decoding, creator-grant attribution (`tofu-contracts/src/scheduler_owner_control.rs`),
-/// `SCHEDULER_ALLOW_CODE_EXEC` enforcement on pre-existing rows, and parity with
-/// `tofu-core-rs`'s `ALLOWED_TASK_TYPES`.
-pub const SCHEDULABLE_TASK_TYPES: [&str; 4] = ["command", "python", "prompt", "agent"];
-pub const CODE_EXEC_TASK_TYPES: [&str; 2] = ["command", "python"];
+/// The `"python"` task type was retired with the Python backend.
+pub const SCHEDULABLE_TASK_TYPES: [&str; 3] = ["command", "prompt", "agent"];
+pub const CODE_EXEC_TASK_TYPES: [&str; 1] = ["command"];
 pub const TOOL_UPDATABLE_FIELDS: [&str; 6] = [
     "name",
     "schedule",
@@ -23,10 +20,8 @@ pub const TOOL_UPDATABLE_FIELDS: [&str; 6] = [
 ];
 
 pub const PROJECT_WAKE_TYPE: &str = "project_wake";
-/// Retained with `"python"` for historical stored-row creator-grant decoding
-/// and parity with `tofu-contracts/src/scheduler_owner_control.rs`.
-pub const ROLE_CODE_TASK_TYPES: [&str; 2] = ["command", "python"];
-pub const ROLE_CREATE_TASK_TYPES: [&str; 4] = ["project_wake", "prompt", "command", "python"];
+pub const ROLE_CODE_TASK_TYPES: [&str; 1] = ["command"];
+pub const ROLE_CREATE_TASK_TYPES: [&str; 3] = ["project_wake", "prompt", "command"];
 pub const ROLE_SCHEDULER_TOOL_NAMES: [&str; 3] =
     ["schedule_create", "schedule_list", "schedule_manage"];
 pub const CREATOR_GRANT_KEY: &str = "creatorGrant";

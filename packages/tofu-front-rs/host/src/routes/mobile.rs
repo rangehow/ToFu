@@ -13,9 +13,11 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     attachment_content_disposition, civil_from_unix_secs, local_utc_offset_seconds, now_millis,
-    optional_str, parse_json_body, query_param, random_hex, require_owner_id,
-    serve_conditional_file, v4_bad_request, v4_conditional_read_response, v4_internal_error,
-    v4_json_response, v4_not_found, v4_payload_too_large, v4_unauthorized, NativeRoutes,
+    now_seconds, optional_str, parse_json_body, query_param, random_hex, require_owner_id,
+    serve_conditional_file, sha256_hex, tenant_id_str, v4_bad_request,
+    v4_conditional_read_response, v4_internal_error, v4_json_response,
+    v4_json_response_with_headers, v4_not_found, v4_payload_too_large, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -171,6 +173,9 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == "/api/v4/mobile/client-report"
 }
 
+const APK_DOWNLOAD_TOKEN_TTL_SECS: f64 = 3600.0;
+const APK_DOWNLOAD_TOKEN_SCOPE: &str = "mobile:apk";
+
 fn apk_path(routes: &NativeRoutes) -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_ANDROID_APK_PATH") {
         let trimmed = explicit.trim();
@@ -187,6 +192,118 @@ fn apk_path(routes: &NativeRoutes) -> PathBuf {
         .join("apk")
         .join("release")
         .join("app-release.apk")
+}
+
+fn parse_android_gradle_version(project_root: &Path) -> Option<String> {
+    let gradle = project_root
+        .join("android")
+        .join("app")
+        .join("build.gradle.kts");
+    let raw = std::fs::read_to_string(gradle).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("versionName") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            if let Some(end) = quoted.find('"') {
+                let ver = quoted[..end].trim();
+                if !ver.is_empty() {
+                    return Some(ver.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Discover optional client-download fields exposed on `GET /api/health`
+/// (`mobile_client_url`, `mobile_client_version`, `ios_client_url`) using the
+/// same APK source as `/api/v4/mobile/android*`.
+pub(crate) fn mobile_client_health_fields(
+    routes: &NativeRoutes,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let env_non_empty = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let mobile_client_url = env_non_empty("TOFU_MOBILE_CLIENT_URL").or_else(|| {
+        apk_path(routes)
+            .is_file()
+            .then(|| "/api/v4/mobile/android".to_owned())
+    });
+    let mobile_client_version = env_non_empty("TOFU_MOBILE_CLIENT_VERSION").or_else(|| {
+        mobile_client_url
+            .as_ref()
+            .and_then(|_| parse_android_gradle_version(&routes.project_root()))
+    });
+    let ios_client_url = env_non_empty("TOFU_IOS_CLIENT_URL");
+    (mobile_client_url, mobile_client_version, ios_client_url)
+}
+
+async fn mint_apk_download_token(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    principal: Option<&AuthContext>,
+) -> Option<String> {
+    let ctx = principal?;
+    // Prevent an already-narrowed download-only token from re-minting tokens.
+    if !ctx.via_open_mode && ctx.scopes.is_empty() {
+        return None;
+    }
+    let token_rand = random_hex(16).ok()?;
+    let key_rand = random_hex(8).ok()?;
+    let plaintext = format!("tofu_live_{token_rand}");
+    let prefix = plaintext[..12].to_owned();
+    let key_id = format!("k_{key_rand}");
+    let secret_hash = sha256_hex(plaintext.as_bytes());
+    let now_sec = now_seconds();
+    let expires_at = now_sec + APK_DOWNLOAD_TOKEN_TTL_SECS;
+    let tenant_id = tenant_id_str(principal);
+    let account_user_id = if ctx.account_user_id.trim().is_empty() {
+        owner_id.to_string()
+    } else {
+        ctx.account_user_id.clone()
+    };
+    let mut payload = Map::new();
+    payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
+    payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
+    payload.insert("credential_id".to_owned(), Value::String(key_id));
+    payload.insert("account_user_id".to_owned(), Value::String(account_user_id));
+    payload.insert("prefix".to_owned(), Value::String(prefix));
+    payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
+    payload.insert(
+        "name".to_owned(),
+        Value::String("Android APK download".to_owned()),
+    );
+    // Scoped narrowly to `"mobile:apk"`: non-empty for storage credential
+    // admission, while `auth::normalise_scopes` strips it from API scopes so
+    // the token authenticates `GET /api/v4/mobile/android/apk` (`required_scopes: None`)
+    // and receives 403 Forbidden on every scoped API endpoint.
+    payload.insert(
+        "scopes".to_owned(),
+        Value::Array(vec![Value::String(APK_DOWNLOAD_TOKEN_SCOPE.to_owned())]),
+    );
+    payload.insert("rate_limit_rpm".to_owned(), Value::from(0));
+    payload.insert("rate_limit_tpd".to_owned(), Value::from(0));
+    payload.insert("created_at".to_owned(), json!(now_sec));
+    payload.insert("expires_at".to_owned(), json!(expires_at));
+    payload.insert(
+        "metadata".to_owned(),
+        json!({ "kind": "mobile_apk_download" }),
+    );
+    routes
+        .command("credential.create", payload, None)
+        .await
+        .ok()
+        .map(|_| plaintext)
 }
 
 pub(crate) fn report_store_dir(routes: &NativeRoutes) -> PathBuf {
@@ -375,7 +492,16 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            let url = format!("{root}api/v4/mobile/android/apk");
+            let embedded_token = if *method == Method::GET {
+                mint_apk_download_token(routes, owner_id, principal).await
+            } else {
+                None
+            };
+            let token_embedded = embedded_token.is_some();
+            let url = match embedded_token {
+                Some(tok) => format!("{root}api/v4/mobile/android/apk?token={tok}"),
+                None => format!("{root}api/v4/mobile/android/apk"),
+            };
             let Some(qr) = qr_png_data_uri(&url) else {
                 return Some(v4_internal_error(
                     method,
@@ -389,7 +515,7 @@ pub(crate) async fn handle(
             let available = file.is_file();
             payload.insert("available".to_owned(), Value::Bool(available));
             payload.insert("url".to_owned(), Value::String(url));
-            payload.insert("tokenEmbedded".to_owned(), Value::Bool(false));
+            payload.insert("tokenEmbedded".to_owned(), Value::Bool(token_embedded));
             payload.insert("qr".to_owned(), Value::String(qr));
             if available {
                 if let Ok(meta) = std::fs::metadata(&file) {
@@ -403,12 +529,23 @@ pub(crate) async fn handle(
                     payload.insert("modifiedMs".to_owned(), Value::from(mod_ms));
                 }
             }
-            Some(v4_conditional_read_response(
-                method,
-                headers,
-                &Value::Object(payload),
-                request_id,
-            ))
+            if token_embedded {
+                Some(v4_json_response_with_headers(
+                    method,
+                    StatusCode::OK,
+                    &Value::Object(payload),
+                    request_id,
+                    Some("private, no-store"),
+                    &[(REFERRER_POLICY, HeaderValue::from_static("no-referrer"))],
+                ))
+            } else {
+                Some(v4_conditional_read_response(
+                    method,
+                    headers,
+                    &Value::Object(payload),
+                    request_id,
+                ))
+            }
         }
         MobileRoute::ConnectLink => {
             let mut url = query_param(query, "url")

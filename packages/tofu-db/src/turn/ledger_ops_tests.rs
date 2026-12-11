@@ -1416,3 +1416,94 @@ fn cold_horizon_reclaims_tool_and_assistant_raw_blobs_and_recall_falls_back_to_l
     assert!(page.contains("marker_asst_9911"));
     assert!(page.contains("marker_tool_9922"));
 }
+
+#[test]
+fn archive_snapshot_returns_incremental_episodes_eras_and_rule_board() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+
+    execute(
+        &mut database,
+        &append(
+            0,
+            vec![
+                user("Decide storage authority for portable project memory"),
+                assistant("We will use .tofu/memory/ Markdown cards as single authority."),
+            ],
+            100_000,
+        ),
+    )
+    .unwrap();
+    execute(
+        &mut database,
+        &LedgerOp::MutateRuleBoard(MutateRuleBoardRequest {
+            owner: owner(0),
+            key: "storage.authority".to_owned(),
+            value: Some("Use .tofu/memory/ as single authority".to_owned()),
+            updated_by_seq: 1,
+        }),
+    )
+    .unwrap();
+    execute(
+        &mut database,
+        &LedgerOp::SealEpisode(SealEpisodeRequest {
+            owner: owner(0),
+            expected_prev_sealed_seq: 0,
+            covered_seq_range: (1, 2),
+            fallback_deterministic: false,
+            episode_payload: Some(json!({
+                "schema_version": "tofu.episode-seal/v1",
+                "covered_seq_start": 1,
+                "covered_seq_end": 2,
+                "objective_narrative": "Selected repo-native .tofu/memory/ Markdown authority.",
+                "pinned_decisions": ["Store project memory in .tofu/memory/"],
+                "rejected_alternatives": ["Host-local SQLite only"],
+                "touched_files_and_symbols": ["packages/tofu-memory/src/project_memory/mod.rs"],
+                "unresolved_threads": ["Wire Coordinator drawer UI"],
+                "anchor_terms": ["project_memory", "tombstone"]
+            })),
+            created_at_ms: 100,
+            b_hist_tokens: 100_000,
+            policy: POLICY_CODING_REACT,
+        }),
+    )
+    .unwrap();
+
+    let first = read(
+        &mut database,
+        &LedgerOp::LoadSlice(LoadSliceRequest {
+            owner: owner(0),
+            kind: LoadSliceKind::ArchiveSnapshot {
+                after_episode_id: 0,
+                after_era_id: 0,
+            },
+        }),
+    )
+    .unwrap();
+    assert_eq!(first["latest_episode_id"], 1);
+    assert_eq!(first["latest_era_id"], 0);
+    assert_eq!(first["episodes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        first["rule_board"]["storage.authority"],
+        "Use .tofu/memory/ as single authority"
+    );
+
+    // Incremental fetch after episode 1 returns 0 new episodes while preserving latest watermarks & rule_board.
+    let second = read(
+        &mut database,
+        &LedgerOp::LoadSlice(LoadSliceRequest {
+            owner: owner(0),
+            kind: LoadSliceKind::ArchiveSnapshot {
+                after_episode_id: 1,
+                after_era_id: 0,
+            },
+        }),
+    )
+    .unwrap();
+    assert_eq!(second["latest_episode_id"], 1);
+    assert!(second["episodes"].as_array().unwrap().is_empty());
+    assert_eq!(
+        second["rule_board"]["storage.authority"],
+        "Use .tofu/memory/ as single authority"
+    );
+}

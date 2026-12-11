@@ -548,6 +548,12 @@ pub(crate) enum LoadSliceKind {
         episode_start: u64,
         episode_end: u64,
     },
+    /// Read-only snapshot of all sealed episodes, eras, and active rule_board
+    /// entries for online project-memory backfill (`docs/PROJECT_MEMORY.md`).
+    ArchiveSnapshot {
+        after_episode_id: u64,
+        after_era_id: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -933,6 +939,14 @@ pub(crate) fn parse(
                     LoadSliceKind::EraEpisodes {
                         episode_start,
                         episode_end,
+                    }
+                }
+                Some("archive_snapshot") => {
+                    let after_episode_id = optional_u64(payload, "after_episode_id")?.unwrap_or(0);
+                    let after_era_id = optional_u64(payload, "after_era_id")?.unwrap_or(0);
+                    LoadSliceKind::ArchiveSnapshot {
+                        after_episode_id,
+                        after_era_id,
                     }
                 }
                 _ => return Err(invalid_input("kind")),
@@ -2692,6 +2706,62 @@ impl LedgerOp {
                         }
                     }
                     Ok(json!({ "episodes": episodes }))
+                }
+                LoadSliceKind::ArchiveSnapshot {
+                    after_episode_id,
+                    after_era_id,
+                } => {
+                    let meta = load_meta(database, transaction, &request.owner)?;
+                    let rules = load_rules(
+                        database,
+                        transaction,
+                        &request.owner.conversation_id,
+                        request.owner.frame_id,
+                    )?;
+                    let mut episodes = Vec::new();
+                    if meta.latest_episode_id > *after_episode_id {
+                        let start = after_episode_id.saturating_add(1);
+                        for episode_id in start..=meta.latest_episode_id {
+                            if let Some(ep) =
+                                read_episode(database, transaction, &request.owner, episode_id)?
+                            {
+                                episodes.push(ep);
+                            }
+                        }
+                    } else if meta.latest_episode_id == 0 && *after_episode_id == 0 {
+                        if let Some(legacy) =
+                            legacy_episode_zero(database, transaction, &request.owner)?
+                        {
+                            episodes.push(legacy);
+                        }
+                    }
+                    let mut eras = Vec::new();
+                    if meta.latest_era_id > *after_era_id {
+                        let prefix =
+                            frame_prefix(&request.owner.conversation_id, request.owner.frame_id)?;
+                        let start = format!("{prefix}{:016x}", after_era_id.saturating_add(1));
+                        let end = format!("{prefix}{:016x}", meta.latest_era_id.saturating_add(1));
+                        for (_, value) in scan_doc_range(
+                            database,
+                            transaction,
+                            ERA_NAMESPACE,
+                            &start,
+                            &end,
+                            1024 * 1024,
+                        )? {
+                            let era: EraBlock = serde_json::from_value(value)
+                                .map_err(|_| invalid_data("ledger era is malformed"))?;
+                            eras.push(era);
+                        }
+                    }
+                    Ok(json!({
+                        "episodes": episodes,
+                        "eras": eras,
+                        "rule_board": rules.active_snapshot(),
+                        "rule_board_revision": rules.revision,
+                        "latest_episode_id": meta.latest_episode_id,
+                        "latest_era_id": meta.latest_era_id,
+                    }))
                 }
             },
             LedgerOp::SealEpisode(request) => {

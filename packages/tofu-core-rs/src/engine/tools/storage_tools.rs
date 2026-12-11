@@ -39,7 +39,7 @@ pub const MEMORY_NAMESPACE: &str = "owner_memory_v1";
 /// Owner-scoped `record.*` namespace for shared subagent artifacts.
 pub const ARTIFACT_NAMESPACE: &str = "subagent_artifact_v1";
 
-const ALLOWED_TASK_TYPES: [&str; 4] = ["command", "python", "prompt", "agent"];
+const ALLOWED_TASK_TYPES: [&str; 3] = ["command", "prompt", "agent"];
 const TOOL_UPDATABLE_SCHEDULE_FIELDS: [&str; 6] = [
     "name",
     "schedule",
@@ -371,6 +371,61 @@ pub fn tool_create_memory_with_roots(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128);
+
+    // Single-authority route: project-scoped memories write directly to `.tofu/memory/`
+    // so they are Git-portable and readable by any external agent (`docs/PROJECT_MEMORY.md`).
+    if scope == "project" {
+        if let Some(ws) = workspace.filter(|p| p.is_dir()) {
+            let store = tofu_memory::project_memory::ProjectMemoryStore::new(ws);
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(tofu_memory::project_memory::MemoryKind::parse)
+                .unwrap_or(tofu_memory::project_memory::MemoryKind::Lesson);
+            let related_paths = extract_string_list(args.get("related_paths"));
+            let req = tofu_memory::project_memory::CreateMemoryRequest {
+                id: requested_id.map(str::to_owned),
+                kind,
+                title: effective_name.clone(),
+                summary: (!description.is_empty()).then(|| description.to_owned()),
+                body: if body.is_empty() {
+                    effective_name.clone()
+                } else {
+                    body.to_owned()
+                },
+                tags,
+                related_paths,
+                evidence: Vec::new(),
+                trust: None,
+                review_state: None,
+                visibility: None,
+                supersedes_id: supersedes_id.map(str::to_owned),
+                source_fingerprint: None,
+                author_agent: Some("tofu-agent".to_owned()),
+                actor: tofu_memory::project_memory::ActorClass::Coordinator,
+            };
+            return match store.create_item(req) {
+                Ok(item) => ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "action": "created",
+                        "scope": "project",
+                        "repo_native": true,
+                        "memory_id": item.id,
+                        "path": format!(".tofu/memory/{}", item.relative_file_path()),
+                        "version": item.revision,
+                        "memory": item,
+                    })
+                    .to_string(),
+                    is_error: false,
+                },
+                Err(err) => ToolRun::Finished {
+                    output: format!("Error (create_memory/project): {err}"),
+                    is_error: true,
+                },
+            };
+        }
+    }
     let now = now_unix_ms();
 
     let generated_id = {
@@ -2282,8 +2337,746 @@ pub fn tool_recall_span(
     }
 }
 
+/// Unified scoped project-memory tool over `<workspace>/.tofu/memory/`
+/// (`docs/PROJECT_MEMORY.md`).
+///
+/// Coordinators and ordinary project chats may read, record, update, supersede,
+/// soft-delete, restore, update `STATE.md`, mutate `RULES.md`, and sync online
+/// compaction archives; L2 workers and Watchdog are strictly read-only.
+pub fn tool_project_memory(
+    ctx: &StorageToolContext<'_>,
+    workspace: Option<&Path>,
+    allow_write: bool,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let Some(ws) = workspace.filter(|p| p.is_dir()) else {
+        return ToolRun::Finished {
+            output: "Error (project_memory): no active project workspace directory".to_owned(),
+            is_error: true,
+        };
+    };
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("status")
+        .to_ascii_lowercase();
+    let is_read_only = matches!(action.as_str(), "status" | "list" | "read");
+    if !is_read_only && !allow_write {
+        return ToolRun::Finished {
+            output: format!(
+                "Refused: project_memory action={action:?} is read-only for this role. \
+                 Include proposed decisions/lessons in your completion report so the Project Coordinator can review and persist them."
+            ),
+            is_error: true,
+        };
+    }
+
+    let store = tofu_memory::project_memory::ProjectMemoryStore::new(ws);
+    let actor = tofu_memory::project_memory::ActorClass::Coordinator;
+
+    match action.as_str() {
+        "status" => match store.snapshot(true) {
+            Ok(snap) => {
+                let active_count = snap.items.iter().filter(|i| i.is_active()).count();
+                let pending_count = snap
+                    .items
+                    .iter()
+                    .filter(|i| {
+                        i.is_active()
+                            && i.review_state
+                                == tofu_memory::project_memory::ReviewState::Pending
+                    })
+                    .count();
+                ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "initialized": store.exists(),
+                        "project_uid": snap.manifest.project_uid,
+                        "git_mode": snap.manifest.git_mode,
+                        "revision": snap.manifest.revision,
+                        "active_count": active_count,
+                        "pending_review_count": pending_count,
+                        "inactive_count": snap.items.len().saturating_sub(active_count),
+                        "rules_count": snap.rules.len(),
+                        "trash_count": snap.trash_items.len(),
+                        "stale_items_count": snap.stale_anchors_by_id.len(),
+                        "state_revision": snap.state.revision,
+                        "has_state": !snap.state.is_empty(),
+                        "synced_conversations": snap.manifest.synced_conversations,
+                    })
+                    .to_string(),
+                    is_error: false,
+                }
+            }
+            Err(err) => ToolRun::Finished {
+                output: format!("Error (project_memory.status): {err}"),
+                is_error: true,
+            },
+        },
+        "list" => {
+            let show_trash = args
+                .get("trash")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if show_trash {
+                return match store.list_trash() {
+                    Ok(items) => ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "trash": true,
+                            "count": items.len(),
+                            "items": items.iter().map(|i| json!({
+                                "id": i.id,
+                                "kind": i.kind,
+                                "title": i.title,
+                                "revision": i.revision,
+                                "updated_at": i.updated_at,
+                                "status_reason": i.status_reason,
+                            })).collect::<Vec<_>>(),
+                        })
+                        .to_string(),
+                        is_error: false,
+                    },
+                    Err(err) => ToolRun::Finished {
+                        output: format!("Error (project_memory.list.trash): {err}"),
+                        is_error: true,
+                    },
+                };
+            }
+            let include_inactive = args
+                .get("include_inactive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pending_only = args
+                .get("pending_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let kind_filter = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(tofu_memory::project_memory::MemoryKind::parse);
+            let tag_filter = args
+                .get("tag")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            match store.list_items(include_inactive) {
+                Ok(items) => {
+                    let filtered: Vec<Value> = items
+                        .into_iter()
+                        .filter(|item| {
+                            if let Some(k) = kind_filter {
+                                if item.kind != k {
+                                    return false;
+                                }
+                            }
+                            if pending_only
+                                && item.review_state
+                                    != tofu_memory::project_memory::ReviewState::Pending
+                            {
+                                return false;
+                            }
+                            if let Some(ref tag) = tag_filter {
+                                if !item.tags.iter().any(|t| t == tag) {
+                                    return false;
+                                }
+                            }
+                            true
+                        })
+                        .map(|item| {
+                            let stale = store.check_item_staleness(&item);
+                            json!({
+                                "id": item.id,
+                                "kind": item.kind,
+                                "title": item.title,
+                                "summary": item.summary,
+                                "status": item.status,
+                                "trust": item.trust,
+                                "review_state": item.review_state,
+                                "owner_locked": item.owner_locked,
+                                "revision": item.revision,
+                                "tags": item.tags,
+                                "related_paths": item.related_paths,
+                                "stale_anchors": stale,
+                                "path": format!(".tofu/memory/{}", item.relative_file_path()),
+                                "updated_at": item.updated_at,
+                            })
+                        })
+                        .collect();
+                    ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "count": filtered.len(),
+                            "items": filtered,
+                        })
+                        .to_string(),
+                        is_error: false,
+                    }
+                }
+                Err(err) => ToolRun::Finished {
+                    output: format!("Error (project_memory.list): {err}"),
+                    is_error: true,
+                },
+            }
+        }
+        "read" => {
+            let target = args
+                .get("id")
+                .or_else(|| args.get("target"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("index");
+            match target.to_ascii_lowercase().as_str() {
+                "state" => match store.read_state() {
+                    Ok(state) => ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "target": "state",
+                            "state": state,
+                            "markdown": tofu_memory::project_memory::render_state_markdown(&state),
+                        })
+                        .to_string(),
+                        is_error: false,
+                    },
+                    Err(err) => ToolRun::Finished {
+                        output: format!("Error (project_memory.read.state): {err}"),
+                        is_error: true,
+                    },
+                },
+                "rules" => match store.read_rules() {
+                    Ok(rules) => ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "target": "rules",
+                            "count": rules.len(),
+                            "rules": rules,
+                        })
+                        .to_string(),
+                        is_error: false,
+                    },
+                    Err(err) => ToolRun::Finished {
+                        output: format!("Error (project_memory.read.rules): {err}"),
+                        is_error: true,
+                    },
+                },
+                "index" => {
+                    let index_md = store.read_index_markdown().unwrap_or_default();
+                    ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "target": "index",
+                            "markdown": index_md,
+                        })
+                        .to_string(),
+                        is_error: false,
+                    }
+                }
+                _ => match store.get_item(target) {
+                    Ok(Some(item)) => {
+                        let stale = store.check_item_staleness(&item);
+                        ToolRun::Finished {
+                            output: json!({
+                                "ok": true,
+                                "item": item,
+                                "stale_anchors": stale,
+                            })
+                            .to_string(),
+                            is_error: false,
+                        }
+                    }
+                    Ok(None) => ToolRun::Finished {
+                        output: format!("Project memory {target:?} not found."),
+                        is_error: false,
+                    },
+                    Err(err) => ToolRun::Finished {
+                        output: format!("Error (project_memory.read): {err}"),
+                        is_error: true,
+                    },
+                },
+            }
+        }
+        "record" => {
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(tofu_memory::project_memory::MemoryKind::parse)
+                .unwrap_or(tofu_memory::project_memory::MemoryKind::Decision);
+            let title = args
+                .get("title")
+                .or_else(|| args.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let body = args
+                .get("body")
+                .or_else(|| args.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let summary = args
+                .get("summary")
+                .or_else(|| args.get("description"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let supersedes_id = args
+                .get("supersedes_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let trust = args
+                .get("trust")
+                .and_then(Value::as_str)
+                .and_then(tofu_memory::project_memory::TrustClass::parse);
+            let tags = extract_string_list(args.get("tags"));
+            let related_paths = extract_string_list(args.get("related_paths"));
+            let mut evidence = Vec::new();
+            if !ctx.conversation_id.is_empty() {
+                evidence.push(tofu_memory::project_memory::EvidenceAnchor {
+                    kind: "conversation_origin".to_owned(),
+                    r#ref: None,
+                    path: None,
+                    sha256: None,
+                    conversation_id: Some(ctx.conversation_id.to_owned()),
+                    turn_range: None,
+                    seq_range: None,
+                    episode_id: None,
+                    era_id: None,
+                    note: None,
+                });
+            }
+            match store.create_item(tofu_memory::project_memory::CreateMemoryRequest {
+                id,
+                kind,
+                title: title.to_owned(),
+                summary,
+                body: body.to_owned(),
+                tags,
+                related_paths,
+                evidence,
+                trust,
+                review_state: Some(tofu_memory::project_memory::ReviewState::Confirmed),
+                visibility: Some(tofu_memory::project_memory::Visibility::RepoShared),
+                supersedes_id,
+                source_fingerprint: None,
+                author_agent: Some("tofu-project-coordinator".to_owned()),
+                actor,
+            }) {
+                Ok(item) => ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "action": "recorded",
+                        "id": item.id,
+                        "revision": item.revision,
+                        "path": format!(".tofu/memory/{}", item.relative_file_path()),
+                        "item": item,
+                    })
+                    .to_string(),
+                    is_error: false,
+                },
+                Err(err) => ToolRun::Finished {
+                    output: format!("Error (project_memory.record): {err}"),
+                    is_error: true,
+                },
+            }
+        }
+        "update" => {
+            let Some(id) = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ToolRun::Finished {
+                    output: "Error (project_memory.update): requires id".to_owned(),
+                    is_error: true,
+                };
+            };
+            let req = tofu_memory::project_memory::UpdateMemoryRequest {
+                expected_revision: args.get("expected_revision").and_then(Value::as_u64),
+                title: args.get("title").and_then(Value::as_str).map(str::to_owned),
+                summary: args
+                    .get("summary")
+                    .or_else(|| args.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                body: args
+                    .get("body")
+                    .or_else(|| args.get("content"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                tags: args.get("tags").map(|v| extract_string_list(Some(v))),
+                related_paths: args
+                    .get("related_paths")
+                    .map(|v| extract_string_list(Some(v))),
+                evidence: None,
+                status: args
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .and_then(tofu_memory::project_memory::MemoryStatus::parse),
+                status_reason: args
+                    .get("status_reason")
+                    .or_else(|| args.get("reason"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                superseded_by: args
+                    .get("superseded_by")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                trust: args
+                    .get("trust")
+                    .and_then(Value::as_str)
+                    .and_then(tofu_memory::project_memory::TrustClass::parse),
+                review_state: args
+                    .get("review_state")
+                    .and_then(Value::as_str)
+                    .and_then(tofu_memory::project_memory::ReviewState::parse),
+                owner_locked: None,
+            };
+            match store.update_item(id, req, actor) {
+                Ok(item) => ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "action": "updated",
+                        "id": item.id,
+                        "revision": item.revision,
+                        "item": item,
+                    })
+                    .to_string(),
+                    is_error: false,
+                },
+                Err(err) => ToolRun::Finished {
+                    output: format!("Error (project_memory.update): {err}"),
+                    is_error: true,
+                },
+            }
+        }
+        "supersede" => {
+            let Some(old_id) = args
+                .get("id")
+                .or_else(|| args.get("supersedes_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ToolRun::Finished {
+                    output: "Error (project_memory.supersede): requires id of memory to supersede"
+                        .to_owned(),
+                    is_error: true,
+                };
+            };
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(tofu_memory::project_memory::MemoryKind::parse)
+                .or_else(|| store.get_item(old_id).ok().flatten().map(|i| i.kind))
+                .unwrap_or(tofu_memory::project_memory::MemoryKind::Decision);
+            let title = args
+                .get("title")
+                .or_else(|| args.get("new_title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let body = args
+                .get("body")
+                .or_else(|| args.get("new_body"))
+                .or_else(|| args.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            match store.supersede_item(
+                old_id,
+                tofu_memory::project_memory::CreateMemoryRequest {
+                    id: args
+                        .get("new_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    kind,
+                    title: title.to_owned(),
+                    summary: args
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    body: body.to_owned(),
+                    tags: extract_string_list(args.get("tags")),
+                    related_paths: extract_string_list(args.get("related_paths")),
+                    evidence: Vec::new(),
+                    trust: args
+                        .get("trust")
+                        .and_then(Value::as_str)
+                        .and_then(tofu_memory::project_memory::TrustClass::parse),
+                    review_state: Some(tofu_memory::project_memory::ReviewState::Confirmed),
+                    visibility: Some(tofu_memory::project_memory::Visibility::RepoShared),
+                    supersedes_id: Some(old_id.to_owned()),
+                    source_fingerprint: None,
+                    author_agent: Some("tofu-project-coordinator".to_owned()),
+                    actor,
+                },
+                reason,
+            ) {
+                Ok(res) => ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "action": "superseded",
+                        "created_id": res.created.id,
+                        "superseded_id": res.superseded.id,
+                        "created": res.created,
+                    })
+                    .to_string(),
+                    is_error: false,
+                },
+                Err(err) => ToolRun::Finished {
+                    output: format!("Error (project_memory.supersede): {err}"),
+                    is_error: true,
+                },
+            }
+        }
+        "delete" => {
+            let Some(id) = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ToolRun::Finished {
+                    output: "Error (project_memory.delete): requires id".to_owned(),
+                    is_error: true,
+                };
+            };
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("retracted by coordinator");
+            let expected_revision = args.get("expected_revision").and_then(Value::as_u64);
+            match store.delete_item(id, expected_revision, reason, actor) {
+                Ok(res) => ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "action": "deleted",
+                        "id": res.id,
+                        "already_deleted": res.already_deleted,
+                        "tombstone": res.tombstone,
+                    })
+                    .to_string(),
+                    is_error: false,
+                },
+                Err(err) => ToolRun::Finished {
+                    output: format!("Error (project_memory.delete): {err}"),
+                    is_error: true,
+                },
+            }
+        }
+        "restore" => {
+            let Some(id) = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ToolRun::Finished {
+                    output: "Error (project_memory.restore): requires id".to_owned(),
+                    is_error: true,
+                };
+            };
+            match store.restore_item(id, actor) {
+                Ok(item) => ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "action": "restored",
+                        "id": item.id,
+                        "revision": item.revision,
+                        "item": item,
+                    })
+                    .to_string(),
+                    is_error: false,
+                },
+                Err(err) => ToolRun::Finished {
+                    output: format!("Error (project_memory.restore): {err}"),
+                    is_error: true,
+                },
+            }
+        }
+        "state" => {
+            let req = tofu_memory::project_memory::UpdateStateRequest {
+                expected_revision: args.get("expected_revision").and_then(Value::as_u64),
+                objective: args
+                    .get("objective")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                active_focus: args
+                    .get("active_focus")
+                    .map(|v| extract_string_list(Some(v))),
+                open_threads: args
+                    .get("open_threads")
+                    .map(|v| extract_string_list(Some(v))),
+                blockers: args.get("blockers").map(|v| extract_string_list(Some(v))),
+                recent_milestones: args
+                    .get("recent_milestones")
+                    .map(|v| extract_string_list(Some(v))),
+                compaction_snapshot: None,
+            };
+            match store.update_state(req, actor) {
+                Ok(state) => ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "action": "state_updated",
+                        "revision": state.revision,
+                        "state": state,
+                    })
+                    .to_string(),
+                    is_error: false,
+                },
+                Err(err) => ToolRun::Finished {
+                    output: format!("Error (project_memory.state): {err}"),
+                    is_error: true,
+                },
+            }
+        }
+        "rule" => {
+            let Some(key) = args
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ToolRun::Finished {
+                    output: "Error (project_memory.rule): requires key".to_owned(),
+                    is_error: true,
+                };
+            };
+            let op = args
+                .get("op")
+                .and_then(Value::as_str)
+                .unwrap_or("set")
+                .trim()
+                .to_ascii_lowercase();
+            let value_opt = if op == "remove" {
+                None
+            } else {
+                args.get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            if op != "remove" && value_opt.is_none() {
+                return ToolRun::Finished {
+                    output: "Error (project_memory.rule): op='set' requires non-empty value"
+                        .to_owned(),
+                    is_error: true,
+                };
+            }
+            let conv_opt = (!ctx.conversation_id.is_empty()).then_some(ctx.conversation_id);
+            match store.mutate_rule(key, value_opt, actor, conv_opt) {
+                Ok(rules) => {
+                    // Best-effort mirror back into the active ledger RuleBoard too.
+                    let (cmd_id, payload) = rule_board_request(
+                        ctx,
+                        if value_opt.is_some() { "set" } else { "remove" },
+                        key,
+                        value_opt.map(str::to_owned),
+                    );
+                    let _ = ctx.client.command(
+                        "turn.rule_board.mutate",
+                        payload.as_object(),
+                        Some(&cmd_id),
+                        None,
+                    );
+                    ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "action": "rule_updated",
+                            "key": key,
+                            "rules_count": rules.len(),
+                        })
+                        .to_string(),
+                        is_error: false,
+                    }
+                }
+                Err(err) => ToolRun::Finished {
+                    output: format!("Error (project_memory.rule): {err}"),
+                    is_error: true,
+                },
+            }
+        }
+        "sync" => {
+            if ctx.conversation_id.is_empty() {
+                return match store.rebuild_index() {
+                    Ok(manifest) => ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "action": "rebuilt_index",
+                            "manifest": manifest,
+                        })
+                        .to_string(),
+                        is_error: false,
+                    },
+                    Err(err) => ToolRun::Finished {
+                        output: format!("Error (project_memory.sync): {err}"),
+                        is_error: true,
+                    },
+                };
+            }
+            match crate::engine::ledger_runtime::sync_project_memory_from_ledger(
+                ctx.client,
+                ctx.owner_user_id,
+                &ctx.conversation_id,
+                ctx.frame_id,
+                ws,
+            ) {
+                Ok(report) => ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "action": "synced",
+                        "report": report,
+                    })
+                    .to_string(),
+                    is_error: false,
+                },
+                Err(err) => ToolRun::Finished {
+                    output: format!("Error (project_memory.sync): {err}"),
+                    is_error: true,
+                },
+            }
+        }
+        other => ToolRun::Finished {
+            output: format!(
+                "Error (project_memory): unknown action {other:?}; expected status|list|read|record|update|supersede|delete|restore|state|rule|sync"
+            ),
+            is_error: true,
+        },
+    }
+}
+
 pub fn tool_rule_board(
     ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    tool_rule_board_with_workspace(ctx, None, false, args, cancel)
+}
+
+pub fn tool_rule_board_with_workspace(
+    ctx: &StorageToolContext<'_>,
+    workspace: Option<&Path>,
+    mirror_to_project_rules: bool,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -2327,6 +3120,24 @@ pub fn tool_rule_board(
         None
     };
 
+    // Guard owner-locked standing rules in `.tofu/memory/RULES.md` before mutating.
+    if mirror_to_project_rules {
+        if let Some(ws) = workspace.filter(|p| p.is_dir()) {
+            let store = tofu_memory::project_memory::ProjectMemoryStore::new(ws);
+            if let Ok(existing) = store.read_rules() {
+                if existing.iter().any(|r| r.key == key && r.owner_locked) {
+                    return ToolRun::Finished {
+                        output: format!(
+                            "Refused: standing rule {key:?} in .tofu/memory/RULES.md is owner-locked and cannot be modified by an agent."
+                        ),
+                        is_error: true,
+                    };
+                }
+            }
+        }
+    }
+
+    let value_for_mirror = value.clone();
     let (command_id, payload) = rule_board_request(ctx, op, key, value);
     match ctx.client.command(
         "turn.rule_board.mutate",
@@ -2334,10 +3145,24 @@ pub fn tool_rule_board(
         Some(&command_id),
         None,
     ) {
-        Ok(reply) => ToolRun::Finished {
-            output: format!("rule_board updated ({op} {key}): {reply}"),
-            is_error: false,
-        },
+        Ok(reply) => {
+            if mirror_to_project_rules {
+                if let Some(ws) = workspace.filter(|p| p.is_dir()) {
+                    let store = tofu_memory::project_memory::ProjectMemoryStore::new(ws);
+                    let conv_opt = (!ctx.conversation_id.is_empty()).then_some(ctx.conversation_id);
+                    let _ = store.mutate_rule(
+                        key,
+                        value_for_mirror.as_deref(),
+                        tofu_memory::project_memory::ActorClass::Coordinator,
+                        conv_opt,
+                    );
+                }
+            }
+            ToolRun::Finished {
+                output: format!("rule_board updated ({op} {key}): {reply}"),
+                is_error: false,
+            }
+        }
         Err(err) => storage_err_run("rule_board", err),
     }
 }

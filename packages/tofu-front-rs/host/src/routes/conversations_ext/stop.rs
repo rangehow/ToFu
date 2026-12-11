@@ -81,9 +81,63 @@ pub(super) async fn abort_before(
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         }
     }
-    let aborted = routes.task_execution().map_or(0, |execution| {
-        execution.abort_conversation_before(owner, conversation, stop_at)
-    });
+    let mut aborted = if let Some(execution) = routes.task_execution().cloned() {
+        let conv_owned = conversation.to_owned();
+        tokio::task::spawn_blocking(move || {
+            execution.abort_conversation_before(owner, &conv_owned, stop_at)
+        })
+        .await
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    // Also cancel any active durable conversation worker jobs directly when no
+    // local TaskExecutionPort is attached (e.g., stateless front-host mode).
+    if routes.task_execution().is_none() {
+        let query = Map::from_iter([
+            ("user_id".into(), json!(owner)),
+            (
+                "task_kinds".into(),
+                json!(["conversation-attempt", "conversation-plan"]),
+            ),
+        ]);
+        if let Ok(serde_json::Value::Array(rows)) =
+            routes.query("worker_job.active.list", query).await
+        {
+            let now_ms = crate::routes::now_millis();
+            for row in rows.iter().filter_map(serde_json::Value::as_object) {
+                let matches = row
+                    .get("conversationId")
+                    .or_else(|| row.get("convId"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(conversation);
+                if !matches {
+                    continue;
+                }
+                if let Some(task_id) = row
+                    .get("taskId")
+                    .or_else(|| row.get("task_id"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let cancel = Map::from_iter([
+                        ("task_id".into(), json!(task_id)),
+                        ("user_id".into(), json!(owner)),
+                        ("now_ms".into(), json!(now_ms)),
+                        ("reason".into(), json!("conversation_aborted_by_user")),
+                    ]);
+                    let cid = format!("conv-stop-cancel:{owner}:{task_id}:{now_ms}");
+                    if let Ok(res) = routes
+                        .command("worker_job.request_cancel", cancel, Some(cid))
+                        .await
+                    {
+                        if res["accepted"] == true {
+                            aborted += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if aborted > 0 {
         routes.notify_conv_changed(owner, conversation, None, false);
     }

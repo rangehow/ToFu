@@ -16,6 +16,7 @@
 //!   `spawn_agents` / `spawn_subagent`, `manage_agents` / `terminate_subagent`,
 //!   and `store_artifact`.
 
+pub(crate) mod autonomy_dag_tools;
 pub mod browser;
 pub mod command;
 pub(super) mod command_background;
@@ -65,6 +66,8 @@ pub(in crate::engine) mod swarm_archive;
 mod swarm_current;
 pub(super) mod timer_create;
 pub mod tool_role_policy;
+#[cfg(test)]
+mod track_a_behavioral_tests;
 pub mod web;
 mod web_archive;
 mod web_evidence;
@@ -178,6 +181,7 @@ pub struct ProductionToolPort {
     /// the composition root that owns both the harness and dispatch storage.
     pub dag_pulse: Option<Arc<dyn DagPulseSink>>,
     router_project: Option<Arc<RouterProjectTool>>,
+    channel_outbox_wake: Option<coordination_runtime::ChannelOutboxWake>,
     media_provider: Option<Arc<MediaGenTool>>,
     dag_read_only: bool,
     pub data_root: Option<PathBuf>,
@@ -254,6 +258,7 @@ impl ProductionToolPort {
             session_role: SessionRole::Unspecified,
             dag_pulse: None,
             router_project: None,
+            channel_outbox_wake: None,
             media_provider: None,
             dag_read_only: false,
             data_root: None,
@@ -295,6 +300,16 @@ impl ProductionToolPort {
 
     pub fn with_router_project(mut self, tool: Arc<RouterProjectTool>) -> Self {
         self.router_project = Some(tool);
+        self
+    }
+
+    /// Register a wake hook invoked whenever `channel_send` or
+    /// `channel_outbox_approve` commits a `queued` item to `channels.v1`.
+    pub fn with_channel_outbox_wake(
+        mut self,
+        wake: coordination_runtime::ChannelOutboxWake,
+    ) -> Self {
+        self.channel_outbox_wake = Some(wake);
         self
     }
 
@@ -1224,23 +1239,99 @@ impl ProductionToolPort {
             },
         };
 
-        // `router_project`: prefer explicit host follow-up hook for narrow
-        // follow-up actions when installed, otherwise execute full native
-        // storage-backed router_project directly in-process.
+        // `router_project`: unify snake_case/camelCase (`project_path` <-> `projectPath`),
+        // handle `get|pause|resume|archive` cleanly without split-brain between
+        // `project.dispatch` and `project.coordination.binding.v1`.
         if call.name == "router_project" {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
-            if matches!(action, "get" | "pause" | "archive") {
+            if matches!(action, "get" | "pause" | "resume" | "archive") {
                 if let Some(tool) = &self.router_project {
-                    return match tool(&args) {
-                        Ok(value) => ToolRun::Finished {
-                            output: value.to_string(),
-                            is_error: false,
-                        },
-                        Err(output) => ToolRun::Finished {
-                            output,
-                            is_error: true,
-                        },
-                    };
+                    let mut normalized = args.clone();
+                    if let Some(obj) = normalized.as_object_mut() {
+                        if let Some(p) = obj
+                            .get("project_path")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                        {
+                            obj.entry("projectPath".to_owned())
+                                .or_insert_with(|| Value::String(p));
+                        } else if let Some(p) = obj
+                            .get("projectPath")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                        {
+                            obj.entry("project_path".to_owned())
+                                .or_insert_with(|| Value::String(p));
+                        }
+                        if let Some(rev) = obj.get("expected_revision").cloned() {
+                            obj.entry("expectedRevision".to_owned()).or_insert(rev);
+                        }
+                        if let Some(idem) = obj.get("idempotency_key").cloned() {
+                            obj.entry("idempotencyKey".to_owned()).or_insert(idem);
+                        }
+                    }
+                    let use_hook = action == "get"
+                        || normalized.get("expectedRevision").is_some()
+                        || self.storage_client.is_none();
+                    if use_hook {
+                        return match tool(&normalized) {
+                            Ok(value) => {
+                                // Keep `project.coordination.binding.v1` in lockstep when the
+                                // host follow-up hook mutated `project.dispatch` lifecycle.
+                                if matches!(action, "pause" | "resume" | "archive") {
+                                    if let (Some(client), Some(raw_path)) = (
+                                        self.storage_client.as_ref(),
+                                        normalized["projectPath"].as_str(),
+                                    ) {
+                                        let norm =
+                                            coordination_runtime::normalize_project_path(raw_path);
+                                        let bkey = coordination_runtime::binding_key(
+                                            self.owner_user_id,
+                                            &norm,
+                                        );
+                                        if let Ok(row) = coordination_runtime::record_get(
+                                            client,
+                                            self.owner_user_id,
+                                            coordination_runtime::COORDINATION_BINDING_NAMESPACE,
+                                            &bkey,
+                                        ) {
+                                            if row.get("value").is_some_and(Value::is_object) {
+                                                let mut val = row["value"].clone();
+                                                let next_state = match action {
+                                                    "pause" => "paused",
+                                                    "resume" => "active",
+                                                    _ => "archived",
+                                                };
+                                                val["lifecycleState"] = json!(next_state);
+                                                val["updatedAt"] =
+                                                    json!(coordination_runtime::now_iso());
+                                                let _ = coordination_runtime::record_put(
+                                                    client,
+                                                    self.owner_user_id,
+                                                    coordination_runtime::COORDINATION_BINDING_NAMESPACE,
+                                                    &bkey,
+                                                    val,
+                                                    row.get("version").and_then(Value::as_u64),
+                                                    &format!(
+                                                        "router-proj-sync:{next_state}:{}",
+                                                        call.id
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                ToolRun::Finished {
+                                    output: value.to_string(),
+                                    is_error: false,
+                                }
+                            }
+                            Err(output) => ToolRun::Finished {
+                                output,
+                                is_error: true,
+                            },
+                        };
+                    }
                 }
             }
         }
@@ -1760,6 +1851,19 @@ impl ProductionToolPort {
                 "merge_memories" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_merge_memories(ctx, &args, cancel)
                 }),
+                "project_memory" => {
+                    let allow_write = self.session_role != SessionRole::TaskWorkerL2
+                        && self.session_role != SessionRole::Watchdog;
+                    self.run_storage_tool(call, |ctx| {
+                        storage_tools::tool_project_memory(
+                            ctx,
+                            Some(self.workspace.as_path()),
+                            allow_write,
+                            &args,
+                            cancel,
+                        )
+                    })
+                }
                 "schedule_create" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_schedule_create(ctx, &args, cancel)
                 }),
@@ -1865,9 +1969,19 @@ impl ProductionToolPort {
                 "recall_span" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_recall_span(ctx, &args, cancel)
                 }),
-                "rule_board" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_rule_board(ctx, &args, cancel)
-                }),
+                "rule_board" => {
+                    let mirror = self.session_role.is_coordination_role()
+                        && self.session_role != SessionRole::Watchdog;
+                    self.run_storage_tool(call, |ctx| {
+                        storage_tools::tool_rule_board_with_workspace(
+                            ctx,
+                            Some(self.workspace.as_path()),
+                            mirror,
+                            &args,
+                            cancel,
+                        )
+                    })
+                }
                 // ── Coordinator, Global Router, Mailbox, Channel, Watchdog ───
                 "delegate_project_work"
                 | "get_project_workers"
@@ -1914,7 +2028,77 @@ impl ProductionToolPort {
                 | "watchdog_message"
                 | "watchdog_notify_router"
                 | "watchdog_configure_review"
-                | "resume_stalled_continuation" => self.run_storage_tool(call, |ctx| {
+                | "resume_stalled_continuation"
+                | "emit_scoped_directive"
+                | "router_directive_emit"
+                | "revoke_scoped_directive"
+                | "router_directive_revoke"
+                | "evaluate_decision_proposal"
+                | "router_decision_evaluate"
+                | "resolve_decision_proposal"
+                | "router_decision_resolve"
+                | "rework_decision_memo"
+                | "router_memo_rework"
+                | "admit_dag"
+                | "pd_dag_compile_and_pump"
+                | "verify_dag_node"
+                | "pd_dag_on_verified"
+                | "topology_board"
+                | "pd_dag_board_snapshot"
+                | "pd_dag_park_redline"
+                | "pd_dag_resolve_redline"
+                | "pd_dag_cancel_directive"
+                | "pd_dag_watchdog_sweep" => {
+                    // When invoked without a storage client (e.g., stateless in-process unit harnesses),
+                    // allow explicit-payload Autonomy/DAG tools to run directly against `DomainCliPool`.
+                    // Whenever `storage_client` is present (all real runtimes), ALWAYS execute via
+                    // storage-backed CAS handlers in `autonomy_dag_tools`.
+                    if self.storage_client.is_none() {
+                        if let Some(ref pool) = self.domain_cli {
+                            if let Some((domain, op)) = match call.name.as_str() {
+                                "emit_scoped_directive" | "router_directive_emit" => {
+                                    Some((DomainKind::ChannelsRouter, "router.directive.emit"))
+                                }
+                                "revoke_scoped_directive" | "router_directive_revoke" => {
+                                    Some((DomainKind::ChannelsRouter, "router.directive.revoke"))
+                                }
+                                "evaluate_decision_proposal" | "router_decision_evaluate" => {
+                                    Some((DomainKind::ChannelsRouter, "router.decision.evaluate"))
+                                }
+                                "resolve_decision_proposal" | "router_decision_resolve" => {
+                                    Some((DomainKind::ChannelsRouter, "router.decision.resolve"))
+                                }
+                                "rework_decision_memo" | "router_memo_rework" => {
+                                    Some((DomainKind::ChannelsRouter, "router.memo.rework"))
+                                }
+                                "admit_dag" | "pd_dag_compile_and_pump" => {
+                                    Some((DomainKind::Project, "pd_dag_compile_and_pump"))
+                                }
+                                "verify_dag_node" | "pd_dag_on_verified" => {
+                                    Some((DomainKind::Project, "pd_dag_on_verified"))
+                                }
+                                "topology_board" | "pd_dag_board_snapshot" => {
+                                    Some((DomainKind::Project, "pd_dag_board_snapshot"))
+                                }
+                                "pd_dag_park_redline" => {
+                                    Some((DomainKind::Project, "pd_dag_park_redline"))
+                                }
+                                "pd_dag_resolve_redline" => {
+                                    Some((DomainKind::Project, "pd_dag_resolve_redline"))
+                                }
+                                "pd_dag_cancel_directive" => {
+                                    Some((DomainKind::Project, "pd_dag_cancel_directive"))
+                                }
+                                "pd_dag_watchdog_sweep" => {
+                                    Some((DomainKind::Project, "pd_dag_watchdog_sweep"))
+                                }
+                                _ => None,
+                            } {
+                                return pool.run_tool(domain, op, &args, cancel);
+                            }
+                        }
+                    }
+                    self.run_storage_tool(call, |ctx| {
                     let cc = coordination_runtime::CoordinationContext {
                         storage: ctx,
                         workspace: &self.workspace,
@@ -1925,6 +2109,7 @@ impl ProductionToolPort {
                             .coordinator_report
                             .as_ref()
                             .map(|b| b.scope.project_path.as_str()),
+                        channel_outbox_wake: self.channel_outbox_wake.as_ref(),
                     };
                     match call.name.as_str() {
                         "delegate_project_work" => coordination_runtime::tool_delegate_project_work(&cc, &args, cancel),
@@ -1969,11 +2154,42 @@ impl ProductionToolPort {
                         "watchdog_notify_router" => router_channel_watchdog::tool_watchdog_notify_router(&cc, &args),
                         "watchdog_configure_review" => router_channel_watchdog::tool_watchdog_configure_review(&cc, &args),
                         "resume_stalled_continuation" => router_channel_watchdog::tool_resume_stalled_continuation(&cc, &args),
+                        "emit_scoped_directive" | "router_directive_emit" => {
+                            autonomy_dag_tools::tool_emit_scoped_directive(&cc, &args)
+                        }
+                        "revoke_scoped_directive" | "router_directive_revoke" => {
+                            autonomy_dag_tools::tool_revoke_scoped_directive(&cc, &args)
+                        }
+                        "evaluate_decision_proposal" | "router_decision_evaluate" => {
+                            autonomy_dag_tools::tool_evaluate_decision_proposal(&cc, &args)
+                        }
+                        "resolve_decision_proposal" | "router_decision_resolve" => {
+                            autonomy_dag_tools::tool_resolve_decision_proposal(&cc, &args)
+                        }
+                        "rework_decision_memo" | "router_memo_rework" => {
+                            autonomy_dag_tools::tool_rework_decision_memo(&cc, &args)
+                        }
+                        "admit_dag" | "pd_dag_compile_and_pump" => {
+                            autonomy_dag_tools::tool_admit_dag(&cc, &args)
+                        }
+                        "verify_dag_node" | "pd_dag_on_verified" => {
+                            autonomy_dag_tools::tool_verify_dag_node(&cc, &args)
+                        }
+                        "topology_board" | "pd_dag_board_snapshot" => {
+                            autonomy_dag_tools::tool_topology_board(&cc, &args)
+                        }
+                        "pd_dag_park_redline"
+                        | "pd_dag_resolve_redline"
+                        | "pd_dag_cancel_directive"
+                        | "pd_dag_watchdog_sweep" => {
+                            autonomy_dag_tools::tool_pd_dag_mutation(&cc, call.name.as_str(), &args)
+                        }
                         other => ToolRun::RefusedBeforeEntry {
                             reason: format!("unhandled coordination tool {other:?}"),
                         },
                     }
-                }),
+                })
+                }
                 other => ToolRun::RefusedBeforeEntry {
                     reason: format!("unhandled storage tool {other:?}"),
                 },

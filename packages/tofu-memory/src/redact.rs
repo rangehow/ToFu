@@ -21,6 +21,20 @@ static TEXT_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid TEXT_SECRET_RE")
 });
 
+static PROVIDER_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)
+        \bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b
+        |\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b
+        |\bgithub_pat_[A-Za-z0-9_]{20,}\b
+        |\bAKIA[0-9A-Z]{16}\b
+        |\bAIza[0-9A-Za-z_-]{30,}\b
+        |-----BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY-----
+        ",
+    )
+    .expect("valid PROVIDER_KEY_RE")
+});
+
 fn byte_to_char_offset(text: &str, byte_offset: usize) -> usize {
     text[..byte_offset].chars().count()
 }
@@ -108,6 +122,39 @@ pub fn redact_secret_shapes(text: &str) -> String {
     let pass1 = BEARER_RE.replace_all(text, "Bearer [redacted]");
     TEXT_SECRET_RE
         .replace_all(&pass1, "${1}[redacted]")
+        .into_owned()
+}
+
+/// Detect bare high-confidence provider API keys / PEM private key headers
+/// even when they are not written in `key: value` form (critical for files
+/// under `.tofu/memory/` that may be committed to Git).
+pub fn bare_provider_secret_findings(fields: &Map<String, Value>) -> Vec<String> {
+    let mut findings: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (field, value) in fields {
+        let texts: Vec<&str> = match value {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for text in texts {
+            for m in PROVIDER_KEY_RE.find_iter(text) {
+                let line = line_number_at_byte(text, m.start());
+                let label = format!("{field}: provider_secret (line {line})");
+                if seen.insert(label.clone()) {
+                    findings.push(label);
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// Redact both `key: value` credential shapes and bare provider keys / PEM headers.
+pub fn redact_all_secrets(text: &str) -> String {
+    let pass1 = redact_secret_shapes(text);
+    PROVIDER_KEY_RE
+        .replace_all(&pass1, "[redacted]")
         .into_owned()
 }
 

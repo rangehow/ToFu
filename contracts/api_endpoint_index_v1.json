@@ -13579,6 +13579,101 @@
       "legacyOwner": "routes/api_v1/integration.py"
     },
     {
+      "method": "GET",
+      "path": "/api/v4/project/memory",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read portable repo-native project memory snapshot (.tofu/memory/)",
+      "tags": [
+        "project"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects/memory.rs",
+      "handler": "handle_project_memory_get",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/projects/memory.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/project/memory",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Mutate portable repo-native project memory (create, update, supersede, confirm, delete, restore, purge, state, rule, git_mode, init_agents_link)",
+      "tags": [
+        "project"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects/memory.rs",
+      "handler": "handle_project_memory_mutate",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/projects/memory.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/project/memory/export",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Export portable project memory archive bundle",
+      "tags": [
+        "project"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects/memory.rs",
+      "handler": "handle_project_memory_export",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/projects/memory.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/project/memory/import",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Import portable project memory archive bundle",
+      "tags": [
+        "project"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects/memory.rs",
+      "handler": "handle_project_memory_import",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/projects/memory.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/project/memory/sync",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Sync online Coordinator ledger compaction archives and rules into .tofu/memory/",
+      "tags": [
+        "project"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/projects/memory.rs",
+      "handler": "handle_project_memory_sync",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/projects/memory.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/project/mkdir",
       "transport": "http",

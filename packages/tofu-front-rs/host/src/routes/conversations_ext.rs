@@ -49,7 +49,9 @@ mod stop;
 mod turn_attempt;
 mod turn_submit;
 #[cfg(unix)]
-pub(crate) use turn_submit::verify_managed_owner_workspace;
+pub(crate) use turn_submit::{
+    verify_managed_owner_workspace, verify_managed_owner_workspace_for_owner,
+};
 mod turn_references;
 
 #[derive(Clone, Copy)]
@@ -821,7 +823,17 @@ pub(super) async fn abort_attempt(
             .command("worker_job.request_cancel", payload, Some(command_id))
             .await
         {
-            Ok(result) if result["accepted"] == true => {}
+            Ok(result) if result["accepted"] == true => {
+                // Immediately notify the resident execution host (`tofu-engine serve`
+                // or embedded host) so cancellation does not wait for heartbeat poll.
+                if let Some(execution) = routes.task_execution().cloned() {
+                    let task_id_owned = task_id.to_owned();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = execution.abort_task(owner, &task_id_owned);
+                    })
+                    .await;
+                }
+            }
             Ok(result) if result["alreadyTerminal"] == true => {
                 return latest_terminal().await;
             }
@@ -835,20 +847,27 @@ pub(super) async fn abort_attempt(
                 )
             }
         }
-    } else if let Some(execution) = routes.task_execution() {
-        if let Err(error) = execution.abort_task(owner, task_id) {
-            if error.status == StatusCode::NOT_FOUND {
+    } else if let Some(execution) = routes.task_execution().cloned() {
+        let task_id_owned = task_id.to_owned();
+        let abort_res =
+            tokio::task::spawn_blocking(move || execution.abort_task(owner, &task_id_owned)).await;
+        match abort_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) if error.status == StatusCode::NOT_FOUND => {
                 return latest_terminal().await;
             }
-            return v4_problem(
-                method,
-                error.status,
-                &error.code,
-                &error.title,
-                &error.detail,
-                path,
-                request_id,
-            );
+            Ok(Err(error)) => {
+                return v4_problem(
+                    method,
+                    error.status,
+                    &error.code,
+                    &error.title,
+                    &error.detail,
+                    path,
+                    request_id,
+                );
+            }
+            Err(_) => return conflict(),
         }
     } else {
         return conflict();
@@ -867,12 +886,28 @@ pub(super) async fn abort_attempt(
 /// the caller has already established that the sender is the account's bound
 /// owner in its command chat. It is never exposed as an HTTP route and it
 /// grants no scope beyond the owner's ordinary attended chat.
+#[allow(dead_code)]
 pub(crate) async fn submit_channel_text(
     routes: &NativeRoutes,
     owner: i64,
     conversation_id: &str,
     text: &str,
     command_id: &str,
+) -> Result<Value, String> {
+    submit_channel_text_with_origin(routes, owner, conversation_id, text, command_id, None).await
+}
+
+/// Admit a bound channel owner's command-chat message as a human Turn, stamping
+/// optional `origin.channel = {channel, thread, eventIds, title}` metadata and
+/// steering/queueing cleanly when the conversation is busy.
+#[allow(dead_code)]
+pub(crate) async fn submit_channel_text_with_origin(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation_id: &str,
+    text: &str,
+    command_id: &str,
+    channel_origin: Option<Value>,
 ) -> Result<Value, String> {
     let principal = AuthContext {
         key_id: "channel.wechat".to_owned(),
@@ -893,6 +928,16 @@ pub(crate) async fn submit_channel_text(
     parsed.insert("commandId".to_owned(), json!(command_id));
     parsed.insert("message".to_owned(), json!({"text": text}));
     parsed.insert("config".to_owned(), json!({}));
+    parsed.insert("injectMode".to_owned(), json!("steer"));
+    if let Some(channel) = channel_origin.filter(|v| v.is_object()) {
+        parsed.insert(
+            "origin".to_owned(),
+            json!({
+                "initiator": "human",
+                "channel": channel,
+            }),
+        );
+    }
     let response = turn_submit::submit(
         routes,
         &Method::POST,
@@ -1082,5 +1127,63 @@ mod tests {
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].0, "turn.queue.cancel");
         assert_eq!(writes[0].1["queue_id"], "q");
+    }
+
+    struct RecordingAbortExec {
+        aborted: Mutex<Vec<(i64, String)>>,
+    }
+
+    impl crate::routes::execution::TaskExecutionPort for RecordingAbortExec {
+        fn start_task(
+            &self,
+            _owner: i64,
+            _body: &Value,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            unreachable!()
+        }
+
+        fn abort_task(
+            &self,
+            owner: i64,
+            task_id: &str,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            self.aborted
+                .lock()
+                .unwrap()
+                .push((owner, task_id.to_owned()));
+            Ok(json!({"aborted": true, "taskId": task_id}))
+        }
+
+        fn snapshot_tasks(&self, _owner: i64) -> Value {
+            json!([])
+        }
+
+        fn remove_task(
+            &self,
+            _owner: i64,
+            _task_id: &str,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn attempt_stop_cancels_durable_job_and_forwards_immediate_abort_to_execution_port() {
+        let store = Arc::new(StopStore {
+            attempt: json!({"status": "running", "conversationId": "conv", "taskId": "conversation-attempt:att"}),
+            reply: json!({"accepted": true}),
+            writes: Mutex::default(),
+        });
+        let exec = Arc::new(RecordingAbortExec {
+            aborted: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_task_execution(exec.clone());
+        let (status, body) = request_stop(&routes, 7, "chat", b"{}").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(store.writes.lock().unwrap().len(), 1);
+        assert_eq!(
+            *exec.aborted.lock().unwrap(),
+            vec![(7, "conversation-attempt:att".to_owned())]
+        );
     }
 }

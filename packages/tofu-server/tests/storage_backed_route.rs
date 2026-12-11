@@ -3820,8 +3820,9 @@ fn retained_bot_accounts_can_be_disabled_or_cancel_setup_via_real_storage() {
     assert_eq!(wecom["data"]["enabled"], true);
     assert_eq!(wecom["data"]["status"]["connectedAtMs"], 43);
     assert!(wecom["data"]["pairingCode"].is_null());
-    let enable = put("qq", r#"{"enabled":true}"#, 503);
-    assert_eq!(enable["code"], "qq_unavailable");
+    let enable = put("qq", r#"{"enabled":true}"#, 200);
+    assert_eq!(enable["data"]["enabled"], true);
+    assert_eq!(enable["data"]["status"]["state"], "starting");
 
     let saved = |channel| {
         client
@@ -3829,8 +3830,8 @@ fn retained_bot_accounts_can_be_disabled_or_cancel_setup_via_real_storage() {
             .unwrap()
     };
     let qq = saved("qq");
-    assert_eq!(qq["version"], 2);
-    assert_eq!(qq["value"]["enabled"], false);
+    assert!(qq["version"].as_i64().unwrap_or(0) >= 3);
+    assert_eq!(qq["value"]["enabled"], true);
     assert_eq!(qq["value"]["credential"], credential);
     assert_eq!(qq["value"]["appId"], "existing-qq-app");
     assert_eq!(saved("wechat")["value"]["enabled"], false);

@@ -1485,14 +1485,10 @@ fn normalize_project_path(raw: &str) -> String {
 }
 
 fn router_home_and_watchdog_paths(routes: &NativeRoutes, owner: i64) -> (String, String) {
-    let base = routes
-        .data_dir()
-        .join("router_homes")
-        .join(owner.to_string());
-    let home_real = std::fs::canonicalize(&base).unwrap_or(base);
-    let home_norm = normalize_project_path(&home_real.to_string_lossy());
-    let watchdog_norm = normalize_project_path(&home_real.join(".tofu-watchdog").to_string_lossy());
-    (home_norm, watchdog_norm)
+    (
+        super::router::router_home_location(routes, owner),
+        super::router::watchdog_home_location(routes, owner),
+    )
 }
 
 fn request_title(text: &str) -> String {

@@ -450,3 +450,44 @@ it('restores the same confirmed workspace and its mounted controls after a 401 r
     expect(document.querySelector('[role=tabpanel]:not([hidden])')?.textContent).toContain('unsafe');
   } finally { document.querySelector('dialog')?.close(); await run; }
 });
+
+it('lazy-loads the project memory tab only when selected', async () => {
+  const p = ports();
+  const readMemory = vi.fn(async () => ({
+    projectPath: '/project',
+    initialized: true,
+    boundCoordinatorConversationId: 'coord',
+    counts: { active: 0, pendingReview: 0, inactive: 0, rules: 0, trash: 0, stale: 0 },
+    manifest: {
+      project_uid: 'proj_coord_test', project_name: 'project',
+      git_mode: 'tracked' as const, revision: 1, content_digest: 'sha256:abc', updated_at: '2026-12-11T00:00:00Z',
+    },
+    state: {
+      revision: 1, updated_at: '2026-12-11T00:00:00Z', updated_by: 'owner',
+      objective: 'Keep portable memory', active_focus: [], open_threads: [], blockers: [],
+      recent_milestones: [], compaction_snapshot: '',
+    },
+    rules: [],
+    items: [],
+    trashItems: [],
+    staleAnchorsById: {},
+  }));
+  p.memory = {
+    read: readMemory,
+    mutate: vi.fn(),
+    sync: vi.fn(),
+    exportBundle: vi.fn(),
+    importBundle: vi.fn(),
+  };
+  const run = openProjectCoordination(p);
+  try {
+    await rendered();
+    expect(readMemory).not.toHaveBeenCalled();
+    const memoryTab = [...document.querySelectorAll<HTMLButtonElement>('[role=tab]')]
+      .find(button => button.textContent === 'projectCoordination.memory')!;
+    expect(memoryTab).toBeTruthy();
+    memoryTab.click();
+    await vi.waitFor(() => expect(readMemory).toHaveBeenCalledWith('/project', expect.any(AbortSignal)));
+    expect(document.querySelector('[role=tabpanel]:not([hidden])')?.textContent).toContain('proj_coord_test');
+  } finally { document.querySelector('dialog')?.close(); await run; }
+});

@@ -20,6 +20,7 @@ import { createProjectDispatch, type ProjectDispatchPorts } from './project-disp
 import { createProjectScopeChanges, type ProjectScopeChangePorts } from './project-scope-changes';
 import { createProjectResponsibilities, type ProjectResponsibilityPorts } from './project-responsibilities';
 import { createProjectSharedFiles, type ProjectSharedFilesPorts } from './project-shared-files';
+import { createProjectMemoryPanel, type ProjectMemoryPorts } from './project-memory';
 import { createCoordinatorBudget, type CoordinatorBudgetPorts } from './coordinator-budget';
 import type { RouterWorkerModelPorts } from './router-worker-model';
 
@@ -41,6 +42,7 @@ export interface ProjectCoordinationPorts {
   scopeChanges?: ProjectScopeChangePorts;
   responsibilities?: ProjectResponsibilityPorts;
   sharedFiles?: ProjectSharedFilesPorts;
+  memory?: ProjectMemoryPorts;
   conversations?(): CoordinationConversation[];
   workerConversations?(path: string, cursor?: string, signal?: AbortSignal): Promise<CoordinatorConversationPage>;
   subscribe?(refresh: (reason?: 'reconnect' | 'frame') => void): () => void;
@@ -90,6 +92,8 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
   let updateView: ((budget: CoordinatorUsageState | null) => void) | undefined;
   let currentBudget: CoordinatorUsageState | null = null;
   let management: ReturnType<typeof createCoordinationManagement> | undefined;
+  let memoryPanel: ReturnType<typeof createProjectMemoryPanel> | undefined;
+  let memoryLoaded = false;
   const feedback = document.createElement('div'); feedback.className = 'coordination-refresh-feedback'; feedback.setAttribute('role', 'status');
   const heldChildren = new Map<HTMLElement, { hidden: boolean; inert: boolean }>();
   let workspaceHeld = false, heldFocus: HTMLElement | null = null, viewReset = false;
@@ -134,7 +138,7 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
   let loadSecondary: () => Promise<void> = async () => {};
   const closed = drawer.open().then(() => {
     alive = false; generation++; flight?.abort(); flight = null; workFlight?.abort(); workFlight = null;
-    unsubscribe?.(); clearTimeout(refreshTimer); management?.destroy(); heldChildren.clear(); drawer.el.remove();
+    unsubscribe?.(); clearTimeout(refreshTimer); management?.destroy(); memoryPanel?.destroy(); heldChildren.clear(); drawer.el.remove();
     if (activeDrawer === drawer) activeDrawer = null;
   });
   root.append(text(t('projectCoordination.loading'), 'p'));
@@ -174,16 +178,19 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
     const overviewContent = document.createElement('div'); overviewContent.className = 'ui-stack'; overviewContent.tabIndex = -1;
     const team = document.createElement('div'); team.className = 'ui-stack';
     const controls = document.createElement('div'); controls.className = 'ui-stack';
+    memoryPanel = ports.memory ? createProjectMemoryPanel(ports.memory, ports.path, valid) : undefined;
     const resources = document.createElement('div'); resources.className = 'ui-stack';
     const messages = document.createElement('div'); messages.className = 'ui-stack';
     const controlForms = document.createElement('div'); controlForms.className = 'ui-stack';
     const controlFeedback = document.createElement('div'); controlFeedback.setAttribute('role', 'status');
     let controlsLoaded = false, resourcesLoaded = false, messagesLoaded = false, controlsRevision: number | undefined;
-    const tabs = createTabs({ activeId: activeTab, tabs: [
+    const tabItems = [
       { id: 'overview', label: t('projectCoordination.overview'), panel: overview },
       { id: 'team', label: t('projectCoordination.team'), panel: team },
+      ...(memoryPanel ? [{ id: 'memory', label: t('projectCoordination.memory'), panel: memoryPanel.el }] : []),
       { id: 'controls', label: t('projectCoordination.controls'), panel: controls },
-    ], onChange: id => {
+    ];
+    const tabs = createTabs({ activeId: activeTab, tabs: tabItems, onChange: id => {
       activeTab = id;
       void loadSecondary();
       if (refreshPending && !loading && id === 'overview') void load();
@@ -249,6 +256,10 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
     };
     loadSecondary = async () => {
       if (activeTab === 'team') await readSecondary('roster');
+      if (activeTab === 'memory' && memoryPanel && !memoryLoaded) {
+        memoryLoaded = true;
+        await memoryPanel.load();
+      }
       if (activeTab === 'controls') await readSecondary('budget');
     };
     updateView = budget => {

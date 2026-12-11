@@ -15,16 +15,53 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::execution_host::engine::{CommandControlClient, ControlEndpoint};
 use crate::execution_host::{
-    ExecutionHostPort, Message, NativeExecutionHost, Role, StartRequest, TaskIdentity,
+    ExecutionHostPort, Message, NativeExecutionHost, Role, StartRequest, SteerRequest, TaskIdentity,
 };
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tofu_front_host::project_dispatch_service::{
     DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe,
 };
 use tofu_project::dag_pump::{AbortWorkerCommand, SpawnWorkerCommand};
 use tofu_project::topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS;
+use tofu_project::write_lease_arbiter::WriteIsolationMode;
 use tofu_storage_client::StorageV2Client;
+
+const WORKER_CHECKPOINT_NAMESPACE: &str = "dag.worker_checkpoint.v1";
+
+fn sha256_hex(input: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn is_valid_git_sha(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_git_ancestor(project: &std::path::Path, ancestor: &str, descendant: &str) -> bool {
+    let Some(top) = project.to_str() else {
+        return false;
+    };
+    tofu_project::git_landing_engine::bl_fast_forward_check_rust(
+        top,
+        ancestor,
+        descendant,
+        "",
+        &HashMap::new(),
+    )
+    .is_ok_and(|receipt| receipt["status"].as_str() == Some("ff"))
+}
+
+fn git_branch_exists(project: &std::path::Path, branch: &str) -> bool {
+    !tofu_project::git_lanes_engine::branch_tip(project, branch, &HashMap::new()).is_empty()
+}
 
 fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -84,6 +121,68 @@ pub trait WorkerConversationPort: Send + Sync {
             terminal: false,
         })
     }
+
+    /// Materialize and enqueue a durable worker-dispatched `virtual_user` Turn
+    /// (`dispatch_worker: true, dispatch_mode: "conversation_executor"`) so
+    /// `tofu-engine serve` executes it with full MCP/search/browser/live-stream
+    /// visibility and restart resilience.
+    fn dispatch_worker_turn(&self, turn: DispatchTurn<'_>) -> Result<PreparedDispatchTurn, String> {
+        self.prepare_turn(turn)
+    }
+
+    /// When a target Coordinator/Router is busy (`turn_in_progress`), commit a
+    /// live steer (`turn.steer.commit`, returning `Ok(Some(task_id))`) or fall
+    /// back cleanly to `queue.enqueue` (`Ok(None)`) instead of failing forever.
+    fn steer_or_enqueue_busy_conversation(
+        &self,
+        _owner: i64,
+        _conversation: &str,
+        _key: &str,
+        _brief: &str,
+        _config: &Value,
+    ) -> Result<Option<String>, String> {
+        Err("Busy conversation steer/queue fallback unavailable".into())
+    }
+
+    /// Cancel all active durable worker jobs (`conversation-attempt`,
+    /// `conversation-plan`) bound to `conversation`, returning cancelled task IDs.
+    fn cancel_conversation_worker_jobs(
+        &self,
+        _owner: i64,
+        _conversation: &str,
+        _reason: &str,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Reconstruct prior conversation history for embedded coordinator/router
+    /// wakes across TofuDB, SQLite, and Postgres.
+    fn load_history_messages(
+        &self,
+        _owner: i64,
+        _conversation: &str,
+        _turn_id: &str,
+        _config: &Map<String, Value>,
+    ) -> Vec<Message> {
+        Vec::new()
+    }
+
+    /// Resolve the recorded git lane branch for a worker conversation, if any.
+    fn worker_lane_branch(&self, _owner: i64, _conversation: &str) -> Option<String> {
+        None
+    }
+
+    /// Persist a worker's scoped checkpoint receipt durably (projection +
+    /// `dag.worker_checkpoint.v1`) so restart probes never lose `checkpointSha`.
+    fn persist_worker_checkpoint(
+        &self,
+        _owner: i64,
+        _conversation: &str,
+        _turn_id: &str,
+        _checkpoint_sha: Option<&str>,
+        _error: Option<&str>,
+    ) {
+    }
 }
 
 /// Production conversation materializer over the shared storage authority.
@@ -128,6 +227,19 @@ impl WorkerConversationPort for StorageWorkerConversations {
             "title".to_owned(),
             Value::String(format!("DAG worker {}", command.node_id)),
         );
+        let isolation_label = match &command.isolation {
+            WriteIsolationMode::ReadOnly => "read_only",
+            WriteIsolationMode::SharedCheckoutDisjoint => "shared_checkout_disjoint",
+            WriteIsolationMode::IsolatedTaskWorktree { .. } => "isolated_task_worktree",
+        };
+        let lane_branch = match &command.isolation {
+            WriteIsolationMode::IsolatedTaskWorktree { lane_branch }
+                if !lane_branch.trim().is_empty() =>
+            {
+                Some(lane_branch.trim().to_owned())
+            }
+            _ => None,
+        };
         create.insert(
             "settings".to_owned(),
             json!({
@@ -136,6 +248,8 @@ impl WorkerConversationPort for StorageWorkerConversations {
                 "dagRevision": command.dag_revision,
                 "writeScopes": command.write_scopes,
                 "readScopes": command.read_scopes,
+                "dagIsolation": isolation_label,
+                "dagLaneBranch": lane_branch,
             }),
         );
         storage
@@ -153,6 +267,29 @@ impl WorkerConversationPort for StorageWorkerConversations {
     }
 
     fn durable_worker_probe(&self, owner: i64, conversation: &str) -> Result<WorkerProbe, String> {
+        // Check active durable worker jobs first so split-process workers
+        // executing inside `tofu-engine serve` report Active accurately.
+        if let Ok(Value::Array(jobs)) = self.client.query(
+            "worker_job.active.list",
+            json!({
+                "user_id": owner,
+                "task_kinds": ["conversation-attempt", "conversation-plan"],
+            })
+            .as_object(),
+            None,
+            None,
+        ) {
+            let active = jobs.iter().any(|row| {
+                row.get("conversationId")
+                    .or_else(|| row.get("convId"))
+                    .or_else(|| row.pointer("/payload/conversationId"))
+                    .and_then(Value::as_str)
+                    == Some(conversation)
+            });
+            if active {
+                return Ok(WorkerProbe::Active);
+            }
+        }
         let page = |sequence| {
             self.client
                 .query(
@@ -175,20 +312,67 @@ impl WorkerConversationPort for StorageWorkerConversations {
             result = page(sequence)?;
         }
         let turn = &result["turns"][0];
-        let checkpoint_sha = turn
+        let mut checkpoint_sha = turn
             .pointer("/projection/checkpointSha")
             .or_else(|| turn.pointer("/metadata/checkpointSha"))
             .and_then(Value::as_str)
-            .filter(|sha| {
-                matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
-            })
+            .filter(|sha| is_valid_git_sha(sha))
             .map(str::to_owned);
+        let mut checkpoint_error: Option<String> = None;
+        if checkpoint_sha.is_none() {
+            if let Ok(rec) = self.client.query(
+                "record.get",
+                json!({
+                    "namespace": WORKER_CHECKPOINT_NAMESPACE,
+                    "user_id": owner,
+                    "key": format!("u{owner}:{conversation}"),
+                })
+                .as_object(),
+                None,
+                None,
+            ) {
+                if let Some(val) = rec.get("value") {
+                    checkpoint_sha = val
+                        .get("checkpointSha")
+                        .and_then(Value::as_str)
+                        .filter(|sha| is_valid_git_sha(sha))
+                        .map(str::to_owned);
+                    if checkpoint_sha.is_none() {
+                        checkpoint_error = val
+                            .get("checkpointError")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                    }
+                }
+            }
+        }
+        if checkpoint_sha.is_none()
+            && checkpoint_error.is_none()
+            && turn["status"].as_str() == Some("completed")
+        {
+            // Last-resort restart recovery: inspect the worker's recorded
+            // attempt config / worktree HEAD so restarts never falsely fail a
+            // writable worker that committed its checkpoint before process exit.
+            checkpoint_sha = self.recover_checkpoint_from_worktree(owner, conversation, turn);
+        }
         match turn["status"].as_str() {
-            Some("completed") => Ok(WorkerProbe::Settled {
-                success: true,
-                detail: String::new(),
-                checkpoint_sha,
-            }),
+            Some("completed") => {
+                if let Some(err) = checkpoint_error {
+                    Ok(WorkerProbe::Settled {
+                        success: false,
+                        detail: err,
+                        checkpoint_sha: None,
+                    })
+                } else {
+                    Ok(WorkerProbe::Settled {
+                        success: true,
+                        detail: String::new(),
+                        checkpoint_sha,
+                    })
+                }
+            }
             Some("failed" | "interrupted" | "truncated" | "cancelled") => {
                 Ok(WorkerProbe::Settled {
                     success: false,
@@ -312,14 +496,426 @@ impl WorkerConversationPort for StorageWorkerConversations {
             terminal,
         })
     }
+
+    fn dispatch_worker_turn(&self, turn: DispatchTurn<'_>) -> Result<PreparedDispatchTurn, String> {
+        let DispatchTurn {
+            owner,
+            conversation,
+            task,
+            prompt,
+            config,
+        } = turn;
+        let pair = self
+            .client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": conversation,
+                    "user_id": owner,
+                    "command_id": task,
+                    "lane_id": "main",
+                    "actor": "assistant",
+                    "kind": "reply",
+                    "input_actor": "virtual_user",
+                    "input_kind": "input",
+                    "input_projection": {
+                        "role": "user",
+                        "content": prompt,
+                        "_isVirtualUser": true,
+                        "_msgId": task,
+                    },
+                    "config": config,
+                    "dispatch_worker": true,
+                    "dispatch_mode": "conversation_executor",
+                    "require_lane_idle": true,
+                })
+                .as_object(),
+                Some(task),
+                None,
+            )
+            .map_err(|error| {
+                format!(
+                    "materialize dispatch Turn: {}: {}",
+                    error.code, error.message
+                )
+            })?;
+        let attempt = &pair["attempt"];
+        let turn_id = attempt["turnId"]
+            .as_str()
+            .ok_or("missing dispatch Turn id")?;
+        let attempt_id = attempt["attemptId"]
+            .as_str()
+            .ok_or("missing dispatch attempt id")?;
+        let current = self
+            .client
+            .query(
+                "turn.get",
+                json!({"user_id": owner, "conversation_id": conversation, "turn_id": turn_id})
+                    .as_object(),
+                None,
+                None,
+            )
+            .map_err(|error| format!("read dispatch Turn: {}", error.message))?;
+        let terminal = matches!(
+            current["status"].as_str(),
+            Some("completed" | "failed" | "interrupted" | "truncated" | "superseded" | "cancelled")
+        );
+        let base_revision = current["projectionRevision"].as_u64().unwrap_or(0);
+        Ok(PreparedDispatchTurn {
+            turn_id: turn_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+            base_revision,
+            terminal,
+        })
+    }
+
+    fn steer_or_enqueue_busy_conversation(
+        &self,
+        owner: i64,
+        conversation: &str,
+        key: &str,
+        brief: &str,
+        config: &Value,
+    ) -> Result<Option<String>, String> {
+        if let Ok(Value::Array(jobs)) = self.client.query(
+            "worker_job.active.list",
+            json!({
+                "user_id": owner,
+                "task_kinds": ["conversation-attempt"],
+            })
+            .as_object(),
+            None,
+            None,
+        ) {
+            for row in jobs {
+                let matches_conv = row
+                    .get("conversationId")
+                    .or_else(|| row.get("convId"))
+                    .or_else(|| row.pointer("/payload/conversationId"))
+                    .and_then(Value::as_str)
+                    == Some(conversation);
+                if !matches_conv {
+                    continue;
+                }
+                let Some(task_id) = row
+                    .get("taskId")
+                    .or_else(|| row.get("task_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let attempt_id = row
+                    .get("attemptId")
+                    .or_else(|| row.pointer("/payload/attemptId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| task_id.strip_prefix("conversation-attempt:"));
+                if let Some(attempt_id) = attempt_id {
+                    let steer_cmd = format!("wake-steer:{}", &sha256_hex(key.as_bytes())[..24]);
+                    let steer = self.client.command(
+                        "turn.steer.commit",
+                        json!({
+                            "conversation_id": conversation,
+                            "user_id": owner,
+                            "attempt_id": attempt_id,
+                            "command_id": steer_cmd,
+                            "text": brief,
+                            "images": [],
+                            "author": {
+                                "actor": "virtual_user",
+                                "origin": {"initiator": "coordinator_wake"},
+                            },
+                        })
+                        .as_object(),
+                        Some(&steer_cmd),
+                        None,
+                    );
+                    if steer.is_ok() {
+                        return Ok(Some(task_id.to_owned()));
+                    }
+                }
+            }
+        }
+        let queue_id = format!("q-wake-{}", &sha256_hex(key.as_bytes())[..20]);
+        self.client
+            .command(
+                "queue.enqueue",
+                json!({
+                    "conv_id": conversation,
+                    "user_id": owner,
+                    "queue_id": queue_id,
+                    "kind": "peer_msg",
+                    "priority": 50,
+                    "message": {
+                        "role": "user",
+                        "content": brief,
+                        "text": brief,
+                        "_isVirtualUser": true,
+                        "_msgId": key,
+                        "author": {
+                            "actor": "virtual_user",
+                            "origin": {"initiator": "coordinator_wake"},
+                        },
+                        "origin": {"initiator": "coordinator_wake"},
+                    },
+                    "config": config,
+                    "created_at_ms": now_unix_ms(),
+                })
+                .as_object(),
+                Some(&format!("wake-queue:{queue_id}")),
+                None,
+            )
+            .map_err(|error| format!("enqueue busy wake: {}: {}", error.code, error.message))?;
+        Ok(None)
+    }
+
+    fn cancel_conversation_worker_jobs(
+        &self,
+        owner: i64,
+        conversation: &str,
+        reason: &str,
+    ) -> Vec<String> {
+        let mut cancelled = Vec::new();
+        let Ok(Value::Array(jobs)) = self.client.query(
+            "worker_job.active.list",
+            json!({
+                "user_id": owner,
+                "task_kinds": ["conversation-attempt", "conversation-plan"],
+            })
+            .as_object(),
+            None,
+            None,
+        ) else {
+            return cancelled;
+        };
+        let now = now_unix_ms();
+        for row in jobs {
+            let matches_conv = row
+                .get("conversationId")
+                .or_else(|| row.get("convId"))
+                .or_else(|| row.pointer("/payload/conversationId"))
+                .and_then(Value::as_str)
+                == Some(conversation);
+            if !matches_conv {
+                continue;
+            }
+            if let Some(task_id) = row
+                .get("taskId")
+                .or_else(|| row.get("task_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let cid = format!("dag-abort-cancel:{owner}:{task_id}:{now}");
+                let _ = self.client.command(
+                    "worker_job.request_cancel",
+                    json!({
+                        "task_id": task_id,
+                        "user_id": owner,
+                        "now_ms": now,
+                        "reason": reason,
+                    })
+                    .as_object(),
+                    Some(&cid),
+                    None,
+                );
+                cancelled.push(task_id.to_owned());
+            }
+        }
+        cancelled
+    }
+
+    fn load_history_messages(
+        &self,
+        owner: i64,
+        conversation: &str,
+        turn_id: &str,
+        config: &Map<String, Value>,
+    ) -> Vec<Message> {
+        let Ok(actor) = u64::try_from(owner) else {
+            return Vec::new();
+        };
+        tofu_core_rs::engine::serve::load_turn_history_messages(
+            &self.client,
+            actor,
+            conversation,
+            turn_id,
+            config,
+        )
+        .unwrap_or_default()
+    }
+
+    fn worker_lane_branch(&self, owner: i64, conversation: &str) -> Option<String> {
+        let conv = self
+            .client
+            .query(
+                "conversation.get",
+                json!({"user_id": owner, "conv_id": conversation, "include_messages": false})
+                    .as_object(),
+                None,
+                None,
+            )
+            .ok()?;
+        conv.pointer("/settings/dagLaneBranch")
+            .or_else(|| conv.pointer("/metadata/settings/dagLaneBranch"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn persist_worker_checkpoint(
+        &self,
+        owner: i64,
+        conversation: &str,
+        turn_id: &str,
+        checkpoint_sha: Option<&str>,
+        error: Option<&str>,
+    ) {
+        let key = format!("u{owner}:{conversation}");
+        let existing_ver = self
+            .client
+            .query(
+                "record.get",
+                json!({
+                    "namespace": WORKER_CHECKPOINT_NAMESPACE,
+                    "user_id": owner,
+                    "key": key,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .ok()
+            .and_then(|rec| rec.get("version").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let value = match checkpoint_sha {
+            Some(sha) => json!({
+                "conversationId": conversation,
+                "turnId": turn_id,
+                "checkpointSha": sha,
+                "recordedAtMs": now_unix_ms(),
+            }),
+            None => json!({
+                "conversationId": conversation,
+                "turnId": turn_id,
+                "checkpointError": error.unwrap_or("scoped checkpoint failed"),
+                "recordedAtMs": now_unix_ms(),
+            }),
+        };
+        let _ = self.client.command(
+            "record.put",
+            json!({
+                "namespace": WORKER_CHECKPOINT_NAMESPACE,
+                "user_id": owner,
+                "key": key,
+                "value": value,
+                "expected_version": existing_ver,
+            })
+            .as_object(),
+            Some(&format!("dag-ckpt:{conversation}:{turn_id}:{existing_ver}")),
+            None,
+        );
+        if let Some(sha) = checkpoint_sha {
+            if let Ok(turn) = self.client.query(
+                "turn.get",
+                json!({
+                    "user_id": owner,
+                    "conversation_id": conversation,
+                    "turn_id": turn_id,
+                })
+                .as_object(),
+                None,
+                None,
+            ) {
+                if let (Some(rev), Some(mut proj)) = (
+                    turn.get("projectionRevision").and_then(Value::as_u64),
+                    turn.get("projection").and_then(Value::as_object).cloned(),
+                ) {
+                    proj.insert("checkpointSha".into(), json!(sha));
+                    let _ = self.client.command(
+                        "turn.projection.update",
+                        json!({
+                            "conversation_id": conversation,
+                            "user_id": owner,
+                            "turn_id": turn_id,
+                            "expected_projection_revision": rev,
+                            "projection": Value::Object(proj),
+                            "preserve_activity": true,
+                        })
+                        .as_object(),
+                        Some(&format!("dag-ckpt-proj:{turn_id}:{rev}")),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl StorageWorkerConversations {
+    fn recover_checkpoint_from_worktree(
+        &self,
+        owner: i64,
+        conversation: &str,
+        turn: &Value,
+    ) -> Option<String> {
+        let attempt_id = turn
+            .get("currentAttemptId")
+            .or_else(|| turn.get("latestAttemptId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        let attempt = self
+            .client
+            .query(
+                "turn.attempt.get",
+                json!({
+                    "user_id": owner,
+                    "attempt_id": attempt_id,
+                    "include_execution_config": true,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .ok()?;
+        let cfg = attempt.get("config")?;
+        let scopes: Vec<&str> = cfg
+            .get("writeScopes")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        if scopes.is_empty() {
+            return None;
+        }
+        let checkout = cfg.get("workspace").and_then(Value::as_str)?;
+        let base = cfg.get("dagWorktreeBase").and_then(Value::as_str)?;
+        if !std::path::Path::new(checkout).is_dir() {
+            return None;
+        }
+        let sha = tofu_project::git_lanes_engine::lanes_scoped_checkpoint(checkout, base, &scopes)
+            .ok()?;
+        if !is_valid_git_sha(&sha) {
+            return None;
+        }
+        if let Some(turn_id) = turn.get("turnId").and_then(Value::as_str) {
+            self.persist_worker_checkpoint(owner, conversation, turn_id, Some(&sha), None);
+        }
+        Some(sha)
+    }
 }
 
 /// Production port backed by the one native execution host and a worker
-/// conversation materializer.
+/// conversation materializer. When `resident_control` is attached and live
+/// (`tofu-engine serve`), durable DAG workers and coordinator/router wakes are
+/// routed through `turn.create_pair(dispatch_worker: true)` + resident control
+/// RPCs so they survive `tofu-server` restarts with full tool/stream parity.
 pub struct NativeDispatchEffects {
     host: Arc<NativeExecutionHost>,
     conversations: Option<Arc<dyn WorkerConversationPort>>,
     worktree_root: Option<PathBuf>,
+    resident_control: Option<PathBuf>,
     /// Per-repository lock held ONLY around short Git worktree admin metadata
     /// registration/pruning (`.git/worktrees`, `.git/packed-refs.lock`,
     /// `.git/config.lock`). Working-tree checkout, directory deletion, and
@@ -339,9 +935,22 @@ impl NativeDispatchEffects {
             host,
             conversations,
             worktree_root: None,
+            resident_control: None,
             repo_git_locks: Mutex::new(HashMap::new()),
             branch_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_resident_control(mut self, path: Option<PathBuf>) -> Self {
+        self.resident_control = path;
+        self
+    }
+
+    fn live_resident_endpoint(&self) -> Option<ControlEndpoint> {
+        let path = self.resident_control.as_ref()?;
+        ControlEndpoint::probe_current_service_state(path)
+            .ok()
+            .flatten()
     }
 
     fn repo_lock(&self, project: &str) -> Arc<Mutex<()>> {
@@ -365,23 +974,22 @@ impl NativeDispatchEffects {
         )
     }
 
-    fn cleanup_worktree(&self, owner: u64, project: &str, attempt: &str) {
+    fn cleanup_worktree_branch(&self, owner: u64, project: &str, branch: &str) {
         let Some(worktree_root) = &self.worktree_root else {
             return;
         };
-        let branch = format!("dag/{owner}/{attempt}");
         let root = worktree_root.join(owner.to_string());
         let Some(root_str) = root.to_str() else {
             return;
         };
-        let branch_lock = self.branch_lock(project, &branch);
+        let branch_lock = self.branch_lock(project, branch);
         {
             let _branch_guard = branch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let repo_lock = self.repo_lock(project);
             let environment = HashMap::new();
             let _ = tofu_project::git_lanes_engine::lanes_remove_with_admin_lock(
                 project,
-                &branch,
+                branch,
                 root_str,
                 &[],
                 true,
@@ -397,6 +1005,11 @@ impl NativeDispatchEffects {
         }
     }
 
+    fn cleanup_worktree(&self, owner: u64, project: &str, attempt: &str) {
+        let branch = format!("dag/{owner}/{attempt}");
+        self.cleanup_worktree_branch(owner, project, &branch);
+    }
+
     pub fn with_worktree_root(mut self, root: PathBuf) -> Self {
         self.worktree_root = Some(root);
         self
@@ -408,48 +1021,62 @@ impl NativeDispatchEffects {
         project: &str,
         attempt: &str,
         command: &SpawnWorkerCommand,
-    ) -> Result<String, String> {
-        if command.write_scopes.is_empty() {
-            return Ok(project.into());
-        }
-        let Some(worktree_root) = &self.worktree_root else {
-            return Err("Dispatch worktree owner unavailable".into());
-        };
-        let branch = format!("dag/{owner}/{attempt}");
-        let root = worktree_root.join(owner.to_string());
-        let root = root.to_str().ok_or("invalid worktree root")?;
-        let environment = HashMap::new();
-        let find = || -> Result<Option<String>, String> {
-            let entries = tofu_project::git_lanes_engine::lanes_checkouts(project, &environment)
-                .map_err(|error| error.to_string())?;
-            Ok(entries
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|row| row["branch"].as_str() == Some(branch.as_str()))
-                .and_then(|row| row["path"].as_str())
-                .filter(|path| std::path::Path::new(path).starts_with(root))
-                .map(str::to_owned))
-        };
-        let branch_lock = self.branch_lock(project, &branch);
-        let _branch_guard = branch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(path) = find()? {
-            return Ok(path);
-        }
-        let repo_lock = self.repo_lock(project);
-        match tofu_project::git_lanes_engine::lanes_create_with_admin_lock(
-            project,
-            &branch,
-            None,
-            root,
-            &environment,
-            || repo_lock.lock().unwrap_or_else(|e| e.into_inner()),
-        ) {
-            Ok(created) => created["path"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or("missing worktree path".into()),
-            Err(error) => find()?.ok_or_else(|| error.to_string()),
+    ) -> Result<(String, Option<String>), String> {
+        match &command.isolation {
+            WriteIsolationMode::ReadOnly | WriteIsolationMode::SharedCheckoutDisjoint => {
+                return Ok((project.into(), None));
+            }
+            WriteIsolationMode::IsolatedTaskWorktree { lane_branch } => {
+                if command.write_scopes.is_empty() {
+                    return Ok((project.into(), None));
+                }
+                let Some(worktree_root) = &self.worktree_root else {
+                    return Err("Dispatch worktree owner unavailable".into());
+                };
+                let branch = if lane_branch.trim().is_empty() {
+                    format!("dag/{owner}/{attempt}")
+                } else {
+                    lane_branch.trim().to_owned()
+                };
+                let root = worktree_root.join(owner.to_string());
+                let root = root.to_str().ok_or("invalid worktree root")?;
+                let environment = HashMap::new();
+                let find = || -> Result<Option<String>, String> {
+                    let entries =
+                        tofu_project::git_lanes_engine::lanes_checkouts(project, &environment)
+                            .map_err(|error| error.to_string())?;
+                    Ok(entries
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|row| row["branch"].as_str() == Some(branch.as_str()))
+                        .and_then(|row| row["path"].as_str())
+                        .filter(|path| std::path::Path::new(path).starts_with(root))
+                        .map(str::to_owned))
+                };
+                let branch_lock = self.branch_lock(project, &branch);
+                let _branch_guard = branch_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(path) = find()? {
+                    return Ok((path, Some(branch)));
+                }
+                let repo_lock = self.repo_lock(project);
+                match tofu_project::git_lanes_engine::lanes_create_with_admin_lock(
+                    project,
+                    &branch,
+                    None,
+                    root,
+                    &environment,
+                    || repo_lock.lock().unwrap_or_else(|e| e.into_inner()),
+                ) {
+                    Ok(created) => created["path"]
+                        .as_str()
+                        .map(|path| (path.to_owned(), Some(branch.clone())))
+                        .ok_or_else(|| "missing worktree path".into()),
+                    Err(error) => find()?
+                        .map(|path| (path, Some(branch.clone())))
+                        .ok_or_else(|| error.to_string()),
+                }
+            }
         }
     }
 
@@ -505,6 +1132,19 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 return Ok(WorkerProbe::Active);
             }
         }
+        if let Some(endpoint) = self.live_resident_endpoint() {
+            if let Ok(resp) =
+                CommandControlClient::call(&endpoint, "active_turns", "", actor, json!({}), None)
+            {
+                if resp["turns"].as_array().is_some_and(|turns| {
+                    turns
+                        .iter()
+                        .any(|turn| turn["conversationId"].as_str() == Some(conversation))
+                }) {
+                    return Ok(WorkerProbe::Active);
+                }
+            }
+        }
         self.conversations
             .as_ref()
             .ok_or("Dispatch storage unavailable")?
@@ -540,54 +1180,117 @@ impl DispatchEffectPort for NativeDispatchEffects {
         let Some(attempt) = command.worker_conv_id.strip_prefix(&prefix) else {
             return Ok(None);
         };
-        let branch = format!("dag/{actor}/{attempt}");
+        let branch = self
+            .conversations
+            .as_ref()
+            .and_then(|c| c.worker_lane_branch(owner, &command.worker_conv_id))
+            .unwrap_or_else(|| format!("dag/{actor}/{attempt}"));
+        let project_path = std::path::Path::new(project);
+        // SharedCheckoutDisjoint commits directly on the shared checkout without
+        // an isolated branch; verify the checkpoint is an ancestor of HEAD.
+        if !git_branch_exists(project_path, &branch) {
+            if is_git_ancestor(project_path, checkpoint_sha, "HEAD") {
+                if let Ok(head) = tofu_project::git_lanes_engine::lanes_head_commit(project_path) {
+                    if is_valid_git_sha(&head) {
+                        return Ok(Some(VerificationOutcome {
+                            passed: true,
+                            landed_sha: Some(head),
+                            evidence: format!(
+                                "Verified shared-checkout scoped checkpoint {checkpoint_sha} in HEAD"
+                            ),
+                        }));
+                    }
+                }
+            }
+            return Ok(Some(VerificationOutcome {
+                passed: false,
+                landed_sha: None,
+                evidence: format!(
+                    "Automatic landing refused: branch {branch} does not exist and checkpoint {checkpoint_sha} is not in HEAD"
+                ),
+            }));
+        }
         let environment = HashMap::new();
         // `publication::land` plans lock-free (merge-tree, diff, generated
         // checks) and acquires only the short IndexLock critical section,
         // replanning automatically when a sibling wave worker advances HEAD.
         let landed = tofu_project::git_landing_engine::publication::land(
-            std::path::Path::new(project),
+            project_path,
             &branch,
             &environment,
         );
         match landed {
-            Ok(receipt) => {
-                let status = receipt.get("status").and_then(Value::as_str);
-                if !matches!(status, Some("landed" | "already-merged")) {
-                    let reason = receipt
-                        .get("reason")
+            Ok(receipt) => match receipt["status"].as_str() {
+                Some("landed") => {
+                    let landed_sha = receipt
+                        .get("commit")
+                        .or_else(|| receipt.get("landedCommit"))
                         .and_then(Value::as_str)
-                        .unwrap_or("landing was refused");
-                    return Ok(Some(VerificationOutcome {
+                        .filter(|sha| is_valid_git_sha(sha))
+                        .map(str::to_owned);
+                    let Some(landed_sha) = landed_sha else {
+                        return Ok(Some(VerificationOutcome {
+                            passed: false,
+                            landed_sha: None,
+                            evidence: format!(
+                                "Automatic landing receipt for {branch} is missing a valid commit SHA"
+                            ),
+                        }));
+                    };
+                    self.cleanup_worktree_branch(actor, project, &branch);
+                    Ok(Some(VerificationOutcome {
+                        passed: true,
+                        landed_sha: Some(landed_sha),
+                        evidence: format!(
+                            "Automatically landed scoped checkpoint {checkpoint_sha} from {branch}"
+                        ),
+                    }))
+                }
+                Some("already-merged") => {
+                    if is_git_ancestor(project_path, checkpoint_sha, "HEAD") {
+                        let head = tofu_project::git_lanes_engine::lanes_head_commit(project_path)
+                            .ok()
+                            .filter(|sha| is_valid_git_sha(sha));
+                        if let Some(head) = head {
+                            self.cleanup_worktree_branch(actor, project, &branch);
+                            return Ok(Some(VerificationOutcome {
+                                passed: true,
+                                landed_sha: Some(head),
+                                evidence: format!(
+                                    "Scoped checkpoint {checkpoint_sha} from {branch} is already merged into HEAD"
+                                ),
+                            }));
+                        }
+                    }
+                    Ok(Some(VerificationOutcome {
                         passed: false,
                         landed_sha: None,
                         evidence: format!(
-                            "Automatic landing refused for {branch} ({}): {reason}",
-                            status.unwrap_or("unknown")
+                            "Landing reported already-merged for {branch}, but checkpoint {checkpoint_sha} is not reachable from HEAD"
                         ),
-                    }));
+                    }))
                 }
-                let landed_sha = receipt
-                    .get("commit")
-                    .or_else(|| receipt.get("landedCommit"))
-                    .or_else(|| receipt.get("head"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        tofu_project::git_lanes_engine::lanes_head_commit(std::path::Path::new(
-                            project,
-                        ))
-                        .ok()
-                    });
-                self.cleanup_worktree(actor, project, attempt);
-                Ok(Some(VerificationOutcome {
-                    passed: true,
-                    landed_sha,
-                    evidence: format!(
-                        "Automatically landed scoped checkpoint {checkpoint_sha} from {branch}"
-                    ),
-                }))
-            }
+                other => {
+                    // Refused or unexpected status: preserve the worker worktree
+                    // intact for manual inspection/conflict resolution and NEVER
+                    // fall back to `lanes_head_commit`.
+                    let reason = receipt
+                        .get("reason")
+                        .or_else(|| receipt.get("message"))
+                        .or_else(|| receipt.get("error"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| receipt.to_string());
+                    Ok(Some(VerificationOutcome {
+                        passed: false,
+                        landed_sha: None,
+                        evidence: format!(
+                            "Automatic landing {} for {branch}: {reason}",
+                            other.unwrap_or("refused")
+                        ),
+                    }))
+                }
+            },
             Err(error) => Ok(Some(VerificationOutcome {
                 passed: false,
                 landed_sha: None,
@@ -595,6 +1298,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
             })),
         }
     }
+
     fn wake_coordinator(
         &self,
         owner: i64,
@@ -613,45 +1317,148 @@ impl DispatchEffectPort for NativeDispatchEffects {
             .ok_or("Dispatch storage unavailable")?;
         let model = turns.coordinator_model(owner, conversation)?;
         let fallback_model = turns.fallback_model(owner, conversation);
-        let session_role_str = {
-            let norm = project.trim_end_matches('/');
+        let trimmed_project = project.trim();
+        let session_role_str: Option<&str> = if trimmed_project.is_empty() {
+            None
+        } else {
+            let norm = trimmed_project.trim_end_matches('/');
             let router_suffix = format!("/router/{owner}");
             let watchdog_suffix = format!("/router/{owner}/.tofu-watchdog");
             if norm.ends_with(&watchdog_suffix) {
-                "watchdog"
+                Some("watchdog")
             } else if norm.ends_with(&router_suffix) {
-                "global_router_l0"
+                Some("global_router_l0")
             } else {
-                "project_coordinator_l1"
+                Some("project_coordinator_l1")
             }
         };
-        let context = json!({
-            "projectPath": project, "workspace": project, "model": model,
-            "sessionRole": session_role_str, "dagCoordinatorWake":true,
-        });
+        let mut context_map = Map::new();
+        if !trimmed_project.is_empty() {
+            context_map.insert("projectPath".into(), json!(trimmed_project));
+            context_map.insert("workspace".into(), json!(trimmed_project));
+        }
+        context_map.insert("model".into(), json!(model));
+        if let Some(fb) = &fallback_model {
+            context_map.insert("fallbackModel".into(), json!(fb));
+        }
+        if let Some(role_str) = session_role_str {
+            context_map.insert("sessionRole".into(), json!(role_str));
+        }
+        context_map.insert("dagCoordinatorWake".into(), json!(true));
+        let context = Value::Object(context_map.clone());
+
+        // Split-process path: when `tofu-engine serve` is live, dispatch via
+        // `turn.create_pair(dispatch_worker: true, dispatch_mode: "conversation_executor")`
+        // + `"wake"` RPC so every wake survives restarts with full MCP/search/stream parity.
+        if let Some(endpoint) = self.live_resident_endpoint() {
+            match turns.dispatch_worker_turn(DispatchTurn {
+                owner,
+                conversation,
+                task: key,
+                prompt: brief,
+                config: &context,
+            }) {
+                Ok(prepared) => {
+                    if !prepared.terminal {
+                        let _ = CommandControlClient::call(
+                            &endpoint,
+                            "wake",
+                            "",
+                            actor,
+                            json!({}),
+                            None,
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.contains("turn_in_progress") => {
+                    if let Some(task_id) = turns.steer_or_enqueue_busy_conversation(
+                        owner,
+                        conversation,
+                        key,
+                        brief,
+                        &context,
+                    )? {
+                        let _ = CommandControlClient::call(
+                            &endpoint,
+                            "steer",
+                            &task_id,
+                            actor,
+                            json!({
+                                "commandId": key,
+                                "text": brief,
+                                "author": {
+                                    "actor": "virtual_user",
+                                    "origin": {"initiator": "coordinator_wake"},
+                                },
+                            }),
+                            None,
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        // Embedded single-process fallback when `tofu-engine serve` is absent.
         let PreparedDispatchTurn {
             turn_id,
             attempt_id,
             base_revision,
             terminal,
-        } = turns.prepare_turn(DispatchTurn {
+        } = match turns.prepare_turn(DispatchTurn {
             owner,
             conversation,
             task: key,
             prompt: brief,
             config: &context,
-        })?;
+        }) {
+            Ok(prepared) => prepared,
+            Err(error) if error.contains("turn_in_progress") => {
+                if let Some(task_id) = turns.steer_or_enqueue_busy_conversation(
+                    owner,
+                    conversation,
+                    key,
+                    brief,
+                    &context,
+                )? {
+                    let _ = self.host.steer(SteerRequest {
+                        owner_user_id: actor,
+                        task_id,
+                        command_id: key.to_owned(),
+                        text: brief.to_owned(),
+                        author: Some(json!({
+                            "actor": "virtual_user",
+                            "origin": {"initiator": "coordinator_wake"},
+                        })),
+                    });
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         if terminal {
             return Ok(());
         }
-        let parsed_role = tofu_core_rs::engine::tools::SessionRole::parse(session_role_str);
         let mut messages = Vec::new();
-        if let Some(sys) = context.as_object().and_then(|cfg| {
-            tofu_core_rs::engine::tools::surface::compose_system_prompt(parsed_role, cfg, None, &[])
-        }) {
-            messages.push(Message::text(Role::System, sys));
+        if let Some(role_str) = session_role_str {
+            let parsed_role = tofu_core_rs::engine::tools::SessionRole::parse(role_str);
+            if let Some(sys) = tofu_core_rs::engine::tools::surface::compose_system_prompt(
+                parsed_role,
+                &context_map,
+                None,
+                &[],
+            ) {
+                messages.push(Message::text(Role::System, sys));
+            }
         }
-        messages.push(Message::text(Role::User, brief.to_owned()));
+        let history = turns.load_history_messages(owner, conversation, &turn_id, &context_map);
+        if !history.is_empty() {
+            messages.extend(history.into_iter().filter(|m| m.role != Role::System));
+        } else {
+            messages.push(Message::text(Role::User, brief.to_owned()));
+        }
         self.host
             .start(StartRequest {
                 identity: TaskIdentity {
@@ -673,6 +1480,51 @@ impl DispatchEffectPort for NativeDispatchEffects {
             .map_err(|error| format!("{:?}: {}", error.code(), error.detail()))
     }
 
+    fn notify_steer(
+        &self,
+        owner: i64,
+        task_id: &str,
+        command_id: &str,
+        text: &str,
+        author: Option<&Value>,
+    ) -> bool {
+        let Ok(actor) = u64::try_from(owner) else {
+            return false;
+        };
+        if actor == 0 || task_id.is_empty() {
+            return false;
+        }
+        if let Some(endpoint) = self.live_resident_endpoint() {
+            let mut params = Map::new();
+            params.insert("commandId".into(), json!(command_id));
+            params.insert("text".into(), json!(text));
+            if let Some(author) = author {
+                params.insert("author".into(), author.clone());
+            }
+            if CommandControlClient::call(
+                &endpoint,
+                "steer",
+                task_id,
+                actor,
+                Value::Object(params),
+                None,
+            )
+            .is_ok()
+            {
+                return true;
+            }
+        }
+        self.host
+            .steer(SteerRequest {
+                owner_user_id: actor,
+                task_id: task_id.to_owned(),
+                command_id: command_id.to_owned(),
+                text: text.to_owned(),
+                author: author.cloned(),
+            })
+            .is_ok()
+    }
+
     fn abort_worker(
         &self,
         owner_user_id: i64,
@@ -690,22 +1542,67 @@ impl DispatchEffectPort for NativeDispatchEffects {
         };
         let aborted = self
             .host
-            .abort(crate::execution_host::AbortRequest {
-                owner_user_id: owner,
-                task_id: command.worker_conv_id.clone(),
-                reason: reason.to_owned(),
-            })
+            .abort_conversation(owner, &command.worker_conv_id, reason)
             .map(|_| ())
             .or_else(|error| match error {
                 crate::execution_host::HostError::TaskNotFound { .. }
                 | crate::execution_host::HostError::TaskNotRunning { .. } => Ok(()),
                 error => Err(format!("{:?}", error.code())),
             });
+        // Cancel any durable worker jobs for this worker conversation and
+        // forward `"abort"` RPC to `tofu-engine serve` when split-process.
+        let mut resident_tasks = self
+            .conversations
+            .as_ref()
+            .map(|c| {
+                c.cancel_conversation_worker_jobs(owner_user_id, &command.worker_conv_id, reason)
+            })
+            .unwrap_or_default();
+        if let Some(endpoint) = self.live_resident_endpoint() {
+            if let Ok(resp) =
+                CommandControlClient::call(&endpoint, "active_turns", "", owner, json!({}), None)
+            {
+                if let Some(turns) = resp["turns"].as_array() {
+                    for turn in turns {
+                        if turn["conversationId"].as_str() == Some(command.worker_conv_id.as_str())
+                        {
+                            if let Some(tid) = turn
+                                .get("id")
+                                .or_else(|| turn.get("taskId"))
+                                .and_then(Value::as_str)
+                            {
+                                if !resident_tasks.iter().any(|existing| existing == tid) {
+                                    resident_tasks.push(tid.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for task_id in &resident_tasks {
+                let _ = CommandControlClient::call(
+                    &endpoint,
+                    "abort",
+                    task_id,
+                    owner,
+                    json!({"reason": reason}),
+                    None,
+                );
+            }
+        }
         // Clean up any isolated DAG worker worktree so aborted attempts do not
         // leak worktrees/branches on disk.
-        let prefix = format!("dag-{owner}-");
-        if let Some(attempt) = command.worker_conv_id.strip_prefix(&prefix) {
-            self.cleanup_worktree(owner, project_path, attempt);
+        let recorded_branch = self
+            .conversations
+            .as_ref()
+            .and_then(|c| c.worker_lane_branch(owner_user_id, &command.worker_conv_id));
+        if let Some(branch) = recorded_branch {
+            self.cleanup_worktree_branch(owner, project_path, &branch);
+        } else {
+            let prefix = format!("dag-{owner}-");
+            if let Some(attempt) = command.worker_conv_id.strip_prefix(&prefix) {
+                self.cleanup_worktree(owner, project_path, attempt);
+            }
         }
         aborted
     }
@@ -744,7 +1641,14 @@ impl DispatchEffectPort for NativeDispatchEffects {
             &conversation_id,
             command,
         )?;
-        let workspace = self.workspace(owner, project_path, &logical_attempt, command)?;
+        let (workspace, lane_branch) =
+            self.workspace(owner, project_path, &logical_attempt, command)?;
+        let fallback_model = conversations.fallback_model(owner_user_id, &conversation_id);
+        let isolation_label = match &command.isolation {
+            WriteIsolationMode::ReadOnly => "read_only",
+            WriteIsolationMode::SharedCheckoutDisjoint => "shared_checkout_disjoint",
+            WriteIsolationMode::IsolatedTaskWorktree { .. } => "isolated_task_worktree",
+        };
         let mut context = json!({
             "workspace": workspace,
             "model": model,
@@ -753,10 +1657,39 @@ impl DispatchEffectPort for NativeDispatchEffects {
             "dagNodeId": command.node_id,
             "dagRevision": command.dag_revision,
             "sessionRole": "task_worker_l2",
+            "workerReadOnly": command.write_scopes.is_empty(),
+            "dagIsolation": isolation_label,
             "readScopes": command.read_scopes,
             "writeScopes": command.write_scopes,
             "acceptanceChecks": command.acceptance_checks,
         });
+        if let Some(fb) = &fallback_model {
+            context["fallbackModel"] = json!(fb);
+        }
+        if let Some(branch) = &lane_branch {
+            context["dagLaneBranch"] = json!(branch);
+        }
+        if !command.write_scopes.is_empty() {
+            let base =
+                tofu_project::git_lanes_engine::lanes_head_commit(std::path::Path::new(&workspace))
+                    .map_err(|error| error.to_string())?;
+            context["dagWorktreeBase"] = json!(base);
+        }
+        // Split-process path: route durable DAG workers into `tofu-engine serve`
+        // via `turn.create_pair(dispatch_worker: true)` + `"wake"` RPC.
+        if let Some(endpoint) = self.live_resident_endpoint() {
+            let prepared = conversations.dispatch_worker_turn(DispatchTurn {
+                owner: owner_user_id,
+                conversation: &conversation_id,
+                task: &task_id,
+                prompt: &command.frozen_task_prompt,
+                config: &context,
+            })?;
+            if !prepared.terminal {
+                let _ = CommandControlClient::call(&endpoint, "wake", "", owner, json!({}), None);
+            }
+            return Ok(());
+        }
         let PreparedDispatchTurn {
             turn_id,
             attempt_id,
@@ -772,13 +1705,6 @@ impl DispatchEffectPort for NativeDispatchEffects {
         if terminal {
             return Ok(());
         }
-        if !command.write_scopes.is_empty() {
-            let base =
-                tofu_project::git_lanes_engine::lanes_head_commit(std::path::Path::new(&workspace))
-                    .map_err(|error| error.to_string())?;
-            context["dagWorktreeBase"] = json!(base);
-        }
-        let fallback_model = conversations.fallback_model(owner_user_id, &conversation_id);
         let mut messages = Vec::with_capacity(2);
         if let Some(sys_prompt) = context.as_object().and_then(|cfg| {
             tofu_core_rs::engine::tools::surface::compose_system_prompt(
@@ -945,12 +1871,20 @@ mod tests {
             "/workspace/p1",
             &AbortWorkerCommand {
                 node_id: "w1/api".into(),
-                worker_conv_id: format!("dag-{key}"),
+                worker_conv_id: format!("dag-7-{key}"),
                 reason: "parked for redline".into(),
             },
         )
         .expect("the worker is addressed by its conversation");
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        let report = crate::execution_host::wait_for_terminal(
+            host.as_ref(),
+            7,
+            &format!("dag-7-{key}"),
+            std::time::Duration::from_secs(2),
+        )
+        .expect("abort_worker must actually stop the running worker")
+        .expect("worker report must be present");
+        assert_eq!(report.terminal, "aborted");
     }
 
     #[test]
@@ -976,6 +1910,280 @@ mod tests {
             .spawn_worker(7, "/workspace/p1", &command(key, Some("worker-model")))
             .unwrap_err();
         assert!(error.contains("dag_worker_storage_unavailable"), "{error}");
+    }
+
+    fn init_temp_git_repo(name: &str) -> tempfile::TempDir {
+        use std::io::Write;
+        let dir = tempfile::Builder::new().prefix(name).tempdir().unwrap();
+        std::fs::write(dir.path().join("shared.txt"), "base line\n").unwrap();
+        let options = tofu_project::git_lanes_engine::ManagedFolderOptions {
+            apply: true,
+            ..Default::default()
+        };
+        tofu_project::git_lanes_engine::prepare_managed_folder(dir.path(), &options, || Ok(()))
+            .expect("prepare managed git repo");
+        let mut cfg = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".git/config"))
+            .expect("open git config");
+        writeln!(
+            cfg,
+            "\n[user]\n\tname = ToFu Test\n\temail = test@tofu.local"
+        )
+        .expect("write git user config");
+        dir
+    }
+
+    #[test]
+    fn workspace_honors_shared_checkout_disjoint_vs_isolated_worktree() {
+        let repo = init_temp_git_repo("tofu-dag-iso-repo-");
+        let worktrees = tempfile::tempdir().unwrap();
+        let host = Arc::new(NativeExecutionHost::with_event_sink(
+            Arc::new(CountingBlockingLauncher {
+                launches: AtomicUsize::new(0),
+            }),
+            Arc::new(NullEventSink),
+        ));
+        let port = NativeDispatchEffects::new(host, None)
+            .with_worktree_root(worktrees.path().to_path_buf());
+        let project = repo.path().to_str().unwrap();
+
+        let mut shared_cmd = command("0123456789abcdef0123456789abcdef", Some("m"));
+        shared_cmd.write_scopes = vec!["shared.txt".into()];
+        shared_cmd.isolation = WriteIsolationMode::SharedCheckoutDisjoint;
+        let (ws_shared, branch_shared) = port
+            .workspace(7, project, "attempt-shared", &shared_cmd)
+            .unwrap();
+        assert_eq!(ws_shared, project);
+        assert!(branch_shared.is_none());
+
+        let mut iso_cmd = command("fedcba9876543210fedcba9876543210", Some("m"));
+        iso_cmd.write_scopes = vec!["shared.txt".into()];
+        iso_cmd.isolation = WriteIsolationMode::IsolatedTaskWorktree {
+            lane_branch: "dag/7/custom-lane".into(),
+        };
+        let (ws_iso, branch_iso) = port.workspace(7, project, "attempt-iso", &iso_cmd).unwrap();
+        assert_ne!(ws_iso, project);
+        assert!(std::path::Path::new(&ws_iso).is_dir());
+        assert_eq!(branch_iso.as_deref(), Some("dag/7/custom-lane"));
+    }
+
+    #[test]
+    fn verify_node_refusal_preserves_worktree_and_returns_failed() {
+        let repo = init_temp_git_repo("tofu-dag-refuse-repo-");
+        let worktrees = tempfile::tempdir().unwrap();
+        let host = Arc::new(NativeExecutionHost::with_event_sink(
+            Arc::new(CountingBlockingLauncher {
+                launches: AtomicUsize::new(0),
+            }),
+            Arc::new(NullEventSink),
+        ));
+        let port = NativeDispatchEffects::new(host, None)
+            .with_worktree_root(worktrees.path().to_path_buf());
+        let project = repo.path().to_str().unwrap();
+        let key = "abcdef0123456789abcdef0123456789";
+
+        let mut iso_cmd = command(key, Some("m"));
+        iso_cmd.write_scopes = vec!["shared.txt".into()];
+        iso_cmd.isolation = WriteIsolationMode::IsolatedTaskWorktree {
+            lane_branch: format!("dag/7/{key}"),
+        };
+        let (ws_iso, _) = port.workspace(7, project, key, &iso_cmd).unwrap();
+        let base_sha =
+            tofu_project::git_lanes_engine::lanes_head_commit(std::path::Path::new(&ws_iso))
+                .unwrap();
+
+        // Create conflicting edits on BOTH the worker branch and main HEAD.
+        std::fs::write(
+            std::path::Path::new(&ws_iso).join("shared.txt"),
+            "worker change\n",
+        )
+        .unwrap();
+        let ckpt_sha = tofu_project::git_lanes_engine::lanes_scoped_checkpoint(
+            &ws_iso,
+            &base_sha,
+            &["shared.txt"],
+        )
+        .unwrap();
+        std::fs::write(repo.path().join("shared.txt"), "main conflicting change\n").unwrap();
+        let _main_sha = tofu_project::git_lanes_engine::lanes_scoped_checkpoint(
+            project,
+            &base_sha,
+            &["shared.txt"],
+        )
+        .unwrap();
+
+        let outcome = port
+            .verify_node(
+                7,
+                project,
+                &VerifyNodeCommand {
+                    dag_revision: 1,
+                    node_id: "n1".into(),
+                    worker_conv_id: format!("dag-7-{key}"),
+                    checkpoint_sha: Some(ckpt_sha),
+                    write_scopes: vec!["shared.txt".into()],
+                    acceptance_checks: vec![],
+                },
+            )
+            .unwrap()
+            .expect("verification outcome");
+        assert!(!outcome.passed, "conflicting land must refuse: {outcome:?}");
+        assert!(outcome.landed_sha.is_none());
+        // Refused worktree MUST remain intact on disk for inspection/resolution.
+        assert!(
+            std::path::Path::new(&ws_iso).is_dir(),
+            "refused landing must not delete worktree {ws_iso}"
+        );
+    }
+
+    #[test]
+    fn split_process_spawn_and_busy_wake_route_through_resident_control() {
+        use tofu_core_rs::engine::resident::{
+            ActiveTurnRegistry, CommandControlServer, ControlHandler, ControlRequest,
+        };
+
+        struct RecordingHandler {
+            wakes: AtomicUsize,
+            steers: Mutex<Vec<(String, String)>>,
+        }
+
+        impl ControlHandler for RecordingHandler {
+            fn handle(&self, request: &ControlRequest, _closing: bool) -> Result<Value, String> {
+                match request.method.as_str() {
+                    "wake" => {
+                        self.wakes.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({"woken": true}))
+                    }
+                    "steer" => {
+                        let text = request.params["text"].as_str().unwrap_or("").to_owned();
+                        self.steers
+                            .lock()
+                            .unwrap()
+                            .push((request.task_id.clone(), text));
+                        Ok(json!({"accepted": true}))
+                    }
+                    "health" => Ok(json!({"state": "ready"})),
+                    _ => Ok(json!({"ok": true})),
+                }
+            }
+        }
+
+        struct SplitConversations {
+            dispatched: AtomicUsize,
+            steered: AtomicUsize,
+            busy_wake: bool,
+        }
+
+        impl WorkerConversationPort for SplitConversations {
+            fn ensure_worker_conversation(
+                &self,
+                _owner: i64,
+                _project: &str,
+                _conv: &str,
+                _cmd: &SpawnWorkerCommand,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn coordinator_model(&self, _owner: i64, _conv: &str) -> Result<String, String> {
+                Ok("coord-model".into())
+            }
+
+            fn dispatch_worker_turn(
+                &self,
+                turn: DispatchTurn<'_>,
+            ) -> Result<PreparedDispatchTurn, String> {
+                if self.busy_wake && turn.conversation == "coord-busy" {
+                    return Err("materialize dispatch Turn: turn_in_progress: busy".into());
+                }
+                self.dispatched.fetch_add(1, Ordering::SeqCst);
+                Ok(PreparedDispatchTurn {
+                    turn_id: "t-split".into(),
+                    attempt_id: "a-split".into(),
+                    base_revision: 1,
+                    terminal: false,
+                })
+            }
+
+            fn steer_or_enqueue_busy_conversation(
+                &self,
+                _owner: i64,
+                _conv: &str,
+                _key: &str,
+                _brief: &str,
+                _cfg: &Value,
+            ) -> Result<Option<String>, String> {
+                self.steered.fetch_add(1, Ordering::SeqCst);
+                Ok(Some("conversation-attempt:att-busy".into()))
+            }
+        }
+
+        let registry = ActiveTurnRegistry::new();
+        let handler = Arc::new(RecordingHandler {
+            wakes: AtomicUsize::new(0),
+            steers: Mutex::default(),
+        });
+        let server = CommandControlServer::start_with_token(
+            "svc-split-test",
+            "tok-split-test",
+            handler.clone(),
+            Some(registry),
+        )
+        .unwrap();
+        let ep = server.endpoint().clone();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("execution-service.json");
+        let mut state = json!({
+            "format": "tofu.execution-service/v1",
+            "serviceId": ep.service_id,
+            "state": "ready",
+            "commandControl": ep.to_json(),
+            "pid": std::process::id(),
+        });
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(started) =
+                tofu_core_rs::engine::serve::read_proc_start_ticks(std::process::id())
+            {
+                state["processStartTime"] = json!(started);
+            }
+        }
+        std::fs::write(&state_path, state.to_string()).unwrap();
+
+        let launcher = Arc::new(CountingBlockingLauncher {
+            launches: AtomicUsize::new(0),
+        });
+        let host = Arc::new(NativeExecutionHost::with_event_sink(
+            launcher.clone(),
+            Arc::new(NullEventSink),
+        ));
+        let convs = Arc::new(SplitConversations {
+            dispatched: AtomicUsize::new(0),
+            steered: AtomicUsize::new(0),
+            busy_wake: true,
+        });
+        let port = NativeDispatchEffects::new(host, Some(convs.clone()))
+            .with_resident_control(Some(state_path));
+
+        // 1. spawn_worker routes via dispatch_worker_turn + resident "wake", NOT local host!
+        let key = "11223344556677881122334455667788";
+        port.spawn_worker(7, "/workspace/p1", &command(key, Some("m")))
+            .unwrap();
+        assert_eq!(convs.dispatched.load(Ordering::SeqCst), 1);
+        assert_eq!(handler.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 0);
+
+        // 2. busy wake_coordinator falls back cleanly to steer + resident "steer" RPC!
+        port.wake_coordinator(7, "/workspace/p1", "coord-busy", "wake-k1", "Check DAG")
+            .unwrap();
+        assert_eq!(convs.steered.load(Ordering::SeqCst), 1);
+        let steers = handler.steers.lock().unwrap();
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0].0, "conversation-attempt:att-busy");
+        assert_eq!(steers[0].1, "Check DAG");
+
+        server.close();
     }
 }
 

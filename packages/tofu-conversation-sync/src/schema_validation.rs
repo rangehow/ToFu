@@ -271,18 +271,20 @@ impl CompiledSchemaSet {
         for (name, val) in schemas {
             raw.insert(name.clone(), val.clone());
         }
-        let mut regex_cache: HashMap<String, Result<Regex, ()>> = HashMap::new();
-        let mut compiled = HashMap::with_capacity(schemas.len());
-        for (name, schema) in &raw {
-            let mut visiting = HashSet::new();
-            visiting.insert(name.clone());
-            let node = compile_node(schema, &raw, &mut visiting, &mut regex_cache);
-            compiled.insert(name.clone(), node);
+        let mut state = CompileState::default();
+        let mut compiled = HashMap::with_capacity(raw.len());
+        let names: Vec<String> = raw.keys().cloned().collect();
+        for name in names {
+            let Some(schema) = raw.get(&name) else {
+                continue;
+            };
+            let node = compile_node(schema, &raw, &mut state, 0);
+            compiled.insert(name, node);
         }
         Self {
             raw,
             compiled,
-            regex_cache,
+            regex_cache: state.regex_cache,
         }
     }
 
@@ -421,34 +423,50 @@ fn try_compile_tagged_one_of(
     None
 }
 
+/// Maximum inline schema nesting depth accepted from a contract document.
+///
+/// Compilation and evaluation recursion follow the document, so an unbounded
+/// document would exhaust the stack — an abort, not a catchable panic. Real
+/// OpenAPI documents nest a handful of levels, so 64 leaves ample headroom over
+/// the depth serde_json itself accepts.
+const MAX_SCHEMA_DEPTH: usize = 64;
+
+/// Mutable compilation state shared by every node of one document.
+#[derive(Default)]
+struct CompileState {
+    regex_cache: HashMap<String, Result<Regex, ()>>,
+}
+
 fn compile_node(
     schema_value: &Value,
     raw: &HashMap<String, Value>,
-    visiting: &mut HashSet<String>,
-    regex_cache: &mut HashMap<String, Result<Regex, ()>>,
+    state: &mut CompileState,
+    depth: usize,
 ) -> CompiledNode {
     let Some(schema) = schema_value.as_object() else {
         return CompiledNode::AcceptAll;
     };
+    if depth > MAX_SCHEMA_DEPTH {
+        return CompiledNode::RejectAll;
+    }
     if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
         let Some(target_name) = reference.strip_prefix(SCHEMA_REF_PREFIX) else {
             return CompiledNode::RejectAll;
         };
-        let Some(target_schema) = raw.get(target_name) else {
+        if !raw.contains_key(target_name) {
             return CompiledNode::RejectAll;
-        };
-        if visiting.contains(target_name) {
-            return CompiledNode::Ref(target_name.to_owned());
         }
-        visiting.insert(target_name.to_owned());
-        let compiled = compile_node(target_schema, raw, visiting, regex_cache);
-        visiting.remove(target_name);
-        return compiled;
+        // A reference stays a reference. Expanding it here duplicates the
+        // target once per occurrence, so a few kilobytes of `anyOf` fan-out
+        // compiles into an exponential tree, and a long `$ref` chain recurses
+        // once per link. Evaluation resolves the name against the compiled root
+        // table, where a cycle is refused instead of followed forever.
+        return CompiledNode::Ref(target_name.to_owned());
     }
     if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
         let checks: Vec<CompiledNode> = variants
             .iter()
-            .map(|v| compile_node(v, raw, visiting, regex_cache))
+            .map(|v| compile_node(v, raw, state, depth + 1))
             .collect();
         if let Some(tagged) = try_compile_tagged_one_of(variants, &checks, raw) {
             return tagged;
@@ -458,14 +476,14 @@ fn compile_node(
     if let Some(variants) = schema.get("anyOf").and_then(Value::as_array) {
         let checks: Vec<CompiledNode> = variants
             .iter()
-            .map(|v| compile_node(v, raw, visiting, regex_cache))
+            .map(|v| compile_node(v, raw, state, depth + 1))
             .collect();
         return CompiledNode::AnyOf(checks);
     }
 
     let const_val = schema.get("const").cloned();
     let enum_vals = schema.get("enum").and_then(Value::as_array).cloned();
-    let typed = compile_typed(schema, raw, visiting, regex_cache);
+    let typed = compile_typed(schema, raw, state, depth);
 
     CompiledNode::Constrained {
         const_val,
@@ -477,8 +495,8 @@ fn compile_node(
 fn compile_typed(
     schema: &Map<String, Value>,
     raw: &HashMap<String, Value>,
-    visiting: &mut HashSet<String>,
-    regex_cache: &mut HashMap<String, Result<Regex, ()>>,
+    state: &mut CompileState,
+    depth: usize,
 ) -> TypedNode {
     let kind = schema.get("type").and_then(Value::as_str);
     match kind {
@@ -494,7 +512,8 @@ fn compile_typed(
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
             let pattern = schema.get("pattern").and_then(Value::as_str).map(|pat| {
-                regex_cache
+                state
+                    .regex_cache
                     .entry(pat.to_owned())
                     .or_insert_with(|| Regex::new(pat).map_err(|_| ()))
                     .clone()
@@ -521,17 +540,15 @@ fn compile_typed(
                 .map(|v| v as usize);
             let items = schema
                 .get("items")
-                .map(|s| compile_node(s, raw, visiting, regex_cache))
+                .map(|s| compile_node(s, raw, state, depth + 1))
                 .unwrap_or(CompiledNode::AcceptAll);
             TypedNode::Array {
                 max_items,
                 items: Box::new(items),
             }
         }
-        Some("object") => compile_object(schema, raw, visiting, regex_cache),
-        None if schema.contains_key("properties") => {
-            compile_object(schema, raw, visiting, regex_cache)
-        }
+        Some("object") => compile_object(schema, raw, state, depth),
+        None if schema.contains_key("properties") => compile_object(schema, raw, state, depth),
         _ => TypedNode::Any,
     }
 }
@@ -539,8 +556,8 @@ fn compile_typed(
 fn compile_object(
     schema: &Map<String, Value>,
     raw: &HashMap<String, Value>,
-    visiting: &mut HashSet<String>,
-    regex_cache: &mut HashMap<String, Result<Regex, ()>>,
+    state: &mut CompileState,
+    depth: usize,
 ) -> TypedNode {
     let min_properties = schema
         .get("minProperties")
@@ -553,7 +570,7 @@ fn compile_object(
     let property_names = schema
         .get("propertyNames")
         .filter(|v| v.is_object())
-        .map(|s| Box::new(compile_node(s, raw, visiting, regex_cache)));
+        .map(|s| Box::new(compile_node(s, raw, state, depth + 1)));
     let required: Vec<String> = schema
         .get("required")
         .and_then(Value::as_array)
@@ -567,13 +584,13 @@ fn compile_object(
     let mut properties = HashMap::new();
     if let Some(props) = schema.get("properties").and_then(Value::as_object) {
         for (k, child) in props {
-            properties.insert(k.clone(), compile_node(child, raw, visiting, regex_cache));
+            properties.insert(k.clone(), compile_node(child, raw, state, depth + 1));
         }
     }
     let additional = match schema.get("additionalProperties") {
         Some(Value::Bool(false)) => AdditionalProps::Reject,
         Some(v) if v.is_object() => {
-            AdditionalProps::Schema(Box::new(compile_node(v, raw, visiting, regex_cache)))
+            AdditionalProps::Schema(Box::new(compile_node(v, raw, state, depth + 1)))
         }
         _ => AdditionalProps::Allow,
     };
@@ -587,13 +604,85 @@ fn compile_object(
     }
 }
 
+/// Maximum `$ref` expansion depth during evaluation.
+const MAX_REF_EVAL_DEPTH: usize = 256;
+
+/// Per-evaluation state: the active `$ref` chain, the verdict cache and the
+/// values that are stack temporaries (and therefore cannot be used as cache
+/// keys).
+#[derive(Default)]
+struct EvalCtx {
+    active: Vec<(*const CompiledNode, *const Value)>,
+    memo: HashMap<(*const CompiledNode, *const Value), bool>,
+    unstable: Vec<*const Value>,
+    cycle_hits: usize,
+}
+
 fn eval_node(node: &CompiledNode, value: &Value, roots: &HashMap<String, CompiledNode>) -> bool {
+    let mut ctx = EvalCtx::default();
+    eval_node_guarded(node, value, roots, &mut ctx)
+}
+
+/// Evaluate one node, reusing the verdict already computed for the same
+/// (node, value) pair.
+///
+/// A document may repeat one `$ref` under an `anyOf`/`oneOf` tree, which makes a
+/// naive walk exponential in the document size. The cache keeps a hostile or
+/// merely redundant document linear.
+fn eval_node_guarded(
+    node: &CompiledNode,
+    value: &Value,
+    roots: &HashMap<String, CompiledNode>,
+    ctx: &mut EvalCtx,
+) -> bool {
+    let value_ptr = value as *const Value;
+    let key = (node as *const CompiledNode, value_ptr);
+    let stable = !ctx.unstable.contains(&value_ptr);
+    if stable {
+        if let Some(verdict) = ctx.memo.get(&key) {
+            return *verdict;
+        }
+    }
+    let cycle_hits_before = ctx.cycle_hits;
+    let verdict = eval_node_body(node, value, roots, ctx);
+    // A verdict reached while a `$ref` re-entry was rejected depends on the
+    // path taken to get here, so only context-independent verdicts are cached.
+    if stable && ctx.cycle_hits == cycle_hits_before {
+        ctx.memo.insert(key, verdict);
+    }
+    verdict
+}
+
+/// Evaluate a compiled node against a value.
+///
+/// A schema may legitimately reference itself (`Node.next -> Node`); that
+/// recursion terminates because each step descends into the value. A `$ref`
+/// cycle that never consumes the value does not terminate, so re-entering the
+/// same (node, value) pair is a rejection here instead of unbounded recursion
+/// that aborts the process.
+fn eval_node_body(
+    node: &CompiledNode,
+    value: &Value,
+    roots: &HashMap<String, CompiledNode>,
+    ctx: &mut EvalCtx,
+) -> bool {
     match node {
         CompiledNode::AcceptAll => true,
         CompiledNode::RejectAll => false,
-        CompiledNode::Ref(name) => roots
-            .get(name)
-            .is_some_and(|target| eval_node(target, value, roots)),
+        CompiledNode::Ref(name) => {
+            let key = (node as *const CompiledNode, value as *const Value);
+            if ctx.active.len() >= MAX_REF_EVAL_DEPTH || ctx.active.contains(&key) {
+                ctx.cycle_hits += 1;
+                return false;
+            }
+            let Some(target) = roots.get(name) else {
+                return false;
+            };
+            ctx.active.push(key);
+            let verdict = eval_node_guarded(target, value, roots, ctx);
+            ctx.active.pop();
+            verdict
+        }
         CompiledNode::TaggedOneOf {
             tag_field,
             branches,
@@ -609,12 +698,12 @@ fn eval_node(node: &CompiledNode, value: &Value, roots: &HashMap<String, Compile
             };
             branches
                 .get(tag)
-                .is_some_and(|branch| eval_node(branch, value, roots))
+                .is_some_and(|branch| eval_node_guarded(branch, value, roots, ctx))
         }
         CompiledNode::OneOf(variants) => {
             let mut matches = 0usize;
             for v in variants {
-                if eval_node(v, value, roots) {
+                if eval_node_guarded(v, value, roots, ctx) {
                     matches += 1;
                     if matches > 1 {
                         return false;
@@ -623,7 +712,9 @@ fn eval_node(node: &CompiledNode, value: &Value, roots: &HashMap<String, Compile
             }
             matches == 1
         }
-        CompiledNode::AnyOf(variants) => variants.iter().any(|v| eval_node(v, value, roots)),
+        CompiledNode::AnyOf(variants) => variants
+            .iter()
+            .any(|v| eval_node_guarded(v, value, roots, ctx)),
         CompiledNode::Constrained {
             const_val,
             enum_vals,
@@ -639,12 +730,17 @@ fn eval_node(node: &CompiledNode, value: &Value, roots: &HashMap<String, Compile
                     return false;
                 }
             }
-            eval_typed(typed, value, roots)
+            eval_typed(typed, value, roots, ctx)
         }
     }
 }
 
-fn eval_typed(typed: &TypedNode, value: &Value, roots: &HashMap<String, CompiledNode>) -> bool {
+fn eval_typed(
+    typed: &TypedNode,
+    value: &Value,
+    roots: &HashMap<String, CompiledNode>,
+    ctx: &mut EvalCtx,
+) -> bool {
     match typed {
         TypedNode::Any => true,
         TypedNode::Null => value.is_null(),
@@ -716,7 +812,8 @@ fn eval_typed(typed: &TypedNode, value: &Value, roots: &HashMap<String, Compiled
                     return false;
                 }
             }
-            arr.iter().all(|item| eval_node(items, item, roots))
+            arr.iter()
+                .all(|item| eval_node_guarded(items, item, roots, ctx))
         }
         TypedNode::Object {
             min_properties,
@@ -749,7 +846,13 @@ fn eval_typed(typed: &TypedNode, value: &Value, roots: &HashMap<String, Compiled
             }
             if let Some(pn) = property_names {
                 for key in obj.keys() {
-                    if !eval_node(pn, &Value::String(key.clone()), roots) {
+                    // The property name lives in a stack temporary whose address is reused
+                    // by the next iteration, so it must not be used as a cache key.
+                    let name_value = Value::String(key.clone());
+                    ctx.unstable.push(&name_value as *const Value);
+                    let name_ok = eval_node_guarded(pn, &name_value, roots, ctx);
+                    ctx.unstable.pop();
+                    if !name_ok {
                         return false;
                     }
                 }
@@ -760,15 +863,16 @@ fn eval_typed(typed: &TypedNode, value: &Value, roots: &HashMap<String, Compiled
                         let Some(child) = properties.get(k) else {
                             return false;
                         };
-                        if !eval_node(child, v, roots) {
+                        if !eval_node_guarded(child, v, roots, ctx) {
                             return false;
                         }
                     }
+                    // `AdditionalProps::Schema`
                 }
                 AdditionalProps::Schema(add) => {
                     for (k, v) in obj {
                         let child = properties.get(k).unwrap_or(add);
-                        if !eval_node(child, v, roots) {
+                        if !eval_node_guarded(child, v, roots, ctx) {
                             return false;
                         }
                     }
@@ -776,7 +880,7 @@ fn eval_typed(typed: &TypedNode, value: &Value, roots: &HashMap<String, Compiled
                 AdditionalProps::Allow => {
                     for (k, v) in obj {
                         if let Some(child) = properties.get(k) {
-                            if !eval_node(child, v, roots) {
+                            if !eval_node_guarded(child, v, roots, ctx) {
                                 return false;
                             }
                         }
@@ -788,6 +892,19 @@ fn eval_typed(typed: &TypedNode, value: &Value, roots: &HashMap<String, Compiled
     }
 }
 
+/// Bound on diagnostic evaluation steps for one `validate` call. A contract
+/// document may repeat one `$ref` under an `anyOf`/`oneOf` tree; without a bound
+/// a few kilobytes of schema would keep a request busy indefinitely.
+const MAX_VALIDATE_STEPS: usize = 100_000;
+
+#[derive(Default)]
+struct DiagCtx {
+    /// Named schemas currently being resolved together with the value under
+    /// them, so a `$ref` cycle is reported instead of followed forever.
+    active: Vec<(String, *const Value)>,
+    steps: usize,
+}
+
 fn validate_value_with_cache(
     schema_value: &Value,
     value: &Value,
@@ -795,6 +912,22 @@ fn validate_value_with_cache(
     raw: &HashMap<String, Value>,
     regex_cache: &HashMap<String, Result<Regex, ()>>,
 ) -> Vec<String> {
+    let mut ctx = DiagCtx::default();
+    validate_value_inner(schema_value, value, path, raw, regex_cache, &mut ctx)
+}
+
+fn validate_value_inner(
+    schema_value: &Value,
+    value: &Value,
+    path: &str,
+    raw: &HashMap<String, Value>,
+    regex_cache: &HashMap<String, Result<Regex, ()>>,
+    ctx: &mut DiagCtx,
+) -> Vec<String> {
+    ctx.steps += 1;
+    if ctx.steps > MAX_VALIDATE_STEPS {
+        return vec![format!("{path}: schema evaluation budget exhausted")];
+    }
     let Some(schema) = schema_value.as_object() else {
         return Vec::new();
     };
@@ -802,16 +935,23 @@ fn validate_value_with_cache(
         let Some(target_name) = reference.strip_prefix(SCHEMA_REF_PREFIX) else {
             return vec![format!("{path}: unsupported schema reference")];
         };
-        return match raw.get(target_name) {
-            Some(target) => validate_value_with_cache(target, value, path, raw, regex_cache),
-            None => vec![format!("{path}: unknown schema reference")],
+        let key = (target_name.to_owned(), value as *const Value);
+        if ctx.active.contains(&key) || ctx.active.len() >= MAX_REF_EVAL_DEPTH {
+            return vec![format!("{path}: schema reference cycle")];
+        }
+        let Some(target) = raw.get(target_name) else {
+            return vec![format!("{path}: unknown schema reference")];
         };
+        ctx.active.push(key);
+        let errors = validate_value_inner(target, value, path, raw, regex_cache, ctx);
+        ctx.active.pop();
+        return errors;
     }
     if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
         let matches = variants
             .iter()
             .filter(|item| {
-                validate_value_with_cache(item, value, path, raw, regex_cache).is_empty()
+                validate_value_inner(item, value, path, raw, regex_cache, ctx).is_empty()
             })
             .count();
         return if matches == 1 {
@@ -823,7 +963,7 @@ fn validate_value_with_cache(
     if let Some(variants) = schema.get("anyOf").and_then(Value::as_array) {
         let matched = variants
             .iter()
-            .any(|item| validate_value_with_cache(item, value, path, raw, regex_cache).is_empty());
+            .any(|item| validate_value_inner(item, value, path, raw, regex_cache, ctx).is_empty());
         return if matched {
             Vec::new()
         } else {
@@ -923,19 +1063,20 @@ fn validate_value_with_cache(
             let item_schema = schema.get("items").unwrap_or(&Value::Null);
             let mut errors = Vec::new();
             for (index, item) in arr.iter().enumerate() {
-                errors.extend(validate_value_with_cache(
+                errors.extend(validate_value_inner(
                     item_schema,
                     item,
                     &format!("{path}[{index}]"),
                     raw,
                     regex_cache,
+                    ctx,
                 ));
             }
             errors
         }
-        Some("object") => validate_object_diag(schema, value, path, raw, regex_cache),
+        Some("object") => validate_object_diag(schema, value, path, raw, regex_cache, ctx),
         None if schema.contains_key("properties") => {
-            validate_object_diag(schema, value, path, raw, regex_cache)
+            validate_object_diag(schema, value, path, raw, regex_cache, ctx)
         }
         _ => Vec::new(),
     }
@@ -947,6 +1088,7 @@ fn validate_object_diag(
     path: &str,
     raw: &HashMap<String, Value>,
     regex_cache: &HashMap<String, Result<Regex, ()>>,
+    ctx: &mut DiagCtx,
 ) -> Vec<String> {
     if is_sentinel_object(value) {
         return vec![format!("{path}: expected object")];
@@ -972,12 +1114,13 @@ fn validate_object_diag(
     }
     if let Some(pn_schema) = schema.get("propertyNames").filter(|v| v.is_object()) {
         for field in obj.keys() {
-            errors.extend(validate_value_with_cache(
+            errors.extend(validate_value_inner(
                 pn_schema,
                 &Value::String(field.clone()),
                 &format!("{path}.{field}"),
                 raw,
                 regex_cache,
+                ctx,
             ));
         }
     }
@@ -992,12 +1135,13 @@ fn validate_object_diag(
     }
     for (field, child_schema) in properties {
         if let Some(child_val) = obj.get(field) {
-            errors.extend(validate_value_with_cache(
+            errors.extend(validate_value_inner(
                 child_schema,
                 child_val,
                 &format!("{path}.{field}"),
                 raw,
                 regex_cache,
+                ctx,
             ));
         }
     }
@@ -1012,12 +1156,13 @@ fn validate_object_diag(
         Some(add_schema) if add_schema.is_object() => {
             for (field, child_val) in obj {
                 if !properties.contains_key(field) {
-                    errors.extend(validate_value_with_cache(
+                    errors.extend(validate_value_inner(
                         add_schema,
                         child_val,
                         &format!("{path}.{field}"),
                         raw,
                         regex_cache,
+                        ctx,
                     ));
                 }
             }

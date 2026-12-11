@@ -5,16 +5,27 @@ use tofu_contracts::project_dispatch::result_revision;
 
 #[test]
 fn native_file_grant_runs_only_approved_tools_and_publishes_after_review() {
-    for sqlite in [true, false] {
-        for setup in [
-            ProjectSetup::Ordinary,
-            ProjectSetup::Plain,
-            ProjectSetup::Unborn,
-            ProjectSetup::Managed,
-        ] {
-            exercise_file_grant(sqlite, setup);
+    let cases = [
+        (true, ProjectSetup::Ordinary),
+        (true, ProjectSetup::Plain),
+        (true, ProjectSetup::Unborn),
+        (true, ProjectSetup::Managed),
+        (false, ProjectSetup::Ordinary),
+        (false, ProjectSetup::Plain),
+        (false, ProjectSetup::Unborn),
+        (false, ProjectSetup::Managed),
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(sqlite, setup)| scope.spawn(move || exercise_file_grant(sqlite, setup)))
+            .collect();
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
         }
-    }
+    });
 }
 
 enum ProjectSetup {

@@ -18,21 +18,36 @@ reads `cargo metadata` and rejects normal-dependency cycles, a normal
 leaf layers. CI runs the unified workspace in parallel buckets; the split is
 the workflow, not a second crate list.
 
-Pure-Rust, storage, front-host and project `Makefile` / CI suites run via
-`tofu-xtask test-parallel`, which builds once (`cargo test --no-run`) and
-executes all produced lib/bin/integration test binaries concurrently without
-Cargo's one-binary-at-a-time bottleneck or a hardcoded thread cap. Only the
-multi-process resident integration and composed server targets
-(`make test-server`, `make test-engine-recovery`, and `tofu-core-rs --tests`)
-default to `RUST_TEST_THREADS="${RUST_TEST_THREADS:-8}"` (caller-overridable)
-to keep concurrent multi-process fixtures within their deadlines on many-core
-hosts. `tofu-xtask contracts` formats generated Rust outputs concurrently via
-`rustfmt_outputs` / `rustfmt_all`, and `packages/tofu-db/build.rs` emits
-`cargo:rerun-if-changed` for `.cargo` only when that directory exists so
-repeated `cargo test` commands do not spuriously recompile `tofu-db` and
-downstream crates. This setting belongs to the test harness.
-`make test-server` builds the standalone TofuDB fixture from the current
-checkout and verifies the crate manifest in Cargo’s executable report.
+All Rust `Makefile` and CI test suites run via `tofu-xtask test-parallel`,
+which streams library unit tests onto worker threads as soon as Cargo links
+them, launches integration/bin test executables concurrently once each Cargo
+group finishes linking its binaries, pipelines feature-isolated `--then`
+groups (so `tofu-db` compiles/runs overlapped with `--workspace --exclude
+tofu-db` while eliminating per-crate Cargo feature-unification recompilations),
+and places ephemeral test scratch under a private Linux `tmpfs` directory
+(`$XDG_RUNTIME_DIR` when mounted read-write `tmpfs` outside `/dev`, otherwise
+`/dev/shm`) while keeping `CARGO_TARGET_DIR` on disk and automatically splitting
+`tofu-db::lib`'s `fastpath::` suite onto the caller's real-disk `$TMPDIR`
+(because native fastpath rejects `tmpfs` by design) and keeping
+`native_routes_wave5` off `/dev/*` when falling back to `/dev/shm`.
+
+Root `Cargo.toml` sets `[profile.dev]` and `[profile.test]` to
+`debug = "line-tables-only"` for workspace crates (retaining full `file:line`
+backtraces) and `debug = 0, opt-level = 2` for third-party dependencies
+(`[profile.dev.package."*"]` / `[profile.test.package."*"]`) so heavy codecs
+and crypto/SQLite crates compile once, share one target cache across `dev` and
+`test`, and avoid `opt-level = 0` test bottlenecks without changing `RUSTFLAGS`
+or introducing custom linkers (`ld.gold --threads` was benchmarked slower than
+default `ld.bfd` under Cargo's parallel linker fan-out because of thread
+oversubscription). `tofu-xtask contracts` formats generated Rust outputs
+concurrently via `rustfmt_outputs` / `rustfmt_all`, and
+`packages/tofu-db/build.rs` emits `cargo:rerun-if-changed` for `.cargo` only
+when that directory exists so repeated `cargo test` commands do not spuriously
+recompile `tofu-db` and downstream crates. This setting belongs to the test
+harness.
+`make test-server` and `test-parallel --with-server-test-authority` build or
+reuse the standalone TofuDB fixture from the current checkout and verify the
+crate manifest in Cargo’s executable report.
 All `tofu-xtask` commands resolve the checkout from the invocation directory
 or an explicit `--root DIR`. Shared Cargo targets can reuse the tool across
 worktrees. A supplied

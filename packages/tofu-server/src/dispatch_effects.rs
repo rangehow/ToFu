@@ -22,7 +22,7 @@ use crate::execution_host::{
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_front_host::project_dispatch_service::{
-    DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe,
+    DispatchEffectPort, VerificationOutcome, VerifyNodeCommand, WorkerProbe, WorkerProgress,
 };
 use tofu_project::dag_pump::{AbortWorkerCommand, SpawnWorkerCommand};
 use tofu_project::topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS;
@@ -1189,6 +1189,24 @@ impl DispatchEffectPort for NativeDispatchEffects {
             .as_ref()
             .ok_or("Dispatch storage unavailable")?
             .durable_worker_probe(owner, conversation)
+    }
+
+    /// The resident owner's only monotone output counter for a live attempt:
+    /// the events it has published. Those advance only when the turn really
+    /// produces output, and stay frozen for a wedged provider stream or an
+    /// infinite tool loop — unlike the durable worker-job claim, which
+    /// `HeartbeatGuard` renews every `HEARTBEAT_INTERVAL_MS` regardless of turn
+    /// progress. The host uses it as forward-progress evidence under
+    /// `WORKER_NO_PROGRESS_BUDGET_MS`.
+    fn worker_progress(&self, owner: i64, conversation: &str) -> Option<WorkerProgress> {
+        let actor = u64::try_from(owner).ok()?;
+        let status = self.host.status(actor, conversation).ok()?;
+        if status.terminal.is_some() {
+            return None;
+        }
+        Some(WorkerProgress {
+            assistant_units: status.published_events as u64,
+        })
     }
 
     fn verify_node(

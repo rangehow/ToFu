@@ -21,6 +21,13 @@ use crate::write_lease_arbiter::WriteIsolationMode;
 
 pub const DEFAULT_WORKER_LEASE_TTL_MS: i64 = 180_000; // 3 分钟工具步级脉搏租约
 pub const ADMITTING_TIMEOUT_MS: i64 = 15_000; // 15 秒会话派生超时自愈
+/// Bounded budget for a worker whose durable claim stays live but whose turn
+/// makes **no forward progress**. A wedged provider stream (a read that never
+/// returns) or an infinite tool loop keeps `HeartbeatGuard` renewing the
+/// durable worker-job claim every heartbeat, so no lease ever expires and the
+/// watchdog would never bite. 25 minutes is far beyond any legitimate single
+/// tool-silent generation window, so a live claim cannot hide a dead turn.
+pub const WORKER_NO_PROGRESS_BUDGET_MS: i64 = 1_500_000; // 25 分钟无可观测进展预算
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "SCREAMING_SNAKE_CASE")]
@@ -65,6 +72,17 @@ pub enum TaskNodeState {
         step_count: u32,
         last_tool_name: Option<String>,
         touched_files_count: u32,
+        /// Last time the executor reported *forward progress* (a tool step, a
+        /// touched file, or streamed assistant output). Unlike
+        /// `lease_expires_at_ms` this is never renewed by a heartbeat alone, so
+        /// it bounds a turn that is wedged while its claim stays healthy.
+        #[serde(default)]
+        last_progress_at_ms: i64,
+        /// The forward-progress counters observed at `last_progress_at_ms`,
+        /// summed into one monotone fingerprint. An unchanged fingerprint is
+        /// what "no progress" means; `0` is "never observed".
+        #[serde(default)]
+        progress_units: u64,
     },
     Verifying {
         worker_conv_id: String,
@@ -179,6 +197,8 @@ pub fn mark_worker_running(
         step_count: 0,
         last_tool_name: None,
         touched_files_count: 0,
+        last_progress_at_ms: now_ms,
+        progress_units: 0,
     };
     Ok(())
 }
@@ -231,6 +251,7 @@ pub fn record_worker_step_heartbeat(
         step_count,
         last_tool_name,
         touched_files_count,
+        last_progress_at_ms,
         ..
     } = &mut node.state
     {
@@ -239,9 +260,71 @@ pub fn record_worker_step_heartbeat(
             *last_tool_name = tool_name;
         }
         *touched_files_count = touched_files_count.saturating_add(touched_files_delta);
+        // A real tool step is forward progress, not just liveness.
+        *last_progress_at_ms = now_ms;
         Ok(())
     } else {
         Err(format!("Node '{node_id}' is not in Running state"))
+    }
+}
+
+/// Renew a running worker's lease **and** record the executor's forward-progress
+/// evidence (`assistant_units` is the execution owner's monotone output counter;
+/// tool steps and touched files are already on the node). The lease follows
+/// liveness, but [`last_progress_at_ms`](TaskNodeState::Running) only advances
+/// when the fingerprint actually changes — that is what bounds a turn whose
+/// durable claim is renewed by a healthy heartbeat thread while the turn itself
+/// is wedged. Returns whether the fingerprint advanced on this observation.
+pub fn record_worker_progress(
+    nodes: &mut BTreeMap<String, DagTaskNode>,
+    node_id: &str,
+    assistant_units: u64,
+    now_ms: i64,
+) -> Result<bool, String> {
+    record_worker_activity_heartbeat(nodes, node_id, now_ms)?;
+    let node = nodes
+        .get_mut(node_id)
+        .ok_or_else(|| format!("Node '{node_id}' not found"))?;
+    let TaskNodeState::Running {
+        step_count,
+        touched_files_count,
+        last_progress_at_ms,
+        progress_units,
+        ..
+    } = &mut node.state
+    else {
+        return Err(format!("Node '{node_id}' is not in Running state"));
+    };
+    let observed = u64::from(*step_count)
+        .saturating_add(u64::from(*touched_files_count))
+        .saturating_add(assistant_units);
+    if *last_progress_at_ms <= 0 {
+        // A node written before the budget existed has no baseline: adopt the
+        // observation now instead of retroactively declaring the turn frozen.
+        *last_progress_at_ms = now_ms;
+        *progress_units = observed;
+        return Ok(false);
+    }
+    if observed != *progress_units {
+        *progress_units = observed;
+        *last_progress_at_ms = now_ms;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// True when a running worker has produced no forward progress for longer than
+/// [`WORKER_NO_PROGRESS_BUDGET_MS`]. This is checked independently of the
+/// durable claim, so a live-but-wedged attempt is still recovered.
+pub fn worker_exceeded_no_progress_budget(node: &DagTaskNode, now_ms: i64) -> bool {
+    match &node.state {
+        TaskNodeState::Running {
+            last_progress_at_ms,
+            ..
+        } if *last_progress_at_ms > 0 => {
+            now_ms.saturating_sub(*last_progress_at_ms) > WORKER_NO_PROGRESS_BUDGET_MS
+        }
+        _ => false,
     }
 }
 
@@ -251,6 +334,9 @@ pub struct WatchdogRecoveryReport {
     pub requeued_node_ids: Vec<String>,
     pub permanently_failed_node_ids: Vec<String>,
     pub abort_conv_ids: Vec<String>,
+    /// Nodes recovered because their turn stopped making forward progress while
+    /// its durable claim was still live (`WORKER_NO_PROGRESS`).
+    pub no_progress_node_ids: Vec<String>,
 }
 
 pub fn sweep_stalled_workers(
@@ -261,6 +347,7 @@ pub fn sweep_stalled_workers(
         requeued_node_ids: Vec::new(),
         permanently_failed_node_ids: Vec::new(),
         abort_conv_ids: Vec::new(),
+        no_progress_node_ids: Vec::new(),
     };
 
     for node in nodes.values_mut() {
@@ -279,6 +366,23 @@ pub fn sweep_stalled_workers(
                 "WORKER_LEASE_STALLED",
                 "Worker heartbeat stalled",
             )),
+            // A live durable claim is not progress. When a turn is wedged inside
+            // a live executor (provider stream that never returns, infinite
+            // tool loop) the heartbeat keeps the lease fresh forever, so the
+            // watchdog needs a budget that no heartbeat can renew.
+            TaskNodeState::Running {
+                worker_conv_id,
+                last_progress_at_ms,
+                ..
+            } if *last_progress_at_ms > 0
+                && now_ms.saturating_sub(*last_progress_at_ms) > WORKER_NO_PROGRESS_BUDGET_MS =>
+            {
+                Some((
+                    Some(worker_conv_id.clone()),
+                    "WORKER_NO_PROGRESS",
+                    "Worker made no forward progress",
+                ))
+            }
             TaskNodeState::Verifying {
                 worker_conv_id,
                 started_verify_at_ms,
@@ -298,6 +402,9 @@ pub fn sweep_stalled_workers(
         };
         if let Some(ref cid) = maybe_conv {
             report.abort_conv_ids.push(cid.clone());
+        }
+        if error_code == "WORKER_NO_PROGRESS" {
+            report.no_progress_node_ids.push(node.node_id.clone());
         }
 
         if node.retry_count < node.max_retries {
@@ -605,5 +712,123 @@ mod tests {
             .expect_err("only a running worker holds a lease");
         assert!(error.contains("not in Running state"), "{error}");
         assert!(record_worker_activity_heartbeat(&mut nodes, "missing", 1_000).is_err());
+    }
+
+    /// The unbounded false negative: a turn wedged inside a live executor (a
+    /// provider stream that never returns, an infinite tool loop) keeps its
+    /// durable claim renewed by a healthy heartbeat thread, so no lease ever
+    /// expires. The no-progress budget must still abort it inside thirty
+    /// simulated minutes.
+    #[test]
+    fn a_live_claim_with_a_frozen_turn_is_aborted_by_the_no_progress_budget() {
+        let started_at_ms = 1_000_000;
+        let thirty_minutes = 1_800_000;
+        let mut nodes = running_node(started_at_ms);
+        let mut aborted_at_ms = None;
+        let mut now_ms = started_at_ms;
+        while now_ms < started_at_ms + thirty_minutes {
+            now_ms += 20_000;
+            // The heartbeat renews the claim; the turn produces nothing.
+            record_worker_progress(&mut nodes, "n1", 0, now_ms).expect("a live claim renews");
+            assert_eq!(
+                lease_expires_at(&nodes),
+                now_ms + DEFAULT_WORKER_LEASE_TTL_MS,
+                "the durable claim stays healthy for the whole wedge"
+            );
+            let report = sweep_stalled_workers(&mut nodes, now_ms);
+            if !report.abort_conv_ids.is_empty() {
+                assert_eq!(report.no_progress_node_ids, vec!["n1".to_owned()]);
+                aborted_at_ms = Some(now_ms);
+                break;
+            }
+        }
+        let aborted_at_ms = aborted_at_ms
+            .expect("a claim that is renewed forever by a heartbeat must not hide a wedged turn");
+        assert!(
+            aborted_at_ms <= started_at_ms + WORKER_NO_PROGRESS_BUDGET_MS + 20_000,
+            "the abort is bounded by the budget plus one heartbeat: {aborted_at_ms}"
+        );
+        assert!(
+            matches!(nodes["n1"].state, TaskNodeState::Blocked { .. }),
+            "the wedged attempt no longer owns the node: {:?}",
+            nodes["n1"].state
+        );
+        assert_eq!(nodes["n1"].retry_count, 1);
+    }
+
+    /// The counterpart: an attempt that streams assistant output for thirty
+    /// simulated minutes without ever calling a tool is still working, so the
+    /// no-progress budget must never fire on it.
+    #[test]
+    fn a_tool_silent_worker_that_keeps_generating_outlives_the_budget() {
+        let started_at_ms = 1_000_000;
+        let mut nodes = running_node(started_at_ms);
+        let mut assistant_units = 0u64;
+        let mut now_ms = started_at_ms;
+        // Forty simulated minutes: well past the no-progress budget.
+        while now_ms < started_at_ms + 2_400_000 {
+            now_ms += 20_000;
+            assistant_units += 40;
+            assert!(
+                record_worker_progress(&mut nodes, "n1", assistant_units, now_ms)
+                    .expect("a live claim renews"),
+                "streamed output advances progress at {now_ms}"
+            );
+            let report = sweep_stalled_workers(&mut nodes, now_ms);
+            assert!(
+                report.abort_conv_ids.is_empty(),
+                "a generating worker is never reaped at {now_ms}: {report:?}"
+            );
+        }
+        assert!(matches!(
+            nodes["n1"].state,
+            TaskNodeState::Running {
+                step_count: 0,
+                touched_files_count: 0,
+                ..
+            }
+        ));
+        assert!(!worker_exceeded_no_progress_budget(
+            &nodes["n1"],
+            now_ms + WORKER_NO_PROGRESS_BUDGET_MS
+        ));
+    }
+
+    /// The budget never fires on a node the executor never observed progress
+    /// for: the first observation only establishes the baseline.
+    #[test]
+    fn a_first_observation_only_starts_the_no_progress_budget() {
+        let mut nodes = running_node(21_000);
+        {
+            let TaskNodeState::Running {
+                last_progress_at_ms,
+                progress_units,
+                ..
+            } = &mut nodes.get_mut("n1").unwrap().state
+            else {
+                panic!("running");
+            };
+            // A node persisted before the budget existed.
+            *last_progress_at_ms = 0;
+            *progress_units = 0;
+        }
+        assert!(!worker_exceeded_no_progress_budget(&nodes["n1"], 9_999_999));
+        assert!(!record_worker_progress(&mut nodes, "n1", 0, 9_999_999).expect("renews"));
+        assert!(!worker_exceeded_no_progress_budget(
+            &nodes["n1"],
+            9_999_999 + WORKER_NO_PROGRESS_BUDGET_MS
+        ));
+        assert!(worker_exceeded_no_progress_budget(
+            &nodes["n1"],
+            9_999_999 + WORKER_NO_PROGRESS_BUDGET_MS + 1
+        ));
+        let mut other = nodes["n1"].clone();
+        other.state = TaskNodeState::Succeeded {
+            worker_conv_id: "conv-worker".into(),
+            landed_sha: None,
+            completed_at_ms: 1,
+            note: None,
+        };
+        assert!(!worker_exceeded_no_progress_budget(&other, i64::MAX));
     }
 }

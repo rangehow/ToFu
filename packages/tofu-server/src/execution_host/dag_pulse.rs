@@ -327,6 +327,8 @@ mod tests {
                 step_count: 3,
                 last_tool_name: Some("read_file".into()),
                 touched_files_count: 1,
+                last_progress_at_ms: 1_000,
+                progress_units: 3,
             },
         }
     }

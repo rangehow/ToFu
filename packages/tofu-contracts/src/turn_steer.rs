@@ -12,6 +12,15 @@ pub const REPORT_BLOCK_PREFIX: &str = "injection:router-report:";
 /// Stored steer records carry at most this much preview text.
 pub const PREVIEW_CHARS: usize = 1200;
 
+/// Canonical ascending durable-queue priorities (`ORDER BY priority, position, id`;
+/// smaller numeric value executes first). Human owner input always preempts
+/// synthetic coordinator wakes, peer relays, and background continuations.
+pub const QUEUE_PRIORITY_HUMAN_STEER_FALLBACK: u64 = 10;
+pub const QUEUE_PRIORITY_HUMAN: u64 = 20;
+pub const QUEUE_PRIORITY_PEER_OR_WAKE: u64 = 60;
+pub const QUEUE_PRIORITY_BACKGROUND_RECEIPT: u64 = 80;
+pub const QUEUE_PRIORITY_CONTINUATION: u64 = 100;
+
 /// Private receipt added to the Worker event that closes an accepted provider round.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

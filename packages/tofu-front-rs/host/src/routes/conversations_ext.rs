@@ -841,6 +841,10 @@ pub(super) async fn abort_attempt(
                         )
                     }) {
                         routes.notify_conv_changed(owner, conversation_id, None, false);
+                        if let Some(port) = routes.dispatch_effects() {
+                            let _ = tokio::task::spawn_blocking(move || port.wake_resident(owner))
+                                .await;
+                        }
                         success(
                             json!({
                                 "attemptId": attempt_id,

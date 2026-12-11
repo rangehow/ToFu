@@ -41,6 +41,10 @@ fn sha256_hex(input: &[u8]) -> String {
         .collect()
 }
 
+fn wake_steer_command_id(key: &str) -> String {
+    format!("wake-steer:{}", &sha256_hex(key.as_bytes())[..24])
+}
+
 fn is_valid_git_sha(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -577,11 +581,12 @@ impl WorkerConversationPort for StorageWorkerConversations {
         brief: &str,
         config: &Value,
     ) -> Result<Option<String>, String> {
+        let mut steer_window_closed = false;
         if let Ok(Value::Array(jobs)) = self.client.query(
             "worker_job.active.list",
             json!({
                 "user_id": owner,
-                "task_kinds": ["conversation-attempt"],
+                "task_kinds": ["conversation-attempt", "conversation-plan"],
             })
             .as_object(),
             None,
@@ -610,9 +615,13 @@ impl WorkerConversationPort for StorageWorkerConversations {
                     .or_else(|| row.pointer("/payload/attemptId"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .or_else(|| task_id.strip_prefix("conversation-attempt:"));
+                    .or_else(|| {
+                        task_id
+                            .strip_prefix("conversation-attempt:")
+                            .or_else(|| task_id.strip_prefix("conversation-plan:"))
+                    });
                 if let Some(attempt_id) = attempt_id {
-                    let steer_cmd = format!("wake-steer:{}", &sha256_hex(key.as_bytes())[..24]);
+                    let steer_cmd = wake_steer_command_id(key);
                     let steer = self.client.command(
                         "turn.steer.commit",
                         json!({
@@ -634,8 +643,24 @@ impl WorkerConversationPort for StorageWorkerConversations {
                     if steer.is_ok() {
                         return Ok(Some(task_id.to_owned()));
                     }
+                    steer_window_closed = true;
                 }
             }
+        }
+        // If steer failed because the active attempt just finished, retry
+        // `dispatch_worker_turn` once before falling back to the durable queue.
+        if steer_window_closed
+            && self
+                .dispatch_worker_turn(DispatchTurn {
+                    owner,
+                    conversation,
+                    task: key,
+                    prompt: brief,
+                    config,
+                })
+                .is_ok()
+        {
+            return Ok(None);
         }
         let queue_id = format!("q-wake-{}", &sha256_hex(key.as_bytes())[..20]);
         self.client
@@ -646,7 +671,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
                     "user_id": owner,
                     "queue_id": queue_id,
                     "kind": "peer_msg",
-                    "priority": 50,
+                    "priority": tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE,
                     "message": {
                         "role": "user",
                         "content": brief,
@@ -1379,19 +1404,31 @@ impl DispatchEffectPort for NativeDispatchEffects {
                         brief,
                         &context,
                     )? {
+                        let steer_cmd = wake_steer_command_id(key);
                         let _ = CommandControlClient::call(
                             &endpoint,
                             "steer",
                             &task_id,
                             actor,
                             json!({
-                                "commandId": key,
+                                "commandId": steer_cmd,
                                 "text": brief,
                                 "author": {
                                     "actor": "virtual_user",
                                     "origin": {"initiator": "coordinator_wake"},
                                 },
                             }),
+                            None,
+                        );
+                    } else {
+                        // Either retried `dispatch_worker_turn` or enqueued into durable queue;
+                        // wake resident engine immediately so an idle lane drains without delay.
+                        let _ = CommandControlClient::call(
+                            &endpoint,
+                            "wake",
+                            "",
+                            actor,
+                            json!({}),
                             None,
                         );
                     }
@@ -1423,10 +1460,11 @@ impl DispatchEffectPort for NativeDispatchEffects {
                     brief,
                     &context,
                 )? {
+                    let steer_cmd = wake_steer_command_id(key);
                     let _ = self.host.steer(SteerRequest {
                         owner_user_id: actor,
                         task_id,
-                        command_id: key.to_owned(),
+                        command_id: steer_cmd,
                         text: brief.to_owned(),
                         author: Some(json!({
                             "actor": "virtual_user",
@@ -1523,6 +1561,19 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 author: author.cloned(),
             })
             .is_ok()
+    }
+
+    fn wake_resident(&self, owner: i64) -> bool {
+        let Ok(actor) = u64::try_from(owner) else {
+            return false;
+        };
+        if actor == 0 {
+            return false;
+        }
+        let Some(endpoint) = self.live_resident_endpoint() else {
+            return false;
+        };
+        CommandControlClient::call(&endpoint, "wake", "", actor, json!({}), None).is_ok()
     }
 
     fn abort_worker(

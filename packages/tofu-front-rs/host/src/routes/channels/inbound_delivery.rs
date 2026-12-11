@@ -2061,13 +2061,14 @@ pub async fn admit_channel_turn(
     }
     pair_payload.insert("config".to_owned(), Value::Object(config.clone()));
 
+    let pair_payload_retry = pair_payload.clone();
     let receipt_id = format!(
         "channel-submit:{}",
         sha256_hex(format!("{conversation_id}\n{}", req.command_id).as_bytes())
     );
 
     match routes
-        .command("turn.create_pair", pair_payload, Some(receipt_id))
+        .command("turn.create_pair", pair_payload, Some(receipt_id.clone()))
         .await
     {
         Ok(result) => {
@@ -2083,6 +2084,9 @@ pub async fn admit_channel_turn(
                 .unwrap_or("")
                 .to_owned();
             routes.notify_conv_changed(owner, conversation_id, None, false);
+            if let Some(port) = routes.dispatch_effects() {
+                let _ = tokio::task::spawn_blocking(move || port.wake_resident(owner)).await;
+            }
             return Ok(AdmitOutcome::Started {
                 turn_id,
                 attempt_id,
@@ -2102,13 +2106,18 @@ pub async fn admit_channel_turn(
                     | "database_conflict"
             ) =>
         {
-            // Target conversation is currently busy; fall through to steer -> queue.
+            // Target conversation is currently busy; fall through to steer -> retry start -> queue.
         }
         Err(err) => return Err(AdmitError::Failed(err.message)),
     }
 
-    // Step 2: Try steering the currently running attempt (`turn.steer.commit`).
-    if let Some(attempt_id) = find_active_attempt_id(routes, owner, conversation_id).await {
+    // Step 2: Try steering the currently running attempt (`turn.steer.commit`)
+    // and push the live steer hint to the resident engine so long waits (`poll`)
+    // wake immediately.
+    let mut steer_window_closed = false;
+    if let Some((attempt_id, task_id)) =
+        find_active_steerable_attempt(routes, owner, conversation_id).await
+    {
         let steer_text = if req.reply_quotes.is_empty() {
             req.text.clone()
         } else {
@@ -2131,16 +2140,20 @@ pub async fn admit_channel_turn(
         steer_payload.insert("attempt_id".to_owned(), json!(attempt_id));
         steer_payload.insert("command_id".to_owned(), json!(req.command_id));
         steer_payload.insert("text".to_owned(), json!(steer_text));
-        if req.is_human {
-            // C4: only human-initiated input records committed `author`.
-            steer_payload.insert(
-                "author".to_owned(),
-                json!({
-                    "kind": "human",
-                    "origin": req.origin,
-                }),
-            );
-        }
+        let author_val = if req.is_human {
+            // C4/C5/C7: only human-initiated input records committed `author`.
+            // Stamp canonical `actor: "human"` alongside `kind: "human"` so
+            // outbox settlement and steer requeue recognize human channel steers.
+            let val = json!({
+                "actor": "human",
+                "kind": "human",
+                "origin": req.origin,
+            });
+            steer_payload.insert("author".to_owned(), val.clone());
+            Some(val)
+        } else {
+            None
+        };
         let steer_cmd = format!(
             "channel-steer:{}",
             sha256_hex(format!("{conversation_id}\n{}", req.command_id).as_bytes())
@@ -2150,6 +2163,22 @@ pub async fn admit_channel_turn(
             .await
         {
             Ok(res) => {
+                if let Some(port) = routes.dispatch_effects() {
+                    let task_id_owned = task_id;
+                    let command_owned = req.command_id.clone();
+                    let text_owned = steer_text;
+                    let author_owned = author_val;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        port.notify_steer(
+                            owner,
+                            &task_id_owned,
+                            &command_owned,
+                            &text_owned,
+                            author_owned.as_ref(),
+                        )
+                    })
+                    .await;
+                }
                 let turn_id = res
                     .get("turnId")
                     .and_then(Value::as_str)
@@ -2159,11 +2188,42 @@ pub async fn admit_channel_turn(
                 return Ok(AdmitOutcome::Steered { turn_id });
             }
             Err(err) if err.code == "database_conflict" => {
-                // Steer window closed; fall back to durable queue admission.
+                // Steer window closed (possibly because the active attempt just settled).
+                steer_window_closed = true;
             }
             Err(_) => {
-                // Fall back to queue admission.
+                steer_window_closed = true;
             }
+        }
+    }
+
+    // Step 2b: If steering failed because the active attempt settled between
+    // Step 1 and Step 2, retry `turn.create_pair` once so the message starts
+    // immediately instead of falsely falling back to the queue on an idle lane.
+    if steer_window_closed {
+        if let Ok(result) = routes
+            .command("turn.create_pair", pair_payload_retry, Some(receipt_id))
+            .await
+        {
+            let turn_id = result
+                .pointer("/turn/turnId")
+                .or_else(|| result.pointer("/attempt/turnId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let attempt_id = result
+                .pointer("/attempt/attemptId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            routes.notify_conv_changed(owner, conversation_id, None, false);
+            if let Some(port) = routes.dispatch_effects() {
+                let _ = tokio::task::spawn_blocking(move || port.wake_resident(owner)).await;
+            }
+            return Ok(AdmitOutcome::Started {
+                turn_id,
+                attempt_id,
+            });
         }
     }
 
@@ -2180,10 +2240,17 @@ pub async fn admit_channel_turn(
     queue_payload.insert("conv_id".to_owned(), json!(conversation_id));
     queue_payload.insert("user_id".to_owned(), json!(owner));
     queue_payload.insert("queue_id".to_owned(), json!(req.command_id));
-    queue_payload.insert("kind".to_owned(), json!("real"));
+    queue_payload.insert(
+        "kind".to_owned(),
+        json!(if req.is_human { "real" } else { "peer_msg" }),
+    );
     queue_payload.insert(
         "priority".to_owned(),
-        json!(if req.is_human { 50 } else { 100 }),
+        json!(if req.is_human {
+            tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN_STEER_FALLBACK
+        } else {
+            tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE
+        }),
     );
     queue_payload.insert("message".to_owned(), Value::Object(queue_msg));
     queue_payload.insert("config".to_owned(), Value::Object(config));
@@ -2202,6 +2269,9 @@ pub async fn admit_channel_turn(
                 .unwrap_or(&req.command_id)
                 .to_owned();
             routes.notify_conv_changed(owner, conversation_id, None, false);
+            if let Some(port) = routes.dispatch_effects() {
+                let _ = tokio::task::spawn_blocking(move || port.wake_resident(owner)).await;
+            }
             Ok(AdmitOutcome::Queued { queue_id })
         }
         Err(err) if err.code == "database_not_found" => Err(AdmitError::ConversationMissing),
@@ -2209,14 +2279,17 @@ pub async fn admit_channel_turn(
     }
 }
 
-async fn find_active_attempt_id(
+async fn find_active_steerable_attempt(
     routes: &NativeRoutes,
     owner: i64,
     conversation_id: &str,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), json!(owner));
-    payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
+    payload.insert(
+        "task_kinds".to_owned(),
+        json!([CONVERSATION_TASK_KIND, "conversation-plan"]),
+    );
     if let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await {
         for row in rows {
             let Some(obj) = row.as_object() else {
@@ -2225,30 +2298,37 @@ async fn find_active_attempt_id(
             let matches_conv = obj
                 .get("conversationId")
                 .or_else(|| obj.get("convId"))
+                .or_else(|| row.pointer("/payload/conversationId"))
                 .and_then(Value::as_str)
                 == Some(conversation_id);
             if !matches_conv {
                 continue;
             }
-            if let Some(attempt_id) = obj
-                .get("attemptId")
-                .or_else(|| obj.get("attempt_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(attempt_id.to_owned());
-            }
-            if let Some(task_id) = obj
+            let Some(task_id) = obj
                 .get("taskId")
                 .or_else(|| obj.get("task_id"))
                 .and_then(Value::as_str)
-            {
-                if let Some(attempt_id) = task_id
-                    .strip_prefix("conversation-attempt:")
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(attempt_id.to_owned());
-                }
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let attempt_id = obj
+                .get("attemptId")
+                .or_else(|| obj.get("attempt_id"))
+                .or_else(|| row.pointer("/payload/attemptId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    task_id
+                        .strip_prefix("conversation-attempt:")
+                        .or_else(|| task_id.strip_prefix("conversation-plan:"))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+            if let Some(attempt_id) = attempt_id {
+                return Some((attempt_id, task_id));
             }
         }
     }

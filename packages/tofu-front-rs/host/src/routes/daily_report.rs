@@ -978,6 +978,35 @@ fn today_iso_date() -> String {
     format!("{:04}-{:02}-{:02}", t.year, t.month, t.day)
 }
 
+/// Deterministic scheduler handler for `daily_report_backfill`: synthesizes and
+/// persists yesterday's owner-scoped daily report only when it is missing.
+/// Never wakes any conversation or emits chat messages.
+pub(crate) async fn backfill_yesterday_if_missing(routes: &NativeRoutes, owner_id: i64) -> String {
+    let t = local_now();
+    let (y, m, d) = shift_date_days(t.year, t.month, t.day, -1);
+    let target_date = format!("{y:04}-{m:02}-{d:02}");
+    if let Some(existing) = load_normalized_report(routes, owner_id, &target_date) {
+        if report_has_content(&existing) {
+            return format!("Daily report for {target_date} already exists; skipped backfill");
+        }
+    }
+    let report = synthesize_daily_report(routes, owner_id, &target_date, y, m, d).await;
+    let total_convs = report
+        .get("stats")
+        .and_then(|s| s.get("totalConversations"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if total_convs == 0 {
+        return format!("No conversations found for {target_date}; skipped daily report backfill");
+    }
+    match save_daily_report_file(routes, owner_id, &target_date, Value::Object(report)) {
+        Ok(()) => {
+            format!("Backfilled daily report for {target_date} ({total_convs} conversation(s))")
+        }
+        Err(err) => format!("Failed saving daily report for {target_date}: {err}"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_analyze_post(
     routes: &NativeRoutes,

@@ -1230,10 +1230,12 @@ impl SteerRequeue for StorageQueueSteerRequeue {
             return Ok(());
         }
         let author = committed_record.get("author").and_then(Value::as_object);
-        let is_human = author
-            .and_then(|a| a.get("actor"))
-            .and_then(Value::as_str)
-            .is_none_or(|actor| actor == "human");
+        let is_human = author.is_some_and(|a| {
+            a.get("actor")
+                .or_else(|| a.get("kind"))
+                .and_then(Value::as_str)
+                .is_none_or(|actor| actor == "human")
+        });
         let kind = if is_human { "real" } else { "peer_msg" };
         let digest = {
             let mut hasher = Sha256::new();
@@ -1252,7 +1254,9 @@ impl SteerRequeue for StorageQueueSteerRequeue {
         message.insert("text".into(), json!(text));
         message.insert("timestamp".into(), json!(now_ms));
         message.insert("_msgId".into(), json!(command_id));
-        if !is_human {
+        if is_human {
+            message.insert("_steerFallback".into(), json!(true));
+        } else {
             message.insert("_isVirtualUser".into(), json!(true));
         }
         if let Some(block_id) = committed_record.get("blockId").and_then(Value::as_str) {
@@ -1277,7 +1281,11 @@ impl SteerRequeue for StorageQueueSteerRequeue {
             "conv_id": identity.conversation_id,
             "queue_id": queue_id,
             "kind": kind,
-            "priority": if is_human { 50 } else { 100 },
+            "priority": if is_human {
+                tofu_contracts::turn_steer::QUEUE_PRIORITY_HUMAN_STEER_FALLBACK
+            } else {
+                tofu_contracts::turn_steer::QUEUE_PRIORITY_PEER_OR_WAKE
+            },
             "message": Value::Object(message),
             "config": Value::Object(config_obj),
             "created_at_ms": now_ms,
@@ -1666,23 +1674,27 @@ impl DurableStore for ResidentDurableStore {
     }
 
     fn requeue_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
-        let live_ids: HashSet<String> = {
-            let live = self.live_steers.lock().unwrap_or_else(|e| e.into_inner());
-            live.iter()
-                .filter_map(|r| r.get("blockId").and_then(Value::as_str).map(str::to_owned))
-                .collect()
-        };
-        let storage_only: Vec<Value> = steers
+        // Requeue EVERY unconsumed steer that has a committed storage record,
+        // even when it was also mirrored into `live_steers` via `notify_steer`
+        // (dropping `live_ids` here would silently lose live-notified user steers
+        // whenever a turn finishes or aborts before consuming them).
+        let committed_ids: HashSet<String> = self
+            .inner
+            .take_steers()?
+            .into_iter()
+            .filter_map(|r| r.get("blockId").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let committed_to_requeue: Vec<Value> = steers
             .iter()
             .filter(|s| {
                 s.get("blockId")
                     .and_then(Value::as_str)
-                    .is_none_or(|id| !live_ids.contains(id))
+                    .is_some_and(|id| committed_ids.contains(id))
             })
             .cloned()
             .collect();
-        if !storage_only.is_empty() {
-            self.inner.requeue_steers(&storage_only)?;
+        if !committed_to_requeue.is_empty() {
+            self.inner.requeue_steers(&committed_to_requeue)?;
         }
         Ok(())
     }

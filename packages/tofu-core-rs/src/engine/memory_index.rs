@@ -766,8 +766,14 @@ pub fn fetch_embedding_from_endpoint(
         let _ = tcp.take(4 * 1024 * 1024).read_to_end(&mut raw_resp);
     }
 
-    let resp_str = String::from_utf8_lossy(&raw_resp);
-    let (head, body_part) = resp_str.split_once("\r\n\r\n")?;
+    // Framing is byte-level: `Transfer-Encoding: chunked` splits the body at
+    // arbitrary byte offsets, and a legal split can fall inside a multi-byte
+    // character. Locate the head separator on raw bytes and only then decode,
+    // otherwise lossy UTF-8 replacement rewrites chunk sizes out of alignment
+    // with the payload.
+    let head_end = raw_resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&raw_resp[..head_end]);
+    let body_part = &raw_resp[head_end + 4..];
     let status_line = head.lines().next()?;
     let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
     if !(200..300).contains(&status_code) {
@@ -777,9 +783,14 @@ pub fn fetch_embedding_from_endpoint(
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        decode_chunked_http_body(body_part)
+        // Malformed framing fails open to `None` so memory retrieval never
+        // unwinds a serving thread.
+        let Ok(text) = decode_chunked_http_body(body_part) else {
+            return None;
+        };
+        text
     } else {
-        body_part.to_owned()
+        String::from_utf8_lossy(body_part).into_owned()
     };
     let parsed_json: Value = serde_json::from_str(decoded_body.trim()).ok()?;
     let vec_val = parsed_json
@@ -791,21 +802,98 @@ pub fn fetch_embedding_from_endpoint(
     extract_embedding(Some(vec_val))
 }
 
-fn decode_chunked_http_body(raw: &str) -> String {
-    let mut out = String::new();
+/// Framing failure while reassembling a `Transfer-Encoding: chunked` body.
+///
+/// Chunk sizes, chunk data and the reassembled payload are bytes, never `str`
+/// slices: a legal chunk boundary may fall inside a multi-byte character, so
+/// slicing a `&str` at those offsets would panic. Every variant keeps the
+/// figures that failed so callers can report structured diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChunkedBodyError {
+    /// The chunk-size line carried no hex length.
+    InvalidSizeLine { offset: usize },
+    /// A chunk declared more bytes than the body still holds.
+    Truncated { declared: usize, available: usize },
+    /// The reassembled payload is not valid UTF-8.
+    InvalidUtf8 { offset: usize },
+}
+
+impl std::fmt::Display for ChunkedBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidSizeLine { offset } => {
+                write!(f, "chunked body has an invalid size line at byte {offset}")
+            }
+            Self::Truncated {
+                declared,
+                available,
+            } => write!(
+                f,
+                "chunked body declares {declared} bytes but only {available} remain"
+            ),
+            Self::InvalidUtf8 { offset } => {
+                write!(f, "chunked body is not valid UTF-8 at byte {offset}")
+            }
+        }
+    }
+}
+
+fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
+}
+
+fn decode_chunked_http_body(raw: &[u8]) -> Result<String, ChunkedBodyError> {
+    let mut out: Vec<u8> = Vec::new();
     let mut rest = raw;
-    while let Some((size_line, after)) = rest.split_once("\r\n") {
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+    let mut offset = 0usize;
+    loop {
+        let Some(split) = rest.windows(2).position(|w| w == b"\r\n") else {
+            // No complete size line remains; nothing further to decode.
             break;
         };
-        if size == 0 || after.len() < size {
+        let size_hex = rest[..split].split(|b| *b == b';').next().unwrap_or(&[]);
+        let size_hex = trim_ascii_whitespace(size_hex);
+        let size = match std::str::from_utf8(size_hex)
+            .ok()
+            .and_then(|text| usize::from_str_radix(text, 16).ok())
+        {
+            Some(size) => size,
+            None => return Err(ChunkedBodyError::InvalidSizeLine { offset }),
+        };
+        if size == 0 {
             break;
         }
-        out.push_str(&after[..size]);
-        rest = after[size..].strip_prefix("\r\n").unwrap_or("");
+        let data_start = split + 2;
+        let available = rest.len().saturating_sub(data_start);
+        if available < size {
+            return Err(ChunkedBodyError::Truncated {
+                declared: size,
+                available,
+            });
+        }
+        let data_end = data_start + size;
+        out.extend_from_slice(&rest[data_start..data_end]);
+        // Trailing CRLF after the chunk data is optional in practice; consume
+        // it when present so the next size line parses.
+        let consumed = if rest[data_end..].starts_with(b"\r\n") {
+            data_end + 2
+        } else {
+            data_end
+        };
+        offset += consumed;
+        rest = &rest[consumed..];
     }
-    out
+    String::from_utf8(out).map_err(|error| ChunkedBodyError::InvalidUtf8 {
+        offset: error.utf8_error().valid_up_to(),
+    })
 }
 
 // ── Hybrid Retrieval (`tofu-harness-index`) ──────────────────────────────────
@@ -2085,5 +2173,159 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Serves one canned HTTP/1.1 response on a loopback socket and returns the
+    /// base URL an embedding client can be pointed at.
+    ///
+    /// The response body is written as the caller supplies it, so tests can send
+    /// legal-but-adversarial framing (for example chunk boundaries that fall in
+    /// the middle of a multi-byte UTF-8 sequence).
+    fn serve_once(response: Vec<u8>) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            // Read the head, then the declared body, then reply.
+            let mut head_end = None;
+            while head_end.is_none() {
+                let Ok(read) = socket.read(&mut buf) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+                head_end = request.windows(4).position(|w| w == b"\r\n\r\n");
+            }
+            let content_length = String::from_utf8_lossy(&request)
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    if key.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let head_len = head_end.map_or(request.len(), |idx| idx + 4);
+            while request.len() < head_len + content_length {
+                let Ok(read) = socket.read(&mut buf) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+            }
+            socket.write_all(&response).expect("write response");
+            let _ = socket.flush();
+            request
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// A chunked `/embeddings` reply whose chunk boundaries split a multi-byte
+    /// character. Splitting UTF-8 across chunks is legal HTTP, so the client
+    /// must reassemble on bytes and answer with the embedding instead of
+    /// panicking on a non-`char` boundary slice.
+    #[test]
+    fn chunked_embedding_reply_reassembles_split_utf8_and_keeps_serving() {
+        let payload = "{\"data\":[{\"embedding\":[1.5,2.25],\"title\":\"中文\"}]}".as_bytes();
+        // Split one byte into the leading multi-byte character so the chunk
+        // boundary is legal HTTP but not a UTF-8 boundary.
+        let split = payload
+            .windows(3)
+            .position(|w| w == "中".as_bytes())
+            .expect("fixture carries a CJK title")
+            + 1;
+        assert!(
+            std::str::from_utf8(&payload[..split]).is_err(),
+            "fixture must split a multi-byte UTF-8 sequence"
+        );
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for part in [&payload[..split], &payload[split..]] {
+            response.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            response.extend_from_slice(part);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\n\r\n");
+
+        let (base_url, server) = serve_once(response);
+        let cfg = EmbeddingEndpointConfig {
+            base_url,
+            model: "text-embedding-3-small".to_owned(),
+            api_key: Some("test-key".to_owned()),
+        };
+        let first = fetch_embedding_from_endpoint(&cfg, "记忆检索", Duration::from_secs(5));
+        assert_eq!(
+            first,
+            Some(vec![1.5, 2.25]),
+            "a split-UTF-8 chunked body must decode to the embedding"
+        );
+        let _ = server.join().expect("server thread");
+
+        // The host is still able to answer the next request: chunked framing
+        // that splits on a boundary also has to keep working after the fix.
+        let payload = br#"{"data":[{"embedding":[0.5]}]}"#;
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        response.extend_from_slice(format!("{:x}\r\n", payload.len()).as_bytes());
+        response.extend_from_slice(payload);
+        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        let (base_url, server) = serve_once(response);
+        let cfg = EmbeddingEndpointConfig {
+            base_url,
+            model: "text-embedding-3-small".to_owned(),
+            api_key: None,
+        };
+        assert_eq!(
+            fetch_embedding_from_endpoint(&cfg, "second", Duration::from_secs(5)),
+            Some(vec![0.5])
+        );
+        let _ = server.join().expect("server thread");
+    }
+
+    /// Malformed chunked framing must surface a typed framing error carrying
+    /// the offending figures, never a slice panic and never a silently
+    /// truncated body that later fails as unrelated JSON.
+    #[test]
+    fn malformed_chunked_bodies_report_typed_framing_errors() {
+        let body = br#"{"data":[{"embedding":[9.0]}]}"#;
+        let declared = body.len() + 64;
+        let mut truncated = Vec::new();
+        let size_line = format!("{declared:x}\r\n");
+        truncated.extend_from_slice(size_line.as_bytes());
+        truncated.extend_from_slice(body);
+        truncated.extend_from_slice(b"\r\n0\r\n\r\n");
+        match decode_chunked_http_body(&truncated) {
+            Err(ChunkedBodyError::Truncated {
+                declared: seen_declared,
+                available,
+            }) => {
+                assert_eq!(seen_declared, declared);
+                assert_eq!(available, truncated.len() - size_line.len());
+            }
+            other => panic!("expected a truncated-chunk framing error, got {other:?}"),
+        }
+
+        assert_eq!(
+            decode_chunked_http_body(b"not-a-size\r\nbody\r\n0\r\n\r\n"),
+            Err(ChunkedBodyError::InvalidSizeLine { offset: 0 })
+        );
+
+        // A chunk boundary inside a multi-byte character is legal HTTP and must
+        // reassemble to the original text rather than being reported as
+        // invalid UTF-8.
+        assert_eq!(
+            decode_chunked_http_body("3\r\n中\r\n0\r\n\r\n".as_bytes()),
+            Ok("中".to_owned())
+        );
     }
 }

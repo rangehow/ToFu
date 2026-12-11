@@ -49,8 +49,8 @@ use tofu_project::dag_pump::{
 };
 use tofu_project::project_lifecycle::{FollowUpAction, ProjectLifecycle};
 use tofu_project::topology_tracker::{
-    build_topology_board_snapshot, mark_worker_running, sweep_stalled_workers, DagTaskNode,
-    TaskNodeState,
+    build_topology_board_snapshot, mark_worker_running, record_worker_activity_heartbeat,
+    sweep_stalled_workers, DagTaskNode, TaskNodeState,
 };
 
 use crate::routes::{
@@ -1925,16 +1925,6 @@ async fn sweep_project(
             let mut fallback_spawns = Vec::new();
             for decision in &transitioned {
                 if let DecisionLifecycleState::AutoResolvedOnTimeout { .. } = decision.state {
-                    // Several expired cards can name one node: the first
-                    // fallback settles it, later ones are already resolved
-                    // by that settlement and must not abort the whole sweep.
-                    if snapshot
-                        .nodes
-                        .get(&decision.task_node_id)
-                        .is_some_and(|node| node.state.is_terminal())
-                    {
-                        continue;
-                    }
                     let slots = usize::MAX;
                     let mut active = snapshot.active_nodes();
                     let effects = apply_redline_resolution_to_dag(
@@ -1956,6 +1946,29 @@ async fn sweep_project(
             }
             let before = snapshot.active_nodes();
             let mut active = before.clone();
+            // Renew the durable lease of every attempt the execution owner still
+            // reports live. The lease used to advance only on a tool step, so a
+            // worker that thought, generated, or wrote a long report for longer
+            // than the three-minute TTL lost its lease mid-work and was aborted
+            // with an empty answer. Executor liveness (a streamed step, the
+            // durable worker-job heartbeat, or a live-turn probe) is the real
+            // progress signal, so the sweeper persists it as a lease renewal
+            // before deciding anything about the node.
+            let progressing: Vec<String> = active
+                .values()
+                .filter(|node| {
+                    matches!(
+                        &node.state,
+                        TaskNodeState::Running { attempt_id, .. } if live.contains(attempt_id)
+                    )
+                })
+                .map(|node| node.node_id.clone())
+                .collect();
+            for node_id in progressing {
+                if let Err(error) = record_worker_activity_heartbeat(&mut active, &node_id, now_ms) {
+                    eprintln!("tofu-front-host: lease renewal failed for node {node_id}: {error}");
+                }
+            }
             let mut eligible: BTreeMap<String, DagTaskNode> = active
                 .iter()
                 .filter(|(_, node)| {
@@ -3049,11 +3062,6 @@ pub fn spawn_sweeper(
                     "tofu-front-host: project dispatch sweep failed: {}",
                     error.message()
                 );
-                if let DispatchError::Storage(storage_err) = &error {
-                    if crate::routes::storage_error_marks_unavailable(storage_err) {
-                        routes.note_storage_sweep_error(storage_err);
-                    }
-                }
             }
             if let Err(error) =
                 sweep_due_router_scheduler_tasks(&routes, user_id, port.clone()).await
@@ -3062,11 +3070,6 @@ pub fn spawn_sweeper(
                     "tofu-front-host: router scheduler sweep failed: {}",
                     error.message()
                 );
-                if let DispatchError::Storage(storage_err) = &error {
-                    if crate::routes::storage_error_marks_unavailable(storage_err) {
-                        routes.note_storage_sweep_error(storage_err);
-                    }
-                }
             }
         }
     })
@@ -3323,15 +3326,15 @@ mod tests {
                     let ns = payload["namespace"].as_str().unwrap_or("");
                     let prefix = payload["prefix"].as_str().unwrap_or("");
                     let rows: Vec<Value> = self
-.records
-.lock()
-.unwrap()
-.iter()
-.filter(|((r_ns, r_key), _)| r_ns == ns && r_key.starts_with(prefix))
-.map(|((_, r_key), (ver, val))| {
+                        .records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|((r_ns, r_key), _)| r_ns == ns && r_key.starts_with(prefix))
+                        .map(|((_, r_key), (ver, val))| {
                             json!({"key": r_key, "version": ver, "value": val})
                         })
-.collect();
+                        .collect();
                     Ok(Value::Array(rows))
                 }
                 "queue.list" | "conversation.list" => Ok(json!([])),

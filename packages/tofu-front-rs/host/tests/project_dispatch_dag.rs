@@ -17,11 +17,12 @@ use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_front_host::auth::AuthContext;
-use tofu_front_host::project_dispatch_service::{self, DispatchEffectPort};
+use tofu_front_host::project_dispatch_service::{self, DispatchEffectPort, WorkerProbe};
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 use tofu_project::dag_pump::{
     AbortWorkerCommand, CoordinatorWakeSignal, SpawnWorkerCommand, TransitionEffects,
 };
+use tofu_project::topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS;
 
 fn sha256_hex(value: &[u8]) -> String {
     hex::encode(Sha256::digest(value))
@@ -304,9 +305,15 @@ struct RecordingEffects {
     store: Option<Arc<DispatchStore>>,
     calls: Mutex<Vec<(String, String)>>,
     head_at_call: Mutex<Vec<i64>>,
+    /// What the execution owner reports for every worker: `"active"`,
+    /// `"stalled"`, or unset for the default `Unknown` verdict.
+    probe: Mutex<&'static str>,
 }
 
 impl RecordingEffects {
+    fn set_probe(&self, verdict: &'static str) {
+        *self.probe.lock().unwrap() = verdict;
+    }
     fn new(store: Arc<DispatchStore>) -> Arc<Self> {
         Arc::new(Self {
             store: Some(store),
@@ -333,6 +340,14 @@ impl RecordingEffects {
 }
 
 impl DispatchEffectPort for RecordingEffects {
+    fn probe_worker(&self, _owner: i64, _conversation: &str) -> Result<WorkerProbe, String> {
+        Ok(match *self.probe.lock().unwrap() {
+            "active" => WorkerProbe::Active,
+            "stalled" => WorkerProbe::Stalled,
+            _ => WorkerProbe::Unknown,
+        })
+    }
+
     fn abort_worker(
         &self,
         owner_user_id: i64,
@@ -1198,6 +1213,150 @@ async fn the_sweeper_aborts_a_stalled_worker_and_spawns_the_requeued_node() {
         "the re-queued node is started in the same tick: {calls:?}"
     );
     let (node, _) = store.doc(7, PROJECT, "task_nodes", "stalled");
+    assert_eq!(node["state"]["status"], json!("running"));
+}
+
+/// Regression: the lease used to renew only on a tool step, so an attempt that
+/// thought, generated, or wrote a long report for more than three minutes was
+/// aborted mid-work with an empty answer. Executor progress now keeps the lease
+/// alive even though no tool ran for five simulated minutes.
+#[tokio::test]
+async fn the_sweeper_keeps_a_tool_silent_but_progressing_worker_alive() {
+    let now = 5_000_000i64;
+    let store = DispatchStore::new();
+    store.seed_head(7, PROJECT, head_state(2, &["progressing"]), 1);
+    // Last tool step five minutes ago: the three-minute step lease is two
+    // minutes overdue, but the execution owner still reports the attempt live.
+    store.seed(
+        7,
+        PROJECT,
+        "task_nodes",
+        "progressing",
+        stalled_node_doc("progressing", 2, "conv-progressing", now - 120_000),
+    );
+    let port = RecordingEffects::new(Arc::clone(&store));
+    port.set_probe("active");
+    let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+        .with_dispatch_effects(Arc::clone(&port) as Arc<dyn DispatchEffectPort>);
+
+    project_dispatch_service::sweep_active_projects(
+        &routes,
+        7,
+        Some(Arc::clone(&port) as Arc<dyn DispatchEffectPort>),
+        now,
+    )
+    .await
+    .expect("sweep succeeds");
+
+    let calls = port.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|(kind, key)| kind == "abort" && key == "conv-progressing"),
+        "a live, tool-silent attempt must never be aborted: {calls:?}"
+    );
+    let (node, _) = store.doc(7, PROJECT, "task_nodes", "progressing");
+    assert_eq!(node["state"]["status"], json!("running"));
+    assert_eq!(
+        node["state"]["lease_expires_at_ms"].as_i64(),
+        Some(now + DEFAULT_WORKER_LEASE_TTL_MS),
+        "the durable lease follows executor progress, not tool cadence: {node}"
+    );
+    assert_eq!(
+        node["state"]["step_count"],
+        json!(0),
+        "a renewal is not a phantom tool step"
+    );
+}
+
+/// The watchdog must keep working: an attempt that reports no progress at all
+/// (stalled probe, expired step lease) is still aborted and requeued.
+#[tokio::test]
+async fn the_sweeper_still_aborts_a_worker_with_no_progress_at_all() {
+    let now = 5_000_000i64;
+    let store = DispatchStore::new();
+    store.seed_head(7, PROJECT, head_state(2, &["dead"]), 1);
+    store.seed(
+        7,
+        PROJECT,
+        "task_nodes",
+        "dead",
+        stalled_node_doc("dead", 2, "conv-dead", now - 120_000),
+    );
+    let port = RecordingEffects::new(Arc::clone(&store));
+    port.set_probe("stalled");
+    let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+        .with_dispatch_effects(Arc::clone(&port) as Arc<dyn DispatchEffectPort>);
+
+    let changed = project_dispatch_service::sweep_active_projects(
+        &routes,
+        7,
+        Some(Arc::clone(&port) as Arc<dyn DispatchEffectPort>),
+        now,
+    )
+    .await
+    .expect("sweep succeeds");
+    assert_eq!(changed, 1);
+
+    let calls = port.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|(kind, key)| kind == "abort" && key == "conv-dead"),
+        "an attempt with no progress is aborted: {calls:?}"
+    );
+}
+
+/// The lease renewal is what keeps a live attempt safe when the execution
+/// owner's probe momentarily answers `Unknown` (a transient storage blip): the
+/// attempt already proved progress, so a later probe gap must not abort it. On
+/// the unpatched tree the lease stayed frozen at the last tool step and this
+/// second tick aborted a working worker.
+#[tokio::test]
+async fn a_probe_gap_never_aborts_an_attempt_that_already_proved_progress() {
+    let now = 5_000_000i64;
+    let store = DispatchStore::new();
+    store.seed_head(7, PROJECT, head_state(2, &["progressing"]), 1);
+    store.seed(
+        7,
+        PROJECT,
+        "task_nodes",
+        "progressing",
+        stalled_node_doc("progressing", 2, "conv-progressing", now - 120_000),
+    );
+    let port = RecordingEffects::new(Arc::clone(&store));
+    port.set_probe("active");
+    let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+        .with_dispatch_effects(Arc::clone(&port) as Arc<dyn DispatchEffectPort>);
+
+    project_dispatch_service::sweep_active_projects(
+        &routes,
+        7,
+        Some(Arc::clone(&port) as Arc<dyn DispatchEffectPort>),
+        now,
+    )
+    .await
+    .expect("first sweep succeeds");
+
+    // The next tick cannot reach the execution owner (transient failure).
+    port.set_probe("unknown");
+    project_dispatch_service::sweep_active_projects(
+        &routes,
+        7,
+        Some(Arc::clone(&port) as Arc<dyn DispatchEffectPort>),
+        now + 15_000,
+    )
+    .await
+    .expect("second sweep succeeds");
+
+    let calls = port.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|(kind, key)| kind == "abort" && key == "conv-progressing"),
+        "progress already renewed the lease; a probe gap must not abort: {calls:?}"
+    );
+    let (node, _) = store.doc(7, PROJECT, "task_nodes", "progressing");
     assert_eq!(node["state"]["status"], json!("running"));
 }
 

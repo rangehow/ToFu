@@ -6,8 +6,9 @@
 //! compile-time blocker reason), worker step-level lease renewal, stalled
 //! worker reaping, saturation metrics and the wave-column board snapshot.
 //!
-//! Entry points: [`mark_worker_running`], [`record_worker_step_heartbeat`],
-//! [`sweep_stalled_workers`], [`build_topology_board_snapshot`].
+//! Entry points: [`mark_worker_running`], [`record_worker_activity_heartbeat`],
+//! [`record_worker_step_heartbeat`], [`sweep_stalled_workers`],
+//! [`build_topology_board_snapshot`].
 //!
 //! Invariants: every `Blocked` state carries a typed [`BlockerReason`]; every
 //! timestamp is an explicit `now_ms`; no implicit clock reads.
@@ -182,11 +183,20 @@ pub fn mark_worker_running(
     Ok(())
 }
 
-pub fn record_worker_step_heartbeat(
+/// Renew a running worker's lease because the **executor itself** reported
+/// progress: a streamed model step, the durable worker-job heartbeat, or a
+/// probe of the live turn. This is deliberately not a tool step — an attempt
+/// that thinks, generates, or writes a long report for minutes without calling
+/// a tool is still working, so the lease follows executor liveness rather than
+/// tool cadence. `step_count`, `last_tool_name` and `touched_files_count` are
+/// left alone: nothing here claims a tool ran.
+///
+/// Without this, the only lease renewal was [`record_worker_step_heartbeat`],
+/// so any tool-silent (but live) attempt lost its lease after
+/// [`DEFAULT_WORKER_LEASE_TTL_MS`] and the watchdog aborted it mid-work.
+pub fn record_worker_activity_heartbeat(
     nodes: &mut BTreeMap<String, DagTaskNode>,
     node_id: &str,
-    tool_name: Option<String>,
-    touched_files_delta: u32,
     now_ms: i64,
 ) -> Result<(), String> {
     let node = nodes
@@ -194,13 +204,36 @@ pub fn record_worker_step_heartbeat(
         .ok_or_else(|| format!("Node '{node_id}' not found"))?;
     if let TaskNodeState::Running {
         lease_expires_at_ms,
+        ..
+    } = &mut node.state
+    {
+        *lease_expires_at_ms = now_ms.saturating_add(DEFAULT_WORKER_LEASE_TTL_MS);
+        Ok(())
+    } else {
+        Err(format!("Node '{node_id}' is not in Running state"))
+    }
+}
+
+pub fn record_worker_step_heartbeat(
+    nodes: &mut BTreeMap<String, DagTaskNode>,
+    node_id: &str,
+    tool_name: Option<String>,
+    touched_files_delta: u32,
+    now_ms: i64,
+) -> Result<(), String> {
+    // A tool step is executor progress too: renew the lease first, then add the
+    // step bookkeeping on the same node.
+    record_worker_activity_heartbeat(nodes, node_id, now_ms)?;
+    let node = nodes
+        .get_mut(node_id)
+        .ok_or_else(|| format!("Node '{node_id}' not found"))?;
+    if let TaskNodeState::Running {
         step_count,
         last_tool_name,
         touched_files_count,
         ..
     } = &mut node.state
     {
-        *lease_expires_at_ms = now_ms.saturating_add(DEFAULT_WORKER_LEASE_TTL_MS);
         *step_count = step_count.saturating_add(1);
         if tool_name.is_some() {
             *last_tool_name = tool_name;
@@ -394,5 +427,183 @@ pub fn build_topology_board_snapshot(
             failed_count: failed,
         },
         waves,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write_lease_arbiter::WriteIsolationMode;
+
+    fn admitting_node(node_id: &str) -> DagTaskNode {
+        DagTaskNode {
+            node_id: node_id.to_owned(),
+            dag_revision: 1,
+            spec_fingerprint: "fp".into(),
+            source_directive_id: None,
+            title: node_id.to_owned(),
+            prompt_spec: "prompt".into(),
+            depends_on: Vec::new(),
+            unmet_deps_count: 0,
+            wave_index: 0,
+            critical_path_weight: 0,
+            read_scopes: Vec::new(),
+            write_scopes: vec!["src".into()],
+            model: None,
+            allow_repo_wide_write: false,
+            allow_barrier_dep: false,
+            acceptance_checks: Vec::new(),
+            resolved_decision_notes: Vec::new(),
+            max_retries: 1,
+            retry_count: 0,
+            state: TaskNodeState::Admitting {
+                admitted_at_ms: 0,
+                isolation: WriteIsolationMode::SharedCheckoutDisjoint,
+                spawn_idempotency_key: "spw:0123456789abcdef".into(),
+            },
+        }
+    }
+
+    fn running_node(started_at_ms: i64) -> BTreeMap<String, DagTaskNode> {
+        let mut nodes = BTreeMap::new();
+        nodes.insert("n1".to_owned(), admitting_node("n1"));
+        mark_worker_running(
+            &mut nodes,
+            "n1",
+            "conv-worker".into(),
+            "attempt-1".into(),
+            started_at_ms,
+        )
+        .expect("admitted node starts");
+        nodes
+    }
+
+    fn lease_expires_at(nodes: &BTreeMap<String, DagTaskNode>) -> i64 {
+        match &nodes["n1"].state {
+            TaskNodeState::Running {
+                lease_expires_at_ms,
+                ..
+            } => *lease_expires_at_ms,
+            other => panic!("expected running, got {other:?}"),
+        }
+    }
+
+    /// A worker that calls no tool for five minutes but keeps reporting
+    /// executor progress (streamed model step / durable job heartbeat) keeps its
+    /// lease and is never reaped by the watchdog.
+    #[test]
+    fn executor_progress_keeps_a_tool_silent_worker_alive() {
+        let started_at_ms = 1_000_000;
+        let mut nodes = running_node(started_at_ms);
+        // The very first renewal is what a tool step would have produced; from
+        // here on nothing calls a tool for the whole five minutes.
+        for minute in 1..=5 {
+            let now_ms = started_at_ms + minute * 60_000;
+            record_worker_activity_heartbeat(&mut nodes, "n1", now_ms)
+                .expect("running worker renews");
+        }
+        assert_eq!(
+            lease_expires_at(&nodes),
+            started_at_ms + 300_000 + DEFAULT_WORKER_LEASE_TTL_MS
+        );
+
+        let report = sweep_stalled_workers(&mut nodes, started_at_ms + 300_000);
+        assert!(
+            report.abort_conv_ids.is_empty(),
+            "a tool-silent but progressing attempt must not be aborted: {report:?}"
+        );
+        assert!(
+            report.requeued_node_ids.is_empty() && report.permanently_failed_node_ids.is_empty()
+        );
+        assert!(matches!(
+            nodes["n1"].state,
+            TaskNodeState::Running { ref attempt_id, step_count, .. }
+                if attempt_id == "attempt-1" && step_count == 0
+        ));
+
+        // The lease is still a real deadline: silence past the TTL is reaped.
+        let report = sweep_stalled_workers(
+            &mut nodes,
+            started_at_ms + 300_000 + DEFAULT_WORKER_LEASE_TTL_MS + 1,
+        );
+        assert_eq!(report.abort_conv_ids, vec!["conv-worker".to_owned()]);
+        assert_eq!(report.requeued_node_ids, vec!["n1".to_owned()]);
+    }
+
+    /// The watchdog must keep working: an attempt that reports no progress at
+    /// all is still aborted exactly one TTL after its last sign of life.
+    #[test]
+    fn an_attempt_with_no_progress_is_still_aborted() {
+        let started_at_ms = 1_000_000;
+        let mut nodes = running_node(started_at_ms);
+
+        let report = sweep_stalled_workers(&mut nodes, started_at_ms + DEFAULT_WORKER_LEASE_TTL_MS);
+        assert!(
+            report.abort_conv_ids.is_empty(),
+            "the lease is still valid at exactly the deadline"
+        );
+
+        let report =
+            sweep_stalled_workers(&mut nodes, started_at_ms + DEFAULT_WORKER_LEASE_TTL_MS + 1);
+        assert_eq!(report.abort_conv_ids, vec!["conv-worker".to_owned()]);
+        assert_eq!(report.requeued_node_ids, vec!["n1".to_owned()]);
+        assert!(
+            !matches!(nodes["n1"].state, TaskNodeState::Running { .. }),
+            "the stalled attempt no longer owns the node: {:?}",
+            nodes["n1"].state
+        );
+        assert_eq!(nodes["n1"].retry_count, 1);
+    }
+
+    /// An activity renewal is not a tool step: the board must not see a phantom
+    /// tool or step counter just because the attempt is alive.
+    #[test]
+    fn activity_renewal_does_not_fake_tool_steps() {
+        let mut nodes = running_node(1_000_000);
+        record_worker_activity_heartbeat(&mut nodes, "n1", 1_060_000).expect("renewal");
+        match &nodes["n1"].state {
+            TaskNodeState::Running {
+                step_count,
+                last_tool_name,
+                touched_files_count,
+                ..
+            } => {
+                assert_eq!(*step_count, 0);
+                assert_eq!(*last_tool_name, None);
+                assert_eq!(*touched_files_count, 0);
+            }
+            other => panic!("expected running, got {other:?}"),
+        }
+        assert_eq!(
+            lease_expires_at(&nodes),
+            1_060_000 + DEFAULT_WORKER_LEASE_TTL_MS
+        );
+
+        // A real tool step still advances the step bookkeeping.
+        record_worker_step_heartbeat(&mut nodes, "n1", Some("write_file".into()), 1, 1_065_000)
+            .expect("step");
+        match &nodes["n1"].state {
+            TaskNodeState::Running {
+                step_count,
+                last_tool_name,
+                touched_files_count,
+                ..
+            } => {
+                assert_eq!(*step_count, 1);
+                assert_eq!(last_tool_name.as_deref(), Some("write_file"));
+                assert_eq!(*touched_files_count, 1);
+            }
+            other => panic!("expected running, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn activity_renewal_refuses_a_node_that_is_not_running() {
+        let mut nodes = BTreeMap::new();
+        nodes.insert("n1".to_owned(), admitting_node("n1"));
+        let error = record_worker_activity_heartbeat(&mut nodes, "n1", 1_000)
+            .expect_err("only a running worker holds a lease");
+        assert!(error.contains("not in Running state"), "{error}");
+        assert!(record_worker_activity_heartbeat(&mut nodes, "missing", 1_000).is_err());
     }
 }

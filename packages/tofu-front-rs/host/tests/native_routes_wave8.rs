@@ -586,6 +586,37 @@ fn new_temp_dir(tag: &str) -> TempDirGuard {
     TempDirGuard(dir)
 }
 
+fn init_isolated_git_project(root: &std::path::Path, bare_origin: &std::path::Path) {
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "user.name=Wave8 Fixture",
+                "-c",
+                "user.email=wave8@example.test",
+            ])
+            .args(args)
+            .output()
+            .expect("spawn git fixture");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    std::fs::create_dir_all(bare_origin).unwrap();
+    run_git(bare_origin, &["init", "--bare"]);
+    std::fs::create_dir_all(root).unwrap();
+    run_git(root, &["init", "-b", "main"]);
+    std::fs::write(root.join("VERSION"), "0.0.0-wave8\n").unwrap();
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "fixture"]);
+    let origin_str = bare_origin.to_string_lossy().into_owned();
+    run_git(root, &["remote", "add", "origin", &origin_str]);
+    run_git(root, &["push", "-u", "origin", "main"]);
+}
+
 fn fill_path_params(template: &str) -> String {
     let mut out = String::new();
     let mut rest = template;
@@ -976,6 +1007,10 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
         "console.log('audit-admin');",
     )
     .unwrap();
+    // Keep `/api/v4/update/check` deterministic and offline: a local bare
+    // `origin` answers `git ls-remote` in milliseconds instead of waiting on
+    // GitHub's network timeout.
+    init_isolated_git_project(&isolated_project_root, &tmp.0.join("audit8-origin.git"));
     let routes = NativeRoutes::with_store(Wave8MockStore::new())
         .with_data_dir(tmp.0.join("data"))
         .with_logs_dir(tmp.0.join("logs"))
@@ -2110,15 +2145,13 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
     let mock_ext = spawn_mock_external_http_server("Hello from mock provider!", None).await;
     let store = Wave8MockStore::new();
     store.set_mock_provider(&format!("http://{mock_ext}"));
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()
-        .unwrap();
+    let isolated_repo = tmp.0.join("repo");
+    init_isolated_git_project(&isolated_repo, &tmp.0.join("paper8-origin.git"));
 
     let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
         .with_data_dir(tmp.0.join("data"))
         .with_uploads_dir(tmp.0.join("uploads"))
-        .with_project_root(repo_root);
+        .with_project_root(isolated_repo);
     let admin = make_principal(1, "k-paper", &["admin"]);
     let mut json_hdr = HeaderMap::new();
     json_hdr.insert(CONTENT_TYPE, "application/json".parse().unwrap());

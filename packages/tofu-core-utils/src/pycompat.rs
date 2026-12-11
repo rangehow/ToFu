@@ -500,7 +500,7 @@ pub fn trim_tool_round_for_persist(round: &Value) -> (Value, bool) {
     (Value::Object(out), true)
 }
 
-/// Check if a JSON object is a synthetic inbox round (`lib/tasks_pkg/segments`).
+/// Check if a JSON object is a synthetic inbox round (`packages/tofu-tasks/src/segments`).
 pub fn is_synthetic_inbox_round(round: &Value) -> bool {
     let Some(map) = round.as_object() else {
         return false;

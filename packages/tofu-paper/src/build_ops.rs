@@ -1,6 +1,6 @@
 //! Paper build cache, host/desktop document binding, source scanning, proposal
 //! orchestration, SyncTeX normalization, bundle verification, archive path safety,
-//! and process/PDF-validation helpers (`lib/paper/builds/*.py`, `packages/tofu-paper/src`).
+//! and process/PDF-validation helpers (`packages/tofu-paper/src/builds/*.py`, `packages/tofu-paper/src`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};

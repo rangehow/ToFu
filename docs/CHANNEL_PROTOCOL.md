@@ -75,7 +75,7 @@ chooses robot or owner and falls back on its own
 (`bundles/meituan/tofu_meituan/dx/adapter:1117`), runs the catch-up
 (`bundles/meituan/tofu_meituan/dx/adapter:1019`); the GitHub adapter ends its session on
 one failed list read (`packages/tofu-channels-router/src/channels/`); the bot
-platforms resend unknown sends; Feishu (lib/feishu/) has its own
+platforms resend unknown sends; Feishu (packages/tofu-channels-router/src/channels/) has its own
 allowlist, model pipeline, in-memory deduplication
 (packages/tofu-channels-router/src/channels) and had its own reconnect backoff (now the
 shared route circuit, [integrations_api.md](modules/integrations_api.md#feishu-reconnection)). Every new chat app re-decided authority,

@@ -630,7 +630,7 @@ Streamed media temporary ownership — Problem: unconditional final cleanup coul
 ## Change routing
 | Change | Start here | Verify |
 |---|---|---|
-| PDF extraction | lib/pdf_parser/ | page isolation, layout policy, dependency contract |
+| PDF extraction | packages/tofu-knowledge-studio/src/ | page isolation, layout policy, dependency contract |
 | Paper metadata/storage | `packages/tofu-paper/` + Sidecar operations | owner isolation, hash, atomic upload |
 | Report/insight/QA | focused paper engine/runtime | grounding, checkpoint, abort |
 | Podcast | `podcast_engine/`, runtime | script validation, audio artifact |

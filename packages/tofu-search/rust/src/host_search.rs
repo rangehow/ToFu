@@ -1,4 +1,4 @@
-//! Pure-Rust host search domain logic powering `lib/search/**` single-path cutover.
+//! Pure-Rust host search domain logic powering `packages/tofu-search/rust/src/**` single-path cutover.
 //!
 //! Ports pure-domain logic from:
 //!   - `packages/tofu-search/rust/src`

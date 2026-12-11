@@ -64,7 +64,7 @@ fn issue_of(snapshot: &Snapshot) -> &str {
         .unwrap_or("")
 }
 
-/// `lib/tools/process_environment.inherited_child_environment`: this process's
+/// `packages/tofu-core-rs/src/tools_catalog/process_environment.inherited_child_environment`: this process's
 /// environment without ambient credentials or server storage handles.
 fn inherited_child_environment() -> BTreeMap<String, String> {
     std::env::vars_os()

@@ -593,7 +593,7 @@ impl CredentialFiles {
         Ok(open_vault_entry(key.trim().as_bytes(), row))
     }
 
-    /// `lib/model_routing/change_notifications.model_routing_secrets_stamp_path`:
+    /// `packages/tofu-model-routing/src/change_notifications.model_routing_secrets_stamp_path`:
     /// replaced after every commit or secret write of that owner.
     pub fn model_routing_stamp(&self, owner_user_id: u64) -> PathBuf {
         self.config_dir
@@ -620,7 +620,7 @@ impl CredentialFiles {
 }
 
 /// The model-routing owner's decrypting read of one owner's credential keys
-/// (`lib/model_routing/known_secrets.owner_credential_keys`): every
+/// (`packages/tofu-model-routing/src/known_secrets.owner_credential_keys`): every
 /// `(credential_id, key)` of that owner, enabled or not. The production
 /// implementation is [`crate::ModelRoutingKnownSecrets`]; callers keep only
 /// the fingerprints built from it.

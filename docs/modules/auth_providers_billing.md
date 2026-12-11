@@ -69,7 +69,7 @@ saved snapshot intact. The read does not start or rerun a probe.
 | Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, packages/tofu-model-routing/src |
 | Codex account usage / earned resets | `packages/tofu-oauth/` |
 | Provider-specific outbound identity | `packages/tofu-oauth/` |
-| Pricing and cost math | lib/pricing/, packages/tofu-core-utils/src/cost_engine.rs |
+| Pricing and cost math | packages/tofu-core-utils/src/pricing/, packages/tofu-core-utils/src/cost_engine.rs |
 | Dynamic charge conversion / shared charge result | `packages/tofu-business-domains/`, `cost_types` |
 | Frozen native invoice and child fee witnesses | `packages/tofu-business-domains/` |
 | Wallet and ledger | `packages/tofu-business-domains/`, `ledger` |
@@ -685,7 +685,7 @@ The SQLite sidecar verifies its configured owner and the account binding for
 ordinary payment reads before applying status filters and pagination.
 
 `lib.cost.compute_cost` is the rate engine used by charging and user-visible
-cost projection. Model rates come from lib/pricing/; do not add a second live
+cost projection. Model rates come from packages/tofu-core-utils/src/pricing/; do not add a second live
 rate table under billing. Static pricing import does not initialize the shared
 HTTP stack; only an explicit online refresh owns that lazy dependency.
 
@@ -1356,7 +1356,7 @@ inference identity are covered by the loopback test in
 | OAuth wire behavior / Codex earned-reset signal | focused `packages/tofu-oauth/` module, `codex_usage` | `outbound`, provider integration tests, OAuth status projection, logout lifecycle, typed notification tests |
 | Subscription account lifecycle | `packages/tofu-oauth/`, `accounts`, `plan_accounts` | `contracts/oauth_accounts_v1.schema.json`, compiler/dispatch quota ranking, account API and Settings browser tests |
 | Daily key health/admission | lib/key_stats/ | dispatcher picker and optional-work policy tests, key-stats persistence specs |
-| Model rate / wallet/ledger mutation | lib/pricing/, `packages/tofu-business-domains/` | packages/tofu-core-utils/src/cost_engine.rs tests, billing settlement, idempotency, rollback, janitor tests |
+| Model rate / wallet/ledger mutation | packages/tofu-core-utils/src/pricing/, `packages/tofu-business-domains/` | packages/tofu-core-utils/src/cost_engine.rs tests, billing settlement, idempotency, rollback, janitor tests |
 | Rate policy | packages/tofu-core-utils/src | shared store and response headers |
 
 ## Test map

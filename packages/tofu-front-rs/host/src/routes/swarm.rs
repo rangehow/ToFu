@@ -1,6 +1,6 @@
 //! Native Rust handlers for swarm configuration and durable status read routes
 //! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes` +
-//! `lib/swarm/{registry,persistence,restart_recovery,integration/_state}.py`):
+//! `packages/tofu-orchestration/src/{registry,persistence,restart_recovery,integration/_state}.py`):
 //! - `GET` / `HEAD` `/api/v4/swarm/config`
 //! - `GET` / `HEAD` `/api/v4/swarm/status/{task_id}`
 //! - `GET` / `HEAD` `/api/v4/agents/swarm/status/{task_id}` (scope `agents:swarm`

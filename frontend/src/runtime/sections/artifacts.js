@@ -1,7 +1,7 @@
 /* ===== migrated source: artifacts.js ===== */
 /* artifacts.js — Retained right-side panel bridge for published artifacts.
  *
- * Backend: lib/artifacts/* persists each artifact to the chat_artifacts
+ * Backend: packages/tofu-core-utils/src/artifacts/* persists each artifact to the chat_artifacts
  * table.  Producers (write_file post-hook + inline scanner) call
  * create_artifact + emit a metadata-only "artifact" SSE event.  This
  * module:

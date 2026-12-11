@@ -1,4 +1,4 @@
-//! Pure-Rust research domain modules (`lib/research/` cutover).
+//! Pure-Rust research domain modules (`packages/tofu-research/src/research/` cutover).
 
 pub mod analysis_resume;
 pub mod contracts;

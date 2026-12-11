@@ -1,6 +1,6 @@
 //! Native Rust handlers for scheduled jobs, poll logs, proactive status, and
 //! timer reads/controls (mirrors `packages/tofu-front-rs/host/src/routes` +
-//! `lib/scheduler/{manager,cron,proactive,authority}.py` +
+//! `packages/tofu-scheduler/src/{manager,cron,proactive,authority}.py` +
 //! `packages/tofu-scheduler/src`):
 //! - `GET` / `HEAD` `/api/v4/scheduler/tasks`
 //! - `GET` / `HEAD` `/api/v4/scheduler/tasks/{task_id}`

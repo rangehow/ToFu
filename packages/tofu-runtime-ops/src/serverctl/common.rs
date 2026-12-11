@@ -1,4 +1,4 @@
-//! Shared pure-Rust helpers for `serverctl_pkg/` operations.
+//! Shared pure-Rust helpers for `packages/tofu-manager/src/` operations.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

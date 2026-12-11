@@ -430,24 +430,15 @@ const CONFLICT_OUTPUT_PATTERNS: &[(&str, &[&str])] = &[
     (
         "tofudb_contract",
         &[
-            "lib/storage_authority_sql/generated_storage_receipts.py",
             "packages/tofu-db/src/generated_paper_build.rs",
             "packages/tofu-db/src/generated_tofudb_ir.rs",
-            "lib/storage/generated_tofudb_migration.py",
             "packages/tofu-db/src/generated_conversation_search.rs",
-            "lib/storage/generated_worker_job_contract.py",
             "lib/storage_authority_sql/native_worker_clock/generated_clock_contract.h",
-            "lib/billing/generated_billing_contract.py",
         ],
     ),
     (
         "storage_v2",
-        &[
-            "packages/tofu-contracts/src/generated_storage_v2.rs",
-            "lib/storage/generated_v2_semantics.py",
-            "tofu_db/generated_v2.py",
-            "scripts/generated_storage_v2.py",
-        ],
+        &["packages/tofu-contracts/src/generated_storage_v2.rs"],
     ),
 ];
 

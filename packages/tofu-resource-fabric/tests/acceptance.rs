@@ -605,25 +605,24 @@ fn acceptance_13_results_are_traceable() {
 /// 14. The deployed project protocol, local tools and model location still line up.
 #[test]
 fn acceptance_14_existing_owners_still_match() {
-    // The Rust native adapter must use the deployed bridge command names.
-    let python = std::fs::read_to_string("../../lib/tasks_pkg/handlers/project.py");
-    if let Ok(source) = python {
-        for operation in [
-            WorkspaceOperation::ListDir,
-            WorkspaceOperation::ReadFiles,
-            WorkspaceOperation::WriteFile,
-            WorkspaceOperation::ApplyDiff,
-            WorkspaceOperation::EditFile,
-            WorkspaceOperation::Search,
-            WorkspaceOperation::Find,
-            WorkspaceOperation::RunCommand,
-        ] {
-            let name = command_name(operation);
-            assert!(
-                source.contains(name),
-                "deployed project handler no longer mentions {name}"
-            );
-        }
+    // The Rust native adapter must use the deployed node command names.
+    let node_commands = std::fs::read_to_string("../tofu-node/src/commands/mod.rs")
+        .expect("tofu-node command dispatcher must exist");
+    for operation in [
+        WorkspaceOperation::ListDir,
+        WorkspaceOperation::ReadFiles,
+        WorkspaceOperation::WriteFile,
+        WorkspaceOperation::ApplyDiff,
+        WorkspaceOperation::EditFile,
+        WorkspaceOperation::Search,
+        WorkspaceOperation::Find,
+        WorkspaceOperation::RunCommand,
+    ] {
+        let name = command_name(operation);
+        assert!(
+            node_commands.contains(name),
+            "deployed node command dispatcher no longer mentions {name}"
+        );
     }
 
     // Local read/write keeps its versioned, atomic semantics.

@@ -25,7 +25,7 @@ interfaces and explicit compatibility adapters. The API constitution is
 | OpenAI wire values and chunk shape | packages/tofu-core-utils/src |
 | MCP integration | `packages/tofu-mcp/`, MCP routes |
 | Desktop bridge | `packages/tofu-runtime-ops/`, desktop routes |
-| Feishu bot bridge and its sender authority | lib/feishu/, packages/tofu-channels-router/src/channels |
+| Feishu bot bridge and its sender authority | packages/tofu-channels-router/src/channels/, packages/tofu-channels-router/src/channels |
 | External channels (大象, GitHub, 企业微信, QQ, 微信): ingress, subscriptions, outbox, 大象 bridge, GitHub poller, bot platform sessions | `packages/tofu-channels-router/src/channels/`, `packages/tofu-front-rs/host/src/routes/` — [`../CHANNELS.md`](../CHANNELS.md); tests in `packages/tofu-channels-router/` |
 | Channel protocol: envelopes, intents and receipts, capability descriptors, typed health | `packages/tofu-channels-router/src/channels/` — [`../CHANNEL_PROTOCOL.md`](../CHANNEL_PROTOCOL.md); tests in `packages/tofu-channels-router/` |
 | SDKs | clients/typescript/, `clients/typescript/` |

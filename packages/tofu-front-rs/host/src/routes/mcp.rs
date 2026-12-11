@@ -1,5 +1,5 @@
 //! Native Rust handlers for owner-scoped MCP server configuration & idle
-//! introspection routes (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/mcp/{config,transport}.py`):
+//! introspection routes (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-mcp/src/{config,transport}.py`):
 //! - `GET` / `HEAD` `/api/v4/mcp/servers` (when 0 servers configured or all
 //!   configured servers are disabled and no recent bridge activity)
 //! - `POST` `/api/v4/mcp/servers` (owner config upsert; the live bridge must

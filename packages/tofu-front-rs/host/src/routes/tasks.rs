@@ -1,7 +1,7 @@
 //! Native Rust handlers for durable task state, cursor event replay, turn trace,
 //! conversation task listings, metadata-only request inspector reads, per-round
 //! snapshot payload reads, and raw archive chunk reads
-//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/tasks_pkg/{durable_chat_replay,
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-tasks/src/{durable_chat_replay,
 //! request_inspector,turn_trace,event_log}.py` + `packages/tofu-turn-lifecycle/src`):
 //! - `GET` / `HEAD` `/api/v4/tasks/by-conv/{conv_id}`
 //! - `GET` / `HEAD` `/api/v4/tasks/conv-wire/{conv_id}`

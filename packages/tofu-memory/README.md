@@ -1,7 +1,7 @@
 # tofu-memory
 
 Pure-Rust leaf for the relevance pipeline that used to live in the retired
-Python `lib/memory/relevance/` modules. `src/python.rs` was removed with the
+Python `packages/tofu-memory/src/relevance/` modules. `src/python.rs` was removed with the
 Python tree; Rust owners embed this crate directly.
 
 | Rust | Historical Python owner |

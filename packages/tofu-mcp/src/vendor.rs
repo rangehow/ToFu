@@ -37,7 +37,7 @@ pub const PREWARM_WARM_MARKER: &str = ".prewarm-warm.json";
 pub const WARM_SECONDS: u64 = 300;
 /// `_prewarm_negative_cache_hours`'s default (`TOFU_MCP_PREWARM_NEGATIVE_CACHE_HOURS`).
 const PREWARM_NEGATIVE_CACHE_HOURS_DEFAULT: f64 = 6.0;
-/// `lib/project_mod/process_group.retire_process_group` `grace_seconds` default.
+/// `packages/tofu-project/src/process_group.retire_process_group` `grace_seconds` default.
 const RETIRE_GRACE_SECONDS: Duration = Duration::from_secs(3);
 /// `packages/tofu-mcp/src` `MCP_COLD_INSTALL_TIMEOUT` default (`TOFU_MCP_COLD_INSTALL_TIMEOUT`).
 pub const MCP_COLD_INSTALL_TIMEOUT_DEFAULT: u64 = 300;

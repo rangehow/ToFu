@@ -85,7 +85,7 @@
   font-family: inherit;
   font-size: var(--font-size-xs);
 }
-/* ★ Scannable QR recovered from terminal output (lib/qr.py → meta.qrImages).
+/* ★ Scannable QR recovered from terminal output (packages/tofu-core-rs/src/engine/tools/ → meta.qrImages).
  * Deliberately OUTSIDE .ptool-cmd-output: that pane is `pre-wrap` +
  * `break-all` (which is exactly what destroys block-art QR rows) and starts
  * collapsed. A code the user must point a phone at has to be visible without

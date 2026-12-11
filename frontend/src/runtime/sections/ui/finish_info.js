@@ -16,7 +16,7 @@
 // ═══════════════════════════════════════════════════════════════════
 
 // Known cache-break reason keys stamped by the backend
-// (lib/tasks_pkg/cache_tracking.detect_cache_break). The human-readable label
+// (packages/tofu-tasks/src/cache_tracking.detect_cache_break). The human-readable label
 // for each resolves at render time via t('finishInfo.cb.<key>') so it follows
 // the current UI language (zh/en). Membership in this Set is the "is this a
 // known flag key?" predicate used by _cacheBreakReason. server_side /
@@ -214,7 +214,7 @@ const _CACHE_CAUSE_PHRASES = [
 
 /** Resolve a backend cause string to the CURRENT UI language.
  *
- * The backend (lib/tasks_pkg/cache_tracking) emits the cause as free-form
+ * The backend (packages/tofu-tasks/src/cache_tracking) emits the cause as free-form
  * ENGLISH. On an English UI we therefore return it verbatim; on a Chinese UI
  * we substring-rewrite the known English fragments to their Chinese
  * equivalents (_CACHE_CAUSE_PHRASES). The phrase map is the 'zh' side of the
@@ -242,7 +242,7 @@ const _CP_WARN_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24
 
 /** Render the human-readable cache-break reason for one round, or ''.
  *
- * Display-only: the backend (lib/tasks_pkg/cache_tracking) is the single
+ * Display-only: the backend (packages/tofu-tasks/src/cache_tracking) is the single
  * source of truth for the CAUSE. For keys that carry a descriptive value
  * (server_side / no_cache_reuse / prefix_mutation) we render that backend
  * cause VERBATIM (translated word-for-word) and do NOT prepend a fixed

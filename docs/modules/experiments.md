@@ -6,7 +6,7 @@
 
 ## Responsibility and entry points
 
-lib/experiments/ owns the versioned capability boundary for controlled
+packages/tofu-core-utils/src/experiments/ owns the versioned capability boundary for controlled
 experiments. Its public entry points are `resolve_experiment_spec`,
 `assign_experiment`, `apply_experiment`, `compile_experiment_application`,
 `compile_metric_extractor`, and

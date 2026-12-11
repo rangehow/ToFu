@@ -14,7 +14,7 @@ use crate::generated_tofudb_ir::{
 };
 
 /// Application record namespaces shared verbatim with the SQL authority
-/// (`lib/swarm/message_contract.NAMESPACE`, `persistence_contract`).
+/// (`packages/tofu-orchestration/src/message_contract.NAMESPACE`, `persistence_contract`).
 const MAILBOX_NAMESPACE: &str = "swarm.run_messages.v1";
 const RUN_RESULT_NAMESPACE: &str = "swarm.run_results.v1";
 const RUN_RESULT_FORMAT: &str = "tofu.swarm-run-result/v1";
@@ -682,7 +682,7 @@ pub(super) fn delete_exact(
 }
 
 /// Restart causes that make an interrupted predecessor resumable
-/// (`lib/swarm/restart_recovery._RESTART_REASONS`).
+/// (`packages/tofu-orchestration/src/restart_recovery._RESTART_REASONS`).
 const RESTART_REASONS: &[&str] = &[
     "server_restart",
     "server_shutdown",

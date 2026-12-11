@@ -118,7 +118,7 @@ refresh token in results; one-shot, no warm app-server).
 
 `paper_resolve`, `paper_build` and `paper_build_cancel`
 (`src/commands/paper.rs`, `paper/`) port `packages/tofu-node/src` and
-the device side of `lib/paper/builds` (contract `paper_build_v1` embedded;
+the device side of `packages/tofu-paper/src/builds` (contract `paper_build_v1` embedded;
 source snapshot, toolchain probe, latexmk under the supervisor, diagnostics,
 citation audit, SyncTeX location, manifest bytes as Python's `json.dumps`).
 The engine comes from `TOFU_TEX_ROOT` or PATH. The node checks only the PDF

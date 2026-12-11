@@ -1,5 +1,5 @@
 //! Native Rust handlers for pricing data & single cost-engine calculations
-//! (mirrors `packages/tofu-front-rs/host/src/routes/mod.rs:{pricing_data,pricing_refresh}`, `lib/pricing/*`,
+//! (mirrors `packages/tofu-front-rs/host/src/routes/mod.rs:{pricing_data,pricing_refresh}`, `packages/tofu-core-utils/src/pricing/*`,
 //! and `packages/tofu-core-utils/src/cost_engine.rs`):
 //! - `GET` / `HEAD` `/api/v4/pricing`
 //! - `GET` / `HEAD` `/api/v4/pricing/data`

@@ -1,7 +1,7 @@
 //! Native Rust handlers for model-routing v2 reads and bounded conversation
 //! diagnostic reads (mirrors `packages/tofu-front-rs/host/src/routes` +
 //! `packages/tofu-front-rs/host/src/routes/conversations.rs` +
-//! `lib/model_routing/{repository,probe_plan,domain}.py`):
+//! `packages/tofu-model-routing/src/{repository,probe_plan,domain}.py`):
 //! - `GET` / `HEAD` `/api/v4/providers`
 //! - `GET` / `HEAD` `/api/v4/providers/{provider_id}`
 //! - `GET` / `HEAD` `/api/v4/model-routing` (every stored authority, projected

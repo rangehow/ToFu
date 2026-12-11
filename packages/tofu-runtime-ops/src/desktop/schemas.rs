@@ -1,4 +1,4 @@
-//! Pure-Rust JSON Schema Draft 2020-12 validators for the four `lib/desktop/` contracts:
+//! Pure-Rust JSON Schema Draft 2020-12 validators for the four `packages/tofu-front-rs/host/src/desktop_domain/` contracts:
 //! - `contracts/desktop_bridge_v3.schema.json` (`SystemFacts`)
 //! - `contracts/device_routing_v1.schema.json` (`device_policy`)
 //! - `contracts/device_waits_v1.schema.json` (`device_waits`)

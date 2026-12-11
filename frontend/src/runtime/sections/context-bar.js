@@ -4,7 +4,7 @@
   'use strict';
 
   /* ── Context-window policy.  The authoritative limits + compaction
-   *    thresholds live in Python (lib/tasks_pkg/compaction) and are served
+   *    thresholds live in Python (packages/tofu-tasks/src/compaction) and are served
    *    via /api/v4/server-config → cached on `runtimeScope._contextPolicy` by
    *    _loadServerConfigAndPopulate().  We DO NOT re-derive them here — a
    *    hard-coded copy silently drifted (the JS threshold was stuck at 0.82

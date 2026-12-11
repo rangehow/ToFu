@@ -1,4 +1,4 @@
-//! Part 2 `lib/project_mod/` RPC operation router.
+//! Part 2 `packages/tofu-project/src/` RPC operation router.
 
 use base64::Engine;
 use serde_json::{json, Value};

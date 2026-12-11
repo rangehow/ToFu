@@ -49,7 +49,7 @@ const FIND_ERROR_NOTICES: usize = 8;
 // Symlink hops before a path is taken literally (Linux MAXSYMLINKS).
 const SYMLINK_HOPS: u32 = 40;
 
-/// `lib/project_mod/config.IGNORE_DIRS`.
+/// `packages/tofu-project/src/config.IGNORE_DIRS`.
 const IGNORE_DIRS: &[&str] = &[
     ".git",
     ".tofu",
@@ -845,7 +845,7 @@ pub fn apply_diff(params: &Value) -> Value {
     })())
 }
 
-/// `lib/tools/project.retired_edit_operation_error`.
+/// `packages/tofu-core-rs/src/tools_catalog/project.retired_edit_operation_error`.
 fn retired_edit_operation_error(operation: Option<&Value>) -> Option<String> {
     let operation = match operation {
         None | Some(Value::Null) => return None,
@@ -1926,7 +1926,7 @@ mod guard {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    /// `lib/project_mod/config.DANGEROUS_PATTERNS`, applied to text whose
+    /// `packages/tofu-project/src/config.DANGEROUS_PATTERNS`, applied to text whose
     /// structure is unknown.
     const DANGEROUS_PATTERNS: &[&str] = &[
         r"\bmkfs\b",

@@ -1,5 +1,5 @@
 //! Pure-Rust domain logic for Wave 4B-3C-4 deep Python retirement across
-//! `lib/project_dispatch/` and `lib/project_mod/`.
+//! `lib/project_dispatch/` and `packages/tofu-project/src/`.
 
 use base64::Engine as _;
 use serde_json::{json, Map, Value};

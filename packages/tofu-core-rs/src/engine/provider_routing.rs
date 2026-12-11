@@ -1,5 +1,5 @@
 //! Storage-backed model/provider route and credential resolution
-//! (`lib/model_routing/` + `tofu_storage_client::ModelRoutingKnownSecrets`).
+//! (`packages/tofu-model-routing/src/` + `tofu_storage_client::ModelRoutingKnownSecrets`).
 //!
 //! Responsibility: resolve a Turn's logical model selection against the
 //! authenticated owner's `tofu.model-routing/v2` aggregate in `tofu-db`
@@ -42,7 +42,7 @@ use super::resident::constant_time_eq;
 
 /// `packages/tofu-model-routing/src`.
 pub const MODEL_ROUTING_CONTRACT_VERSION: &str = "tofu.model-routing/v2";
-/// `lib/model_routing/repository._SECRET_PURPOSE`.
+/// `packages/tofu-model-routing/src/repository._SECRET_PURPOSE`.
 const SECRET_PURPOSE: &str = "model-routing-credential";
 /// `lib/secret_envelope._ENVELOPE_VERSION`.
 const SECRET_ENVELOPE_VERSION: i64 = 1;

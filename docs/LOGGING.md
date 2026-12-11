@@ -169,7 +169,7 @@ the owning crate's test suite.
 In a manager deployment the tofu-db engine is a child of
 `serverctl_pkg.native_storage_host`, so that process runs the engine's stderr
 drainer and its storage supervision. Its `install_logging()` gives it the app
-sinks of the other hosts: lib/server/server_logging.build_storage_host_logging_runtime
+sinks of the other hosts: packages/tofu-server/src/server_logging.build_storage_host_logging_runtime
 writes `app.log`, `error.log` and the incident index through the same handlers,
 plus the host's console: its stderr, which the manager appends to
 `server-console.log`. The console keeps its lines: the host's records as

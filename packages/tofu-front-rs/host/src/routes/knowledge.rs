@@ -1,6 +1,6 @@
 //! Native Rust handlers for local knowledge-base read and storage-backed
 //! search/settings/delete routes
-//! (mirrors `packages/tofu-front-rs/host/src/routes` + `lib/knowledge/{store,search,repository,ingest}.py`):
+//! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-knowledge-studio/src/{store,search,repository,ingest}.py`):
 //! - `GET` / `HEAD` `/api/v4/knowledge`
 //! - `GET` / `HEAD` `/api/v4/knowledge/activity`
 //! - `POST` `/api/v4/knowledge/settings` updates retrieval and revokes stored
@@ -916,7 +916,7 @@ async fn handle_delete_document(
     }
 }
 
-// ── Lexical Knowledge Search (mirrors lib/knowledge/{store,search}.py) ──
+// ── Lexical Knowledge Search (mirrors packages/tofu-knowledge-studio/src/{store,search}.py) ──
 
 const KNOWLEDGE_MAX_TERM_CHARS: usize = 128;
 const KNOWLEDGE_CANDIDATE_LIMIT: i64 = 80;

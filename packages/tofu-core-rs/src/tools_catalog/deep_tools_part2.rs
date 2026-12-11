@@ -1,4 +1,4 @@
-//! Deep Part 2 pure-Rust helpers for `lib/tools/`:
+//! Deep Part 2 pure-Rust helpers for `packages/tofu-core-rs/src/tools_catalog/`:
 //! - gateway wire/budget/execute request planners
 //! - environment capability schemas, refusals, and search availability
 //! - tool result artifact contracts & failure envelope planning

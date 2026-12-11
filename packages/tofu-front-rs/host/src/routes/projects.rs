@@ -2,7 +2,7 @@
 //! projections & mutations, project coordinator bindings, coordinator reports,
 //! project mailbox message receipts, and coordinator request-budget reads
 //! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes` +
-//! `lib/conversations/{project_brain,project_coordination,coordinator_reports,
+//! `packages/tofu-front-rs/host/src/routes/conversations/{project_brain,project_coordination,coordinator_reports,
 //! project_messages,coordinator_budget}.py`):
 //! - `GET` / `HEAD` / `POST` / `DELETE` `/api/v4/project/recent`
 //! - `POST` `/api/v4/project/recent/relink`

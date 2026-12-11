@@ -2,8 +2,8 @@
 //! policy, device waits, desktop distribution downloads, and client
 //! diagnostics routes
 //! (mirrors `packages/tofu-front-rs/host/src/routes` + `packages/tofu-front-rs/host/src/routes` +
-//! `lib/desktop/{device_policy,device_waits,node_registry}.py` +
-//! `lib/desktop_dist/{store,builder,winbuilder}.py`):
+//! `packages/tofu-front-rs/host/src/desktop_domain/{device_policy,device_waits,node_registry}.py` +
+//! `packages/tofu-runtime-ops/src/{store,builder,winbuilder}.py`):
 //! - `GET` / `HEAD` `/api/v4/devices/defaults`
 //! - `GET` / `HEAD` `/api/v4/devices/permissions` (falls through to Python while
 //!   a live desktop bridge poll is active within the liveness window)

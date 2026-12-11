@@ -1,4 +1,4 @@
-//! Pure-Rust Wave 4B-3C-2 deep retirement domain operations for `lib/project_mod/`
+//! Pure-Rust Wave 4B-3C-2 deep retirement domain operations for `packages/tofu-project/src/`
 //! and `lib/project_dispatch/`.
 //!
 //! Consolidates pure filesystem walkers, validation/policy checks, HTTP CONNECT

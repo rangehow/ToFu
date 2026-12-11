@@ -1,6 +1,6 @@
 //! Native Rust handlers for flat experience-memory CRUD and storage-backed
 //! conversation working-facts reads & mutations (mirrors `packages/tofu-front-rs/host/src/routes` +
-//! `packages/tofu-front-rs/host/src/routes` + `lib/memory/storage/`):
+//! `packages/tofu-front-rs/host/src/routes` + `packages/tofu-memory/src/storage/`):
 //! - `GET` / `HEAD` / `POST` `/api/v4/memory`
 //! - `GET` / `HEAD` / `PUT` / `DELETE` `/api/v4/memory/{memory_id}`
 //! - `POST` `/api/v4/memory/{memory_id}/toggle` (flat memories and visible installed skill packages)

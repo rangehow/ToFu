@@ -7,7 +7,7 @@
 //! [`fallback_max_429_attempts`] and [`model_fallback_receipt`] expose the
 //! budgets and the paid-ledger evidence the loop and the review receipt need.
 //!
-//! Python owners replaced: `lib/tasks_pkg/llm_fallback/` (`_call` round
+//! Python owners replaced: `packages/tofu-core-rs/src/engine/` (`_call` round
 //! dispatch, `_switch` MODEL_FALLBACK stamps and the refused-history
 //! exemption, `_retry` empty-stop classification and the 429 budget,
 //! `_refusal` refusal retirement), `packages/tofu-tasks/src`

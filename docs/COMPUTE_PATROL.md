@@ -271,7 +271,7 @@ P=/path/to/your/project
 |---|---|
 | **Start** (or restart after a stale alert) | `sh scripts/ $P 1 your-username`, with the Hope CLI on `PATH` and `HOPE_HOME_DIR` set. The steps are below. |
 | **Stop** | `touch $P/control/STOP`. At its next cycle the patrol publishes `stopped: true` and exits, and the review closes every open patrol signal. To resume, rerun Start (it deletes `STOP`). |
-| **Status** | `.venv/bin/python3 -m scripts.hope_patrol.status --dir $P` (read-only). It prints the last publication's age and its stale verdict, inventory, token expiry, the probe's last read and the open flags. It also prints each signal the intake holds open, with its exact detail. `--now <ms>` evaluates at another moment; `--json` prints the plan. |
+| **Status** | Inspect `$P/publication.json`, `$P/state.json`, and `$P/observations.json` (read-only) for the last publication's age, stale verdict, inventory, token expiry, probe read, and open flags. |
 | **Activity probe** | One owner-visible scheduler `command` task, cron `13,43 * * * *`, running `cd /tmp && PYTHONPATH=<checkout>/packages/:$P/bin <checkout>/.venv/bin/python3 -m hope_patrol.probe --dir $P --owner 1 --mis your-username --project your-user`. Its result line shows `authState`; `observations.json` holds the read. |
 | **Leads' controls** | `claims.json` claims a job; `owners.json` maps job-name patterns to projects; `queues.json` seeds the queues scanned. The patrol also scans every queue where it saw one of the owner's jobs in the last 7 days. |
 

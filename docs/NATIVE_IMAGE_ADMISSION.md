@@ -74,9 +74,8 @@ lifetime in the owning crate's test suite.
 Installed executable admission separates one-time distribution validation from
 per-application execution validation. Problem: a ROOT request needs the binary,
 but archive admission also reads and hashes optional libraries, contracts and
-licenses. Decision: `python -m scripts.build_native_runtime --check ARCHIVE
---install-executable /absolute/new/path --archive-sha256 PIN
---application-version VERSION` verifies the complete pinned archive and all
+licenses. Decision: archive verification and release certification (`tofu-db certify-release`
+and `packages/tofu-runtime` release validation) verifies the complete pinned archive and all
 runtime self checks, then publishes only its sealed executable bytes via an
 exclusive, fsynced file. It refuses replacement; retain the archive for licenses,
 contracts and optional libraries. Its JSON receipt distinguishes archive and

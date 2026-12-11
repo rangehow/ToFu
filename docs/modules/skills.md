@@ -61,7 +61,7 @@ one per package), with exact result equality. This is a filesystem-operation
 reduction, not an end-to-end latency claim.
 
 Project discovery reads `.tofu/skills`, `.agents/skills`, `.codex/skills`, then
-`bundles/meituan/skills`, in the order declared by `lib/skills/`.
+`bundles/meituan/skills`, in the order declared by `packages/tofu-front-rs/host/src/routes/skills.rs`.
 Owner-global packages live outside any project, under the server data root's
 `skills/users/<owner>` store. Internal-only source packages under `bundles/`
 reach internal/personal source exports, never the opensource mirror. Their
@@ -71,7 +71,7 @@ owner-specific overrides. Skills are owner-global (owner decision
 2026-10-31): the owner-global store precedes every project root, so the
 global package wins its id in every conversation and a same-id project copy is
 reported as shadowed; among project roots the earlier root wins.
-`python -m lib.skills.promote --owner <id> --scan <project> [--apply]` moves
+The native skill promotion flow in `packages/tofu-front-rs/host/src/routes/skills.rs` moves
 project packages into the global store through the validated installer
 (`missing` installs, `identical` skips, `differs` needs `--replace`; the
 project source is never removed). Problem: a skill kept in one project's

@@ -73,8 +73,8 @@ same PATH without knowing the project. Example (the knowledge project's
 - `provides` — executable names a complete install has, reported by `status`.
 - `install` — the shell recipe that recreates `location`. It runs with
   `sh -ec`, `$TOOLCHAIN_LOCATION` set. Run it through `run_command`
-  (`python3 -m lib.project_mod.toolchains install <name>`, or run the recipe
-  yourself) so approval, Stop and output bounds apply; nothing is installed at
+  (via the recorded install recipe parsed by `packages/tofu-project/src/toolchains_core.rs`
+  and `tofu-project-cli toolchain-parse`) so approval, Stop and output bounds apply; nothing is installed at
   environment-build time or at startup.
 
 Every command of the project — the lead's and every Worker's, from any working
@@ -95,7 +95,7 @@ A malformed registry is **not** skipped: the command fails before starting with
 `Error starting command: <file>: <reason> … Fix tofu.toolchains.json`. Silently
 running a different binary than the project declared is worse than stopping.
 
-`python3 -m lib.project_mod.toolchains --project <root> status` reports each
+`tofu-project-cli toolchain-parse` (`packages/tofu-project/src/toolchains_core.rs`) validates each
 declared toolchain, whether its location exists, and where its `provides`
 programs resolve inside its own directories (credential-free, read-only).
 
@@ -125,11 +125,9 @@ their names because `paper/*/Makefile` passes them; new commands simply use
 
 The root registry's `misans-test-fixture` entry exposes `TOFU_MISANS_FIXTURE`.
 It contains only the three SHA-256-addressed MiSans OTF assets pinned by
-`get_font('misans').sources`; files are read-only. Provision explicitly with
-`python3 -m lib.project_mod.toolchains install misans-test-fixture`.
-The helper uses the shared HTTP transport only during that explicit install.
-For offline provisioning from an existing verified cache, use
-`python3 -m tests.support.misans_fixture <persistent-location> --cached <misans-cache>`.
+`get_font('misans').sources`; files are read-only. Provision explicitly using the `misans-test-fixture` recipe in `tofu.toolchains.json`
+(parsed by `packages/tofu-project/src/toolchains_core.rs`), or stage verified cached
+assets directly into the persistent fixture location.
 No test downloads or repairs the persistent fixture. Missing or corrupt assets
 fail rather than disabling embedding checks.
 

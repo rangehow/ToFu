@@ -710,7 +710,7 @@ directory.
 `scratch_disk()`: the local scratch disk is the host's temporary directory
 (`/tmp` on POSIX, never a process's `TMPDIR` or `tempfile` fallback), when it
 is itself the mount point of a local disk that no age cleaner reaches.
-`python3 -m serverctl_pkg.local_placement` prints it as `scratchDisk`. Where it
+`tofu doctor --json` (`packages/tofu-manager/src/`) reports it as `scratchDisk`. Where it
 exists, every Tofu-owned local write lands there:
 - Placements take `<tmp>/tofu-<uid>-<leaf>`: lanes with their landing
   verification checkouts, task checkouts and their spares

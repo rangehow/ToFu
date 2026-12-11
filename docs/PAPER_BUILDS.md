@@ -202,10 +202,10 @@ identity, and sensitive to harmless antialiasing), trusting the build's
 SyncTeX (describes the source, not the delivered PDF), and loosening the
 reproduction checks for everyone (which would hide real reproduction defects).
 
-Run `python3 -m lib.paper.builds.pdf_fidelity --source original.pdf
---rendered rendered.pdf --fonts '{"latin":["Inter"],"cjk":["Noto Sans CJK SC"]}'
-[--mode translation] [--translation manifest.json] --report fidelity.json`; exit
-0 passes, 1 means a named check failed, 2 means the input was unusable. The
+The PDF fidelity gate (`packages/tofu-paper/src/build_runner/`) validates
+rendered PDFs against source geometry and declared font stacks (`--mode translation`
+with an explicit translation manifest when translating); exit 0 passes, 1 means a
+named check failed, 2 means the input was unusable. The
 fixture suite is the owning crate's test suite; every check has a
 synthetic negative control that must fail that check and leave the others
 passing, including four translation-mode controls (cross-column translation,

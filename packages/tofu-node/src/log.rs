@@ -1,5 +1,5 @@
-//! Node log lines on stderr (the headless node's log is its stderr, as for
-//! `python -m lib.desktop_agent`). Credentials never reach a log line.
+//! Node log lines on stderr (the headless `tofu-node` daemon writes its log
+//! directly to stderr). Credentials never reach a log line.
 
 use std::io::Write;
 

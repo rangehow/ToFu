@@ -1285,19 +1285,18 @@ CRITICAL trip plus heartbeat reminders while the runtime stays `degraded`,
 and one WARNING per stop or breaker episode when it first fails a call
 waiting out a transient failure (`calls mid-retry`), naming the state:
 `stopping`, or `degraded` with the breaker's reason. These logger names sit inside the `tofu.`
-business prefix admitted by lib/server_logging._BIZ_PREFIXES, so every
+business prefix admitted by `packages/tofu-front-rs/host/src/routes/logs/mod.rs`, so every
 transition lands in app.log (INFO+) and error.log/incident.jsonl (WARNING+);
 a storage authority outage must never be invisible in the standard
 pipeline.
 
 ## Operator workflow
 
-Start every broad investigation with the bounded report:
+Start every broad investigation with the bounded diagnostics endpoint (owned by `packages/tofu-front-rs/host/src/routes/logs/diagnose.rs`) or `tofu ctl logs` / `tofu ctl support-bundle`:
 
 ```bash
-python3 -m lib.logging_pkg.log_diagnostics --pretty
-python3 -m lib.logging_pkg.log_diagnostics --conversation-id <id> --max-bytes 16384
-python3 -m lib.logging_pkg.log_diagnostics --task-id <id> --window-hours 2
+tofu ctl logs --lines 200
+tofu ctl support-bundle
 ```
 
 Problem: traversing current then rotated files retained the last 200 scanned
@@ -1361,11 +1360,11 @@ user-perceived paint evidence for a live or finished run are owned by the
 turn-trace contract (`GET /api/v4/tasks/<task_id>/trace`; see
 [TURN_TRACE_CONTRACT.md](contracts/TURN_TRACE_CONTRACT.md)).
 
-Inspect retention without mutation, then apply it explicitly if needed:
+Inspect retention without mutation, then apply it explicitly if needed via `POST /api/v4/logs/clean` (`packages/tofu-front-rs/host/src/routes/logs/mod.rs` and `packages/tofu-manager/src/log_retention.rs`):
 
-```bash
-python3 -m lib.logging_pkg.log_diagnostics --maintenance dry-run --pretty
-python3 -m lib.logging_pkg.log_diagnostics --maintenance apply --pretty
+```text
+POST /api/v4/logs/clean  {"dry_run": true}
+POST /api/v4/logs/clean  {"dry_run": false}
 ```
 
 The server and lifecycle manager also run the same policy at startup and every

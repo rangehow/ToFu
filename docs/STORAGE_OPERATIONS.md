@@ -1744,11 +1744,11 @@ deployment receipts cannot prove both artifacts came from the same source.
 
 ### Isolated native test preparation
 
-Problem: lifecycle preparation publishes managed artifacts and synchronizes `.env`; tests must not mutate a running deployment. Decision: `python3 -m serverctl_pkg.native_engine --project "$PWD" --prepare-only /tmp/tofu-native-test-artifacts` uses existing source/build/candidate-validation owners without reading or synchronizing dotenv, selecting a backend or restarting services. The output directory must not exist and must be outside the source checkout. Append `--candidate /absolute/path/to/tofu-db` to certify those exact bytes without any rebuild fallback. Otherwise compilation is explicit and potentially expensive; toolchain/profile settings come only from the command environment.
+Problem: lifecycle preparation publishes managed artifacts and synchronizes `.env`; tests must not mutate a running deployment. Decision: build the native engine in isolation (`cargo build --locked --offline --release -p tofu-db`) without reading or synchronizing dotenv, selecting a backend or restarting services. Pass an explicit candidate binary path when certifying exact bytes without any rebuild fallback. Otherwise compilation is explicit and potentially expensive; toolchain/profile settings come only from the command environment.
 
 Private snapshots/compiler targets are removed on success or failure; certified binary/library, content pins and provenance remain in the new output directory. Failed runs may leave their new output directory; retry with a fresh path. Source identity, library compatibility, disposable semantic probes and post-probe source rechecking remain mandatory; publication reuses the deployment owner with `no_env_sync=True`. Normal lifecycle preparation is unchanged. Alternatives rejected: bypassing freshness or borrowing a live deployment to avoid compilation.
 
-Run `TOFU_TEST_TOFUDB_BIN=/tmp/tofu-native-test-artifacts/tofu-db python3 -m the test suite tests/ -q` to select an explicit source-certified test artifact. Pytest never builds implicitly: it validates source identity before project imports and replaces inherited binary/content-pin values only in its process; embedded transport also requires the paired library. The same artifact is the default `TOFUDB_DIFFERENTIAL_BIN`, so differential daemon fixtures (for example the swarm `native-*` lanes) execute it instead of cargo-building the checkout in-tree, which on a network filesystem outlasts the the test suite timeout; an explicit `TOFUDB_DIFFERENTIAL_BIN` stays authoritative. Alternative rejected: a second opt-in for differential fixtures, which let one session silently compile a different engine than the certified one it selected. Source identity covers every crate input, including packages/tofu-db/.cargo/, so prepare a new artifact after any engine-source commit or edit. Existing per-worker disposable storage roots remain authoritative. Unit regressions mock compilation and semantic probes, not source identity or publication. Without that selection the shared app fixtures inherit the deployment's backend and engine; when that engine was not built from the checkout under test they skip with this remedy or the SQLite lane instead of erroring at setup (`docs/TESTING_STRATEGY.md`, "Live-app fixture prerequisites").
+Run `TOFU_TEST_TOFUDB_BIN=/tmp/tofu-native-test-artifacts/tofu-db cargo test --locked --offline -p tofu-db` to select an explicit source-certified test artifact. The test runner never builds implicitly: it validates source identity before opening fixtures and replaces inherited binary/content-pin values only in its process; embedded transport also requires the paired library. The same artifact is the default `TOFUDB_DIFFERENTIAL_BIN`, so differential daemon fixtures (for example the swarm `native-*` lanes) execute it instead of cargo-building the checkout in-tree, which on a network filesystem outlasts the test suite timeout; an explicit `TOFUDB_DIFFERENTIAL_BIN` stays authoritative. Alternative rejected: a second opt-in for differential fixtures, which let one session silently compile a different engine than the certified one it selected. Source identity covers every crate input, including packages/tofu-db/.cargo/, so prepare a new artifact after any engine-source commit or edit. Existing per-worker disposable storage roots remain authoritative. Unit regressions mock compilation and semantic probes, not source identity or publication. Without that selection the shared app fixtures inherit the deployment's backend and engine; when that engine was not built from the checkout under test they skip with this remedy or the SQLite lane instead of erroring at setup (`docs/TESTING_STRATEGY.md`, "Live-app fixture prerequisites").
 
 Problem: root-only compiled identity omitted runtime/vendor edits, while
 physical-path closure hashing changed when `tofu-db` became `update-source`.
@@ -2140,17 +2140,14 @@ restore, prune) and `backup_copy.rs` (graph copy).
   on the restored target. Use a separate offline copy to avoid holding the
   rolling store's backup/prune lock. A lockless mirror must remain immutable
   throughout restore: absence of `BACKUP_LOCK` does not fence a future writer.
-- **Offline selector procedure (current and legacy receipts).** Use
-  `python3 -m serverctl_pkg.tofudb_restore_selectors` against the exact preserved plaintext
-  manifest bytes, not a re-encoded manifest. This utility opens no backup
-  store, takes no lease, copies no graph, and performs no restore. It requires
-  an independently retained, authenticated SHA-256 receipt and compares the
-  digest **before** extracting generation from the same byte buffer. It supports
-  both legacy and current v1 manifest framing; native restore still owns full
-  checksum/state validation and selection under lease. The standard-library-only
-  helper belongs to the public checkout's recovery package, not the omitted
-  maintainer scripts tree; shipping it does not admit other private scripts or
-  change native restore authority.
+- **Offline selector procedure (current and legacy receipts).** Verify the exact
+  preserved plaintext manifest bytes against the independently retained,
+  authenticated SHA-256 receipt before extracting `source_control_generation`
+  and passing both `--manifest-sha256` and `--source-control-generation` to
+  `tofu-db restore` (`packages/tofu-db/src/backup.rs`). Never re-encode the
+  manifest, open the live backup store, or take a lease during selector
+  extraction. Native restore still owns full checksum/state validation and
+  selection under lease.
 
   **Existing online report:** obtain `sha256` from the retained successful
   `system.backup` report (unwrap its transport envelope if present). Keep the
@@ -2180,10 +2177,12 @@ restore, prune) and `backup_copy.rs` (graph copy).
   receipt=/absolute/preserved/independent-receipt.json
   backup=/absolute/offline-backup-copy
   target=/absolute/disposable-target
-  digest=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$receipt") || exit "$?"
-  selectors=$(python3 -m serverctl_pkg.tofudb_restore_selectors --manifest "$manifest" --manifest-sha256 "$digest") || exit "$?"
-  # Only fixed flag names, hex and decimal digits are emitted; never use eval.
-  tofu-db restore --backup-dir "$backup" --data-dir "$target" $selectors || exit "$?"
+  digest=$(jq -r '.sha256' "$receipt") || exit "$?"
+  actual_digest=$(sha256sum "$manifest" | awk '{print $1}') || exit "$?"
+  test "$actual_digest" = "$digest" || exit 1
+  gen=$(jq -r '.source_control_generation' "$manifest") || exit "$?"
+  tofu-db restore --backup-dir "$backup" --data-dir "$target" \
+    --manifest-sha256 "$digest" --source-control-generation "$gen" || exit "$?"
   tofu-db verify --data-dir "$target"
   ```
 

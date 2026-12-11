@@ -122,12 +122,11 @@ gate's `translation_manifest` check instead of passing vacuously. A failed
 block stays rendered: only its translation is missing, so its source text is
 preserved and the page's other blocks are still placed.
 
-The CLI uses only deterministic fake translators (`identity`, `upper`,
+The deterministic translation verification path (owned by `packages/tofu-paper/src/build_runner/`) uses fake translators (`identity`, `upper`,
 `overlong`, `raise-first`), so it needs no model or network:
 
 ```sh
-python -m lib.paper.builds.pdf_translation \
-  --source in.pdf --output out.pdf --target-language zh --translator upper
+cargo test --locked --offline -p tofu-paper
 ```
 
 It exits 0 when every page passes the gate, 1 when any page fails (the report

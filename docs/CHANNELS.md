@@ -302,8 +302,18 @@ idempotency key = the Turn ID, followed by an explicit completed, failed,
 interrupted or aborted receipt from the existing task terminal-listener seam.
 A successfully reviewed nonhuman notice may instead declare deliberate
 silence (ROUTER.md R3): its audit note stays in Tofu, with no empty reply or
-misleading completion receipt. A failed or interrupted review sends a
-command-chat warning even when that notice had no reply origin. "Notice" is
+misleading completion receipt. A failed review or system-fault interruption
+(`AbortInitiator::StorageFence`, `DispatchAuthority`, `StuckTaskReaper`,
+`TofuGuard`) sends a command-chat warning naming the concrete reason and notice
+subject (never duplicating `(status): status`) even when that notice had no
+reply origin. Expected non-error pauses and owner stops on a background notice
+(`AbortInitiator::ServerRestart`, `LeadHold`, `Person` in
+`packages/tofu-core-rs/src/engine/abort.rs`) are suppressed from command-chat
+alerts while keeping the interrupted Turn in Tofu and stderr logs. Problem:
+emitting a channel warning on `server_shutdown` or `user_abort` sent false-alarm
+`ended (cancelled): cancelled` messages during planned restarts and owner
+preemptions. Alternative rejected: suppressing all non-succeeded notice alerts
+(would hide genuine provider/guard/reaper failures). "Notice" is
 the same test as the silence gate (`turn_initiation.is_nonhuman_notice_turn`):
 channel events, peer reports and every scheduled wake (a `proactive` project
 wake such as the keepalive, timers, autopilot) alike; a human or unknown

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::chars;
-use crate::py_tables::IGNORECASE_EXTRA;
+use crate::unicode_re_tables::IGNORECASE_EXTRA;
 use crate::pyre::{collapse_runs, is_decimal, starts_with_ci, word_boundary};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -36,7 +36,7 @@ pub mod passages;
 pub mod providers_api;
 pub mod public_job_boards;
 #[rustfmt::skip]
-pub mod py_tables;
+pub mod unicode_re_tables;
 pub mod pyre;
 pub mod pyurl;
 pub mod quality;

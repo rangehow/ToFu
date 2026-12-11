@@ -1,7 +1,7 @@
 //! Character references: `html.unescape` (attribute values) and the
 //! BeautifulSoup `html.parser` builder's entity and numeric-reference rules.
 
-use crate::py_tables::{
+use crate::unicode_re_tables::{
     BS4_ENTITIES, ENUMERATED_NONCHARACTERS, HTML5_ENTITIES, INVALID_CHARREFS, INVALID_CODEPOINTS,
     WINDOWS_1252_C1,
 };

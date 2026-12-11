@@ -168,6 +168,13 @@ fn is_mechanical_slice_path(path: &str) -> bool {
             return true;
         }
     }
+    if let Some(stem) = file_name.strip_suffix(".rs") {
+        if let Some((_, suffix)) = stem.rsplit_once("_part") {
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -192,7 +199,7 @@ fn validate_workspace_hygiene(
         }
         if is_mechanical_slice_path(path) {
             errors.push(format!(
-                "{path}: mechanical `_parts/` or `chunk_NNN.rs` slice is forbidden; split by domain module instead"
+                "{path}: mechanical `_parts/`, `chunk_NNN.rs`, or `*_partN.rs` slice is forbidden; split by domain module instead"
             ));
             continue;
         }

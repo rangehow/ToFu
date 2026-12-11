@@ -158,12 +158,14 @@ test-engine-recovery: ## Exercise the resident engine and its recovery contracts
 test-storage-recovery: ## Verify that an acknowledged write survives abrupt storage exit
 	$(RUST_TEST) -p tofu-db --test online_backup_process restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up
 
-robustness-check: ## Run the deterministic hardening suites: byte-bounded catalog paging, refusal diagnostics, atomic JSON persistence
+robustness-check: ## Run the deterministic hardening suites: catalog paging, refusal diagnostics, atomic JSON persistence, coordination chaos, mailbox replay
 	$(RUST_TEST) -p tofu-db --lib -- catalog_page recency turn_create_pair_refusals_name_the_fence
 	$(RUST_TEST) -p tofu-storage-client --lib
 	$(RUST_TEST) -p tofu-sql-authority --lib -- catalog_page
 	$(RUST_TEST) -p tofu-core-rs --lib -- list_conversations_tests
 	$(RUST_TEST) -p tofu-core-utils --lib -- json_store
+	$(RUST_TEST) -p tofu-project --test coordination_chaos
+	$(RUST_TEST) -p tofu-turn-lifecycle --test mailbox_chaos
 
 test-slow: test-native ## Run composed runtime suites, including process tests
 

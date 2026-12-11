@@ -1477,11 +1477,12 @@ pub(super) fn compile_turn(
                     _ => "turn.create_pair: text field must be a short string".to_owned(),
                 })),
             };
+            use tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE;
             let mut dispatch_mode = defaulted_text("dispatch_mode", "", 64)?;
             let planner_dispatch =
                 dispatch_mode == tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE;
             if planner_dispatch {
-                dispatch_mode = "conversation_executor".to_owned();
+                dispatch_mode = CONVERSATION_EXECUTOR_DISPATCH_MODE.to_owned();
             }
             let project_birth = if dispatch_mode == crate::turn::project_birth::MODE {
                 let birth = crate::turn::project_birth::Request::parse(&payload).ok_or(Fence(
@@ -1492,10 +1493,10 @@ pub(super) fn compile_turn(
             } else {
                 None
             };
-            if !matches!(dispatch_mode.as_str(), "" | "conversation_executor") {
-                return Err(Fence(
-                    "turn.create_pair: unsupported dispatch_mode".to_owned(),
-                ));
+            if !dispatch_mode.is_empty() && dispatch_mode != CONVERSATION_EXECUTOR_DISPATCH_MODE {
+                return Err(Fence(format!(
+                    "turn.create_pair: unsupported dispatch_mode {dispatch_mode:?}"
+                )));
             }
             let lane_id = defaulted_text("lane_id", "main", 256)?;
             let input_actor = defaulted_text("input_actor", "human", 32)?;
@@ -1681,11 +1682,26 @@ pub(super) fn compile_turn(
                     ))
                 }
             };
-            if dispatch_worker
-                && (dispatch_mode != "conversation_executor" || queue_binding.is_some())
-            {
+            // `dispatch_worker` may only dispatch through the conversation
+            // executor. An *unstated* mode is not a contradiction: it is what
+            // every engine build before the 2026-12-10 producer pairing fix
+            // sent, and refusing it made one missing field refuse every
+            // delegated Worker birth with a non-retryable protocol error. The
+            // durability guard that matters is the queue binding, because a
+            // queued Turn starts when its queue row drains, not now.
+            dispatch_mode = tofu_contracts::conversation_dispatch::resolved_dispatch_mode(
+                &dispatch_mode,
+                dispatch_worker,
+            )
+            .to_owned();
+            if dispatch_worker && dispatch_mode != CONVERSATION_EXECUTOR_DISPATCH_MODE {
+                return Err(Fence(format!(
+                    "turn.create_pair: dispatch_worker needs dispatch_mode {CONVERSATION_EXECUTOR_DISPATCH_MODE:?}, not {dispatch_mode:?}"
+                )));
+            }
+            if dispatch_worker && queue_binding.is_some() {
                 return Err(Fence(
-                    "turn.create_pair: dispatch_worker requires conversation_executor dispatch without a queue binding".to_owned(),
+                    "turn.create_pair: dispatch_worker cannot dispatch a Turn that also carries a queue_binding; the queued Turn dispatches when its queue row drains".to_owned(),
                 ));
             }
             let output_kind = defaulted_text("kind", "reply", 128)?;

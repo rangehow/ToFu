@@ -445,8 +445,10 @@ fn is_turn_in_progress_error(err: &str) -> bool {
 
 /// Enqueue a live durable Turn + Worker job via `turn.create_pair`.
 ///
-/// Always pairs `"dispatch_worker": true` with `"dispatch_mode": "conversation_executor"`
-/// and sets `"allowCreate": true` on `conversation_defaults` when creating a new conversation.
+/// Always pairs `"dispatch_worker": true` with the contract's
+/// `CONVERSATION_EXECUTOR_DISPATCH_MODE` (`turn.create_pair` refuses to
+/// dispatch a Turn that states any other mode) and sets `"allowCreate": true`
+/// on `conversation_defaults` when creating a new conversation.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn enqueue_live_turn(
     client: &StorageV2Client,
@@ -472,7 +474,10 @@ pub(super) fn enqueue_live_turn(
     payload.insert("input_actor".into(), json!(input_actor));
     payload.insert("input_kind".into(), json!("input"));
     payload.insert("dispatch_worker".into(), json!(true));
-    payload.insert("dispatch_mode".into(), json!("conversation_executor"));
+    payload.insert(
+        "dispatch_mode".into(),
+        json!(tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE),
+    );
     payload.insert(
         "require_new_conversation".into(),
         json!(require_new_conversation),
@@ -4308,5 +4313,24 @@ mod list_conversations_tests {
         assert_eq!(catalog_page_cursor(&[]), None);
         let unpositioned = vec![json!({"metadata": {"id": "conv-9"}})];
         assert_eq!(catalog_page_cursor(&unpositioned), None);
+    }
+}
+
+#[cfg(test)]
+mod dispatch_pairing_tests {
+    /// `tofu-conversation-sync` (front host) and `tofu-contracts` (engine +
+    /// `tofu-db` admission) both name the executor dispatch mode; they must stay
+    /// one wire value, because a Turn that states any other mode is refused by
+    /// `turn.create_pair` and every delegated Worker birth dies with it.
+    #[test]
+    fn every_crate_names_the_same_executor_dispatch_mode() {
+        assert_eq!(
+            tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+            tofu_conversation_sync::dispatch_contract::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+        );
+        assert_eq!(
+            tofu_contracts::conversation_dispatch::resolved_dispatch_mode("", true),
+            tofu_conversation_sync::dispatch_contract::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+        );
     }
 }

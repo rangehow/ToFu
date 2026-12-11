@@ -1,12 +1,24 @@
 name: release
 
-# Publish a verified runtime bundle for one-command installs. The installer
-# prefers this archive and falls back to a source build when it is absent.
+# Build LTO-optimized multicall Tofu runtime bundles for Linux (musl + gnu,
+# x86_64 + aarch64), macOS (arm64 + x86_64), and Windows (x86_64), assemble a
+# unified Ed25519-signed `release-manifest.json` (`tofu.release-manifest/v1`),
+# generate Homebrew/Scoop manifests, publish to GitHub Releases, and optionally
+# mirror to Cloudflare R2 / S3 CDN when CDN secrets are configured.
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel (stable | beta | nightly)"
+        required: false
+        default: "stable"
+      rollout_percent:
+        description: "Staged rollout percentage (0-100)"
+        required: false
+        default: "100"
 
 permissions:
   contents: write
@@ -17,28 +29,75 @@ env:
 
 jobs:
   bundle:
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-22.04
-            asset_os: linux
-            asset_arch: x86_64
+            platform: linux-x86_64-musl
+            rust_target: x86_64-unknown-linux-musl
+            musl: true
+            min_glibc: ""
+          - runner: ubuntu-22.04
+            platform: linux-x86_64-gnu
+            rust_target: x86_64-unknown-linux-gnu
+            musl: false
+            min_glibc: "2.35"
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64-musl
+            rust_target: aarch64-unknown-linux-musl
+            musl: true
+            min_glibc: ""
           - runner: macos-14
-            asset_os: darwin
-            asset_arch: arm64
+            platform: darwin-arm64
+            rust_target: aarch64-apple-darwin
+            musl: false
+            min_glibc: ""
+          - runner: macos-14
+            platform: darwin-x86_64
+            rust_target: x86_64-apple-darwin
+            musl: false
+            min_glibc: ""
+          - runner: windows-latest
+            platform: windows-x86_64
+            rust_target: x86_64-pc-windows-msvc
+            musl: false
+            min_glibc: ""
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
+      - name: Install Rust target and native packaging tools
         run: |
+          set -euo pipefail
           rustup toolchain install stable --profile minimal
           rustup default stable
+          rustup target add "${{ matrix.rust_target }}"
           rustc --version
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            sudo apt-get update -qq
+            pkgs=(zstd)
+            if [[ "${{ matrix.musl }}" == "true" ]]; then
+              pkgs+=(musl-tools)
+            fi
+            sudo apt-get install -y -qq "${pkgs[@]}"
+          elif [[ "${RUNNER_OS}" == "macOS" ]]; then
+            brew list zstd >/dev/null 2>&1 || brew install zstd
+          fi
 
-      - name: Build the native binaries
-        run: make build-native
+      - name: Build LTO multicall distribution binaries
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile dist --target "${{ matrix.rust_target }}" \
+            -p tofu-cli --bin tofu \
+            -p tofu-db --bin tofu-db \
+            -p tofu-sql-authority --bin tofu-sql-authority \
+            -p tofu-server --bin tofu-server \
+            -p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
+            -p tofu-node --bin tofu-node
 
       - uses: actions/setup-node@v4
         with:
@@ -51,8 +110,8 @@ jobs:
           npm ci
           npm run build:frontend
 
-      - name: Stage the runtime bundle
-        id: stage
+      - name: Package platform bundle and metadata fragment
+        id: pack
         run: |
           set -euo pipefail
           version="$(tr -d '[:space:]' < VERSION)"
@@ -61,36 +120,154 @@ jobs:
             echo "tag ${GITHUB_REF_NAME} does not match VERSION ${version}" >&2
             exit 1
           fi
-          asset="tofu-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.tar.gz"
-          rm -rf dist
-          scripts/stage_native_bundle.sh dist/runtime "${version}"
-          tar -C dist/runtime -czf "dist/${asset}" .
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist && sha256sum "${asset}" > "${asset}.sha256")
-          else
-            (cd dist && shasum -a 256 "${asset}" > "${asset}.sha256")
+          rm -rf dist/out
+          args=(
+            bundle
+            --platform "${{ matrix.platform }}"
+            --version "${version}"
+            --out dist/out
+            --bin-dir "target/${{ matrix.rust_target }}/dist"
+          )
+          if [[ -n "${{ matrix.min_glibc }}" ]]; then
+            args+=(--min-glibc "${{ matrix.min_glibc }}")
           fi
-          echo "asset=${asset}" >> "${GITHUB_OUTPUT}"
+          bash scripts/package_release.sh "${args[@]}"
+          # Legacy alias archive for older installers expecting tofu-<os>-<arch>.tar.gz.
+          case "${{ matrix.platform }}" in
+            linux-x86_64-musl)
+              cp "dist/out/tofu-${version}-linux-x86_64-musl.tar.gz" "dist/out/tofu-linux-x86_64.tar.gz"
+              (cd dist/out && sha256sum tofu-linux-x86_64.tar.gz > tofu-linux-x86_64.tar.gz.sha256)
+              ;;
+            darwin-arm64)
+              cp "dist/out/tofu-${version}-darwin-arm64.tar.gz" "dist/out/tofu-darwin-arm64.tar.gz"
+              (cd dist/out && shasum -a 256 tofu-darwin-arm64.tar.gz > tofu-darwin-arm64.tar.gz.sha256)
+              ;;
+          esac
+          # Carry the linux-x86_64-musl `tofu` binary for signing the unified manifest in publish.
+          if [[ "${{ matrix.platform }}" == "linux-x86_64-musl" ]]; then
+            cp "target/${{ matrix.rust_target }}/dist/tofu" dist/out/tofu-signer
+            chmod 0755 dist/out/tofu-signer
+          fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset_os }}-${{ matrix.asset_arch }}
-          path: |
-            dist/${{ steps.stage.outputs.asset }}
-            dist/${{ steps.stage.outputs.asset }}.sha256
+          name: release-${{ matrix.platform }}
+          path: dist/out/*
 
-      - name: Publish the release asset
+  publish:
+    needs: bundle
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/collected
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Assemble, sign manifest, and render package manager descriptors
+        id: manifest
+        env:
+          SIGNING_SECRET: ${{ secrets.TOFU_RELEASE_SIGNING_SECRET }}
+          CDN_BASE_URL: ${{ vars.TOFU_CDN_BASE_URL }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="v${version}"
+          channel="${{ inputs.channel || 'stable' }}"
+          rollout="${{ inputs.rollout_percent || '100' }}"
+          manifest_name="release-manifest.json"
+          if [[ "$channel" == "beta" ]]; then
+            manifest_name="release-manifest-beta.json"
+          elif [[ "$channel" == "nightly" ]]; then
+            manifest_name="release-manifest-nightly.json"
+          fi
+
+          args=(
+            manifest
+            --version "${version}"
+            --tag "${tag}"
+            --channel "${channel}"
+            --rollout "${rollout}"
+            --in-dir dist/collected
+            --out "dist/collected/${manifest_name}"
+          )
+          if [[ -n "${CDN_BASE_URL:-}" ]]; then
+            args+=(--mirror "${CDN_BASE_URL%/}/${tag}")
+          fi
+          args+=(--mirror "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}")
+
+          secret_tmp=""
+          if [[ -n "${SIGNING_SECRET:-}" ]]; then
+            secret_tmp="$(mktemp)"
+            chmod 0600 "$secret_tmp"
+            printf '%s' "$SIGNING_SECRET" > "$secret_tmp"
+            chmod 0755 dist/collected/tofu-signer
+            args+=(--sign-secret "$secret_tmp" --tofu-bin dist/collected/tofu-signer)
+          fi
+
+          bash scripts/package_release.sh "${args[@]}"
+          [[ -z "$secret_tmp" ]] || rm -f "$secret_tmp"
+
+          if [[ -f "dist/collected/${manifest_name}.sig" && -x dist/collected/tofu-signer ]]; then
+            dist/collected/tofu-signer update verify \
+              --manifest "dist/collected/${manifest_name}" \
+              --signature "dist/collected/${manifest_name}.sig"
+          fi
+
+          bash scripts/gen_package_manifests.sh \
+            "dist/collected/${manifest_name}" \
+            dist/collected/packaging
+
+          rm -f dist/collected/tofu-signer dist/collected/platform-*.json dist/collected/component-*.json
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "manifest_name=${manifest_name}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-complete
+          path: dist/collected/**
+
+      - name: Publish to GitHub Release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="${{ steps.stage.outputs.version }}"
-          tag="v${version}"
-          asset="${{ steps.stage.outputs.asset }}"
+          tag="${{ steps.manifest.outputs.tag }}"
+          version="${{ steps.manifest.outputs.version }}"
           if ! gh release view "${tag}" >/dev/null 2>&1; then
             gh release create "${tag}" --title "Tofu ${version}" \
-              --notes "Native Tofu ${version} runtime bundles; the installer selects this platform's archive or falls back to a source build." || true
+              --notes "Native Tofu ${version} signed multicall runtime bundles (.tar.zst / .tar.gz / .zip) + frontend delta archive + release-manifest.json." || true
           fi
-          gh release upload "${tag}" "dist/${asset}" "dist/${asset}.sha256" --clobber
+          find dist/collected -maxdepth 1 -type f -print0 | xargs -0 gh release upload "${tag}" --clobber
+
+      - name: Sync release assets to CDN mirror (Cloudflare R2 / S3)
+        if: github.ref_type == 'tag' && env.R2_BUCKET != ''
+        env:
+          R2_BUCKET: ${{ vars.TOFU_R2_BUCKET }}
+          R2_ENDPOINT: ${{ vars.TOFU_R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.TOFU_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TOFU_R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.manifest.outputs.tag }}"
+          manifest_name="${{ steps.manifest.outputs.manifest_name }}"
+          aws s3 sync dist/collected "s3://${R2_BUCKET}/${tag}/" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --exclude "packaging/*"
+          aws s3 cp "dist/collected/${manifest_name}" "s3://${R2_BUCKET}/latest/download/${manifest_name}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --cache-control "max-age=60"
+          if [[ -f "dist/collected/${manifest_name}.sig" ]]; then
+            aws s3 cp "dist/collected/${manifest_name}.sig" "s3://${R2_BUCKET}/latest/download/${manifest_name}.sig" \
+              --endpoint-url "${R2_ENDPOINT}" \
+              --cache-control "max-age=60"
+          fi

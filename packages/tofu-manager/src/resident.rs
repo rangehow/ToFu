@@ -284,6 +284,8 @@ pub fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBu
             .ok_or_else(|| format!("TOFU_SQL_AUTHORITY_BIN is not an executable file: {raw}"));
     }
     let local = [
+        project.join("current/bin").join(name),
+        project.join("bin").join(name),
         project.join("target/release").join(name),
         project.join("target/debug").join(name),
     ];
@@ -327,6 +329,8 @@ pub fn resolve_execution_runtime(
     }
 
     for candidate in [
+        project.join("current/bin/tofu-engine"),
+        project.join("bin/tofu-engine"),
         project.join("target/release/tofu-engine"),
         project.join("target/debug/tofu-engine"),
     ] {

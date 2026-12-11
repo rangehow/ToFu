@@ -1,88 +1,191 @@
 #!/usr/bin/env bash
-# Stage one native Tofu runtime tree: the shared layout for server releases
-# and the desktop bundle. Callers add packaging metadata (desktop entry, icons,
-# installers) on top; the application payload stays identical.
+# Stage one lean native Tofu runtime tree: the shared payload for remote
+# release archives (`tofu-<ver>-<platform>.tar.{zst,gz}`) and desktop bundles.
 #
-# Usage: scripts/stage_native_bundle.sh <stage-dir> <version>
+# Key design choices:
+# - Never dumps repository Rust/TypeScript source trees or stale Vite builds.
+# - Uses multicall hardlinks: `tofu-engine`, `tofu-mcp-host`, and
+#   `tofu-project-cli` hardlink to `tofu-server`; `tofu-manager` hardlinks to
+#   `tofu`, cutting duplicate binary weight by ~90 MiB uncompressed while
+#   preserving exact `argv[0]` dispatch and `canonicalize()` identity.
+# - Prunes `static/vite/` to ONLY the files referenced in `static/vite/manifest.json`.
+# - Maintains `target/release/` compatibility links to `bin/` so desktop
+#   launchers and legacy invocations resolve seamlessly.
 #
-# The working tree must already contain the built frontend and every release
-# binary. Generated frontend bytes are copied from the working tree; sources
-# come from the exact Git commit, so the archive has no uncommitted changes.
-# Under Git Bash/MSYS/Cygwin the native binaries carry the `.exe` suffix.
+# Usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] <stage-dir> <version>
 set -euo pipefail
 
-if [[ "$#" -ne 2 ]]; then
-  echo "usage: scripts/stage_native_bundle.sh <stage-dir> <version>" >&2
+PROFILE="release"
+BIN_DIR=""
+POSITIONAL=()
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --profile)
+      PROFILE="${2:?--profile requires release or dist}"
+      shift 2
+      ;;
+    --bin-dir)
+      BIN_DIR="${2:?--bin-dir requires a directory}"
+      shift 2
+      ;;
+    -h|--help)
+      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ "${#POSITIONAL[@]}" -ne 2 ]]; then
+  echo "usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] <stage-dir> <version>" >&2
   exit 2
 fi
 
-STAGE="$1"
-VERSION="$2"
+STAGE="${POSITIONAL[0]}"
+VERSION="${POSITIONAL[1]}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 [[ -n "$VERSION" ]] || { echo "version is required" >&2; exit 2; }
 
-# Native Windows toolchains emit `.exe` next to the same crate name. Select the
-# real source and destination names here so the staged tree stays platform
-# native instead of shipping extensionless PE binaries.
+if [[ -z "$BIN_DIR" ]]; then
+  if [[ -d "$ROOT/target/$PROFILE" ]]; then
+    BIN_DIR="$ROOT/target/$PROFILE"
+  elif [[ -d "$ROOT/target/dist" ]]; then
+    BIN_DIR="$ROOT/target/dist"
+  else
+    BIN_DIR="$ROOT/target/release"
+  fi
+fi
+
 EXE_SUFFIX=""
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=".exe" ;;
 esac
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE"
+mkdir -p "$STAGE/bin" "$STAGE/target/release" "$STAGE/contracts" "$STAGE/static/vite"
 
-# Application sources and static defaults at the build commit.
-git archive --format=tar HEAD | tar -x -C "$STAGE"
+# Copy lean runtime assets only (no Rust sources, tests, or frontend/src).
+for file in index.html LICENSE; do
+  [[ -f "$file" ]] && cp -a "$file" "$STAGE/"
+done
+for contract in \
+  contracts/storage_v2.json \
+  contracts/native_storage_connection_v2.json \
+  contracts/tofudb_ir_v1.json \
+  contracts/release_signing_public_v1.json; do
+  if [[ -f "$contract" ]]; then
+    cp -a "$contract" "$STAGE/$contract"
+  fi
+done
+if [[ -d "browser_extension" ]]; then
+  cp -a "browser_extension" "$STAGE/"
+fi
 
-# The validated Vite graph and composed sources are build outputs, not commit
-# content. Replace their archived copies with the exact bytes just built.
-for path in frontend scripts static; do
-  [[ -d "$path" ]] || { echo "missing build input: $path" >&2; exit 1; }
-  rm -rf "${STAGE:?}/$path"
-  cp -a "$path" "$STAGE/"
+# Copy static/ excluding stale retained Vite assets and old hashed CSS bundles.
+[[ -d "static" && -f "static/vite/manifest.json" ]] || {
+  echo "missing built frontend under static/vite/manifest.json" >&2
+  exit 1
+}
+for entry in static/*; do
+  base="$(basename "$entry")"
+  case "$base" in
+    vite|.vite-build-*|styles-*.css) continue ;;
+    *) cp -a "$entry" "$STAGE/static/" ;;
+  esac
 done
-for file in package.json package-lock.json tsconfig.json vite.config.mjs; do
-  [[ -f "$file" ]] || { echo "missing build input: $file" >&2; exit 1; }
-  cp -a "$file" "$STAGE/"
-done
+cp -a "static/vite/manifest.json" "$STAGE/static/vite/manifest.json"
+
+# Copy ONLY the exact assets referenced in static/vite/manifest.json.
+if command -v node >/dev/null 2>&1; then
+  node - "$ROOT/static/vite" "$STAGE/static/vite" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [srcRoot, dstRoot] = process.argv.slice(2);
+const manifest = JSON.parse(fs.readFileSync(path.join(srcRoot, "manifest.json"), "utf8"));
+const files = new Set();
+for (const entry of Object.values(manifest)) {
+  if (!entry || typeof entry !== "object") continue;
+  if (typeof entry.file === "string") files.add(entry.file);
+  for (const field of ["css", "assets"]) {
+    if (Array.isArray(entry[field])) {
+      for (const item of entry[field]) {
+        if (typeof item === "string") files.add(item);
+      }
+    }
+  }
+}
+for (const rel of files) {
+  if (!rel.startsWith("assets/") || rel.includes("..") || rel.includes("\\")) {
+    throw new Error(`unsafe vite asset path: ${rel}`);
+  }
+  const src = path.join(srcRoot, rel);
+  const dst = path.join(dstRoot, rel);
+  if (!fs.existsSync(src)) {
+    throw new Error(`missing vite asset: ${rel}`);
+  }
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.copyFileSync(src, dst);
+}
+NODE
+else
+  # Fallback when Node is unavailable: copy static/vite/assets directly.
+  [[ -d "static/vite/assets" ]] && cp -a "static/vite/assets" "$STAGE/static/vite/"
+fi
 
 strip_debug() {
   local file="$1"
-  # Windows packaging keeps the linker output as produced: the Git Bash
-  # `strip` is not the Rust toolchain's strip and PE rewriting is not part of
-  # the supported native path.
   [[ -z "$EXE_SUFFIX" ]] || return 0
   command -v strip >/dev/null 2>&1 || return 0
-  # GNU strip accepts --strip-debug; BSD strip (macOS) uses -S.
   strip --strip-debug "$file" 2>/dev/null || strip -S "$file" 2>/dev/null || true
 }
 
-copy_bin() {
-  local source="${1}${EXE_SUFFIX}"
-  local destination="${2:-$1}${EXE_SUFFIX}"
+stage_binary() {
+  local name="$1"
+  local src="${BIN_DIR}/${name}${EXE_SUFFIX}"
+  local dst="${STAGE}/bin/${name}${EXE_SUFFIX}"
   if [[ -n "$EXE_SUFFIX" ]]; then
-    [[ -f "$source" ]] || { echo "missing executable: $source" >&2; exit 1; }
+    [[ -f "$src" ]] || { echo "missing executable: $src" >&2; exit 1; }
   else
-    [[ -x "$source" ]] || { echo "missing executable: $source" >&2; exit 1; }
+    [[ -x "$src" ]] || { echo "missing executable: $src" >&2; exit 1; }
   fi
-  mkdir -p "$(dirname -- "$STAGE/$destination")"
-  cp "$source" "$STAGE/$destination"
-  strip_debug "$STAGE/$destination"
+  cp "$src" "$dst"
+  strip_debug "$dst"
+  [[ -n "$EXE_SUFFIX" ]] || chmod 0755 "$dst"
+  ln -f "$dst" "${STAGE}/target/release/${name}${EXE_SUFFIX}" 2>/dev/null \
+    || cp "$dst" "${STAGE}/target/release/${name}${EXE_SUFFIX}"
 }
 
-copy_bin target/release/tofu
-copy_bin target/release/tofu-manager
-copy_bin target/release/tofu-db
-copy_bin target/release/tofu-sql-authority
-copy_bin target/release/tofu-engine
-copy_bin target/release/tofu-server
-copy_bin target/release/tofu-mcp-host
-copy_bin target/release/tofu-project-cli
-copy_bin target/release/tofu-overleaf-mcp
-copy_bin target/release/tofu-node
+stage_multicall_alias() {
+  local alias_name="$1"
+  local target_name="$2"
+  local target="${STAGE}/bin/${target_name}${EXE_SUFFIX}"
+  local dst="${STAGE}/bin/${alias_name}${EXE_SUFFIX}"
+  # Prefer hardlink so argv[0] and fs::canonicalize() preserve alias_name at 0 extra bytes.
+  ln -f "$target" "$dst" 2>/dev/null || cp "$target" "$dst"
+  ln -f "$dst" "${STAGE}/target/release/${alias_name}${EXE_SUFFIX}" 2>/dev/null \
+    || cp "$dst" "${STAGE}/target/release/${alias_name}${EXE_SUFFIX}"
+}
+
+# Primary binaries (zero duplicate linking across multicall roles).
+stage_binary tofu
+stage_binary tofu-server
+stage_binary tofu-db
+stage_binary tofu-sql-authority
+stage_binary tofu-overleaf-mcp
+stage_binary tofu-node
+
+# Multicall aliases: hardlinked to tofu-server / tofu (0 extra archive bytes!).
+stage_multicall_alias tofu-manager tofu
+stage_multicall_alias tofu-engine tofu-server
+stage_multicall_alias tofu-mcp-host tofu-server
+stage_multicall_alias tofu-project-cli tofu-server
 
 printf '%s\n' "$VERSION" > "$STAGE/VERSION"
-echo "staged native bundle: $STAGE (Tofu $VERSION)"
+touch "$STAGE/.tofu-prebuilt"
+
+echo "staged lean native bundle: $STAGE (Tofu $VERSION, multicall enabled)"

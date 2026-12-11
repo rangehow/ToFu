@@ -119,7 +119,11 @@ case "$(uname -s)" in
 </plist>
 PLIST
     if command -v codesign >/dev/null 2>&1; then
-      codesign --force --deep --sign - "$APP"
+      if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+        codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
+      else
+        codesign --force --deep --sign - "$APP"
+      fi
     fi
     if command -v hdiutil >/dev/null 2>&1; then
       DMG_ROOT="$OUT/desktop/dmg"
@@ -130,6 +134,17 @@ PLIST
       DMG="$OUT/Tofu-${VERSION}-macos-${ARCH}.dmg"
       rm -f "$DMG"
       hdiutil create -volname Tofu -srcfolder "$DMG_ROOT" -ov -format UDZO "$DMG" >/dev/null
+      if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]] && command -v codesign >/dev/null 2>&1; then
+        codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
+      fi
+      if [[ -n "${APPLE_NOTARY_APPLE_ID:-}" && -n "${APPLE_NOTARY_TEAM_ID:-}" && -n "${APPLE_NOTARY_APP_PASSWORD:-}" ]] && command -v xcrun >/dev/null 2>&1; then
+        xcrun notarytool submit "$DMG" \
+          --apple-id "$APPLE_NOTARY_APPLE_ID" \
+          --team-id "$APPLE_NOTARY_TEAM_ID" \
+          --password "$APPLE_NOTARY_APP_PASSWORD" \
+          --wait
+        xcrun stapler staple "$DMG"
+      fi
       (cd "$OUT" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
       echo "built: $DMG"
     else

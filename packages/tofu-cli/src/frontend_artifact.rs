@@ -70,9 +70,11 @@ fn load(root: &Path) -> Result<Authoring, String> {
 
 /// Validate the live graph and, when requested, that it matches the current
 /// authoring inputs. `require_fresh` is the lifecycle rule; runtime recovery
-/// may accept a complete published graph whose sources moved on.
+/// may accept a complete published graph whose sources moved on. Packaged
+/// release bundles ship only the built `static/vite/` graph without authoring
+/// sources (`frontend/authoring-inputs.json` absent), in which case every
+/// entry and asset referenced by `manifest.json` is still validated strictly.
 pub fn validate(root: &Path, require_fresh: bool) -> Result<(), String> {
-    let authoring = load(root)?;
     let live = root.join(LIVE_DIR);
     let manifest_path = live.join("manifest.json");
     let manifest: Value = serde_json::from_str(
@@ -83,7 +85,20 @@ pub fn validate(root: &Path, require_fresh: bool) -> Result<(), String> {
     let rows = manifest
         .as_object()
         .ok_or_else(|| "Vite manifest root must be an object".to_owned())?;
+    if rows.is_empty() {
+        return Err("Vite manifest has no entries".to_owned());
+    }
 
+    let authoring_exists = root.join(INPUTS_RELATIVE).is_file();
+    if !authoring_exists {
+        let mut seen = BTreeSet::new();
+        for key in rows.keys() {
+            visit(rows, key, &live, &mut seen)?;
+        }
+        return Ok(());
+    }
+
+    let authoring = load(root)?;
     let mut seen = BTreeSet::new();
     for entry in &authoring.required_entries {
         let row = rows

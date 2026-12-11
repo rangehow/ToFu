@@ -23,7 +23,7 @@ CARGO ?= cargo
 TOFU ?= $(CARGO) run --quiet --locked -p tofu-cli --bin tofu --
 RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 
-.PHONY: help status deploy deploy-frontend build-native desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
+.PHONY: help status deploy deploy-frontend build-native build-dist desktop-bundle check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -48,6 +48,15 @@ build-native: ## Build all production Rust binaries into unified target/release/
 		-p tofu-server --bin tofu-server \
 		-p tofu-mcp --bin tofu-mcp-host \
 		-p tofu-project --bin tofu-project-cli \
+		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
+		-p tofu-node --bin tofu-node
+
+build-dist: ## Build LTO-optimized multicall distribution binaries into target/dist/
+	$(CARGO) build --locked --profile dist \
+		-p tofu-cli --bin tofu \
+		-p tofu-db --bin tofu-db \
+		-p tofu-sql-authority --bin tofu-sql-authority \
+		-p tofu-server --bin tofu-server \
 		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
 		-p tofu-node --bin tofu-node
 

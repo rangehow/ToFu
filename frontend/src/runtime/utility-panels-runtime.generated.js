@@ -614,6 +614,10 @@ function _replayUpdateStageState() {
   });
 }
 
+function reloadAfterFrontendUpdate() {
+  window.location.reload();
+}
+
 /** Kick off the update. The backend runs it in a background thread and
  *  streams stage progress over the 'update' push channel; we render a live
  *  stepper and act on the terminal 'done' frame. This keeps the modal
@@ -737,6 +741,30 @@ function _onUpdateDone(r) {
         'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
         '<polyline points="20 6 9 17 4 12"/></svg></span><span>' +
         escapeHtml(t('update.upToDate').replace(/^✅\s*/, '')) + '</span></div>';
+    }
+    return;
+  }
+
+  // Fast-path UI-only delta update: static assets already flipped atomically
+  // in the active release slot, so reloading the browser applies it immediately
+  // without restarting the server process.
+  if (r.hot_reloaded && !r.needs_restart) {
+    _updateDoneResult = null;
+    if (area) {
+      area.innerHTML =
+        '<div class="upd-badge ok"><span class="upd-badge-icon">' +
+        '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+        'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
+        '<polyline points="20 6 9 17 4 12"/></svg></span><span>' +
+        escapeHtml(t('update.pulled').replace('%s', 'v' + (r.new_version || ''))) +
+        '</span></div>' +
+        '<button class="upd-apply-btn" id="updateReloadPageBtn" data-tofu-action="reloadAfterFrontendUpdate()">' +
+        escapeHtml(t('update.retry')) + '</button>';
+    }
+    if (!_updateModalOpen()) {
+      showToast('✅', t('update.bgDoneTitle').replace('%s', 'v' + (r.new_version || '')),
+        r.detail || t('update.bgDoneBody'), 15000,
+        { onClick: function () { reloadAfterFrontendUpdate(); } });
     }
     return;
   }
@@ -2553,6 +2581,7 @@ runtimeScope._viewTimerLog = _viewTimerLog;
 runtimeScope.applyUpdate = applyUpdate;
 runtimeScope.closeUpdateModal = closeUpdateModal;
 runtimeScope.openUpdateDialog = openUpdateDialog;
+runtimeScope.reloadAfterFrontendUpdate = reloadAfterFrontendUpdate;
 runtimeScope.restartServer = restartServer;
 runtimeScope.shutdownServer = shutdownServer;
 runtimeScope.toggleTimerPanel = toggleTimerPanel;

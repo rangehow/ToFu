@@ -96,9 +96,9 @@ papers and media libraries, scheduling, and operational controls.
 
 | Platform | Start |
 |---|---|
-| Windows | Download `Tofu-Setup-*-win64.exe` from the [latest release](https://github.com/rangehow/ToFu/releases/latest). |
-| macOS | Download `Tofu-<ver>-macos-arm64.dmg` or `Tofu-<ver>-macos-x86_64.dmg` from the [latest release](https://github.com/rangehow/ToFu/releases/latest). |
-| Linux | Run `bash install.sh` in a source checkout. |
+| Linux / macOS (one-liner) | `curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh \| bash` (signed atomic slot install; update anytime with `tofu update`). |
+| Windows (PowerShell one-liner) | `irm https://raw.githubusercontent.com/rangehow/ToFu/main/install.ps1 \| iex` or download the portable ZIP from the [latest release](https://github.com/rangehow/ToFu/releases/latest). |
+| macOS Desktop | Download `Tofu-<ver>-macos-arm64.dmg` or `Tofu-<ver>-macos-x86_64.dmg` from the [latest release](https://github.com/rangehow/ToFu/releases/latest). |
 | Android | Install [tofu-android.apk](https://github.com/rangehow/tofu-android/releases/latest/download/tofu-android.apk). |
 | Source / full Docker | `git clone https://github.com/rangehow/ToFu.git && cd ToFu && docker compose up -d` |
 

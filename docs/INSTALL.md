@@ -18,6 +18,54 @@ New machine (Linux / macOS):
 curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh | bash
 ```
 
+New machine (Windows PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/rangehow/ToFu/main/install.ps1 | iex
+```
+
+Upgrading or rolling back an installed release slot:
+
+```bash
+tofu update              # check, verify Ed25519 + SHA-256, stage, switch, verify health (auto-rollback on failure)
+tofu update check        # inspect strategy (frontend_only delta vs full_release), download size, signature key
+tofu update stage        # download & preflight in the background without restarting
+tofu update rollback     # atomically switch back to the previous known-good slot
+tofu update status       # show active/previous/staged slot versions and rollback history
+```
+
+### Signed remote releases, multicall bundles, and atomic versioned slots
+
+- **Problem:** In-place tarball overwrites and Git-only in-app updates forced
+  users to compile Rust/Node locally, shipped duplicate static binaries plus
+  source trees (~400+ MiB), and risked half-extracted installs or unrecoverable
+  upgrades when a release failed to start.
+- **Decision:** Packaged releases publish lean multicall runtime archives
+  (`scripts/stage_native_bundle.sh` + `scripts/package_release.sh`: `tofu-engine`,
+  `tofu-mcp-host`, and `tofu-project-cli` hardlinked to `tofu-server`,
+  `tofu-manager` hardlinked to `tofu`, `--profile dist` LTO, `zstd` primary +
+  `gzip` fallback, manifest-pruned `static/vite/`, zero source trees) described
+  by an Ed25519-signed `release-manifest.json`
+  (`contracts/release_manifest_v1.schema.json`, verified offline against
+  `contracts/release_signing_public_v1.json`). Installations use immutable
+  versioned slots under `<dir>/releases/<version>/` with atomic `current` /
+  `previous` links and persistent `data/` isolation. Frontend-only releases take
+  a delta fast path (`tofu-frontend-<ver>.tar.zst`) that hardlinks unchanged
+  binaries and hot-swaps `static/` with zero server restart; full releases take
+  an automatic pre-upgrade `data/tofudb-authority` backup when `tofu-db` changes,
+  run a `tofu --version` ABI preflight before activation, and automatically roll
+  back to `previous` if post-restart health verification fails.
+- **Alternatives considered:** In-place binary overwrite (rejected: unsafe under
+  crash/file locks and lacks rollback); bundling `tofu-db` into `tofu-server`
+  (rejected: violates the workspace dependency boundary keeping `tofu-db`
+  independent of clients); requiring GitHub API only (rejected: rate limits and
+  slow regions — manifests carry ordered multi-mirror lists with CDN primary and
+  GitHub Releases fallback).
+
+Package manager descriptors (`deploy/packaging/homebrew/tofu.rb.tmpl`,
+`deploy/packaging/scoop/tofu.json.tmpl`, `deploy/packaging/npm/`) are generated
+from the same `release-manifest.json` via `scripts/gen_package_manifests.sh`.
+
 From a checkout:
 
 ```bash

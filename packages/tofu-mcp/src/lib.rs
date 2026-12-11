@@ -16,6 +16,7 @@ pub mod connector_guidance;
 pub mod errors;
 pub mod health_probe;
 pub mod host;
+pub mod host_cli;
 pub mod launcher;
 #[cfg(feature = "native-network")]
 mod managed_colab;

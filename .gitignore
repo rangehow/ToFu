@@ -109,6 +109,8 @@
 /scripts/*
 !/scripts/build_desktop_bundle.sh
 !/scripts/stage_native_bundle.sh
+!/scripts/package_release.sh
+!/scripts/gen_package_manifests.sh
 !/scripts/i18n_html_templates.mjs
 !/scripts/release_server.sh
 !/scripts/deploy_local.sh

@@ -51,7 +51,23 @@ impl Options {
     }
 }
 
+fn is_packaged_release(path: &Path) -> bool {
+    let has_marker = path.join("release-slot.json").is_file()
+        || path.join(".tofu-release-state.json").is_file()
+        || path.join("current/release-slot.json").is_file()
+        || path.join(".tofu-prebuilt").is_file();
+    let has_runtime = (path.join("VERSION").is_file() || path.join("current/VERSION").is_file())
+        && (path.join("static/vite/manifest.json").is_file()
+            || path.join("current/static/vite/manifest.json").is_file())
+        && (path.join("contracts/storage_v2.json").is_file()
+            || path.join("current/contracts/storage_v2.json").is_file());
+    has_marker && has_runtime
+}
+
 fn validate_checkout(path: &Path) -> Result<(), String> {
+    if is_packaged_release(path) {
+        return Ok(());
+    }
     for marker in [
         "Cargo.lock",
         "packages/tofu-cli/Cargo.toml",

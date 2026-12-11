@@ -867,7 +867,18 @@ pub fn render_rust(contract: &Value, routes: &[RouteRegistration]) -> Result<Str
         ]
         .map(String::from),
     );
-    for route in routes {
+    let mut ordered_routes: Vec<&RouteRegistration> = routes.iter().collect();
+    ordered_routes.sort_by_key(|route| {
+        (
+            route.rule,
+            route.method,
+            match route.transport {
+                tofu_contracts::generated_api_v1::Transport::Http => "http",
+                tofu_contracts::generated_api_v1::Transport::Websocket => "websocket",
+            },
+        )
+    });
+    for route in ordered_routes {
         lines.extend([
             "    Operation {".to_string(),
             format!("        method: {},", rust_string(route.method)),

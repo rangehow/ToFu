@@ -3437,6 +3437,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3470,8 +3471,10 @@ dependencies = [
  "tofu-tasks",
  "tofu-turn-lifecycle",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "url",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

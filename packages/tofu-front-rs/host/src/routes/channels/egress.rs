@@ -8,9 +8,12 @@
 //! in-memory `tofu-egress` fallback listener and reconnects through it.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,9 +22,12 @@ use futures_util::StreamExt;
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, StatusCode};
 use ring::rand::{SecureRandom, SystemRandom};
+use rustls::pki_types::ServerName;
 use sha1::{Digest as _, Sha1};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::WebSocketStream;
 use url::Url;
@@ -37,9 +43,66 @@ const HEAL_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_CONNECT_HEADER_BYTES: usize = 64 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// Upgraded WebSocket stream backed by `reqwest` (rustls TLS + HTTP CONNECT /
-/// SOCKS5h proxy tunneling) and `tokio-tungstenite` framing.
-pub type ChannelWebSocket = WebSocketStream<reqwest::Upgraded>;
+/// Underlying transport stream for channel WebSockets:
+/// - `Plain` / `Tls`: raw TCP or HTTP CONNECT tunnel upgraded directly via
+///   `tokio-tungstenite`, preserving exact RFC 6455 Title-Case header casing
+///   (`Sec-WebSocket-Key`, `Sec-WebSocket-Version`) required by strict gateways
+///   such as Tencent's `Wwebsvr` (`openws.work.weixin.qq.com`).
+/// - `Upgraded`: `reqwest`-upgraded fallback used for SOCKS5h proxies.
+pub enum ChannelWsStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Upgraded(reqwest::Upgraded),
+}
+
+impl AsyncRead for ChannelWsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            Self::Upgraded(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ChannelWsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            Self::Upgraded(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            Self::Upgraded(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            Self::Upgraded(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Upgraded WebSocket stream backed by direct/HTTP-CONNECT `tokio-tungstenite`
+/// (with `rustls` TLS and exact Title-Case RFC 6455 headers) or `reqwest` for
+/// SOCKS5h proxies.
+pub type ChannelWebSocket = WebSocketStream<ChannelWsStream>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EgressRoute {
@@ -753,7 +816,102 @@ fn generate_websocket_key() -> String {
     BASE64.encode(nonce)
 }
 
-async fn connect_websocket_once(
+fn ws_tls_connector() -> Result<TlsConnector, EgressError> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    let cfg = CONFIG.get_or_init(|| {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| format!("failed configuring TLS versions: {err}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        // WebSocket HTTP/1.1 Upgrade requires HTTP/1.1 ALPN.
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Arc::new(config))
+    });
+    match cfg {
+        Ok(arc) => Ok(TlsConnector::from(Arc::clone(arc))),
+        Err(err) => Err(EgressError::ConnectFailed(err.clone())),
+    }
+}
+
+fn to_ws_url(raw_url: &str) -> Result<Url, EgressError> {
+    let parsed = Url::parse(raw_url.trim())
+        .map_err(|err| EgressError::InvalidRequest(format!("Invalid URL {raw_url}: {err}")))?;
+    let mut ws_url = parsed.clone();
+    match parsed.scheme() {
+        "ws" | "wss" => Ok(ws_url),
+        "http" => {
+            ws_url
+                .set_scheme("ws")
+                .map_err(|_| EgressError::InvalidRequest(format!("Invalid http URL: {raw_url}")))?;
+            Ok(ws_url)
+        }
+        "https" => {
+            ws_url.set_scheme("wss").map_err(|_| {
+                EgressError::InvalidRequest(format!("Invalid https URL: {raw_url}"))
+            })?;
+            Ok(ws_url)
+        }
+        other => Err(EgressError::InvalidRequest(format!(
+            "Unsupported WebSocket scheme {other} in {raw_url}"
+        ))),
+    }
+}
+
+async fn connect_websocket_via_tungstenite(
+    tcp: TcpStream,
+    ws_url: &Url,
+    extra_headers: &[(String, String)],
+) -> Result<ChannelWebSocket, EgressError> {
+    let host = ws_url
+        .host_str()
+        .ok_or_else(|| EgressError::InvalidRequest("WebSocket URL missing host".to_owned()))?
+        .trim_matches(['[', ']']);
+
+    let stream = if ws_url.scheme() == "wss" {
+        let connector = ws_tls_connector()?;
+        let server_name = ServerName::try_from(host.to_owned()).map_err(|err| {
+            EgressError::InvalidRequest(format!("Invalid TLS server name {host}: {err}"))
+        })?;
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| format!("WebSocket TLS handshake timed out for {host}"))
+            .map_err(EgressError::ConnectFailed)?
+            .map_err(|err| {
+                EgressError::ConnectFailed(format!("WebSocket TLS handshake failed: {err}"))
+            })?;
+        ChannelWsStream::Tls(Box::new(tls))
+    } else {
+        ChannelWsStream::Plain(tcp)
+    };
+
+    let mut req = ws_url
+        .as_str()
+        .into_client_request()
+        .map_err(|err| EgressError::InvalidRequest(format!("Invalid WebSocket request: {err}")))?;
+    for (name, value) in extra_headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| EgressError::InvalidRequest(format!("Invalid header name: {name}")))?;
+        let header_value = HeaderValue::from_str(value)
+            .map_err(|_| EgressError::InvalidRequest(format!("Invalid header value for {name}")))?;
+        req.headers_mut().insert(header_name, header_value);
+    }
+
+    let (ws, _response) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio_tungstenite::client_async_with_config(req, stream, None),
+    )
+    .await
+    .map_err(|_| EgressError::ConnectFailed("WebSocket handshake timed out".to_owned()))?
+    .map_err(|err| EgressError::ConnectFailed(format!("WebSocket handshake failed: {err}")))?;
+    Ok(ws)
+}
+
+async fn connect_websocket_via_reqwest(
     route: &EgressRoute,
     http_url: &Url,
     extra_headers: &[(String, String)],
@@ -803,23 +961,77 @@ async fn connect_websocket_once(
         .await
         .map_err(|err| EgressError::ConnectFailed(format!("WebSocket upgrade failed: {err}")))?;
 
-    Ok(WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await)
+    Ok(
+        WebSocketStream::from_raw_socket(ChannelWsStream::Upgraded(upgraded), Role::Client, None)
+            .await,
+    )
+}
+
+async fn connect_websocket_once(
+    route: &EgressRoute,
+    ws_url: &Url,
+    http_url: &Url,
+    extra_headers: &[(String, String)],
+) -> Result<ChannelWebSocket, EgressError> {
+    let target_host = ws_url
+        .host_str()
+        .ok_or_else(|| EgressError::InvalidRequest("WebSocket URL missing host".to_owned()))?
+        .trim_matches(['[', ']']);
+    let target_port = ws_url
+        .port_or_known_default()
+        .unwrap_or(if ws_url.scheme() == "wss" { 443 } else { 80 });
+
+    match route {
+        EgressRoute::Direct => {
+            let addr = if target_host.contains(':') {
+                format!("[{target_host}]:{target_port}")
+            } else {
+                format!("{target_host}:{target_port}")
+            };
+            let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+                .await
+                .map_err(|_| {
+                    EgressError::ConnectFailed(format!("WebSocket TCP connect timed out ({addr})"))
+                })?
+                .map_err(|err| {
+                    EgressError::ConnectFailed(format!(
+                        "WebSocket TCP connect failed ({addr}): {err}"
+                    ))
+                })?;
+            connect_websocket_via_tungstenite(tcp, ws_url, extra_headers).await
+        }
+        EgressRoute::Proxy(proxy_raw) => {
+            let proxy_url = Url::parse(proxy_raw).map_err(|err| {
+                EgressError::InvalidRequest(format!("Invalid proxy URL {proxy_raw}: {err}"))
+            })?;
+            if matches!(proxy_url.scheme(), "http" | "https") {
+                let tcp =
+                    tunnel_http_connect(&proxy_url, target_host, target_port, CONNECT_TIMEOUT)
+                        .await
+                        .map_err(EgressError::ConnectFailed)?;
+                connect_websocket_via_tungstenite(tcp, ws_url, extra_headers).await
+            } else {
+                connect_websocket_via_reqwest(route, http_url, extra_headers).await
+            }
+        }
+    }
 }
 
 /// Open a routed `ws://` or `wss://` WebSocket connection with automatic
 /// proxy-tunneling (including authenticated HTTP CONNECT & `socks5h://`) and
 /// `mihomo_healer` `tofu-egress` fallback on connection setup failure.
 pub async fn connect_websocket(
-    ws_url: &str,
+    ws_url_raw: &str,
     config_dir: Option<&Path>,
     extra_headers: &[(String, String)],
 ) -> Result<ChannelWebSocket, EgressError> {
-    let http_url = to_http_url(ws_url)?;
+    let ws_url = to_ws_url(ws_url_raw)?;
+    let http_url = to_http_url(ws_url_raw)?;
     let candidates = resolve_route_candidates(&http_url, config_dir);
     let mut last_err: Option<EgressError> = None;
 
     for route in &candidates {
-        match connect_websocket_once(route, &http_url, extra_headers).await {
+        match connect_websocket_once(route, &ws_url, &http_url, extra_headers).await {
             Ok(ws) => return Ok(ws),
             Err(err @ EgressError::ConnectFailed(_)) => {
                 last_err = Some(err);
@@ -830,13 +1042,14 @@ pub async fn connect_websocket(
     }
 
     if let Some(healed_route) = try_heal_route(&http_url).await {
-        match connect_websocket_once(&healed_route, &http_url, extra_headers).await {
+        match connect_websocket_once(&healed_route, &ws_url, &http_url, extra_headers).await {
             Ok(ws) => return Ok(ws),
             Err(EgressError::ConnectFailed(detail))
                 if detail.to_ascii_lowercase().contains("connection refused") =>
             {
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                return connect_websocket_once(&healed_route, &http_url, extra_headers).await;
+                return connect_websocket_once(&healed_route, &ws_url, &http_url, extra_headers)
+                    .await;
             }
             Err(err) => return Err(err),
         }
@@ -1061,5 +1274,64 @@ mod tests {
         })
         .await
         .expect("connect_websocket test timed out");
+    }
+
+    #[tokio::test]
+    async fn connect_websocket_preserves_exact_title_case_sec_websocket_headers() {
+        // Strict gateways like Tencent Wwebsvr (`openws.work.weixin.qq.com`)
+        // reject lowercase `sec-websocket-key:` or `Sec-Websocket-Key:` with 404.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&tmp[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw);
+                assert!(
+                    head.contains("Sec-WebSocket-Key:"),
+                    "missing exact Title-Case Sec-WebSocket-Key header:\n{head}"
+                );
+                assert!(
+                    head.contains("Sec-WebSocket-Version: 13"),
+                    "missing exact Title-Case Sec-WebSocket-Version header:\n{head}"
+                );
+                let key = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Sec-WebSocket-Key:"))
+                    .unwrap()
+                    .trim();
+                let accept = websocket_accept_key(key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let mut ws = WebSocketStream::from_raw_socket(sock, Role::Server, None).await;
+                let msg = ws.next().await.unwrap().unwrap();
+                assert_eq!(msg.into_text().unwrap(), "wecom-ping");
+                ws.send(Message::Text("wecom-pong".into())).await.unwrap();
+                let _ = ws.close(None).await;
+            });
+
+            let mut client = connect_websocket(&format!("ws://127.0.0.1:{port}/"), None, &[])
+                .await
+                .unwrap();
+            client.send(Message::Text("wecom-ping".into())).await.unwrap();
+            let reply = client.next().await.unwrap().unwrap();
+            assert_eq!(reply.into_text().unwrap(), "wecom-pong");
+            let _ = client.close(None).await;
+            drop(client);
+            server.await.unwrap();
+        })
+        .await
+        .expect("title-case websocket header test timed out");
     }
 }

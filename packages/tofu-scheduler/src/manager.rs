@@ -1250,8 +1250,10 @@ mod tests {
     #[test]
     fn type_changes_require_schedulable_types_and_code_permission() {
         assert!(require_schedulable_type_change("prompt", "agent", false).is_ok());
+        assert!(require_schedulable_type_change("prompt", "command", false).is_err());
+        assert!(require_schedulable_type_change("prompt", "command", true).is_ok());
         assert!(require_schedulable_type_change("command", "python", false).is_err());
-        assert!(require_schedulable_type_change("command", "python", true).is_ok());
+        assert!(require_schedulable_type_change("command", "python", true).is_err());
         assert!(require_schedulable_type_change("project_wake", "prompt", true).is_err());
     }
 

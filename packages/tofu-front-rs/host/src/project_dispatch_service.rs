@@ -897,6 +897,19 @@ pub trait DispatchEffectPort: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Notify the active execution owner (`tofu-engine serve` or embedded
+    /// `NativeExecutionHost`) that a live steer was committed for `task_id`.
+    fn notify_steer(
+        &self,
+        _owner: i64,
+        _task_id: &str,
+        _command_id: &str,
+        _text: &str,
+        _author: Option<&Value>,
+    ) -> bool {
+        false
+    }
+
     fn abort_worker(
         &self,
         owner_user_id: i64,
@@ -919,6 +932,28 @@ pub struct EffectReport {
     pub wake: Option<String>,
     pub wake_target: Option<String>,
     pub errors: Vec<String>,
+    pub(crate) has_retryable_errors: bool,
+    pub(crate) retired_wake_fault: Option<String>,
+}
+
+/// Classify permanent `coordinator_wake` configuration/lifecycle errors that
+/// will never succeed on subsequent 15 s ticks so `replay_effects` retires them
+/// and surfaces an explicit fault instead of retrying infinitely.
+pub(crate) fn is_permanent_coordinator_wake_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("permanent:")
+        || lower.contains("no selected model")
+        || lower.contains("missing_model")
+        || lower.contains("model is required")
+        || lower.contains("no model configured")
+        || lower.contains("archived")
+        || lower.contains("does not admit new work")
+        || lower.contains("conversation not found")
+        || lower.contains("conversation_not_found")
+        || lower.contains("database_not_found")
+        || lower.contains("invalid owner")
+        || lower.contains("workspace path is not available")
+        || lower.contains("permission denied")
 }
 
 impl EffectReport {
@@ -1017,10 +1052,19 @@ pub async fn apply_transition_effects(
                 })
                 .await;
                 match joined {
-                    Ok(applied) => report = applied,
-                    Err(error) => report
-                        .errors
-                        .push(format!("dispatch effect worker task failed: {error}")),
+                    Ok(applied) => {
+                        if !applied.errors.is_empty() {
+                            report.has_retryable_errors = true;
+                        }
+                        report.aborted = applied.aborted;
+                        report.errors.extend(applied.errors);
+                    }
+                    Err(error) => {
+                        report.has_retryable_errors = true;
+                        report
+                            .errors
+                            .push(format!("dispatch effect worker task failed: {error}"));
+                    }
                 }
                 let mut started = BTreeSet::new();
                 let mut jobs = tokio::task::JoinSet::new();
@@ -1039,15 +1083,22 @@ pub async fn apply_transition_effects(
                 while let Some(result) = jobs.join_next().await {
                     match result {
                         Ok(Ok(key)) => report.spawned.push(key),
-                        Ok(Err(error)) => report.errors.push(error),
-                        Err(error) => report
-                            .errors
-                            .push(format!("dispatch spawn task failed: {error}")),
+                        Ok(Err(error)) => {
+                            report.has_retryable_errors = true;
+                            report.errors.push(error);
+                        }
+                        Err(error) => {
+                            report.has_retryable_errors = true;
+                            report
+                                .errors
+                                .push(format!("dispatch spawn task failed: {error}"));
+                        }
                     }
                 }
                 report.spawned.sort();
             }
             None => {
+                report.has_retryable_errors = true;
                 for command in &abort_commands {
                     report.errors.push(format!(
                         "dispatch_effect_port_unavailable: cannot abort worker {} for node {}",
@@ -1066,6 +1117,30 @@ pub async fn apply_transition_effects(
 
     if let Some(signal) = coordinator_wake {
         let reason = wake_reason(&signal);
+        if let Ok((_, _, head_state)) = read_head(routes, user_id, project_path).await {
+            if lifecycle_from_state(&head_state).ok().is_some_and(|lc| {
+                lc.state == tofu_project::project_lifecycle::ProjectFollowUp::Archived
+            }) {
+                let has_open_work = load_snapshot(routes, user_id, project_path)
+                    .await
+                    .ok()
+                    .is_some_and(|snapshot| {
+                        snapshot
+                            .active_nodes()
+                            .into_values()
+                            .any(|node| !node.state.is_terminal())
+                            || !live_redline_decisions(&snapshot, now_millis()).is_empty()
+                    });
+                if !has_open_work {
+                    let fault =
+                        format!("coordinator wake (retired): project '{project_path}' is archived");
+                    eprintln!("tofu-front-host: {fault}");
+                    report.retired_wake_fault = Some(fault.clone());
+                    report.errors.push(fault);
+                    return report;
+                }
+            }
+        }
         match crate::routes::projects::coordinator_conversation_id(routes, user_id, project_path)
             .await
         {
@@ -1083,6 +1158,7 @@ pub async fn apply_transition_effects(
                     "Project dispatch recorded {reason}. Read the committed topology board and act on its evidence."
                 );
                 let Some(port) = port else {
+                    report.has_retryable_errors = true;
                     report
                         .errors
                         .push("dispatch_effect_port_unavailable: coordinator wake".into());
@@ -1100,10 +1176,25 @@ pub async fn apply_transition_effects(
                         report.wake = Some(reason);
                         report.wake_target = Some(conversation_id);
                     }
-                    Ok(Err(error)) => report.errors.push(format!("coordinator wake: {error}")),
-                    Err(error) => report
-                        .errors
-                        .push(format!("coordinator wake task: {error}")),
+                    Ok(Err(error)) => {
+                        if is_permanent_coordinator_wake_error(&error) {
+                            let fault = format!("coordinator wake (retired): {error}");
+                            eprintln!(
+                                "tofu-front-host: retiring permanently invalid coordinator_wake for {project_path} ({conversation_id}): {error}"
+                            );
+                            report.retired_wake_fault = Some(fault.clone());
+                            report.errors.push(fault);
+                        } else {
+                            report.has_retryable_errors = true;
+                            report.errors.push(format!("coordinator wake: {error}"));
+                        }
+                    }
+                    Err(error) => {
+                        report.has_retryable_errors = true;
+                        report
+                            .errors
+                            .push(format!("coordinator wake task: {error}"));
+                    }
                 }
             }
             None => {
@@ -1756,15 +1847,14 @@ async fn sweep_project(
         let TaskNodeState::Running {
             worker_conv_id,
             attempt_id,
-            lease_expires_at_ms,
             ..
         } = &node.state
         else {
             continue;
         };
-        if *lease_expires_at_ms > now_ms {
-            continue;
-        }
+        // Probe EVERY running node (not only expired leases) so split-process
+        // workers running inside `tofu-engine serve` settle immediately upon
+        // completion while `sweep_stalled_workers` still enforces lease expiry.
         let probe_port = Arc::clone(&port);
         let worker = worker_conv_id.clone();
         let probe = tokio::task::spawn_blocking(move || probe_port.probe_worker(user_id, &worker))
@@ -2076,14 +2166,73 @@ async fn run_bounded_scheduler_shell(
     }
 }
 
+async fn resolve_conversation_project_path(
+    routes: &NativeRoutes,
+    user_id: i64,
+    conv_id: &str,
+) -> Option<String> {
+    let payload = Map::from_iter([
+        ("user_id".to_owned(), Value::from(user_id)),
+        ("conv_id".to_owned(), Value::String(conv_id.to_owned())),
+        ("derive_messages".to_owned(), Value::Bool(false)),
+    ]);
+    let conv = routes.query("conversation.get", payload).await.ok()?;
+    conv.pointer("/metadata/settings/projectPath")
+        .or_else(|| conv.pointer("/settings/projectPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn task_creator_grant_project_path(task: &Value) -> Option<String> {
+    let raw = task.get("tools_config")?;
+    let parsed_owned;
+    let obj = match raw {
+        Value::Object(map) => map,
+        Value::String(text) => {
+            parsed_owned = serde_json::from_str::<Value>(text).ok()?;
+            parsed_owned.as_object()?
+        }
+        _ => return None,
+    };
+    obj.get(tofu_scheduler::contract::CREATOR_GRANT_KEY)
+        .and_then(|grant| {
+            grant
+                .get("projectPath")
+                .or_else(|| grant.get("project_path"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 /// Sweep due `scheduler.task.*` entries (Router Watchdog, Portfolio Review, AND
 /// general user-scheduled `command`/`shell`/`agent`/`prompt`/`project_wake`
-/// cron jobs) via the native storage scheduler (`scheduler.task.claim_due`),
-/// recording each execution via `scheduler.task.record_result`.
+/// cron and `once:` jobs) via the native storage scheduler (`scheduler.task.claim_due`),
+/// recording each execution via `scheduler.task.record_result` and `scheduler.task.update`.
 pub async fn sweep_due_router_scheduler_tasks(
     routes: &NativeRoutes,
     user_id: i64,
     port: Arc<dyn DispatchEffectPort>,
+) -> Result<usize, DispatchError> {
+    sweep_due_router_scheduler_tasks_at(
+        routes,
+        user_id,
+        port,
+        &local_now().format_iso_no_micros(),
+        now_millis(),
+    )
+    .await
+}
+
+pub(crate) async fn sweep_due_router_scheduler_tasks_at(
+    routes: &NativeRoutes,
+    user_id: i64,
+    port: Arc<dyn DispatchEffectPort>,
+    now_iso: &str,
+    now_unix_ms: i64,
 ) -> Result<usize, DispatchError> {
     let mut list_payload = Map::new();
     list_payload.insert("user_id".to_owned(), Value::from(user_id));
@@ -2091,14 +2240,23 @@ pub async fn sweep_due_router_scheduler_tasks(
     let Some(tasks) = raw.as_array() else {
         return Ok(0);
     };
-    let now = local_now();
-    let now_iso = now.format_iso_no_micros();
     let router_home_path = crate::routes::resolve_realpath_lexical(
         &routes.data_dir().join("router").join(user_id.to_string()),
     );
     let _ = std::fs::create_dir_all(&router_home_path);
     let router_home = router_home_path.to_string_lossy().into_owned();
-    let mut executed = 0usize;
+    let watchdog_home = crate::routes::resolve_realpath_lexical(
+        &routes
+            .data_dir()
+            .join("router")
+            .join(user_id.to_string())
+            .join(".tofu-watchdog"),
+    )
+    .to_string_lossy()
+    .into_owned();
+
+    let mut eligible: Vec<&Value> = Vec::new();
+    let mut due_items: Vec<(&Value, bool)> = Vec::new();
     for task in tasks {
         let enabled = task.get("enabled") == Some(&Value::Bool(true))
             || task.get("enabled").and_then(Value::as_i64) == Some(1);
@@ -2111,7 +2269,7 @@ pub async fn sweep_due_router_scheduler_tasks(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if expires_at <= now_iso.as_str() {
+            if expires_at <= now_iso {
                 continue;
             }
         }
@@ -2141,6 +2299,100 @@ pub async fn sweep_due_router_scheduler_tasks(
         {
             continue;
         }
+        // Support `@once:<unix_ms>` used by watchdog rechecks alongside canonical
+        // `once:YYYY-MM-DD HH:MM` and 5-field cron evaluated via `tofu-scheduler`.
+        if let Some(schedule) = task.get("schedule").and_then(Value::as_str) {
+            if let Some(raw_ms) = schedule.strip_prefix("@once:") {
+                if let Ok(due_ms) = raw_ms.trim().parse::<i64>() {
+                    let run_count = task.get("run_count").and_then(Value::as_i64).unwrap_or(0);
+                    if now_unix_ms >= due_ms && run_count == 0 {
+                        due_items.push((task, true));
+                    }
+                    continue;
+                }
+            }
+        }
+        eligible.push(task);
+    }
+
+    let eligible_owned: Vec<Value> = eligible.iter().map(|t| (*t).clone()).collect();
+    if let Ok(actions) = tofu_scheduler::manager::evaluate_due_tasks(&eligible_owned, &[], now_iso)
+    {
+        for action in actions {
+            let Some(index) = action
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|i| i as usize)
+            else {
+                continue;
+            };
+            let Some(&task) = eligible.get(index) else {
+                continue;
+            };
+            match action.get("kind").and_then(Value::as_str) {
+                Some("once_due") => due_items.push((task, true)),
+                Some("cron_due") => due_items.push((task, false)),
+                Some("once_invalid") => {
+                    if let Some(task_id) = task
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let mut disable = Map::new();
+                        disable.insert("task_id".into(), json!(task_id));
+                        disable.insert("user_id".into(), json!(user_id));
+                        disable.insert("enabled".into(), json!(false));
+                        disable.insert("updated_at".into(), json!(now_iso));
+                        disable.insert("last_execution_status".into(), json!("error"));
+                        let _ = routes
+                            .command(
+                                "scheduler.task.update",
+                                disable,
+                                Some(format!(
+                                    "scheduler.disable-invalid-once:{task_id}:{now_iso}"
+                                )),
+                            )
+                            .await;
+                        let mut rec = Map::new();
+                        rec.insert("task_id".into(), json!(task_id));
+                        rec.insert("user_id".into(), json!(user_id));
+                        rec.insert("now".into(), json!(now_iso));
+                        rec.insert("success".into(), json!(false));
+                        rec.insert(
+                            "result".into(),
+                            json!(format!(
+                                "Invalid one-time schedule '{}'; task disabled",
+                                action.get("schedule").and_then(Value::as_str).unwrap_or("")
+                            )),
+                        );
+                        let _ = routes
+                            .command(
+                                "scheduler.task.record_result",
+                                rec,
+                                Some(format!("scheduler.result:{task_id}:{now_iso}")),
+                            )
+                            .await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut executed = 0usize;
+    for (task, is_once) in due_items {
+        let Some(task_id) = task
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let system_key = task.get("system_key").and_then(Value::as_str).unwrap_or("");
+        let task_type = task
+            .get("task_type")
+            .and_then(Value::as_str)
+            .unwrap_or("agent");
         let is_watchdog = matches!(
             system_key,
             "router-watchdog-review" | "router_watchdog_review"
@@ -2149,40 +2401,37 @@ pub async fn sweep_due_router_scheduler_tasks(
             system_key,
             "router-portfolio-review" | "router_portfolio_review"
         );
-        let Some(schedule) = task.get("schedule").and_then(Value::as_str) else {
-            continue;
-        };
-        let due = tofu_scheduler::cron::cron_matches_fields(
-            schedule,
-            now.minute as i32,
-            now.hour as i32,
-            now.day as i32,
-            now.month as i32,
-            now.weekday,
-        )
-        .unwrap_or(false);
-        if !due {
-            continue;
+        let max_exec = task
+            .get("max_executions")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let exec_count = task
+            .get("execution_count")
+            .or_else(|| task.get("run_count"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+
+        let mut claim_task = task.clone();
+        if let Some(obj) = claim_task.as_object_mut() {
+            obj.entry("user_id".to_owned())
+                .or_insert_with(|| Value::from(user_id));
         }
-        let Some(task_id) = task
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
+        let Ok((_claim_op, claim_val, claim_cmd)) = tofu_scheduler::manager::claim_request(
+            &claim_task,
+            now_iso,
+            "native-front-host",
+            &json!(tofu_scheduler::contract::DUE_CLAIM_INTERVAL_SECONDS),
+        ) else {
             continue;
         };
-        let mut claim_payload = Map::new();
-        claim_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-        claim_payload.insert("user_id".to_owned(), Value::from(user_id));
-        claim_payload.insert("lane".to_owned(), Value::String("run".to_owned()));
-        claim_payload.insert("now".to_owned(), Value::String(now_iso.clone()));
-        claim_payload.insert("minimum_interval_seconds".to_owned(), Value::from(55));
-        let claim_cmd = format!("scheduler.claim:{task_id}:{now_iso}:native-front-host");
+        let Some(claim_payload) = claim_val.as_object().cloned() else {
+            continue;
+        };
         let claimed = match routes
             .command("scheduler.task.claim_due", claim_payload, Some(claim_cmd))
             .await
         {
-            Ok(res) => res.get("claimed") == Some(&Value::Bool(true)),
+            Ok(res) => tofu_scheduler::manager::claim_outcome(&res),
             Err(error) => {
                 eprintln!(
                     "tofu-front-host: scheduler.task.claim_due failed for {task_id}: {}",
@@ -2202,21 +2451,34 @@ pub async fn sweep_due_router_scheduler_tasks(
             .clamp(5, 300);
         let command_text = task
             .get("command")
+            .or_else(|| task.get("prompt"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
 
-        let (success, result_msg) = if matches!(task_type, "command" | "shell")
-            && !is_watchdog
-            && !is_portfolio
-        {
+        let mut exec_task_id = String::new();
+        let mut exec_status = "ok";
+        let mut did_execute = false;
+        let (success, result_msg) = if task_type == "python" {
+            exec_status = "error";
+            (
+                false,
+                "Scheduled python tasks are retired; migrate to command, prompt, or agent"
+                    .to_owned(),
+            )
+        } else if matches!(task_type, "command" | "shell") && !is_watchdog && !is_portfolio {
             if command_text.is_empty() {
+                exec_status = "error";
                 (false, "Scheduled command task has empty command".to_owned())
             } else {
+                exec_task_id = format!("sched-cmd:{task_id}:{now_iso}");
                 let (ok, out) =
                     run_bounded_scheduler_shell(command_text, &router_home_path, max_runtime).await;
+                did_execute = true;
                 if ok {
                     executed += 1;
+                } else {
+                    exec_status = "error";
                 }
                 (ok, out)
             }
@@ -2257,19 +2519,12 @@ pub async fn sweep_due_router_scheduler_tasks(
             }
 
             if !condition_met {
+                exec_status = "skipped";
                 (true, condition_note)
             } else {
-                let watchdog_home = crate::routes::resolve_realpath_lexical(
-                    &routes
-                        .data_dir()
-                        .join("router")
-                        .join(user_id.to_string())
-                        .join(".tofu-watchdog"),
-                )
-                .to_string_lossy()
-                .into_owned();
                 let explicit_target = task
                     .get("target_conv_id")
+                    .or_else(|| task.get("conversation_id"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -2298,7 +2553,7 @@ pub async fn sweep_due_router_scheduler_tasks(
                             .map(str::to_owned)
                     });
                     match wd_conv {
-                        Some(id) => (Some(id), watchdog_home),
+                        Some(id) => (Some(id), watchdog_home.clone()),
                         None => (
                             crate::routes::router::global_router_conversation_id(routes, user_id)
                                 .await,
@@ -2311,15 +2566,43 @@ pub async fn sweep_due_router_scheduler_tasks(
                         router_home.clone(),
                     )
                 } else if let Some(target_id) = explicit_target {
-                    (Some(target_id), router_home.clone())
+                    // Preserve the target conversation's own workspace/projectPath so
+                    // ordinary chats are never hijacked into `global_router_l0`.
+                    let target_project =
+                        resolve_conversation_project_path(routes, user_id, &target_id)
+                            .await
+                            .or_else(|| task_creator_grant_project_path(task))
+                            .unwrap_or_default();
+                    (Some(target_id), target_project)
                 } else {
                     (
                         crate::routes::router::global_router_conversation_id(routes, user_id).await,
                         router_home.clone(),
                     )
                 };
-                if let Some(router_conv) = target_conv {
+
+                let is_bound_project = !wake_project.is_empty()
+                    && wake_project != router_home
+                    && wake_project != watchdog_home;
+                let project_admits = if is_bound_project {
+                    admits_new_project_work(routes, user_id, &wake_project)
+                        .await
+                        .unwrap_or(true)
+                } else {
+                    true
+                };
+
+                if !project_admits {
+                    exec_status = "skipped";
+                    (
+                        true,
+                        format!(
+                            "Skipped scheduled wake: project '{wake_project}' is paused or archived"
+                        ),
+                    )
+                } else if let Some(router_conv) = target_conv {
                     let wake_key = format!("sched-wake:{task_id}:{now_iso}");
+                    exec_task_id = wake_key.clone();
                     let brief = if !command_text.is_empty() {
                         command_text.to_owned()
                     } else if is_watchdog {
@@ -2334,12 +2617,14 @@ pub async fn sweep_due_router_scheduler_tasks(
                     };
                     let wake_port = Arc::clone(&port);
                     let wake_conv = router_conv.clone();
+                    let wake_project_owned = wake_project.clone();
+                    let wake_key_owned = wake_key.clone();
                     let wake_res = tokio::task::spawn_blocking(move || {
                         wake_port.wake_coordinator(
                             user_id,
-                            &wake_project,
+                            &wake_project_owned,
                             &wake_conv,
-                            &wake_key,
+                            &wake_key_owned,
                             &brief,
                         )
                     })
@@ -2347,6 +2632,7 @@ pub async fn sweep_due_router_scheduler_tasks(
                     match wake_res {
                         Ok(Ok(())) => {
                             routes.notify_conv_changed(user_id, &router_conv, None, false);
+                            did_execute = true;
                             executed += 1;
                             let label = if !system_key.is_empty() {
                                 system_key
@@ -2355,10 +2641,17 @@ pub async fn sweep_due_router_scheduler_tasks(
                             };
                             (true, format!("Woke {label} on {router_conv}"))
                         }
-                        Ok(Err(error)) => (false, format!("wake failed: {error}")),
-                        Err(error) => (false, format!("wake task panicked: {error}")),
+                        Ok(Err(error)) => {
+                            exec_status = "error";
+                            (false, format!("wake failed: {error}"))
+                        }
+                        Err(error) => {
+                            exec_status = "error";
+                            (false, format!("wake task panicked: {error}"))
+                        }
                     }
                 } else {
+                    exec_status = "error";
                     (
                         false,
                         "No target or global router conversation available".to_owned(),
@@ -2369,7 +2662,7 @@ pub async fn sweep_due_router_scheduler_tasks(
         let mut record_payload = Map::new();
         record_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
         record_payload.insert("user_id".to_owned(), Value::from(user_id));
-        record_payload.insert("now".to_owned(), Value::String(now_iso.clone()));
+        record_payload.insert("now".to_owned(), Value::String(now_iso.to_owned()));
         record_payload.insert("success".to_owned(), Value::Bool(success));
         record_payload.insert("result".to_owned(), Value::String(result_msg));
         let _ = routes
@@ -2377,6 +2670,40 @@ pub async fn sweep_due_router_scheduler_tasks(
                 "scheduler.task.record_result",
                 record_payload,
                 Some(format!("scheduler.result:{task_id}:{now_iso}")),
+            )
+            .await;
+
+        let next_exec_count = exec_count + i64::from(did_execute);
+        let should_retire = is_once || (max_exec > 0 && next_exec_count >= max_exec);
+        let mut update_payload = Map::new();
+        update_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
+        update_payload.insert("user_id".to_owned(), Value::from(user_id));
+        update_payload.insert("updated_at".to_owned(), Value::String(now_iso.to_owned()));
+        update_payload.insert(
+            "last_execution_status".to_owned(),
+            Value::String(exec_status.to_owned()),
+        );
+        if !exec_task_id.is_empty() {
+            update_payload.insert(
+                "last_execution_task_id".to_owned(),
+                Value::String(exec_task_id),
+            );
+        }
+        if did_execute {
+            update_payload.insert(
+                "last_execution_at".to_owned(),
+                Value::String(now_iso.to_owned()),
+            );
+            update_payload.insert("execution_count".to_owned(), Value::from(next_exec_count));
+        }
+        if should_retire {
+            update_payload.insert("enabled".to_owned(), Value::Bool(false));
+        }
+        let _ = routes
+            .command(
+                "scheduler.task.update",
+                update_payload,
+                Some(format!("scheduler.exec-meta:{task_id}:{now_iso}")),
             )
             .await;
     }
@@ -2611,5 +2938,433 @@ mod tests {
             nodes["n1"].write_scopes,
             vec!["frontend/src/studio".to_string()]
         );
+    }
+
+    struct InMemoryDispatchStore {
+        docs: std::sync::Mutex<BTreeMap<(String, String, String), (i64, Value)>>,
+        tasks: std::sync::Mutex<Vec<Value>>,
+        conversations: std::sync::Mutex<BTreeMap<String, Value>>,
+        records: std::sync::Mutex<BTreeMap<(String, String), (i64, Value)>>,
+        commands: std::sync::Mutex<Vec<(String, Map<String, Value>)>>,
+    }
+
+    impl InMemoryDispatchStore {
+        fn new() -> Self {
+            Self {
+                docs: Default::default(),
+                tasks: Default::default(),
+                conversations: Default::default(),
+                records: Default::default(),
+                commands: Default::default(),
+            }
+        }
+    }
+
+    impl crate::routes::ApiStoragePort for InMemoryDispatchStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "project.dispatch.get" => {
+                    let project = payload["project_path"].as_str().unwrap_or("").to_owned();
+                    let col = payload["collection"].as_str().unwrap_or("").to_owned();
+                    let id = payload["id"].as_str().unwrap_or("").to_owned();
+                    let guard = self.docs.lock().unwrap();
+                    Ok(match guard.get(&(project, col, id)) {
+                        Some((ver, val)) => json!({"version": ver, "value": val}),
+                        None => Value::Null,
+                    })
+                }
+                "project.dispatch.list" => Ok(json!([])),
+                "scheduler.task.list" => Ok(Value::Array(self.tasks.lock().unwrap().clone())),
+                "conversation.get" => {
+                    let cid = payload["conv_id"].as_str().unwrap_or("");
+                    Ok(self
+                        .conversations
+                        .lock()
+                        .unwrap()
+                        .get(cid)
+                        .cloned()
+                        .unwrap_or(Value::Null))
+                }
+                "record.get" => {
+                    let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                    let key = payload["key"].as_str().unwrap_or("").to_owned();
+                    Ok(match self.records.lock().unwrap().get(&(ns, key)) {
+                        Some((ver, val)) => json!({"version": ver, "value": val}),
+                        None => Value::Null,
+                    })
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            self.commands
+                .lock()
+                .unwrap()
+                .push((operation.to_owned(), payload.clone()));
+            match operation {
+                "project.dispatch.commit" => {
+                    let project = payload["project_path"].as_str().unwrap_or("").to_owned();
+                    let owner = payload["user_id"].as_i64().unwrap_or(1);
+                    let mut guard = self.docs.lock().unwrap();
+                    if let Some(head) = payload.get("head") {
+                        let entry = guard
+                            .entry((project.clone(), "head".into(), "root".into()))
+                            .or_insert_with(|| (0, Value::Null));
+                        entry.0 += 1;
+                        entry.1 = json!({
+                            "owner": owner,
+                            "projectPath": project,
+                            "state": head,
+                        });
+                    }
+                    if let Some(changes) = payload.get("changes").and_then(Value::as_array) {
+                        for change in changes {
+                            let col = change["collection"].as_str().unwrap_or("").to_owned();
+                            let id = change["id"].as_str().unwrap_or("").to_owned();
+                            let entry = guard
+                                .entry((project.clone(), col, id))
+                                .or_insert_with(|| (0, Value::Null));
+                            entry.0 += 1;
+                            entry.1 = change["value"].clone();
+                        }
+                    }
+                    Ok(json!({"ok": true}))
+                }
+                "scheduler.task.claim_due" => Ok(json!({"claimed": true})),
+                "scheduler.task.record_result" | "scheduler.task.update" => Ok(json!({"ok": true})),
+                _ => Ok(json!({"ok": true})),
+            }
+        }
+    }
+
+    struct RecordingPort {
+        spawned: std::sync::Mutex<Vec<String>>,
+        wakes: std::sync::Mutex<Vec<(String, String, String)>>,
+        wake_error: Option<String>,
+    }
+
+    impl DispatchEffectPort for RecordingPort {
+        fn wake_coordinator(
+            &self,
+            _owner: i64,
+            project: &str,
+            conversation: &str,
+            _key: &str,
+            brief: &str,
+        ) -> Result<(), String> {
+            self.wakes.lock().unwrap().push((
+                project.to_owned(),
+                conversation.to_owned(),
+                brief.to_owned(),
+            ));
+            if let Some(err) = &self.wake_error {
+                return Err(err.clone());
+            }
+            Ok(())
+        }
+
+        fn abort_worker(
+            &self,
+            _owner: i64,
+            _project: &str,
+            _cmd: &AbortWorkerCommand,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn spawn_worker(
+            &self,
+            _owner: i64,
+            _project: &str,
+            cmd: &SpawnWorkerCommand,
+        ) -> Result<(), String> {
+            self.spawned.lock().unwrap().push(cmd.node_id.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_effects_never_respawns_deleted_nodes_and_retires_permanent_wake_faults() {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let project = "/work/demo";
+        let owner = 7i64;
+        // Bind project coordinator so `coordinator_conversation_id` resolves.
+        let digest = sha256_hex(crate::routes::normalize_project_path(project).as_bytes());
+        store.records.lock().unwrap().insert(
+            (
+                "project.coordination.binding.v1".into(),
+                format!("{owner}:{digest}"),
+            ),
+            (
+                1,
+                json!({
+                    "user_id": owner,
+                    "conversationId": "coord-demo",
+                    "projectPath": project
+                }),
+            ),
+        );
+        store.conversations.lock().unwrap().insert(
+            "coord-demo".into(),
+            json!({"metadata": {"settings": {"projectPath": project}}}),
+        );
+
+        let effect_id = "effects:test-stale-and-fault";
+        let effects = TransitionEffects {
+            spawn_commands: vec![SpawnWorkerCommand {
+                spawn_idempotency_key: "spw:0123456789abcdef0123456789abcdef".into(),
+                node_id: "deleted-node".into(),
+                dag_revision: 1,
+                wave_index: 0,
+                isolation: WriteIsolationMode::ReadOnly,
+                frozen_task_prompt: "should never run".into(),
+                read_scopes: vec![],
+                write_scopes: vec![],
+                acceptance_checks: vec![],
+                model: Some("m".into()),
+            }],
+            abort_commands: vec![],
+            coordinator_wake: Some(CoordinatorWakeSignal::DagAllTerminal {
+                dag_revision: 1,
+                succeeded_count: 1,
+                failed_count: 0,
+                cancelled_count: 0,
+            }),
+        };
+        let mut head_state = Map::new();
+        head_state.insert(
+            "dagPump".into(),
+            json!({"dagRevision": 1, "maxParallelSlots": 2, "nodeIds": ["live-node"], "needsSweep": true}),
+        );
+        head_state.insert("pendingDispatchEffects".into(), json!([effect_id]));
+        {
+            let mut docs = store.docs.lock().unwrap();
+            docs.insert(
+                (project.into(), "head".into(), "root".into()),
+                (
+                    1,
+                    json!({"owner": owner, "projectPath": project, "state": head_state}),
+                ),
+            );
+            docs.insert(
+                (project.into(), "dispatch_effects".into(), effect_id.into()),
+                (1, serde_json::to_value(&effects).unwrap()),
+            );
+        }
+
+        let routes = NativeRoutes::with_store(store.clone());
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: Some("Project coordinator has no selected model".into()),
+        });
+        let snapshot = load_snapshot(&routes, owner, project).await.unwrap();
+        let report =
+            runtime::replay_effects(&routes, Some(port.clone()), owner, project, &snapshot).await;
+
+        // Deleted node MUST NOT be respawned (regression test for `.is_none_or` -> `.is_some_and`).
+        assert!(port.spawned.lock().unwrap().is_empty());
+        // Permanent missing-model coordinator_wake fault MUST be surfaced AND retired from pendingDispatchEffects.
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("retired") && e.contains("no selected model")),
+            "{:?}",
+            report.errors
+        );
+        assert!(!report.has_retryable_errors);
+        let (_, _, updated_head) = read_head(&routes, owner, project).await.unwrap();
+        assert_eq!(updated_head["pendingDispatchEffects"], json!([]));
+        assert!(updated_head["lastCoordinatorWakeFault"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no selected model"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_sweep_handles_once_target_project_path_poll_lane_paused_gate_and_python_refusal(
+    ) {
+        let store = Arc::new(InMemoryDispatchStore::new());
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-sched-sweep-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&data_dir);
+        let owner = 9i64;
+        // Ordinary chat conversation (no projectPath -> must NOT be hijacked into router_home).
+        store.conversations.lock().unwrap().insert(
+            "conv-ordinary".into(),
+            json!({"metadata": {"settings": {"model": "m"}}}),
+        );
+        // Active project conversation.
+        store.conversations.lock().unwrap().insert(
+            "conv-proj-active".into(),
+            json!({"metadata": {"settings": {"model": "m", "projectPath": "/work/active"}}}),
+        );
+        // Paused project conversation.
+        store.conversations.lock().unwrap().insert(
+            "conv-proj-paused".into(),
+            json!({"metadata": {"settings": {"model": "m", "projectPath": "/work/paused"}}}),
+        );
+        // Mark `/work/paused` lifecycle as Paused in dispatch head.
+        store.docs.lock().unwrap().insert(
+            ("/work/paused".into(), "head".into(), "root".into()),
+            (
+                1,
+                json!({
+                    "owner": owner,
+                    "projectPath": "/work/paused",
+                    "state": {
+                        "projectLifecycle": {
+                            "state": "paused",
+                            "revision": 1,
+                            "reason": "owner pause",
+                            "updatedAtMs": 1000
+                        }
+                    }
+                }),
+            ),
+        );
+        *store.tasks.lock().unwrap() = vec![
+            // 1. Due `once:` targeting ordinary chat (must fire once, pass empty project, auto-disable).
+            json!({
+                "id": "t-once-due",
+                "user_id": owner,
+                "name": "One-shot reminder",
+                "schedule": "once:2026-12-10 10:00",
+                "task_type": "prompt",
+                "command": "Remind me",
+                "target_conv_id": "conv-ordinary",
+                "enabled": true,
+                "run_count": 0
+            }),
+            // 2. Future `once:` (must NOT fire yet).
+            json!({
+                "id": "t-once-future",
+                "user_id": owner,
+                "name": "Future reminder",
+                "schedule": "once:2026-12-10 12:00",
+                "task_type": "prompt",
+                "command": "Later",
+                "target_conv_id": "conv-ordinary",
+                "enabled": true,
+                "run_count": 0
+            }),
+            // 3. Due `agent` cron targeting active project (must claim with lane="poll").
+            json!({
+                "id": "t-agent-active",
+                "user_id": owner,
+                "name": "Active agent",
+                "schedule": "* * * * *",
+                "task_type": "agent",
+                "command": "Check active project",
+                "target_conv_id": "conv-proj-active",
+                "enabled": true
+            }),
+            // 4. Due `agent` cron targeting paused project (must skip wake).
+            json!({
+                "id": "t-agent-paused",
+                "user_id": owner,
+                "name": "Paused agent",
+                "schedule": "* * * * *",
+                "task_type": "agent",
+                "command": "Should not wake",
+                "target_conv_id": "conv-proj-paused",
+                "enabled": true
+            }),
+            // 5. Due retired `python` task (must refuse cleanly).
+            json!({
+                "id": "t-python-retired",
+                "user_id": owner,
+                "name": "Legacy py",
+                "schedule": "* * * * *",
+                "task_type": "python",
+                "command": "print(1)",
+                "enabled": true
+            }),
+        ];
+
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let port = Arc::new(RecordingPort {
+            spawned: Default::default(),
+            wakes: Default::default(),
+            wake_error: None,
+        });
+        let executed = sweep_due_router_scheduler_tasks_at(
+            &routes,
+            owner,
+            port.clone(),
+            "2026-12-10T10:05:00",
+            1_796_897_100_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(executed, 2);
+
+        let wakes = port.wakes.lock().unwrap();
+        assert_eq!(wakes.len(), 2, "{wakes:?}");
+        // 1. Ordinary chat was NOT hijacked into router_home!
+        assert_eq!(wakes[0].0, "");
+        assert_eq!(wakes[0].1, "conv-ordinary");
+        // 2. Active project got its own projectPath; paused project was NOT woken!
+        assert_eq!(wakes[1].0, "/work/active");
+        assert_eq!(wakes[1].1, "conv-proj-active");
+        assert!(!wakes.iter().any(|(_, c, _)| c == "conv-proj-paused"));
+
+        let cmds = store.commands.lock().unwrap();
+        // Verify `agent` task claimed on `"poll"` lane, `prompt` on `"run"` lane.
+        let agent_claim = cmds
+            .iter()
+            .find(|(op, p)| op == "scheduler.task.claim_due" && p["task_id"] == "t-agent-active")
+            .expect("agent claim recorded");
+        assert_eq!(agent_claim.1["lane"], "poll");
+        let once_claim = cmds
+            .iter()
+            .find(|(op, p)| op == "scheduler.task.claim_due" && p["task_id"] == "t-once-due")
+            .expect("once claim recorded");
+        assert_eq!(once_claim.1["lane"], "run");
+        // Verify `once:` task was auto-disabled and execution metadata persisted.
+        let once_update = cmds
+            .iter()
+            .find(|(op, p)| op == "scheduler.task.update" && p["task_id"] == "t-once-due")
+            .expect("once update recorded");
+        assert_eq!(once_update.1["enabled"], false);
+        assert_eq!(once_update.1["last_execution_status"], "ok");
+        assert!(once_update.1["last_execution_task_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("sched-wake:t-once-due:")));
+        // Verify paused project task recorded `"skipped"` status.
+        let paused_update = cmds
+            .iter()
+            .find(|(op, p)| op == "scheduler.task.update" && p["task_id"] == "t-agent-paused")
+            .expect("paused update recorded");
+        assert_eq!(paused_update.1["last_execution_status"], "skipped");
+        // Verify retired `python` task recorded failure cleanly.
+        let py_result = cmds
+            .iter()
+            .find(|(op, p)| {
+                op == "scheduler.task.record_result" && p["task_id"] == "t-python-retired"
+            })
+            .expect("python refusal recorded");
+        assert_eq!(py_result.1["success"], false);
+        assert!(py_result.1["result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("retired"));
+        // Verify future `once:` never claimed.
+        assert!(!cmds
+            .iter()
+            .any(|(op, p)| op == "scheduler.task.claim_due" && p["task_id"] == "t-once-future"));
+
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

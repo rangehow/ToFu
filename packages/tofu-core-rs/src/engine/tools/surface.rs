@@ -675,7 +675,7 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
                 "name": {"type": "string"},
                 "schedule": {"type": "string"},
                 "command": {"type": "string"},
-                "task_type": {"type": "string", "enum": ["command", "python", "prompt", "agent"]},
+                "task_type": {"type": "string", "enum": ["command", "prompt", "agent"]},
                 "description": {"type": "string"},
                 "max_runtime": {"type": "integer", "minimum": 1, "maximum": 86400},
                 "max_executions": {"type": "integer", "minimum": 0},
@@ -873,8 +873,8 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "restart_server",
-        "Request a supervised Tofu server restart via tofu-manager.",
-        json!({"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}),
+        "Request supervised Tofu server restart.",
+        json!({"type": "object", "properties": {"reason": {"type": "string"}, "interrupt": {"type": "boolean"}}, "required": ["reason"]}),
     );
 
     // ── Conversation inspection & control ────────────────────────────────────
@@ -940,27 +940,31 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     // ── Project mailbox messaging ────────────────────────────────────────────
     add(
         "send_project_message",
-        "Send a durable inter-project mailbox message to another Coordinator or Global Router.",
+        "Send a project mailbox message.",
         json!({
             "type": "object",
             "properties": {
-                "target_project_path": {"type": "string"},
-                "target_conversation_id": {"type": "string"},
-                "subject": {"type": "string"},
-                "body": {"type": "string"},
-                "priority": {"type": "string", "enum": ["normal", "high"]},
-                "idempotency_key": {"type": "string"}
+                "conversation_id": {"type": "string"},
+                "content": {"type": "string"},
+                "kind": {"type": "string", "enum": ["reference", "consult", "report", "question", "assign", "steer"]},
+                "idempotency_key": {"type": "string"},
+                "reply_to": {"type": "string"},
+                "attachments": {"type": "array", "items": {"type": "string"}},
+                "target_project_path": {"type": "string"}
             },
-            "required": ["body"]
+            "required": ["conversation_id", "content", "idempotency_key"]
         }),
     );
     add(
         "get_project_messages",
-        "Read messages in this project's mailbox.",
+        "Read project mailbox messages.",
         json!({
             "type": "object",
             "properties": {
-                "project_path": {"type": "string"},
+                "direction": {"type": "string", "enum": ["incoming", "outgoing"]},
+                "conversation_id": {"type": "string"},
+                "message_id": {"type": "string"},
+                "before_id": {"type": "string"},
                 "unread_only": {"type": "boolean"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100}
             }
@@ -968,15 +972,45 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "consider_project_message",
-        "Mark a project mailbox message acknowledged, handled, or deferred.",
+        "Record a decision on a project mailbox message.",
         json!({
             "type": "object",
             "properties": {
                 "message_id": {"type": "string"},
-                "status": {"type": "string", "enum": ["acknowledged", "handled", "deferred"]},
-                "note": {"type": "string"}
+                "decision": {"type": "string", "enum": ["accepted", "rejected", "deferred", "conflict"]},
+                "note": {"type": "string"},
+                "expected_revision": {"type": "integer", "minimum": 1}
             },
-            "required": ["message_id"]
+            "required": ["message_id", "decision"]
+        }),
+    );
+    add(
+        "report_to_user",
+        "Publish a concise project report to the owner in this Coordinator conversation.",
+        json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["milestone", "completed", "blocked", "warning", "decision"]},
+                "title": {"type": "string"},
+                "message": {"type": "string"},
+                "tasks": {"type": "array", "items": {"type": "string"}},
+                "files": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["title", "message"]
+        }),
+    );
+    add(
+        "update_task_progress",
+        "Read or update the durable Coordinator task board (`read`, `changes` patch, or `tasks` replacement).",
+        json!({
+            "type": "object",
+            "properties": {
+                "read": {"type": "object"},
+                "summary": {"type": "string"},
+                "tasks": {"type": "array", "items": {"type": "object"}},
+                "changes": {"type": "array", "items": {"type": "object"}},
+                "expectedBoardRevision": {"type": "integer", "minimum": 1}
+            }
         }),
     );
 
@@ -1095,63 +1129,63 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "channel_read",
-        "Read messages from an external channel thread or event_id.",
-        json!({"type": "object", "properties": {"thread_key": {"type": "string"}, "event_id": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}),
+        "Read messages from a channel thread or event_id.",
+        json!({"type": "object", "properties": {"thread": {"type": "string"}, "event_id": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}),
     );
     add(
         "channel_send",
-        "Queue an outbound message to an external channel thread.",
+        "Send or draft a message on a channel thread.",
         json!({
             "type": "object",
             "properties": {
-                "thread_key": {"type": "string"},
+                "thread": {"type": "string"},
                 "text": {"type": "string"},
-                "reply_to_event_id": {"type": "string"},
-                "require_approval": {"type": "boolean"},
-                "idempotency_key": {"type": "string"}
+                "reply_to": {"type": "string"},
+                "needs_approval": {"type": "boolean"},
+                "idempotency_key": {"type": "string"},
+                "attachments": {"type": "array", "items": {"type": "object"}}
             },
-            "required": ["thread_key", "text"]
+            "required": ["thread", "text"]
         }),
     );
     add(
         "channel_configure_thread",
-        "Configure routing/reply policy on a channel thread.",
+        "Set mode and reply policy on a channel thread.",
         json!({
             "type": "object",
             "properties": {
-                "thread_key": {"type": "string"},
-                "mode": {"type": "string"},
-                "project_path": {"type": "string"},
-                "auto_reply": {"type": "boolean"}
+                "thread": {"type": "string"},
+                "mode": {"type": "string", "enum": ["off", "watch", "mention", "auto"]},
+                "reply_policy": {"type": "string", "enum": ["never", "notify", "draft", "auto"]}
             },
-            "required": ["thread_key"]
+            "required": ["thread"]
         }),
     );
     add(
         "channel_subscribe",
-        "Subscribe Global Router to notifications from a channel thread.",
-        json!({"type": "object", "properties": {"thread_key": {"type": "string"}, "project_path": {"type": "string"}}, "required": ["thread_key"]}),
+        "Subscribe a conversation to a channel thread.",
+        json!({"type": "object", "properties": {"thread": {"type": "string"}, "conversation_id": {"type": "string"}}, "required": ["thread"]}),
     );
     add(
         "channel_unsubscribe",
-        "Unsubscribe from a channel thread.",
-        json!({"type": "object", "properties": {"thread_key": {"type": "string"}}, "required": ["thread_key"]}),
+        "Unsubscribe a conversation from a channel thread.",
+        json!({"type": "object", "properties": {"thread": {"type": "string"}, "conversation_id": {"type": "string"}}, "required": ["thread"]}),
     );
     add(
         "channel_outbox",
-        "List external channel outbox items.",
-        json!({"type": "object", "properties": {"status": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}),
+        "List or inspect channel outbox items.",
+        json!({"type": "object", "properties": {"item_id": {"type": "string"}, "thread": {"type": "string"}, "state": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}}),
     );
     add(
         "channel_outbox_approve",
-        "Approve or cancel a pending channel outbox item.",
+        "Approve or discard a channel outbox draft.",
         json!({
             "type": "object",
             "properties": {
                 "item_id": {"type": "string"},
-                "action": {"type": "string", "enum": ["approve", "cancel"]}
+                "decision": {"type": "string", "enum": ["approve", "discard"]}
             },
-            "required": ["item_id"]
+            "required": ["item_id", "decision"]
         }),
     );
 
@@ -1233,63 +1267,150 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
     // ── DAG & Three-Tier Autonomy tools ──────────────────────────────────────
     add(
         "topology_board",
-        "Inspect a project's DAG topology board snapshot.",
-        json!({"type": "object", "properties": {"project_path": {"type": "string"}, "state": {"type": "object"}}}),
+        "Read project DAG topology board.",
+        json!({"type": "object", "properties": {"project_path": {"type": "string"}, "max_parallel_slots": {"type": "integer", "minimum": 1}}}),
     );
     add(
         "admit_dag",
-        "Compile and admit a task DAG for parallel Worker execution.",
-        json!({"type": "object", "properties": {"dag": {"type": "object"}, "state": {"type": "object"}}}),
+        "Admit a task DAG for parallel Workers.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "specs": {"type": "array", "items": {"type": "object"}},
+                "max_parallel_slots": {"type": "integer", "minimum": 1},
+                "source_directive_id": {"type": "string"}
+            },
+            "required": ["specs"]
+        }),
     );
     add(
         "verify_dag_node",
-        "Record verification outcome for a DAG node and pump unblocked downstream nodes.",
-        json!({"type": "object", "properties": {"node_id": {"type": "string"}, "passed": {"type": "boolean"}, "evidence": {"type": "string"}, "state": {"type": "object"}}}),
+        "Record DAG node verification and pump downstream.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "node_id": {"type": "string"},
+                "ok": {"type": "boolean"},
+                "worker_conv_id": {"type": "string"},
+                "landed_sha": {"type": "string"},
+                "error_code": {"type": "string"},
+                "error_summary": {"type": "string"}
+            },
+            "required": ["node_id", "ok"]
+        }),
     );
     add(
         "pd_dag_park_redline",
-        "Park a DAG node on a Tier3 redline decision gate.",
-        json!({"type": "object", "properties": {"node_id": {"type": "string"}, "decision_id": {"type": "string"}, "state": {"type": "object"}}}),
+        "Park a DAG node on a Tier3 redline.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "node_id": {"type": "string"},
+                "decision_id": {"type": "string"},
+                "expires_at_ms": {"type": "integer"}
+            },
+            "required": ["node_id", "decision_id", "expires_at_ms"]
+        }),
     );
     add(
         "pd_dag_resolve_redline",
-        "Resolve a parked DAG node's Tier3 redline.",
-        json!({"type": "object", "properties": {"node_id": {"type": "string"}, "decision": {"type": "string"}, "state": {"type": "object"}}}),
+        "Resolve a parked DAG redline.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "node_id": {"type": "string"},
+                "resolution": {"type": "object"}
+            },
+            "required": ["node_id", "resolution"]
+        }),
     );
     add(
         "pd_dag_cancel_directive",
-        "Cancel an active DAG node or directive.",
-        json!({"type": "object", "properties": {"node_id": {"type": "string"}, "reason": {"type": "string"}, "state": {"type": "object"}}}),
+        "Cancel an active directive's DAG subtree.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "directive_id": {"type": "string"},
+                "reason": {"type": "string"}
+            },
+            "required": ["directive_id", "reason"]
+        }),
     );
     add(
         "pd_dag_watchdog_sweep",
-        "Sweep DAG nodes for expired leases or redline timeouts.",
-        json!({"type": "object", "properties": {"state": {"type": "object"}}}),
+        "Sweep DAG nodes for expired leases or redlines.",
+        json!({"type": "object", "properties": {"project_path": {"type": "string"}}}),
     );
     add(
         "evaluate_decision_proposal",
-        "Evaluate a decision proposal under the three-tier autonomy gate (Tier1/Tier2/Tier3).",
-        json!({"type": "object", "properties": {"proposal": {"type": "object"}, "summary": {"type": "string"}, "tier": {"type": "string"}}}),
+        "Evaluate a Tier1/Tier2/Tier3 decision proposal.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "proposal": {"type": "object"}
+            },
+            "required": ["proposal"]
+        }),
     );
     add(
         "resolve_decision_proposal",
-        "Record resolution of a Tier3 decision proposal.",
-        json!({"type": "object", "properties": {"decision_id": {"type": "string"}, "resolution": {"type": "string"}}}),
+        "Resolve a Tier3 redline decision (L0).",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "decision_id": {"type": "string"},
+                "chosen_option_id": {"type": "string"}
+            },
+            "required": ["decision_id", "chosen_option_id"]
+        }),
     );
     add(
         "emit_scoped_directive",
-        "Issue a scoped directive to one exact project path.",
-        json!({"type": "object", "properties": {"project_path": {"type": "string"}, "directive": {"type": "string"}, "scope": {"type": "string"}}}),
+        "Issue a scoped directive to one project (L0).",
+        json!({
+            "type": "object",
+            "properties": {
+                "target_project_path": {"type": "string"},
+                "clean_objective": {"type": "string"},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "origin_kind": {"type": "object"},
+                "source_turn_id": {"type": "string"}
+            },
+            "required": ["target_project_path", "clean_objective"]
+        }),
     );
     add(
         "revoke_scoped_directive",
-        "Revoke a scoped directive.",
-        json!({"type": "object", "properties": {"directive_id": {"type": "string"}, "reason": {"type": "string"}}}),
+        "Revoke a scoped directive (L0).",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "directive_id": {"type": "string"},
+                "reason": {"type": "string"}
+            },
+            "required": ["directive_id", "reason"]
+        }),
     );
     add(
         "rework_decision_memo",
-        "Trigger rework of a Tier2 decision memo.",
-        json!({"type": "object", "properties": {"memo_id": {"type": "string"}, "reason": {"type": "string"}}}),
+        "Overturn a Tier2 memo for rework (L0).",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "memo_id": {"type": "string"},
+                "chosen_option_id": {"type": "string"}
+            },
+            "required": ["memo_id", "chosen_option_id"]
+        }),
     );
 
     // ── Visual inspection & Cinema Director tools ────────────────────────────
@@ -1660,6 +1781,12 @@ pub fn all_tool_specifications() -> HashMap<String, Value> {
         }),
     );
 
+    drop(add);
+    specs.insert(
+        "poll".to_owned(),
+        super::command_background::poll_specification(),
+    );
+
     specs
 }
 
@@ -1805,6 +1932,7 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "git_log",
                     "todo_write",
                     "todo_list",
+                    "poll",
                 ],
             );
             if memory_on {
@@ -1827,6 +1955,9 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "review_project_work",
                     "finish_project_request",
                     "request_user_decision",
+                    "report_to_user",
+                    "update_task_progress",
+                    "poll",
                     "list_project_leads",
                     "repair_project",
                     "list_conversations",
@@ -1845,10 +1976,6 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "pd_dag_cancel_directive",
                     "pd_dag_watchdog_sweep",
                     "evaluate_decision_proposal",
-                    "resolve_decision_proposal",
-                    "emit_scoped_directive",
-                    "revoke_scoped_directive",
-                    "rework_decision_memo",
                     "read_file",
                     "glob",
                     "grep_search",

@@ -23,7 +23,7 @@ use tofu_core_rs::engine::context::{
     DEFAULT_MAX_INLINE_TOOL_CHARS,
 };
 use tofu_core_rs::engine::memory_store::MemoryStore;
-use tofu_core_rs::engine::ports::{DurableStore, StoreError};
+use tofu_core_rs::engine::ports::DurableStore;
 use tofu_core_rs::engine::provider_adapters::ProviderVendor;
 use tofu_core_rs::engine::provider_routing::{
     ProviderDialect, RouteLookup, StorageProviderResolver,
@@ -35,7 +35,7 @@ use tofu_core_rs::engine::redaction::{ExactValueRedactor, SettlementRedactor};
 use tofu_core_rs::engine::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
 use tofu_core_rs::engine::serve::{LiveProjection, StorageArtifactOffloader};
 use tofu_core_rs::engine::storage_v2::{
-    CheckpointArchive, PaidHeadlessRoute, SteerRequeue, StorageCredentialRedactor, StorageIdentity,
+    CheckpointArchive, PaidHeadlessRoute, StorageCredentialRedactor, StorageIdentity,
     StorageV2DurableStore,
 };
 use tofu_core_rs::engine::tools::{web, McpHostClient, ProductionToolPort, SessionRole};
@@ -660,20 +660,13 @@ impl NativeEnginePortsFactory {
                     Some(&self.config.data_root),
                     task.identity.owner_user_id,
                 );
-                if role.is_coordination_role()
-                    || task.context.get("dagCoordinatorWake") == Some(&Value::Bool(true))
-                {
-                    let effective_role = if role.is_coordination_role() {
-                        role
-                    } else {
-                        SessionRole::ProjectCoordinatorL1
-                    };
+                if role.is_coordination_role() {
                     let specs = tools.get_or_insert_with(Vec::new);
                     let ws = self.workspace(task);
                     tofu_core_rs::engine::tools::surface::advertise_role_tools(
                         specs,
                         &tofu_core_rs::engine::tools::surface::ToolSurfaceOptions {
-                            role: effective_role,
+                            role,
                             config: ctx_obj,
                             ledger_active,
                             can_write_worker: false,
@@ -684,6 +677,32 @@ impl NativeEnginePortsFactory {
                             mcp_tools: &[],
                         },
                     );
+                    let has_coord_scope = ctx_obj
+                        .contains_key(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+                        || matches!(
+                            role,
+                            SessionRole::ProjectCoordinatorL1 | SessionRole::AttendedCoordinator
+                        );
+                    if has_coord_scope {
+                        for spec in tofu_core_rs::engine::serve::coordinator_report_specifications()
+                        {
+                            if let Some(name) = spec["function"]["name"].as_str() {
+                                if !specs.iter().any(|existing| {
+                                    existing["function"]["name"].as_str() == Some(name)
+                                }) {
+                                    specs.push(spec);
+                                }
+                            }
+                        }
+                    }
+                    let poll_spec = tofu_core_rs::engine::serve::background_poll_specification();
+                    if let Some(poll_name) = poll_spec["function"]["name"].as_str() {
+                        if !specs.iter().any(|existing| {
+                            existing["function"]["name"].as_str() == Some(poll_name)
+                        }) {
+                            specs.push(poll_spec);
+                        }
+                    }
                 }
             }
         }
@@ -787,7 +806,10 @@ impl NativeEnginePortsFactory {
                 created_at_ms: now_unix_ms(),
             },
             projection,
-            Arc::new(NoopSteerRequeue),
+            Arc::new(tofu_core_rs::engine::serve::StorageQueueSteerRequeue::new(
+                Arc::clone(client),
+                task.context.clone(),
+            )),
         )
         .map_err(|error| HostError::LaunchFailed {
             detail: format!("storage store: {}: {}", error.code, error.message),
@@ -897,12 +919,110 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         {
             return;
         }
-        let role_str = task
+        let role = task
             .context
-            .get("sessionRole")
-            .or_else(|| task.context.get("session_role"))
-            .and_then(Value::as_str);
-        if matches!(role_str, Some("watchdog")) {
+            .as_object()
+            .map(|ctx_obj| {
+                SessionRole::resolve_from_config(
+                    ctx_obj,
+                    Some(&self.config.data_root),
+                    task.identity.owner_user_id,
+                )
+            })
+            .unwrap_or(SessionRole::Unspecified);
+        // Ensure a role system prompt is always composed on embedded sessions
+        // when the caller did not already include one.
+        let has_system_msg = messages
+            .iter()
+            .any(|m| m.role == tofu_core_rs::engine::types::Role::System);
+        if !has_system_msg && role != SessionRole::Unspecified {
+            if let Some(sys) = task.context.as_object().and_then(|cfg| {
+                tofu_core_rs::engine::tools::surface::compose_system_prompt(role, cfg, None, &[])
+            }) {
+                messages.insert(
+                    0,
+                    tofu_core_rs::engine::types::Message::text(
+                        tofu_core_rs::engine::types::Role::System,
+                        sys,
+                    ),
+                );
+            }
+        }
+        // Reconstruct prior conversation history on SQLite/Postgres (and
+        // non-ledger wakes) when the caller only supplied the current prompt.
+        let non_system_count = messages
+            .iter()
+            .filter(|m| m.role != tofu_core_rs::engine::types::Role::System)
+            .count();
+        if non_system_count <= 1
+            && !task.identity.conversation_id.is_empty()
+            && !task.identity.turn_id.is_empty()
+            && task.context.get("dagNodeId").is_none()
+        {
+            if let (Some(client), Some(ctx_obj)) =
+                (&self.config.storage_client, task.context.as_object())
+            {
+                if let Ok(history) = tofu_core_rs::engine::serve::load_turn_history_messages(
+                    client,
+                    task.identity.owner_user_id,
+                    &task.identity.conversation_id,
+                    &task.identity.turn_id,
+                    ctx_obj,
+                ) {
+                    if history.len() > 1 {
+                        let system_prefix: Vec<_> = messages
+                            .iter()
+                            .take_while(|m| m.role == tofu_core_rs::engine::types::Role::System)
+                            .cloned()
+                            .collect();
+                        let mut rebuilt = system_prefix;
+                        rebuilt.extend(
+                            history
+                                .into_iter()
+                                .filter(|m| m.role != tofu_core_rs::engine::types::Role::System),
+                        );
+                        *messages = rebuilt;
+                    }
+                }
+            }
+        }
+        // Drain pending watchdog advisory messages and unread project mailbox
+        // items (Layer 4 tail injection) for non-watchdog roles so embedded
+        // coordinators/routers match `serve`.
+        if role != SessionRole::Watchdog && !task.identity.conversation_id.is_empty() {
+            if let Some(client) = &self.config.storage_client {
+                let mut advisories = Vec::new();
+                if let Some(advisory) = tofu_core_rs::engine::serve::drain_pending_watchdog_messages(
+                    client,
+                    task.identity.owner_user_id,
+                    &task.identity.conversation_id,
+                ) {
+                    advisories.push(advisory);
+                }
+                let ws_path = self.workspace(task);
+                if let Some(ws) = ws_path.to_str().filter(|s| !s.is_empty()) {
+                    advisories.extend(tofu_core_rs::engine::serve::drain_pending_project_mailbox(
+                        client,
+                        task.identity.owner_user_id,
+                        ws,
+                        &task.identity.conversation_id,
+                    ));
+                }
+                if !advisories.is_empty() {
+                    let mut note = tofu_core_rs::engine::types::Message::text(
+                        tofu_core_rs::engine::types::Role::User,
+                        advisories.join("\n\n"),
+                    );
+                    note.is_meta = true;
+                    let insert_at = messages
+                        .iter()
+                        .rposition(|m| m.role == tofu_core_rs::engine::types::Role::User)
+                        .unwrap_or(messages.len());
+                    messages.insert(insert_at, note);
+                }
+            }
+        }
+        if role == SessionRole::Watchdog {
             return;
         }
         let memory_enabled = task
@@ -992,6 +1112,26 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         .with_domain_cli(tofu_core_rs::engine::tools::DomainCliPool::new())
         .with_data_root(self.config.data_root.clone())
         .with_read_before_edit(true);
+        if let Some(client_ref) = self.config.storage_client.clone() {
+            tools = tools.with_channel_outbox_wake(Arc::new(move |owner: u64| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let wake_payload = json!({
+                    "namespace": "channels.v1",
+                    "user_id": owner,
+                    "key": format!("u{owner}/outbox-wake"),
+                    "value": {
+                        "owner": owner,
+                        "updatedAtMs": now,
+                    },
+                });
+                let cmd_id = format!("channel-outbox-wake:{owner}:{now}");
+                let _ =
+                    client_ref.command("record.put", wake_payload.as_object(), Some(&cmd_id), None);
+            }));
+        }
         if let Some(ctx_obj) = task.context.as_object() {
             tools = tools.with_disabled_tools(
                 tofu_core_rs::engine::tools::surface::disabled_tool_set(ctx_obj),
@@ -1076,6 +1216,25 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 )
             });
         tools = tools.with_session_role(role);
+        if let Some(ctx_obj) = task.context.as_object() {
+            tools = tofu_core_rs::engine::serve::attach_embedded_coordinator_report(
+                tools,
+                self.config.storage_client.as_deref(),
+                ctx_obj,
+                task.identity.owner_user_id,
+                &task.identity.conversation_id,
+                &task.identity.turn_id,
+                &task.identity.attempt_id,
+            );
+            if task.context.get("headlessCheckpoint").is_none() {
+                tools = tofu_core_rs::engine::serve::attach_embedded_background_poll(
+                    tools,
+                    ctx_obj,
+                    &self.config.data_root,
+                    &task.identity.attempt_id,
+                );
+            }
+        }
         if let Some(tool) = self.router_project.get().and_then(|factory| factory(task)) {
             tools = tools.with_router_project(tool);
         }
@@ -1203,23 +1362,6 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             context_budget,
             artifact_offloader,
         })
-    }
-}
-
-struct NoopSteerRequeue;
-
-impl SteerRequeue for NoopSteerRequeue {
-    fn confirm(&self, _identity: &StorageIdentity, _steers: &[Value]) -> Result<(), StoreError> {
-        Ok(())
-    }
-
-    fn requeue(
-        &self,
-        _identity: &StorageIdentity,
-        _committed_record: &Value,
-        _command_id: &str,
-    ) -> Result<(), StoreError> {
-        Ok(())
     }
 }
 

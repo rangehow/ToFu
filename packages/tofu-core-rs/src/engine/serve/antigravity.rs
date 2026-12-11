@@ -397,7 +397,10 @@ pub(super) fn run(
             created_at_ms: now_unix_ms(),
         },
         projection,
-        Arc::new(NoopRequeue),
+        Arc::new(StorageQueueSteerRequeue::new(
+            Arc::clone(&ctx.client),
+            Value::Object(config.clone()),
+        )),
     )?
     .with_publication_fence(claim.to_json(), None);
     let sink = ConversationWakeSink::new(

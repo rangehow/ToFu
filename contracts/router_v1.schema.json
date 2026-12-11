@@ -217,8 +217,8 @@
           "additionalProperties": false,
           "required": ["assign", "sendMessage", "steerSubagent"],
           "properties": {
-            "assign": {"const": false},
-            "sendMessage": {"const": false},
+            "assign": {"type": "boolean"},
+            "sendMessage": {"type": "boolean"},
             "steerSubagent": {"type": "boolean"}
           }
         },

@@ -293,6 +293,8 @@ pub struct NativeRoutes {
     task_execution: Option<execution::SharedTaskExecutionPort>,
     wechat_login_network: Option<Arc<dyn channels::wechat::WeChatNetwork>>,
     wechat_bridge_wake: Arc<tokio::sync::Notify>,
+    channel_outbox_wake: Arc<tokio::sync::Notify>,
+    qq_endpoints_override: Option<channels::qq_bridge::QQEndpoints>,
     paper_build_instance: String,
     active_paper_builds: paper_builds_ext::ActivePaperBuilds,
     /// Wake hint for paper-build task settlement. The durable task record in
@@ -365,6 +367,8 @@ impl NativeRoutes {
             task_execution: None,
             wechat_login_network: None,
             wechat_bridge_wake: Arc::new(tokio::sync::Notify::new()),
+            channel_outbox_wake: Arc::new(tokio::sync::Notify::new()),
+            qq_endpoints_override: None,
             paper_build_instance: paper_build_instance(),
             active_paper_builds: paper_builds_ext::ActivePaperBuilds::default(),
             paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
@@ -692,11 +696,42 @@ impl NativeRoutes {
             .unwrap_or_else(channels::wechat::default_network)
     }
 
-    /// Wake the resident 微信 message bridge after an account change or a
-    /// completed QR login. A notification is a hint: the bridge re-reads the
-    /// durable account before it acts.
+    /// Wake the resident 微信 message bridge / unified channel supervisor after
+    /// an account change or a completed QR login. A notification is a hint: the
+    /// supervisor re-reads durable accounts before it acts.
     pub(crate) fn wechat_bridge_wake(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.wechat_bridge_wake)
+    }
+
+    /// Wake the unified channel supervisor (alias for `wechat_bridge_wake`).
+    pub fn channel_supervisor_wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.wechat_bridge_wake)
+    }
+
+    /// Wake the unified channel outbox drainer after a durable outbox item is
+    /// queued or approved.
+    pub fn channel_outbox_wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.channel_outbox_wake)
+    }
+
+    /// Fire the channel outbox wake hint without exposing the Notify handle.
+    pub fn notify_channel_outbox_wake(&self) {
+        self.channel_outbox_wake.notify_one();
+    }
+
+    /// Override QQ Bot endpoints (used by deterministic loopback tests).
+    pub fn with_qq_endpoints(
+        mut self: Arc<Self>,
+        endpoints: channels::qq_bridge::QQEndpoints,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("QQ endpoints attach before NativeRoutes is shared")
+            .qq_endpoints_override = Some(endpoints);
+        self
+    }
+
+    pub(crate) fn qq_endpoints_override(&self) -> Option<channels::qq_bridge::QQEndpoints> {
+        self.qq_endpoints_override.clone()
     }
 
     /// Wake hint fired when a durable paper-build task settles. The

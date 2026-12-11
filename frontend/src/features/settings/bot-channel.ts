@@ -21,11 +21,12 @@ import { createAlert, createButton, createSpinner } from '../../ui';
 import type { BotChannel, ChannelsEndpoints } from '../../api/endpoint-registry/channels';
 import { CHANNEL_DEFAULT_MODE_BY_KIND, CHANNEL_DEFAULT_REPLY_POLICY } from '../../api/channels.generated';
 import type {
-  BotAccountUpdate, BotAccountView, ChannelThreadView, ConfigurableThreadMode, OutboxItemView, ReplyPolicy,
+  AuditPage, BotAccountUpdate, BotAccountView, ChannelThreadView, ConfigurableThreadMode, OutboxItemView, ReplyPolicy,
 } from '../../api/channels.generated';
 import {
-  card, cardSection, element, empty, facts, feedback, hint, outboxCard, refreshWhileConnecting, routerLink,
-  rowField, runCommand, selectCell, statusLine, threadRow, threadTable, vaultEntryNames, type CommandView,
+  auditCopy, card, cardSection, createAuditList, element, empty, facts, feedback, hint, outboxCard,
+  refreshWhileConnecting, routerLink, rowField, runCommand, selectCell, statusLine, threadRow, threadTable,
+  vaultEntryNames, type CommandView,
 } from './channel-settings-view';
 
 interface BotState {
@@ -33,6 +34,7 @@ interface BotState {
   threads: ChannelThreadView[];
   nextCursor: string | null;
   outbox: OutboxItemView[];
+  audit: AuditPage;
   vaultEntries: string[];
 }
 
@@ -350,11 +352,19 @@ function render(channel: BotChannel, state: BotState, current: number): void {
   const cards: HTMLElement[] = [renderAccount(channel, state, view)];
   if (channel === 'wechat') cards.push(renderLogin(state, view));
   else cards.push(renderCredentials(channel, state, view), renderPairing(channel, state, view));
+  const stateLabel = (value: OutboxItemView['state']) => t(`settings.github.outboxState.${value}` as const);
+  const audit = createAuditList(auditCopy(stateLabel), {
+    more: (before) => channelsApi().audit(channel, before, life.scope?.signal),
+    isCurrent: view.isCurrent,
+  });
+  audit.setPage(state.audit);
   cards.push(renderSetup(channel), renderThreads(channel, state, view, current), outboxCard(state.outbox, {
     title: t('settings.github.outbox'), empty: t('settings.bots.outboxEmpty'),
     approve: t('settings.github.approve'), discard: t('settings.github.discard'),
-    state: (value) => t(`settings.github.outboxState.${value}` as const),
-  }, view, { approve: (id) => channelsApi().approveOutbox(id), discard: (id) => channelsApi().discardOutbox(id) }));
+    state: stateLabel,
+    code: (code) => t('settings.channels.approvalCode', { code }),
+  }, view, { approve: (id) => channelsApi().approveOutbox(id), discard: (id) => channelsApi().discardOutbox(id) }),
+  audit.el);
   root.replaceChildren(...cards);
   if (life.scope) {
     refreshWhileConnecting(life.scope, state.account, (signal) => channelsApi().botAccount(channel, signal),
@@ -368,13 +378,17 @@ async function load(channel: BotChannel, current: number): Promise<void> {
   const signal = life.scope?.signal;
   try {
     const api = channelsApi();
-    const [account, page, outbox, vaultEntries] = await Promise.all([
+    const [account, page, outbox, audit, vaultEntries] = await Promise.all([
       api.botAccount(channel, signal), api.botThreads(channel, '', signal), api.outbox(channel, signal),
+      typeof api.audit === 'function'
+        ? api.audit(channel, '', signal)
+        : Promise.resolve<AuditPage>({ items: [], nextBefore: null }),
       channel === 'wechat' ? Promise.resolve([]) : vaultEntryNames(),
     ]);
     if (current !== life.generation) return;
-    render(channel, { account, threads: page.items, nextCursor: page.nextCursor, outbox: outbox.items, vaultEntries },
-           current);
+    render(channel, {
+      account, threads: page.items, nextCursor: page.nextCursor, outbox: outbox.items, audit, vaultEntries,
+    }, current);
   } catch (error) {
     const root = document.getElementById(`${channel}ChannelRoot`);
     if (!root || current !== life.generation || signal?.aborted) return;

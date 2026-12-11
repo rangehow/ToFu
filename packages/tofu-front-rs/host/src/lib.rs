@@ -326,20 +326,41 @@ impl FrontHost {
         let status = match decision {
             GateDecision::Allow(Some(principal)) => {
                 if let Some(owner_id) = principal.owner_user_id.filter(|owner| *owner > 0) {
-                    let abort = self
-                        .native_routes
-                        .as_ref()
-                        .and_then(|routes| routes.task_execution())
-                        .cloned()
-                        .map(|execution| -> crate::push::socket::AbortTask {
+                    let abort = self.native_routes.as_ref().cloned().map(
+                        |routes| -> crate::push::socket::AbortTask {
                             Box::new(move |task_id| {
-                                let execution = Arc::clone(&execution);
+                                let routes = Arc::clone(&routes);
                                 let task_id = task_id.to_owned();
-                                tokio::task::spawn_blocking(move || {
-                                    let _ = execution.abort_task(owner_id, &task_id);
-                                });
+                                if let Some(execution) = routes.task_execution().cloned() {
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = execution.abort_task(owner_id, &task_id);
+                                    });
+                                } else {
+                                    tokio::spawn(async move {
+                                        let now_ms = crate::routes::now_millis();
+                                        let payload = serde_json::Map::from_iter([
+                                            ("task_id".to_owned(), serde_json::json!(task_id)),
+                                            ("user_id".to_owned(), serde_json::json!(owner_id)),
+                                            ("now_ms".to_owned(), serde_json::json!(now_ms)),
+                                            (
+                                                "reason".to_owned(),
+                                                serde_json::json!("ws_push_abort"),
+                                            ),
+                                        ]);
+                                        let cid =
+                                            format!("ws-push-abort:{owner_id}:{task_id}:{now_ms}");
+                                        let _ = routes
+                                            .command(
+                                                "worker_job.request_cancel",
+                                                payload,
+                                                Some(cid),
+                                            )
+                                            .await;
+                                    });
+                                }
                             })
-                        });
+                        },
+                    );
                     let request_id = resolve_request_id(request.headers(), request.uri().query());
                     return push
                         .handle_native(

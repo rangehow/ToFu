@@ -461,11 +461,17 @@ pub(super) async fn handle_chat_abort(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if let Some(execution) = routes.task_execution() {
-        match execution.abort_task(owner_id, task_id) {
-            Ok(data) => return Some(v4_json_response(method, StatusCode::OK, &data, request_id)),
-            Err(error) if error.status == StatusCode::NOT_FOUND => {}
-            Err(error) => {
+    if let Some(execution) = routes.task_execution().cloned() {
+        let task_id_owned = task_id.to_owned();
+        let abort_res =
+            tokio::task::spawn_blocking(move || execution.abort_task(owner_id, &task_id_owned))
+                .await;
+        match abort_res {
+            Ok(Ok(data)) => {
+                return Some(v4_json_response(method, StatusCode::OK, &data, request_id))
+            }
+            Ok(Err(error)) if error.status == StatusCode::NOT_FOUND => {}
+            Ok(Err(error)) => {
                 return Some(v4_problem(
                     method,
                     error.status,
@@ -475,6 +481,37 @@ pub(super) async fn handle_chat_abort(
                     path,
                     request_id,
                 ))
+            }
+            Err(_) => {}
+        }
+    }
+    if task_id.starts_with("conversation-attempt:") || task_id.starts_with("conversation-plan:") {
+        let now_ms = crate::routes::now_millis();
+        let cancel_payload = Map::from_iter([
+            ("task_id".to_owned(), Value::String(task_id.to_owned())),
+            ("user_id".to_owned(), Value::from(owner_id)),
+            ("now_ms".to_owned(), Value::from(now_ms)),
+            (
+                "reason".to_owned(),
+                Value::String("chat_aborted_by_user".to_owned()),
+            ),
+        ]);
+        let cmd_id = format!("chat-abort-cancel:{owner_id}:{task_id}:{now_ms}");
+        if let Ok(result) = routes
+            .command("worker_job.request_cancel", cancel_payload, Some(cmd_id))
+            .await
+        {
+            if result.get("accepted") == Some(&Value::Bool(true)) {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "aborted": true,
+                        "taskId": task_id,
+                        "status": "abort_signaled",
+                    }),
+                    request_id,
+                ));
             }
         }
     }

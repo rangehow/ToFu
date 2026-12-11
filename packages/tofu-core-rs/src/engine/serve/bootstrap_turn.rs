@@ -34,6 +34,8 @@ pub(super) struct ServeContext {
     pub(super) skill_transfer_scratch: std::sync::OnceLock<Result<ScratchRoot, String>>,
     pub(super) compaction_pool: std::sync::OnceLock<Arc<ResidentCompactionWorker>>,
     pub(super) auto_resume_pause_guard: Option<Value>,
+    pub(super) wake_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(super) channel_outbox_wake: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     pub(super) shutdown: Arc<AtomicBool>,
 }
 

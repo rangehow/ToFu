@@ -6,10 +6,11 @@ mod migration;
 pub(super) mod publication;
 pub(super) mod responsibility;
 pub(super) mod scope_change;
-pub(super) use admission::authorize;
 pub(in crate::routes) use history::{
     read_assignment_history, read_batch_receipt, read_router_worker_summary,
 };
+
+const EXTENDED_DISPATCH_MARKER: &str = "_projectExtendedDispatchV1";
 
 use super::*;
 use crate::routes::{now_millis, RouteStorageError};
@@ -148,6 +149,201 @@ fn object(value: Value) -> Map<String, Value> {
         Value::Object(map) => map,
         _ => unreachable!("internal dispatch payload is an object"),
     }
+}
+
+fn is_extended_request(request: &Value) -> bool {
+    matches!(
+        request["profile"]["mode"].as_str(),
+        Some("project" | "coordinator")
+    ) || !request["delegation"].is_null()
+        || !request["coordinatorWake"].is_null()
+        || request
+            .get("attachments")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+        || request
+            .get("acceptance")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+        || ["steerId", "ownerDelegation", "guidanceId"]
+            .iter()
+            .any(|field| {
+                request["authorizationSource"]
+                    .get(*field)
+                    .is_some_and(|value| !value.is_null())
+            })
+}
+
+fn extended_text(value: &Value, limit: usize) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0') && s.chars().count() <= limit)
+}
+
+fn extended_fields(value: &Value, allowed: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.keys().all(|k| allowed.contains(&k.as_str())))
+}
+
+fn valid_extended_budget(budget: &Value) -> bool {
+    extended_fields(budget, &["maxTokens", "maxModelRequests", "deadline"])
+        && ["maxTokens", "maxModelRequests"].iter().all(|key| {
+            budget[*key]
+                .as_u64()
+                .is_some_and(|v| (1..=i32::MAX as u64).contains(&v))
+        })
+        && budget["deadline"]
+            .as_f64()
+            .is_some_and(|v| v.is_finite() && v > 0.0)
+}
+
+fn valid_string_list(value: Option<&Value>, max_items: usize, max_len: usize) -> bool {
+    let Some(val) = value else {
+        return true;
+    };
+    if val.is_null() {
+        return true;
+    }
+    val.as_array().is_some_and(|arr| {
+        arr.len() <= max_items && arr.iter().all(|item| extended_text(item, max_len))
+    })
+}
+
+fn validate_extended_request(row: &Value, project: &str) -> Result<(), Error> {
+    let request = &row["request"];
+    let id = row["id"].as_str().unwrap_or_default();
+    if request["projectPath"] != project {
+        return Err(Error::InvalidInput);
+    }
+    let source = &request["authorizationSource"];
+    if !extended_fields(
+        source,
+        &[
+            "conversationId",
+            "turnId",
+            "projectionRevision",
+            "steerId",
+            "ownerDelegation",
+            "guidanceId",
+        ],
+    ) || !extended_text(&source["turnId"], 128)
+        || source["conversationId"] != request["coordinatorId"]
+        || source["projectionRevision"]
+            .as_u64()
+            .is_none_or(|revision| revision == 0)
+        || !extended_text(&request["coordinatorId"], 256)
+        || !extended_text(&request["recipientId"], 256)
+        || !extended_text(&request["model"], 256)
+        || !extended_text(&request["brief"], 65_536)
+        || !valid_extended_budget(&request["budget"])
+    {
+        return Err(Error::InvalidInput);
+    }
+    let is_coordinator_target = request["profile"]["mode"].as_str() == Some("coordinator")
+        || !request["coordinatorWake"].is_null();
+    if !is_coordinator_target && request["recipientId"] == request["coordinatorId"] {
+        return Err(Error::InvalidInput);
+    }
+    if dependency_references(request, id).is_none() || rework_reference(request, id).is_err() {
+        return Err(Error::InvalidInput);
+    }
+    let profile = &request["profile"];
+    if !profile.is_null() {
+        let Some(pobj) = profile.as_object() else {
+            return Err(Error::InvalidInput);
+        };
+        match pobj.get("mode").and_then(Value::as_str) {
+            Some("consult") => {
+                if !tool_free_consultation_profile(profile) {
+                    return Err(Error::InvalidInput);
+                }
+            }
+            Some("files") => {
+                if tofu_project::dispatch_core::scope_validate_profile_rules(profile).is_err() {
+                    return Err(Error::InvalidInput);
+                }
+            }
+            Some("project" | "coordinator") => {
+                if !valid_string_list(pobj.get("tools"), 1024, 256)
+                    || !valid_string_list(pobj.get("readPaths"), 32, 1024)
+                    || !valid_string_list(pobj.get("writePaths"), 32, 1024)
+                    || !valid_string_list(pobj.get("mcpServers"), 1024, 256)
+                    || pobj
+                        .get("maxToolCalls")
+                        .is_some_and(|v| v.as_u64().is_none_or(|n| n > i32::MAX as u64))
+                {
+                    return Err(Error::InvalidInput);
+                }
+            }
+            _ => return Err(Error::InvalidInput),
+        }
+    }
+    if let Some(delegation) = request.get("delegation").filter(|v| !v.is_null()) {
+        if !delegation.is_object() {
+            return Err(Error::InvalidInput);
+        }
+    }
+    if let Some(wake) = request.get("coordinatorWake").filter(|v| !v.is_null()) {
+        if !wake.is_object() {
+            return Err(Error::InvalidInput);
+        }
+    }
+    for list_field in ["attachments", "acceptance"] {
+        if let Some(val) = request.get(list_field).filter(|v| !v.is_null()) {
+            if !val.as_array().is_some_and(|arr| arr.len() <= 32) {
+                return Err(Error::InvalidInput);
+            }
+        }
+    }
+    for opt_str in ["steerId", "guidanceId"] {
+        if let Some(val) = source.get(opt_str).filter(|v| !v.is_null()) {
+            if !extended_text(val, 256) {
+                return Err(Error::InvalidInput);
+            }
+        }
+    }
+    if let Some(val) = source.get("ownerDelegation").filter(|v| !v.is_null()) {
+        if !val.is_object() && !val.is_boolean() && !extended_text(val, 256) {
+            return Err(Error::InvalidInput);
+        }
+    }
+    Ok(())
+}
+
+fn build_extended_prompt(request: &Value) -> String {
+    let brief = request["brief"].as_str().unwrap_or_default().trim();
+    let mut prompt = brief.to_owned();
+    if let Some(acceptance) = request.get("acceptance").and_then(Value::as_array) {
+        let items: Vec<String> = acceptance
+            .iter()
+            .filter_map(|item| {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s.to_owned())
+                } else {
+                    item.as_object()
+                        .and_then(|o| {
+                            o.get("description")
+                                .or_else(|| o.get("criterion"))
+                                .or_else(|| o.get("text"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                }
+            })
+            .collect();
+        if !items.is_empty() {
+            prompt.push_str("\n\nAcceptance criteria:\n");
+            for item in items {
+                prompt.push_str("- ");
+                prompt.push_str(&item);
+                prompt.push('\n');
+            }
+        }
+    }
+    prompt
 }
 
 fn supported_request(row: &Value, file_grants: bool) -> bool {
@@ -629,7 +825,10 @@ impl Dispatch<'_> {
         };
         let files = row["request"]["profile"]["mode"] == "files"
             && publication::attempt_is_scoped(self, row, &attempt);
+        let extended = is_extended_request(&row["request"])
+            && attempt["config"][EXTENDED_DISPATCH_MARKER].is_string();
         if !files
+            && !extended
             && (!supported_request(row, false)
                 || !attempt["config"]["_projectConsultationV1"].is_string())
         {
@@ -705,7 +904,10 @@ impl Dispatch<'_> {
                 row.get(*field)
                     .is_none_or(|attempts| attempts.as_array().is_some_and(Vec::is_empty))
             });
-        if !supported_request(&row, true) && !unstarted_file_grant {
+        if !supported_request(&row, true)
+            && !unstarted_file_grant
+            && !is_extended_request(&row["request"])
+        {
             return Err(Error::Unsupported);
         }
         let next_revision = expected_revision
@@ -729,7 +931,8 @@ impl Dispatch<'_> {
                     .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?
             );
             if (attempt["config"]["_projectConsultationV1"].is_string()
-                || attempt["config"][tofu_contracts::project_file_grant::MARKER].is_string())
+                || attempt["config"][tofu_contracts::project_file_grant::MARKER].is_string()
+                || attempt["config"][EXTENDED_DISPATCH_MARKER].is_string())
                 && attempt["taskId"] == task_id
                 && matches!(attempt["status"].as_str(), Some("pending" | "running"))
             {
@@ -758,9 +961,403 @@ impl Dispatch<'_> {
         Ok(assignment_view(&row, &Value::Null))
     }
 
+    async fn validate_extended_participants(
+        &self,
+        row: &Value,
+        binding: &Value,
+    ) -> Result<(Conversation, Conversation, Value), Error> {
+        let owner_matches = binding
+            .get("user_id")
+            .is_none_or(|user| user == self.principal.owner)
+            && binding
+                .get("owner")
+                .is_none_or(|owner| owner == self.principal.owner);
+        if binding.is_null()
+            || !owner_matches
+            || binding["projectPath"] != self.project
+            || binding["availability"] != "available"
+            || binding["conversationId"] != row["request"]["coordinatorId"]
+        {
+            return Err(Error::Refused(RetryRefusal::BindingChanged));
+        }
+        let coordinator_id = row["request"]["coordinatorId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+        let recipient_id = row["request"]["recipientId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+        let coordinator = self.conversation(coordinator_id).await?;
+        let recipient = if recipient_id == coordinator_id {
+            Conversation {
+                id: coordinator.id.clone(),
+                metadata: coordinator.metadata.clone(),
+                stop: coordinator.stop,
+            }
+        } else {
+            self.conversation(recipient_id).await?
+        };
+        for participant in [&coordinator, &recipient] {
+            let meta = &participant.metadata;
+            if !meta.is_object()
+                || meta["settings"]["projectPath"] != self.project
+                || [meta, &meta["settings"]]
+                    .iter()
+                    .any(|entry| entry["archived"] == true || entry["readOnly"] == true)
+            {
+                return Err(Error::Refused(RetryRefusal::InvalidRecord));
+            }
+        }
+        if let Some(created) = row["grant"]["createdAt"].as_f64() {
+            if [coordinator.stop, recipient.stop]
+                .into_iter()
+                .flatten()
+                .any(|stop| stop >= created)
+            {
+                return Err(Error::Refused(RetryRefusal::Stopped));
+            }
+        }
+        if row["request"]["budget"]["deadline"]
+            .as_f64()
+            .is_none_or(|deadline| deadline <= self.now)
+        {
+            return Err(Error::Refused(RetryRefusal::Expired));
+        }
+        let source_turn = self
+            .routes
+            .query(
+                "turn.get",
+                object(json!({
+                    "conversation_id": coordinator.id,
+                    "user_id": self.principal.owner,
+                    "turn_id": row["request"]["authorizationSource"]["turnId"],
+                    "include_projection": false,
+                })),
+            )
+            .await?;
+        if !source_turn.is_object()
+            || source_turn["turnId"] != row["request"]["authorizationSource"]["turnId"]
+        {
+            return Err(Error::Refused(RetryRefusal::InvalidRecord));
+        }
+        let req_rev = row["request"]["authorizationSource"]["projectionRevision"]
+            .as_u64()
+            .unwrap_or(0);
+        let cur_rev = source_turn["projectionRevision"].as_u64().unwrap_or(0);
+        if cur_rev < req_rev {
+            return Err(Error::Refused(RetryRefusal::InvalidRecord));
+        }
+        Ok((coordinator, recipient, source_turn))
+    }
+
+    async fn authorize_extended_row(&self, row: &Value) -> Result<(), Error> {
+        let id = identity(&row["id"])?;
+        for _ in 0..admission::CAS_ATTEMPTS {
+            if let Some(stored) = self.dispatch_document("assignments", id).await? {
+                let existing = stored.record();
+                self.require_owner(existing)?;
+                if existing["request"] != row["request"] {
+                    return Err(Error::Refused(RetryRefusal::InvalidRecord));
+                }
+                if stored.is_segmented() {
+                    let head = self.document("head", "root").await?;
+                    if !segmented_ready(&head["value"]) {
+                        return Err(Error::Unsupported);
+                    }
+                }
+                return Ok(());
+            }
+            let (version, mut head) = self.grant_head().await?;
+            let (binding_version, binding) = self.coordination_binding(&self.project).await?;
+            let mut to_commit = row.clone();
+            to_commit["grant"]["bindingRevision"] = binding["revision"].clone();
+            let (_coord, _recip, source_turn) = self
+                .validate_extended_participants(&to_commit, &binding)
+                .await?;
+            let dependencies = self.dependency_states(&to_commit, &binding).await?;
+            if dependencies
+                .iter()
+                .any(|entry| matches!(entry["status"].as_str(), Some("invalid" | "unknown")))
+            {
+                return Err(Error::Refused(RetryRefusal::InvalidRecord));
+            }
+            let mut verify_linked_rework = false;
+            if let Some(reference) =
+                rework_reference(&to_commit["request"], id).map_err(|_| Error::InvalidInput)?
+            {
+                verify_linked_rework = true;
+                if !dependencies
+                    .iter()
+                    .any(|state| &state["reference"] == reference && state["status"] == "ready")
+                {
+                    return Err(Error::Refused(RetryRefusal::InvalidRecord));
+                }
+            }
+            if self.coordination_binding(&self.project).await? != (binding_version, binding) {
+                return Err(Error::Refused(RetryRefusal::BindingChanged));
+            }
+            let source_witness = json!({
+                "conversation_id": source_turn["conversationId"],
+                "turn_id": source_turn["turnId"],
+                "attempt_id": source_turn["currentAttemptId"].as_str().unwrap_or(""),
+                "projection_revision": source_turn["projectionRevision"],
+                "status": source_turn["status"],
+            });
+            let changes = admission::append_document(&mut head, "assignments", to_commit)?;
+            let mut payload = json!({
+                "user_id": self.principal.owner,
+                "project_path": self.project,
+                "expected_revision": version,
+                "head": head,
+                "turn_witnesses": [source_witness],
+                "changes": changes,
+                "coordination_binding_version": binding_version,
+            });
+            if verify_linked_rework {
+                payload["verify_linked_rework"] = Value::Bool(true);
+            }
+            let digest = Sha256::digest(payload.to_string().as_bytes());
+            match self
+                .routes
+                .command(
+                    "project.dispatch.commit",
+                    object(payload),
+                    Some(format!("project-grant:{digest:x}")),
+                )
+                .await
+            {
+                Ok(receipt) if receipt["version"].as_u64() == version.checked_add(1) => {
+                    return Ok(());
+                }
+                Ok(_) => return Err(Error::Refused(RetryRefusal::InvalidRecord)),
+                Err(error) if error.http_status() == StatusCode::CONFLICT => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if let Some(stored) = self.dispatch_document("assignments", id).await? {
+            let existing = stored.record();
+            self.require_owner(existing)?;
+            if existing["request"] == row["request"] {
+                return Ok(());
+            }
+        }
+        Err(Error::Refused(RetryRefusal::InvalidRecord))
+    }
+
+    async fn dispatch_extended_assignment(
+        &self,
+        id: &str,
+        auth: Option<&AuthContext>,
+    ) -> Result<Value, Error> {
+        let document = self.active_document("assignments", id).await?;
+        let row = document.record().clone();
+        self.require_owner(&row)?;
+        if document.is_segmented() && !self.segmented_grants {
+            return Err(Error::Unsupported);
+        }
+        if row["grant"]["revoked"] != false {
+            return Err(Error::Refused(RetryRefusal::Revoked));
+        }
+        let binding = self
+            .record("project.coordination.binding.v1", &self.project)
+            .await?;
+        let (_coordinator, recipient, _source_turn) =
+            self.validate_extended_participants(&row, &binding).await?;
+        let dependencies = self.dependency_states(&row, &binding).await?;
+        if dependencies
+            .iter()
+            .any(|entry| matches!(entry["status"].as_str(), Some("invalid" | "unknown")))
+        {
+            return Err(Error::Refused(RetryRefusal::InvalidRecord));
+        }
+        if dependencies
+            .iter()
+            .any(|entry| entry["status"].as_str() != Some("ready"))
+        {
+            let mut result = self.assignment_view(&row).await?;
+            result["dispatch"] = json!("deferred");
+            if !dependencies.is_empty() {
+                result["dependencyStates"] = json!(dependencies);
+            }
+            return Ok(result);
+        }
+
+        if !row["execution"].is_null() {
+            let mut result = self.assignment_view(&row).await?;
+            result["dispatch"] = json!("accepted");
+            if !dependencies.is_empty() {
+                result["dependencyStates"] = json!(dependencies);
+            }
+            return Ok(result);
+        }
+
+        let request = &row["request"];
+        let grant_rev = row["grant"]["revision"].as_i64().unwrap_or(1);
+        let subject = row["grant"]["subject"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("user:{}", self.principal.owner));
+        let scopes: Vec<String> = auth
+            .map(|ctx| ctx.scopes.iter().cloned().collect())
+            .unwrap_or_default();
+        let mode = request["profile"]["mode"].as_str().unwrap_or("project");
+        let session_role = if mode == "coordinator" || !request["coordinatorWake"].is_null() {
+            "project_coordinator_l1"
+        } else {
+            "task_worker_l2"
+        };
+        let mut config = Map::new();
+        config.insert("model".to_owned(), request["model"].clone());
+        config.insert(
+            "projectPath".to_owned(),
+            Value::String(self.project.clone()),
+        );
+        config.insert("sessionRole".to_owned(), json!(session_role));
+        config.insert(EXTENDED_DISPATCH_MARKER.to_owned(), json!(id));
+        config.insert(
+            "_projectDispatchAdmission".to_owned(),
+            json!({
+                "version": 1,
+                "owner": self.principal.owner,
+                "tenant": self.principal.tenant,
+                "projectPath": self.project,
+                "assignmentId": id,
+                "revision": grant_rev,
+                "recipientId": recipient.id,
+            }),
+        );
+        for key in [
+            "profile",
+            "budget",
+            "delegation",
+            "coordinatorWake",
+            "attachments",
+            "acceptance",
+            "authorizationSource",
+            "boardTaskKeys",
+        ] {
+            if let Some(val) = request.get(key).filter(|v| !v.is_null()) {
+                config.insert(key.to_owned(), val.clone());
+            }
+        }
+        let command_id = format!("project-dispatch:{id}:r{grant_rev}");
+        let mut turn_payload = Map::new();
+        turn_payload.insert("user_id".to_owned(), json!(self.principal.owner));
+        turn_payload.insert("conversation_id".to_owned(), json!(recipient.id));
+        turn_payload.insert("command_id".to_owned(), json!(command_id));
+        turn_payload.insert("lane_id".to_owned(), json!("main"));
+        turn_payload.insert("input_actor".to_owned(), json!("virtual_user"));
+        turn_payload.insert("input_kind".to_owned(), json!("input"));
+        turn_payload.insert("output_actor".to_owned(), json!("assistant"));
+        turn_payload.insert("kind".to_owned(), json!("reply"));
+        if let Some(rev) = recipient.metadata["rev"].as_i64() {
+            turn_payload.insert("expected_conversation_revision".to_owned(), json!(rev));
+        }
+        turn_payload.insert("require_lane_idle".to_owned(), json!(true));
+        turn_payload.insert("reject_if_human_queued".to_owned(), json!(true));
+        turn_payload.insert("dispatch_worker".to_owned(), json!(true));
+        turn_payload.insert("dispatch_mode".to_owned(), json!("conversation_executor"));
+        turn_payload.insert(
+            "dispatch_principal".to_owned(),
+            json!({
+                "kind": "user",
+                "subject_id": subject,
+                "owner_user_id": self.principal.owner,
+                "tenant_id": self.principal.tenant,
+                "scopes": scopes,
+            }),
+        );
+        turn_payload.insert(
+            "input_projection".to_owned(),
+            json!({
+                "role": "user",
+                "content": build_extended_prompt(request),
+                "timestamp": now_millis(),
+                "_msgId": command_id,
+            }),
+        );
+        turn_payload.insert("config".to_owned(), Value::Object(config));
+
+        let birth_cmd = format!(
+            "project-extended-birth:{id}:{}:{}",
+            document.version,
+            recipient.metadata["rev"].as_i64().unwrap_or(0)
+        );
+        let created = match self
+            .routes
+            .command("turn.create_pair", turn_payload, Some(birth_cmd))
+            .await
+        {
+            Ok(response) if response["aborted"] == true => {
+                let mut result = self.assignment_view(&row).await?;
+                result["dispatch"] = json!("aborted");
+                if !dependencies.is_empty() {
+                    result["dependencyStates"] = json!(dependencies);
+                }
+                return Ok(result);
+            }
+            Ok(response) => response,
+            Err(error) if error.http_status() == StatusCode::CONFLICT => {
+                let current = self.active_document("assignments", id).await?.into_record();
+                self.require_owner(&current)?;
+                let status = if current["execution"].is_null() {
+                    "deferred"
+                } else {
+                    "accepted"
+                };
+                let mut result = self.assignment_view(&current).await?;
+                result["dispatch"] = json!(status);
+                if !dependencies.is_empty() {
+                    result["dependencyStates"] = json!(dependencies);
+                }
+                return Ok(result);
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        let turn_id = created["turn"]["turnId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+        let attempt_id = created["attempt"]["attemptId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
+
+        let mut updated = row.clone();
+        updated["execution"] = json!({
+            "turnId": turn_id,
+            "attemptId": attempt_id,
+        });
+        let final_row = match self.commit_assignment(document, &updated, &[]).await {
+            Ok(()) => updated,
+            Err(Error::Storage(error)) if error.http_status() == StatusCode::CONFLICT => {
+                let current = self.active_document("assignments", id).await?.into_record();
+                self.require_owner(&current)?;
+                if current["execution"].is_null() {
+                    updated
+                } else {
+                    current
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let mut result = self.assignment_view(&final_row).await?;
+        result["dispatch"] = json!("accepted");
+        if !dependencies.is_empty() {
+            result["dependencyStates"] = json!(dependencies);
+        }
+        Ok(result)
+    }
+
     async fn assignment(&self, id: &str) -> Result<Value, Error> {
         let document = self.active_document("assignments", id).await?;
         self.require_owner(document.record())?;
+        if is_extended_request(&document.record()["request"]) {
+            return self.dispatch_extended_assignment(id, None).await;
+        }
         if (document.is_segmented() && !self.segmented_grants) || !self.supports(document.record())
         {
             return Err(Error::Unsupported);
@@ -905,6 +1502,66 @@ fn positive_revision(value: &Value) -> Result<i64, Error> {
         .as_i64()
         .filter(|revision| *revision > 0)
         .ok_or(Error::InvalidInput)
+}
+
+pub(in crate::routes::project_workspace) async fn authorize(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    auth: &AuthContext,
+    input: Map<String, Value>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let batch = path.ends_with("/batches");
+    let request_val = Value::Object(input.clone());
+    if !batch && is_extended_request(&request_val) {
+        let result = async {
+            let command = admission::request_command(headers)?;
+            let dispatch = available_context(routes, auth, &input).await?;
+            if !dispatch.segmented_grants {
+                return Err(Error::Unsupported);
+            }
+            let key = dispatch.history_key();
+            let id = tofu_project::dispatch_repo_core::repo_command_identity(
+                tofu_contracts::project_dispatch::LEGACY_NAMESPACE,
+                &key,
+                command,
+            )
+            .map_err(|_| Error::InvalidInput)?;
+            let subject = if auth.account_user_id.is_empty() {
+                format!("user:{}", dispatch.principal.owner)
+            } else {
+                auth.account_user_id.clone()
+            };
+            let row = json!({
+                "id": id,
+                "request": request_val,
+                "execution": null,
+                "review": null,
+                "modelAttempts": [],
+                "grant": {
+                    "owner": dispatch.principal.owner,
+                    "tenant": dispatch.principal.tenant,
+                    "subject": subject,
+                    "revision": 1,
+                    "lifecycleVersion": 1,
+                    "revoked": false,
+                    "createdAt": dispatch.now,
+                },
+            });
+            validate_extended_request(&row, &dispatch.project)?;
+            dispatch.ensure_legacy_cutover().await?;
+            dispatch.authorize_extended_row(&row).await?;
+            dispatch.dispatch_extended_assignment(&id, Some(auth)).await
+        }
+        .await;
+        return match result {
+            Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
+            Err(error) => error.problem(method, path, request_id),
+        };
+    }
+    admission::authorize(routes, method, path, headers, auth, input, request_id).await
 }
 
 pub(super) async fn review(

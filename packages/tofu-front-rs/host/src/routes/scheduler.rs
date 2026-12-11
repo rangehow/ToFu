@@ -1395,22 +1395,51 @@ pub async fn advance_due_timers(
                     continue;
                 }
                 if current["last_poll_decision"] != "ready" {
-                    match timer_check::check_literal(routes, owner, id, &current, true).await {
-                        Ok(check) if check["outcome"] == "ready" => {}
-                        Ok(check) => {
-                            if matches!(
-                                check["outcome"].as_str(),
-                                Some("wait" | "not_due" | "stale_poll")
-                            ) {
+                    let mut checked =
+                        match timer_check::check_literal(routes, owner, id, &current, true).await {
+                            Ok(check) => check,
+                            Err(error) => {
+                                report_error(&error.code);
                                 retry();
+                                continue;
                             }
-                            continue;
+                        };
+                    #[cfg(unix)]
+                    if checked["outcome"] == "unsupported" {
+                        match timer_workspace::check_workspace_background(
+                            routes, owner, id, &current,
+                        )
+                        .await
+                        {
+                            Ok(Some(check)) => checked = check,
+                            Ok(None) => {}
+                            Err(error) => {
+                                report_error(&error.code);
+                                retry();
+                                continue;
+                            }
                         }
-                        Err(error) => {
-                            report_error(&error.code);
+                    }
+                    if checked["outcome"] == "unsupported" {
+                        match timer_check::check_model_background(routes, owner, id, &current).await
+                        {
+                            Ok(Some(check)) => checked = check,
+                            Ok(None) => {}
+                            Err(error) => {
+                                report_error(&error.code);
+                                retry();
+                                continue;
+                            }
+                        }
+                    }
+                    if checked["outcome"] != "ready" {
+                        if matches!(
+                            checked["outcome"].as_str(),
+                            Some("wait" | "not_due" | "stale_poll")
+                        ) {
                             retry();
-                            continue;
                         }
+                        continue;
                     }
                 }
                 if is_stopping() {
@@ -1604,5 +1633,190 @@ mod tests {
 
         // Feb 30 never exists.
         assert_eq!(next_cron_run("0 0 30 2 *", from), None);
+    }
+
+    struct PersonalTimerStore {
+        timer: Value,
+    }
+
+    impl crate::routes::ApiStoragePort for PersonalTimerStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "timer.list" => Ok(json!([{
+                    "id": self.timer["id"],
+                    "due_at_ms": 1,
+                    "interval_ms": 30_000,
+                    "last_poll_decision": "",
+                }])),
+                "timer.get" => Ok(self.timer.clone()),
+                "conversation.get" => Ok(json!({
+                    "metadata": {"rev": 2, "settings": {"model": "local/timer-model"}}
+                })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({"outcome": "started"}))
+        }
+    }
+
+    struct RecordingTimerExec {
+        requests: std::sync::Mutex<Vec<crate::routes::execution::PaidTimerCheckRequest>>,
+        outcome: &'static str,
+    }
+
+    impl crate::routes::execution::TaskExecutionPort for RecordingTimerExec {
+        fn start_task(
+            &self,
+            _owner: i64,
+            _body: &Value,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            unreachable!()
+        }
+
+        fn abort_task(
+            &self,
+            _owner: i64,
+            _task_id: &str,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            unreachable!()
+        }
+
+        fn snapshot_tasks(&self, _owner: i64) -> Value {
+            json!([])
+        }
+
+        fn remove_task(
+            &self,
+            _owner: i64,
+            _task_id: &str,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            unreachable!()
+        }
+
+        fn check_paid_timer(
+            &self,
+            request: crate::routes::execution::PaidTimerCheckRequest,
+        ) -> Result<Value, crate::routes::execution::TaskExecutionFailure> {
+            self.requests.lock().unwrap().push(request);
+            Ok(json!({
+                "outcome": self.outcome,
+                "poll_count": 1,
+                "reason": "Evaluated in personal mode",
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn advance_due_timers_evaluates_personal_model_check_and_schedules_retry_on_wait() {
+        let store = std::sync::Arc::new(PersonalTimerStore {
+            timer: json!({
+                "id": "timer-bg-model",
+                "user_id": 7,
+                "conv_id": "conv-bg",
+                "status": "active",
+                "poll_count": 0,
+                "max_polls": 5,
+                "poll_interval": 30,
+                "last_poll_decision": "",
+                "condition_kind": "llm",
+                "check_instruction": "Is the build green?",
+                "continuation_message": "Continue after build",
+            }),
+        });
+        let exec = std::sync::Arc::new(RecordingTimerExec {
+            requests: std::sync::Mutex::default(),
+            outcome: "wait",
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-timer-bg-model-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&data_dir);
+        let routes = NativeRoutes::with_store(store)
+            .with_data_dir(&data_dir)
+            .with_task_execution(exec.clone());
+
+        let next_due = advance_due_timers(&routes, 7, || false, |_| {})
+            .await
+            .unwrap();
+        // Background loop evaluated the model-check timer with an empty (unbilled) wallet
+        // and scheduled a retry horizon on "wait".
+        assert!(next_due.is_some());
+        let seen = exec.requests.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].timer, "timer-bg-model");
+        assert_eq!(seen[0].billing.wallet, "");
+        assert_eq!(seen[0].instruction, "Is the build green?");
+        drop(seen);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn open_mode_model_check_timer_runs_unbilled_instead_of_returning_503() {
+        let store = std::sync::Arc::new(PersonalTimerStore {
+            timer: json!({
+                "id": "timer-open-model",
+                "user_id": 7,
+                "conv_id": "conv-open",
+                "status": "active",
+                "poll_count": 0,
+                "max_polls": 5,
+                "poll_interval": 30,
+                "last_poll_decision": "",
+                "condition_kind": "llm",
+                "check_instruction": "Check release status",
+                "continuation_message": "Publish notes",
+            }),
+        });
+        let exec = std::sync::Arc::new(RecordingTimerExec {
+            requests: std::sync::Mutex::default(),
+            outcome: "wait",
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-timer-open-model-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&data_dir);
+        let routes = NativeRoutes::with_store(store)
+            .with_data_dir(&data_dir)
+            .with_task_execution(exec.clone());
+        let open_principal = AuthContext {
+            key_id: "open".into(),
+            name: "open".into(),
+            scopes: ["scheduler".into()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: true,
+            owner_user_id: Some(7),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let timer = json!({
+            "id": "timer-open-model",
+            "user_id": 7,
+            "conv_id": "conv-open",
+            "status": "active",
+            "poll_count": 0,
+            "condition_kind": "llm",
+            "check_instruction": "Check release status",
+        });
+        let checked =
+            timer_check::check_paid_model(&routes, &open_principal, 7, "timer-open-model", &timer)
+                .await
+                .expect("open-mode model check must not error")
+                .expect("open-mode model check must return verdict instead of None/503");
+        assert_eq!(checked["outcome"], "wait");
+        let seen = exec.requests.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].billing.wallet, "");
+        drop(seen);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

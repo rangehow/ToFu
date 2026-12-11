@@ -1,0 +1,147 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('../../i18n', () => ({
+  t: (key: string) => key,
+}));
+
+import { openRemoteAccess, type RemoteAccessStatus } from './remote_access';
+import type { DevicesClient } from './client';
+
+function makeStatus(overrides: Partial<RemoteAccessStatus> = {}): RemoteAccessStatus {
+  return {
+    config: {
+      provider: 'tailscale',
+      auto_start: false,
+      cloudflare_protocol: 'http2',
+      custom_public_url: null,
+      has_cloudflare_token: false,
+      has_frp_token: false,
+      updated_at_ms: 1000,
+    },
+    runtime: {
+      state: 'stopped',
+      provider: 'tailscale',
+      public_url: null,
+      public_host: null,
+      started_at_ms: null,
+      last_error: null,
+      recent_logs: [],
+    },
+    binaries: {
+      cloudflared: { installed: false, auto_install_supported: true },
+      frpc: { installed: false, auto_install_supported: false },
+    },
+    tailscale: {
+      installed: true,
+      running: true,
+      dns_name: 'mac-studio.tailnet.ts.net',
+      tailscale_ip: '100.64.0.10',
+      suggested_url: 'http://mac-studio.tailnet.ts.net:15000',
+    },
+    local_port: 15000,
+    auth_mode: 'token',
+    tunnel_auth_enforced: true,
+    mobile_tokens: [],
+    connect: {
+      url: 'http://mac-studio.tailnet.ts.net:15000',
+      name: 'mac-studio.tailnet.ts.net',
+      deep_link: 'tofu://connect?url=http%3A%2F%2Fmac-studio.tailnet.ts.net%3A15000',
+      app_qr: 'data:image/png;base64,iVBORw0KGgo=',
+      web_qr: 'data:image/png;base64,iVBORw0KGgo=',
+    },
+    ...overrides,
+  };
+}
+
+async function settle() {
+  for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 0));
+}
+
+describe('remote access panel mobile UX', () => {
+  const originalApiUrl = (window as unknown as { apiUrl?: (p: string) => string }).apiUrl;
+
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    if (!HTMLDialogElement.prototype.showModal) {
+      HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) {
+        this.setAttribute('open', '');
+      };
+    }
+    if (!HTMLDialogElement.prototype.close) {
+      HTMLDialogElement.prototype.close = function close(this: HTMLDialogElement) {
+        this.removeAttribute('open');
+      };
+    }
+  });
+
+  afterEach(() => {
+    (window as unknown as { apiUrl?: (p: string) => string }).apiUrl = originalApiUrl;
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('resolves Android APK page href via subpath-aware resolvePath / window.apiUrl', async () => {
+    (window as unknown as { apiUrl?: (p: string) => string }).apiUrl = (path: string) => `/subpath/tofu${path}`;
+    const client = {
+      remoteAccessStatus: vi.fn(async () => makeStatus()),
+      mintMobileLink: vi.fn(async () => ({
+        url: 'http://mac-studio.tailnet.ts.net:15000/?token=tofu_admin_test',
+        public_url: 'http://mac-studio.tailnet.ts.net:15000',
+        qr: 'data:image/png;base64,iVBORw0KGgo=',
+        key_id: 'k_1',
+        prefix: 'tofu_admin_t',
+        label: 'Phone',
+        expires_at: 2_000_000_000,
+      })),
+    } as unknown as DevicesClient;
+
+    const close = openRemoteAccess(client, () => {});
+    await settle();
+
+    const appTab = [...document.querySelectorAll('button')].find(
+      (b) => b.textContent === 'devicesPage.remote.tabAppQr',
+    );
+    expect(appTab).toBeTruthy();
+    appTab!.click();
+    await settle();
+
+    const apkLink = document.querySelector<HTMLAnchorElement>('a.rh-colab__ext-link');
+    expect(apkLink).toBeTruthy();
+    expect(apkLink!.getAttribute('href')).toBe('/subpath/tofu/api/v4/mobile/android');
+    close();
+  });
+
+  it('forwards active st.connect.url when minting a mobile QR link (Tailscale support)', async () => {
+    const mintMobileLink = vi.fn(async () => ({
+      url: 'http://mac-studio.tailnet.ts.net:15000/?token=tofu_admin_test',
+      public_url: 'http://mac-studio.tailnet.ts.net:15000',
+      qr: 'data:image/png;base64,iVBORw0KGgo=',
+      key_id: 'k_1',
+      prefix: 'tofu_admin_t',
+      label: 'My Phone',
+      expires_at: 2_000_000_000,
+    }));
+    const client = {
+      remoteAccessStatus: vi.fn(async () => makeStatus()),
+      mintMobileLink,
+    } as unknown as DevicesClient;
+
+    const close = openRemoteAccess(client, () => {});
+    await settle();
+
+    const mintBtn = [...document.querySelectorAll('button')].find(
+      (b) => b.textContent === 'devicesPage.remote.mintMobileQrBtn',
+    );
+    expect(mintBtn).toBeTruthy();
+    mintBtn!.click();
+    await settle();
+
+    expect(mintMobileLink).toHaveBeenCalledWith({
+      label: 'My Phone',
+      ttl_days: 30,
+      url: 'http://mac-studio.tailnet.ts.net:15000',
+    });
+    close();
+  });
+});

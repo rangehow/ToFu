@@ -388,7 +388,7 @@ fn unrelated_stale_and_malformed_markers_cannot_break_history_processing() {
 }
 
 #[test]
-fn invalid_reply_and_missing_rendition_send_no_comment() {
+fn invalid_reply_fails_while_untranslated_router_reply_preserves_original_text() {
     let store = Store::new();
     store.queue(FIRST, THREAD, 1, "queued");
     store.queue(SECOND, THREAD, 2, "queued");
@@ -399,15 +399,33 @@ fn invalid_reply_and_missing_rendition_send_no_comment() {
     untranslated["origin"]["kind"] = json!("router_reply");
     put(&store.client, &format!("u7/outbox/{SECOND}"), untranslated);
 
-    executor(&store.client, |_| {
-        panic!("invalid/unprepared item reached GitHub")
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent_ref = Arc::clone(&sent);
+    executor(&store.client, move |request| {
+        if let Some(body) = request.body {
+            sent_ref
+                .lock()
+                .unwrap()
+                .push(body["body"].as_str().unwrap_or_default().to_owned());
+            Ok(response(201, comment(7001, 19, SECOND), &[]))
+        } else {
+            Ok(response(200, json!([]), &[]))
+        }
     })
     .run_pass()
     .unwrap();
     let reply = item(&store.client, FIRST);
     assert_eq!(reply["state"], "failed");
     assert_eq!(reply["error"], "invalid_input");
-    assert_eq!(item(&store.client, SECOND)["state"], "queued");
+    let second = item(&store.client, SECOND);
+    assert_eq!(second["state"], "sent");
+    assert!(second["externalId"]
+        .as_str()
+        .is_some_and(|id| id.ends_with("7001")));
+    assert_eq!(second["deliveryTextReady"], true);
+    let bodies = sent.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].contains("[Tofu 代发] test"));
 }
 
 #[test]

@@ -14,11 +14,14 @@ use std::process::Command;
 use serde_json::{json, Map, Value};
 
 use super::coordination_runtime::{
-    binding_key, enqueue_live_turn, normalize_project_path, now_iso, now_unix_ms,
-    read_conversation_doc, record_get, record_list, record_put, resolve_conversation_model,
-    router_home_path, sha256_hex, short_id, watchdog_home_path, CoordinationContext,
-    COORDINATION_BINDING_NAMESPACE, WORKER_ASSIGNMENT_NAMESPACE,
+    binding_key, enqueue_live_turn, enqueue_or_steer_live_turn, job_conversation_id,
+    list_active_conversation_jobs, list_owned_assignments, normalize_project_path, now_iso,
+    now_unix_ms, project_dispatch_commit, project_dispatch_get, project_dispatch_list,
+    project_dispatch_projects, read_conversation_doc, record_delete, record_get, record_list,
+    record_put, resolve_conversation_model, router_home_path, sha256_hex, short_id,
+    watchdog_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE, QUESTIONS_NAMESPACE,
 };
+use super::storage_tools::format_utc_iso8601;
 use super::tool_role_policy::SessionRole;
 use crate::engine::types::ToolRun;
 
@@ -26,6 +29,98 @@ const INSTRUCTION_NAMESPACE: &str = "router.instruction.v1";
 const PORTFOLIO_NAMESPACE: &str = "router.portfolio.opportunity.v1";
 const CHANNELS_NAMESPACE: &str = "channels.v1";
 const WATCHDOG_SIGNALS_NAMESPACE: &str = "watchdog.signals.v1";
+const WATCHDOG_RECHECKS_NAMESPACE: &str = "watchdog.rechecks.v1";
+const WATCHDOG_MESSAGES_NAMESPACE: &str = "watchdog.messages.v1";
+
+fn owner_prefixed_key(owner: u64, id: &str) -> String {
+    let prefix = format!("{owner}:");
+    if id.starts_with(&prefix) {
+        id.to_owned()
+    } else {
+        format!("{prefix}{id}")
+    }
+}
+
+fn read_project_dispatch_lifecycle(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    project_path: &str,
+) -> Option<String> {
+    let head = project_dispatch_get(client, owner, project_path, "head", "root").ok()?;
+    head.pointer("/value/state/projectLifecycle/state")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn commit_project_dispatch_lifecycle(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    action: &str,
+    reason: &str,
+    cmd_id: &str,
+) -> Result<Value, String> {
+    use tofu_project::project_lifecycle::{FollowUpAction, ProjectLifecycle};
+    let follow_action = match action {
+        "pause" => FollowUpAction::Pause,
+        "resume" => FollowUpAction::Resume,
+        "archive" => FollowUpAction::Archive,
+        other => return Err(format!("unsupported lifecycle action {other}")),
+    };
+    let now_ms = now_unix_ms() as i64;
+    for attempt in 0..4u32 {
+        let head_row = project_dispatch_get(client, owner, project_path, "head", "root")?;
+        let head_rev = head_row.get("version").and_then(Value::as_u64).unwrap_or(0);
+        let mut head_state = head_row
+            .pointer("/value/state")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let current: ProjectLifecycle = head_state
+            .get("projectLifecycle")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let next_lifecycle = ProjectLifecycle {
+            state: follow_action.target(),
+            revision: current.revision.saturating_add(1),
+            reason: reason.to_owned(),
+            updated_at_ms: now_ms,
+            evidence_turn_id: None,
+        };
+        let lifecycle_json = serde_json::to_value(&next_lifecycle)
+            .map_err(|e| format!("serialize lifecycle: {e}"))?;
+        head_state.insert("projectLifecycle".into(), lifecycle_json.clone());
+        let event_id = format!(
+            "lc_{}",
+            &sha256_hex(format!("{cmd_id}:{attempt}:{now_ms}").as_bytes())[..20]
+        );
+        let change = json!({
+            "collection": "lifecycle_events",
+            "id": event_id,
+            "expected_version": 0,
+            "value": {
+                "action": action,
+                "reason": reason,
+                "projectLifecycle": lifecycle_json,
+                "actor": "global_router_l0",
+            }
+        });
+        match project_dispatch_commit(
+            client,
+            owner,
+            project_path,
+            Some(head_rev),
+            Some(Value::Object(head_state)),
+            vec![change],
+            Some(&format!("{cmd_id}:{attempt}")),
+        ) {
+            Ok(_) => return Ok(lifecycle_json),
+            Err(err) if err.contains("database_conflict") && attempt < 3 => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err("project.dispatch.commit lifecycle CAS did not converge".to_owned())
+}
 
 // ── Global Router tools ──────────────────────────────────────────────────────
 
@@ -53,14 +148,7 @@ pub(super) fn tool_get_router_projects(cc: &CoordinationContext<'_>, args: &Valu
             }
         }
     };
-    let workers = record_list(
-        cc.storage.client,
-        owner,
-        WORKER_ASSIGNMENT_NAMESPACE,
-        None,
-        200,
-    )
-    .unwrap_or_default();
+    let workers = list_owned_assignments(cc.storage.client, owner).unwrap_or_default();
 
     let router_home = cc.data_root.map(|r| router_home_path(r, owner));
     let watchdog_home = cc.data_root.map(|r| watchdog_home_path(r, owner));
@@ -75,18 +163,21 @@ pub(super) fn tool_get_router_projects(cc: &CoordinationContext<'_>, args: &Valu
         if router_home.as_deref() == Some(proj) || watchdog_home.as_deref() == Some(proj) {
             continue;
         }
-        let lifecycle = val
-            .get("lifecycleState")
-            .and_then(Value::as_str)
-            .unwrap_or("active");
+        let dispatch_lifecycle = read_project_dispatch_lifecycle(cc.storage.client, owner, proj);
+        let lifecycle = dispatch_lifecycle.as_deref().unwrap_or_else(|| {
+            val.get("lifecycleState")
+                .and_then(Value::as_str)
+                .unwrap_or("active")
+        });
         if lifecycle == "archived" && !include_archived {
             continue;
         }
         let active_workers = workers
             .iter()
-            .filter(|w| {
-                w["value"]["project_path"].as_str() == Some(proj)
-                    && matches!(w["value"]["status"].as_str(), Some("running" | "pending"))
+            .filter(|(_, w, _)| {
+                normalize_project_path(w["project_path"].as_str().unwrap_or(""))
+                    == normalize_project_path(proj)
+                    && matches!(w["status"].as_str(), Some("running" | "pending"))
             })
             .count();
         let conv_meta = read_conversation_doc(cc.storage.client, owner, conv_id, false).ok();
@@ -157,11 +248,21 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
             match record_get(cc.storage.client, owner, COORDINATION_BINDING_NAMESPACE, &key) {
                 Ok(row) if row.get("value").is_some_and(Value::is_object) => {
                     let conv_id = row["value"]["conversationId"].as_str().unwrap_or("");
-                    let conv = read_conversation_doc(cc.storage.client, owner, conv_id, false).ok();
+                    let conv = (!conv_id.is_empty())
+                        .then(|| read_conversation_doc(cc.storage.client, owner, conv_id, false).ok())
+                        .flatten();
+                    let dispatch_lifecycle =
+                        read_project_dispatch_lifecycle(cc.storage.client, owner, &norm);
+                    let status = dispatch_lifecycle.as_deref().unwrap_or_else(|| {
+                        row["value"]["lifecycleState"]
+                            .as_str()
+                            .unwrap_or("active")
+                    });
                     ToolRun::Finished {
                         output: json!({
                             "ok": true,
                             "project_path": norm,
+                            "status": status,
                             "binding": row["value"],
                             "version": row.get("version"),
                             "directory_exists": Path::new(&norm).is_dir(),
@@ -209,6 +310,8 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
             }
             let norm = normalize_project_path(raw_path);
             let key = binding_key(owner, &norm);
+            let mut existing_ver: Option<u64> = None;
+            let mut existing_lifecycle = "active".to_owned();
             if let Ok(existing) = record_get(
                 cc.storage.client,
                 owner,
@@ -216,17 +319,33 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 &key,
             ) {
                 if existing.get("value").is_some_and(Value::is_object) {
-                    return ToolRun::Finished {
-                        output: json!({
-                            "ok": true,
-                            "already_registered": true,
-                            "project_path": norm,
-                            "conversation_id": existing["value"]["conversationId"],
-                            "binding_revision": existing.get("version"),
-                        })
-                        .to_string(),
-                        is_error: false,
-                    };
+                    let existing_conv = existing["value"]["conversationId"]
+                        .as_str()
+                        .map(str::trim)
+                        .unwrap_or("");
+                    existing_ver = existing.get("version").and_then(Value::as_u64);
+                    if let Some(ls) = existing["value"]["lifecycleState"].as_str() {
+                        existing_lifecycle = ls.to_owned();
+                    }
+                    // If the binding already has a valid, non-empty conversationId
+                    // whose conversation doc exists, return it directly.
+                    // Otherwise (empty `conversationId == ""` or missing doc), re-provision!
+                    if !existing_conv.is_empty()
+                        && read_conversation_doc(cc.storage.client, owner, existing_conv, false)
+                            .is_ok_and(|d| !d.is_null())
+                    {
+                        return ToolRun::Finished {
+                            output: json!({
+                                "ok": true,
+                                "already_registered": true,
+                                "project_path": norm,
+                                "conversation_id": existing_conv,
+                                "binding_revision": existing.get("version"),
+                            })
+                            .to_string(),
+                            is_error: false,
+                        };
+                    }
                 }
             }
             let conv_id = format!(
@@ -259,6 +378,7 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 });
             let mut settings = Map::new();
             settings.insert("projectPath".into(), json!(norm));
+            settings.insert("sessionRole".into(), json!("project_coordinator_l1"));
             if let Some(m) = model {
                 settings.insert("model".into(), json!(m));
             }
@@ -277,33 +397,40 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 }
             }
             let now_ms = now_unix_ms();
-            let create_p = json!({
-                "conv_id": conv_id,
-                "user_id": owner,
-                "title": title,
-                "created_at": now_ms,
-                "updated_at": now_ms,
-                "settings": Value::Object(settings),
-            });
-            if let Err(err) = cc.storage.client.command(
-                "conversation.create",
-                create_p.as_object(),
-                Some(&cc.storage.cmd_id(&format!("router-proj-conv:{conv_id}"))),
-                None,
-            ) {
-                return ToolRun::Finished {
-                    output: format!(
-                        "Error creating project coordinator conversation: {}",
-                        err.diagnostic()
-                    ),
-                    is_error: true,
-                };
+            let conv_already_exists =
+                read_conversation_doc(cc.storage.client, owner, &conv_id, false)
+                    .is_ok_and(|d| !d.is_null());
+            if !conv_already_exists {
+                let create_p = json!({
+                    "conv_id": conv_id,
+                    "user_id": owner,
+                    "title": title,
+                    "created_at": now_ms,
+                    "updated_at": now_ms,
+                    "settings": Value::Object(settings),
+                });
+                if let Err(err) = cc.storage.client.command(
+                    "conversation.create",
+                    create_p.as_object(),
+                    Some(&cc.storage.cmd_id(&format!("router-proj-conv:{conv_id}"))),
+                    None,
+                ) {
+                    return ToolRun::Finished {
+                        output: format!(
+                            "Error creating project coordinator conversation: {}",
+                            err.diagnostic()
+                        ),
+                        is_error: true,
+                    };
+                }
             }
             let binding_val = json!({
+                "owner": owner,
                 "user_id": owner,
                 "projectPath": norm,
                 "conversationId": conv_id,
-                "lifecycleState": "active",
+                "lifecycleState": existing_lifecycle,
+                "updatedAt": now_iso(),
             });
             match record_put(
                 cc.storage.client,
@@ -311,13 +438,14 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 COORDINATION_BINDING_NAMESPACE,
                 &key,
                 binding_val,
-                Some(0),
+                existing_ver.or(Some(0)),
                 &cc.storage.cmd_id(&format!("router-proj-bind:{conv_id}")),
             ) {
                 Ok(receipt) => ToolRun::Finished {
                     output: json!({
                         "ok": true,
                         "action": action,
+                        "reprovisioned": existing_ver.is_some(),
                         "project_path": norm,
                         "conversation_id": conv_id,
                         "title": title,
@@ -332,7 +460,7 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 },
             }
         }
-        "update_defaults" | "configure_router" => {
+        "update_defaults" | "update_settings" | "configure_router" => {
             let norm = normalize_project_path(raw_path);
             let key = binding_key(owner, &norm);
             let row = match record_get(
@@ -357,7 +485,13 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 }
             };
             let conv_id = row["value"]["conversationId"].as_str().unwrap_or("");
-            let mut patch = Map::new();
+            if conv_id.is_empty() {
+                return ToolRun::Finished {
+                    output: "Error: project binding has empty conversationId; re-register or repair_project first".into(),
+                    is_error: true,
+                };
+            }
+            let mut updates = Map::new();
             for (arg_k, set_k) in [
                 ("model", "model"),
                 ("worker_model", "workerModel"),
@@ -367,16 +501,32 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
             ] {
                 if let Some(v) = args
                     .get(arg_k)
+                    .or_else(|| args.get(set_k))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    patch.insert(set_k.into(), json!(v));
+                    updates.insert(set_k.into(), json!(v));
                 }
+            }
+            if let Some(extra) = args
+                .get("updates")
+                .or_else(|| args.get("settings"))
+                .and_then(Value::as_object)
+            {
+                for (k, v) in extra {
+                    updates.insert(k.clone(), v.clone());
+                }
+            }
+            if updates.is_empty() {
+                return ToolRun::Finished {
+                    output: "Error: no settings fields provided to update".into(),
+                    is_error: true,
+                };
             }
             let upd = json!({
                 "conv_id": conv_id,
                 "user_id": owner,
-                "settings_patch": Value::Object(patch.clone()),
+                "updates": Value::Object(updates.clone()),
             });
             match cc.storage.client.command(
                 "conversation.settings.update",
@@ -385,7 +535,7 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 None,
             ) {
                 Ok(_) => ToolRun::Finished {
-                    output: json!({"ok": true, "project_path": norm, "conversation_id": conv_id, "updated": patch}).to_string(),
+                    output: json!({"ok": true, "project_path": norm, "conversation_id": conv_id, "updated": updates}).to_string(),
                     is_error: false,
                 },
                 Err(err) => ToolRun::Finished {
@@ -423,10 +573,36 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                 "resume" => "active",
                 _ => "archived",
             };
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+
+            // 1. Update canonical `project.dispatch` head `projectLifecycle` + `lifecycle_events`.
+            let dispatch_lifecycle = match commit_project_dispatch_lifecycle(
+                cc.storage.client,
+                owner,
+                &norm,
+                action,
+                reason,
+                &cc.storage
+                    .cmd_id(&format!("router-proj-dispatch-lc:{action}")),
+            ) {
+                Ok(lc) => lc,
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Error committing project.dispatch lifecycle: {err}"),
+                        is_error: true,
+                    };
+                }
+            };
+
+            // 2. Keep `project.coordination.binding.v1` in lockstep.
             let mut val = row["value"].clone();
             val["lifecycleState"] = json!(next_state);
             val["updatedAt"] = json!(now_iso());
-            if let Some(reason) = args.get("reason").and_then(Value::as_str) {
+            if !reason.is_empty() {
                 val["lifecycleReason"] = json!(reason);
             }
             match record_put(
@@ -440,12 +616,18 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
                     .cmd_id(&format!("router-proj-state:{next_state}")),
             ) {
                 Ok(_) => ToolRun::Finished {
-                    output: json!({"ok": true, "project_path": norm, "status": next_state})
-                        .to_string(),
+                    output: json!({
+                        "ok": true,
+                        "action": action,
+                        "project_path": norm,
+                        "status": next_state,
+                        "project_lifecycle": dispatch_lifecycle,
+                    })
+                    .to_string(),
                     is_error: false,
                 },
                 Err(err) => ToolRun::Finished {
-                    output: format!("Error updating project lifecycle: {err}"),
+                    output: format!("Error updating project binding lifecycle: {err}"),
                     is_error: true,
                 },
             }
@@ -455,6 +637,69 @@ pub(super) fn tool_router_project(cc: &CoordinationContext<'_>, args: &Value) ->
             is_error: true,
         },
     }
+}
+
+fn find_standing_instruction(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    id: &str,
+) -> Result<Option<(String, Value, Option<u64>)>, String> {
+    let prefixed = owner_prefixed_key(owner, id);
+    let r = record_get(client, owner, INSTRUCTION_NAMESPACE, &prefixed)?;
+    if r.get("value").is_some_and(Value::is_object) {
+        return Ok(Some((
+            prefixed,
+            r["value"].clone(),
+            r.get("version").and_then(Value::as_u64),
+        )));
+    }
+    if prefixed != id {
+        let legacy = record_get(client, owner, INSTRUCTION_NAMESPACE, id)?;
+        if legacy.get("value").is_some_and(Value::is_object) {
+            return Ok(Some((
+                id.to_owned(),
+                legacy["value"].clone(),
+                legacy.get("version").and_then(Value::as_u64),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn find_proactive_question(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    coordinator_id: &str,
+    guidance_id: &str,
+) -> Result<Option<Value>, String> {
+    let canonical_key = format!("{owner}:{coordinator_id}:{guidance_id}");
+    let direct = record_get(client, owner, QUESTIONS_NAMESPACE, &canonical_key)?;
+    if direct.get("value").is_some_and(Value::is_object) {
+        return Ok(Some(direct["value"].clone()));
+    }
+    // Check router's own questions or other owner-prefixed records.
+    if let Ok(rows) = record_list(
+        client,
+        owner,
+        QUESTIONS_NAMESPACE,
+        Some(&format!("{owner}:")),
+        100,
+    ) {
+        for row in rows {
+            let v = &row["value"];
+            if v["guidanceId"].as_str() == Some(guidance_id)
+                || v["id"].as_str() == Some(guidance_id)
+            {
+                return Ok(Some(v.clone()));
+            }
+        }
+    }
+    // Legacy unprefixed fallback.
+    let legacy = record_get(client, owner, QUESTIONS_NAMESPACE, guidance_id)?;
+    if legacy.get("value").is_some_and(Value::is_object) {
+        return Ok(Some(legacy["value"].clone()));
+    }
+    Ok(None)
 }
 
 pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
@@ -480,6 +725,22 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
         };
     };
     let norm = normalize_project_path(raw_path);
+
+    // Reject reserved system paths (`router_home` / `.tofu-watchdog`).
+    if let Some(root) = cc.data_root {
+        if norm == router_home_path(root, owner) || norm == watchdog_home_path(root, owner) {
+            return ToolRun::Finished {
+                output: json!({
+                    "error": "system_path_not_routable",
+                    "project_path": norm,
+                    "detail": "System paths (router home and .tofu-watchdog) cannot be targets of route_to_project.",
+                })
+                .to_string(),
+                is_error: true,
+            };
+        }
+    }
+
     let key = binding_key(owner, &norm);
     let row = match record_get(cc.storage.client, owner, COORDINATION_BINDING_NAMESPACE, &key) {
         Ok(r) if r.get("value").is_some_and(Value::is_object) => r,
@@ -503,13 +764,41 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
     };
     let Some(coord_conv) = row["value"]["conversationId"]
         .as_str()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
     else {
         return ToolRun::Finished {
             output: "Error: target project binding has no Coordinator conversationId".into(),
             is_error: true,
         };
     };
+    if coord_conv == cc.storage.conversation_id {
+        return ToolRun::Finished {
+            output: json!({
+                "error": "self_route_forbidden",
+                "detail": "Global Router cannot route a turn into itself.",
+            })
+            .to_string(),
+            is_error: true,
+        };
+    }
+
+    // Reject paused or archived projects (check both `project.dispatch` and binding).
+    let dispatch_lc = read_project_dispatch_lifecycle(cc.storage.client, owner, &norm);
+    let binding_lc = row["value"]["lifecycleState"].as_str().unwrap_or("active");
+    let effective_lc = dispatch_lc.as_deref().unwrap_or(binding_lc);
+    if matches!(effective_lc, "paused" | "archived") || matches!(binding_lc, "paused" | "archived")
+    {
+        return ToolRun::Finished {
+            output: json!({
+                "error": "project_not_active",
+                "project_path": norm,
+                "status": if matches!(effective_lc, "paused" | "archived") { effective_lc } else { binding_lc },
+                "detail": "Cannot route work to a paused or archived project; resume it with owner authorization first.",
+            })
+            .to_string(),
+            is_error: true,
+        };
+    }
     let binding_rev = row["version"].as_u64().unwrap_or(1);
 
     let owner_excerpt = args
@@ -523,42 +812,291 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let source_turn = args.get("source_turn_id").and_then(Value::as_str);
-    let source_steer = args.get("source_steer_id").and_then(Value::as_str);
-    let instruction_id = args.get("instruction_id").and_then(Value::as_str);
-    let answers_q = args.get("answers_question_id").and_then(Value::as_str);
+    let source_turn = args
+        .get("source_turn_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let source_steer = args
+        .get("source_steer_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let instruction_id = args
+        .get("instruction_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let answers_q = args
+        .get("answers_question_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    if owner_excerpt.is_none() && note.is_none() && instruction_id.is_none() {
+    let mut forwarded = Map::new();
+    forwarded.insert("conversationId".into(), json!(cc.storage.conversation_id));
+    let mut trigger = Map::new();
+    let mut forwarded_images: Vec<Value> = Vec::new();
+    let mut forwarded_attachments: Vec<Value> = Vec::new();
+    let mut resolved_text: Option<String> = None;
+
+    // 1. Resolve `instruction_id` from durable `router.instruction.v1` storage.
+    if let Some(iid) = instruction_id {
+        let instr = match find_standing_instruction(cc.storage.client, owner, iid) {
+            Ok(Some((_, doc, _))) => doc,
+            Ok(None) => {
+                return ToolRun::Finished {
+                    output: json!({
+                        "error": "instruction_not_found",
+                        "instruction_id": iid,
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error reading standing instruction {iid}: {err}"),
+                    is_error: true,
+                };
+            }
+        };
+        let state = instr["state"]
+            .as_str()
+            .or_else(|| instr["status"].as_str())
+            .unwrap_or("active");
+        if state != "active" {
+            return ToolRun::Finished {
+                output: json!({
+                    "error": "instruction_not_active",
+                    "instruction_id": iid,
+                    "state": state,
+                    "detail": "Standing instruction is paused or cancelled and cannot authorize forwarding.",
+                })
+                .to_string(),
+                is_error: true,
+            };
+        }
+        if let Some(instr_proj) = instr
+            .get("projectPath")
+            .or_else(|| instr.get("project_path"))
+            .and_then(Value::as_str)
+            .map(normalize_project_path)
+            .filter(|s| !s.is_empty())
+        {
+            if instr_proj != norm {
+                return ToolRun::Finished {
+                    output: json!({
+                        "error": "instruction_project_mismatch",
+                        "instruction_id": iid,
+                        "instruction_project": instr_proj,
+                        "target_project": norm,
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+        }
+        let body = instr
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let act = instr["action"].as_str().unwrap_or("").trim();
+                let trig = instr["trigger"].as_str().unwrap_or("").trim();
+                if !act.is_empty() && !trig.is_empty() {
+                    Some(format!("When {trig}: {act}"))
+                } else if !act.is_empty() {
+                    Some(act.to_owned())
+                } else {
+                    None
+                }
+            });
+        let Some(instr_text) = body else {
+            return ToolRun::Finished {
+                output: json!({
+                    "error": "instruction_empty_body",
+                    "instruction_id": iid,
+                })
+                .to_string(),
+                is_error: true,
+            };
+        };
+        let instr_source_turn = instr
+            .get("sourceTurnId")
+            .or_else(|| instr.get("source_turn_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(source_turn.unwrap_or("standing_instruction"));
+        forwarded.insert("turnId".into(), json!(instr_source_turn));
+        forwarded.insert("instructionId".into(), json!(iid));
+        if let Some(st) = source_turn {
+            trigger.insert("source_turn_id".into(), json!(st));
+        }
+        if let Some(ev) = args.get("event_id").and_then(Value::as_str) {
+            trigger.insert("event_id".into(), json!(ev));
+        }
+        resolved_text = Some(instr_text);
+    } else {
+        // 2. Verify `source_turn_id` and `owner_excerpt` against stored Turn when available.
+        if let Some(tid) = source_turn {
+            forwarded.insert("turnId".into(), json!(tid));
+            let turn_query = json!({
+                "conversation_id": cc.storage.conversation_id,
+                "user_id": owner,
+                "turn_id": tid,
+                "include_projection": true,
+            });
+            if let Ok(turn_doc) =
+                cc.storage
+                    .client
+                    .query("turn.get", turn_query.as_object(), None, None)
+            {
+                if turn_doc.is_object() {
+                    let actor = turn_doc.get("actor").and_then(Value::as_str).unwrap_or("");
+                    if !actor.is_empty() && actor != "human" {
+                        return ToolRun::Finished {
+                            output: json!({
+                                "error": "source_turn_not_human",
+                                "source_turn_id": tid,
+                                "actor": actor,
+                                "detail": "Only the owner's own human turns may be forwarded as project authorization.",
+                            })
+                            .to_string(),
+                            is_error: true,
+                        };
+                    }
+                    let proj = turn_doc.get("projection").unwrap_or(&Value::Null);
+                    if proj
+                        .pointer("/origin/forwardedFrom")
+                        .is_some_and(|v| !v.is_null())
+                    {
+                        return ToolRun::Finished {
+                            output: json!({
+                                "error": "cannot_reforward",
+                                "source_turn_id": tid,
+                                "detail": "A forwarded turn cannot be forwarded again.",
+                            })
+                            .to_string(),
+                            is_error: true,
+                        };
+                    }
+                    let source_content = proj
+                        .get("originalContent")
+                        .or_else(|| proj.get("content"))
+                        .and_then(Value::as_str)
+                        .map(tofu_channels_router::router::relay_forwarding::strip_router_evidence)
+                        .unwrap_or_default();
+                    if let Some(imgs) = proj.get("images").and_then(Value::as_array) {
+                        forwarded_images.extend(imgs.iter().cloned());
+                    }
+                    if let Some(atts) = proj.get("attachments").and_then(Value::as_array) {
+                        forwarded_attachments.extend(atts.iter().cloned());
+                    }
+                    if let Some(excerpt) = owner_excerpt {
+                        if !source_content.is_empty() && !source_content.contains(excerpt) {
+                            return ToolRun::Finished {
+                                output: json!({
+                                    "error": "owner_excerpt_mismatch",
+                                    "source_turn_id": tid,
+                                    "detail": "owner_excerpt must be an exact verbatim substring of the owner's source turn.",
+                                })
+                                .to_string(),
+                                is_error: true,
+                            };
+                        }
+                        forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
+                        resolved_text = Some(excerpt.to_owned());
+                    } else if !source_content.trim().is_empty() {
+                        resolved_text = Some(source_content.trim().to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(sid) = source_steer {
+            forwarded.insert("steerId".into(), json!(sid));
+            forwarded
+                .entry("turnId".to_owned())
+                .or_insert_with(|| json!(source_turn.unwrap_or(sid)));
+        }
+        if resolved_text.is_none() {
+            if let Some(excerpt) = owner_excerpt {
+                forwarded
+                    .entry("turnId".to_owned())
+                    .or_insert_with(|| json!(cc.storage.call_id));
+                forwarded.insert("excerpt".into(), json!(sha256_hex(excerpt.as_bytes())));
+                resolved_text = Some(excerpt.to_owned());
+            }
+        }
+    }
+
+    // Carry explicit attachments passed on tool args as well.
+    if let Some(atts) = args.get("attachments").and_then(Value::as_array) {
+        forwarded_attachments.extend(atts.iter().cloned());
+    }
+    if let Some(imgs) = args.get("images").and_then(Value::as_array) {
+        forwarded_images.extend(imgs.iter().cloned());
+    }
+
+    let Some(body_text) = resolved_text.filter(|s| !s.trim().is_empty()) else {
         return ToolRun::Finished {
-            output: "Error: route_to_project requires `owner_excerpt`, `note`, or `instruction_id`"
-                .into(),
+            output: "Error: route_to_project requires a non-empty verbatim `owner_excerpt`, a valid `source_turn_id`, or an active `instruction_id` (note alone cannot authorize work)".into(),
             is_error: true,
         };
+    };
+
+    // 3. Resolve `answers_question_id` from `router.proactive.questions.v1`.
+    if let Some(qid) = answers_q {
+        match find_proactive_question(cc.storage.client, owner, coord_conv, qid) {
+            Ok(Some(q_rec)) => {
+                let restated =
+                    tofu_channels_router::router::relay_forwarding::question_restatement(&q_rec);
+                forwarded.insert("questionId".into(), json!(qid));
+                forwarded.insert(
+                    "question".into(),
+                    json!(if restated.is_empty() {
+                        qid.to_owned()
+                    } else {
+                        restated
+                    }),
+                );
+            }
+            Ok(None) => {
+                return ToolRun::Finished {
+                    output: json!({
+                        "error": "question_not_found",
+                        "answers_question_id": qid,
+                    })
+                    .to_string(),
+                    is_error: true,
+                };
+            }
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error reading question {qid}: {err}"),
+                    is_error: true,
+                };
+            }
+        }
     }
 
-    let mut header_parts = vec![format!(
-        "Forwarded from Global Router ({})",
-        cc.storage.conversation_id
-    )];
-    if let Some(tid) = source_turn {
-        header_parts.push(format!("source_turn_id={tid}"));
-    }
-    if let Some(sid) = source_steer {
-        header_parts.push(format!("source_steer_id={sid}"));
-    }
-    if let Some(iid) = instruction_id {
-        header_parts.push(format!("instruction_id={iid}"));
-    }
-    if let Some(qid) = answers_q {
-        header_parts.push(format!("answers_question_id={qid}"));
-    }
-    let mut message = format!("[{}]\n", header_parts.join(" · "));
-    if let Some(excerpt) = owner_excerpt {
-        message.push_str(&format!("\n{excerpt}\n"));
-    }
-    if let Some(n) = note {
-        message.push_str(&format!("\n[Router Note]\n{n}\n"));
-    }
+    let forwarded_val = Value::Object(forwarded);
+    let trigger_val = Value::Object(trigger);
+    let msg_projection = tofu_channels_router::router::relay_forwarding::forwarded_message(
+        &body_text,
+        &forwarded_val,
+        note,
+        &trigger_val,
+        cc.storage.conversation_id,
+        (!forwarded_images.is_empty()).then_some(forwarded_images.as_slice()),
+        (!forwarded_attachments.is_empty()).then_some(forwarded_attachments.as_slice()),
+    );
+    let full_text = msg_projection["content"]
+        .as_str()
+        .unwrap_or(&body_text)
+        .to_owned();
 
     let model = resolve_conversation_model(
         cc.storage.client,
@@ -574,15 +1112,7 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
     cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
     cfg.insert("projectPath".into(), json!(norm));
     cfg.insert("workspace".into(), json!(norm));
-    cfg.insert(
-        tofu_contracts::coordinator_report::ATTEMPT_SCOPE.into(),
-        json!({
-            "owner": owner,
-            "projectPath": norm,
-            "coordinatorId": coord_conv,
-            "bindingRevision": binding_rev,
-        }),
-    );
+    cfg.insert("coordinatorBindingRevision".into(), json!(binding_rev));
     if let Some(root) = cc.data_root {
         let home = router_home_path(root, owner);
         if let Ok(router_row) = record_get(
@@ -610,15 +1140,18 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
         .and_then(Value::as_str)
         .map(|k| format!("route-proj:{coord_conv}:{k}"))
         .unwrap_or_else(|| cc.storage.cmd_id(&format!("route-proj:{coord_conv}")));
-    match enqueue_live_turn(
+    match enqueue_or_steer_live_turn(
         cc.storage.client,
         owner,
         coord_conv,
-        &message,
+        &full_text,
+        "human",
         cfg,
         None,
+        Some(msg_projection),
         false,
-        false,
+        true,
+        "real",
         &cmd,
     ) {
         Ok(res) => ToolRun::Finished {
@@ -626,9 +1159,12 @@ pub(super) fn tool_route_to_project(cc: &CoordinationContext<'_>, args: &Value) 
                 "ok": true,
                 "project_path": norm,
                 "coordinator_conversation_id": coord_conv,
-                "turn_id": res["turn"]["turnId"].as_str().or_else(|| res["outputTurn"]["turnId"].as_str()),
-                "attempt_id": res["attempt"]["attemptId"],
-                "task_id": res["attempt"]["taskId"],
+                "delivery": res["delivery"],
+                "forwarded_from": forwarded_val,
+                "turn_id": res["turn"]["turnId"].as_str(),
+                "attempt_id": res["attempt"]["attemptId"].as_str().or_else(|| res["attempt_id"].as_str()),
+                "task_id": res["attempt"]["taskId"].as_str(),
+                "queue_id": res["queue_id"],
             })
             .to_string(),
             is_error: false,
@@ -646,8 +1182,15 @@ pub(super) fn tool_router_portfolio(cc: &CoordinationContext<'_>, args: &Value) 
     }
     let owner = cc.storage.owner_user_id;
     let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+    let owner_prefix = format!("{owner}:");
     match action {
-        "list" => match record_list(cc.storage.client, owner, PORTFOLIO_NAMESPACE, None, 100) {
+        "list" => match record_list(
+            cc.storage.client,
+            owner,
+            PORTFOLIO_NAMESPACE,
+            Some(&owner_prefix),
+            100,
+        ) {
             Ok(rows) => {
                 let items: Vec<Value> = rows
                     .into_iter()
@@ -675,7 +1218,8 @@ pub(super) fn tool_router_portfolio(cc: &CoordinationContext<'_>, args: &Value) 
                         &format!("{}:{}:{}", owner, cc.storage.call_id, now_unix_ms()),
                     )
                 });
-            let existing = record_get(cc.storage.client, owner, PORTFOLIO_NAMESPACE, &opp_id).ok();
+            let key = owner_prefixed_key(owner, &opp_id);
+            let existing = record_get(cc.storage.client, owner, PORTFOLIO_NAMESPACE, &key).ok();
             let version = existing
                 .as_ref()
                 .and_then(|r| r.get("version"))
@@ -685,18 +1229,31 @@ pub(super) fn tool_router_portfolio(cc: &CoordinationContext<'_>, args: &Value) 
                 .and_then(|r| r.get("value"))
                 .filter(|v| v.is_object())
                 .cloned()
-                .unwrap_or_else(|| json!({"id": opp_id, "created_at": now_iso()}));
+                .unwrap_or_else(|| {
+                    json!({
+                        "id": opp_id,
+                        "owner": owner,
+                        "state": "proposed",
+                        "createdAt": now_iso(),
+                        "created_at": now_iso(),
+                    })
+                });
+            doc["owner"] = json!(owner);
             for field in ["project_path", "title", "state", "summary"] {
                 if let Some(v) = args.get(field).filter(|v| !v.is_null()) {
                     doc[field] = v.clone();
                 }
             }
+            if let Some(p) = doc["project_path"].as_str().map(str::to_owned) {
+                doc["projectPath"] = json!(p);
+            }
+            doc["updatedAt"] = json!(now_iso());
             doc["updated_at"] = json!(now_iso());
             match record_put(
                 cc.storage.client,
                 owner,
                 PORTFOLIO_NAMESPACE,
-                &opp_id,
+                &key,
                 doc.clone(),
                 version,
                 &cc.storage.cmd_id(&format!("portfolio:{opp_id}")),
@@ -726,47 +1283,76 @@ pub(super) fn tool_router_instruction_create(
         return refused;
     }
     let owner = cc.storage.owner_user_id;
-    let Some(trigger) = args
+    let trigger = args
         .get("trigger")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return ToolRun::Finished {
-            output: "Error: router_instruction_create requires `trigger`".into(),
-            is_error: true,
-        };
-    };
-    let Some(action) = args
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let action_text = args
         .get("action")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return ToolRun::Finished {
-            output: "Error: router_instruction_create requires `action`".into(),
-            is_error: true,
-        };
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_text = args
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let text = match (raw_text, trigger, action_text) {
+        (Some(t), _, _) => t.to_owned(),
+        (None, Some(tr), Some(ac)) => format!("When {tr}: {ac}"),
+        _ => {
+            return ToolRun::Finished {
+                output:
+                    "Error: router_instruction_create requires `trigger` and `action` (or `text`)"
+                        .into(),
+                is_error: true,
+            };
+        }
     };
     let id = short_id(
         "instr",
         &format!("{}:{}:{}", owner, cc.storage.call_id, now_unix_ms()),
     );
+    let key = owner_prefixed_key(owner, &id);
+    let project_path = args
+        .get("project_path")
+        .or_else(|| args.get("projectPath"))
+        .and_then(Value::as_str)
+        .map(normalize_project_path)
+        .filter(|s| !s.is_empty());
+    let source_turn_id = args
+        .get("source_turn_id")
+        .or_else(|| args.get("sourceTurnId"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let now = now_iso();
     let rec = json!({
         "id": id,
+        "owner": owner,
         "user_id": owner,
-        "title": args.get("title").and_then(Value::as_str).unwrap_or(trigger),
-        "trigger": trigger,
-        "action": action,
-        "project_path": args.get("project_path").cloned().unwrap_or(Value::Null),
-        "source_turn_id": args.get("source_turn_id").cloned().unwrap_or(Value::Null),
+        "routerConversationId": cc.storage.conversation_id,
+        "sourceTurnId": source_turn_id,
+        "title": args.get("title").and_then(Value::as_str).or(trigger).unwrap_or(&text),
+        "trigger": trigger.unwrap_or(""),
+        "action": action_text.unwrap_or(&text),
+        "text": text,
+        "projectPath": project_path,
+        "project_path": project_path,
+        "source_turn_id": if source_turn_id.is_empty() { Value::Null } else { json!(source_turn_id) },
+        "state": "active",
         "status": "active",
-        "created_at": now_iso(),
-        "updated_at": now_iso(),
+        "createdAt": now,
+        "updatedAt": now,
+        "created_at": now,
+        "updated_at": now,
     });
     match record_put(
         cc.storage.client,
         owner,
         INSTRUCTION_NAMESPACE,
-        &id,
+        &key,
         rec.clone(),
         None,
         &cc.storage.cmd_id(&format!("instr-create:{id}")),
@@ -786,22 +1372,30 @@ pub(super) fn tool_router_instruction_list(cc: &CoordinationContext<'_>, args: &
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    let owner = cc.storage.owner_user_id;
     let include_cancelled = args
         .get("include_cancelled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let prefix = format!("{owner}:");
     match record_list(
         cc.storage.client,
-        cc.storage.owner_user_id,
+        owner,
         INSTRUCTION_NAMESPACE,
-        None,
+        Some(&prefix),
         100,
     ) {
         Ok(rows) => {
             let items: Vec<Value> = rows
                 .into_iter()
                 .filter_map(|r| r.get("value").cloned())
-                .filter(|v| include_cancelled || v["status"].as_str() != Some("cancelled"))
+                .filter(|v| {
+                    let st = v["state"]
+                        .as_str()
+                        .or_else(|| v["status"].as_str())
+                        .unwrap_or("active");
+                    include_cancelled || st != "cancelled"
+                })
                 .collect();
             ToolRun::Finished {
                 output: json!({"count": items.len(), "instructions": items}).to_string(),
@@ -826,14 +1420,15 @@ pub(super) fn tool_router_instruction_cancel(
     let Some(id) = args
         .get("instruction_id")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     else {
         return ToolRun::Finished {
             output: "Error: router_instruction_cancel requires `instruction_id`".into(),
             is_error: true,
         };
     };
-    let next_status = match args
+    let next_state = match args
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("cancel")
@@ -842,24 +1437,29 @@ pub(super) fn tool_router_instruction_cancel(
         "resume" => "active",
         _ => "cancelled",
     };
-    let row = match record_get(cc.storage.client, owner, INSTRUCTION_NAMESPACE, id.trim()) {
-        Ok(r) if r.get("value").is_some_and(Value::is_object) => r,
-        Ok(_) => {
-            return ToolRun::Finished {
-                output: json!({"error": "instruction_not_found", "instruction_id": id}).to_string(),
-                is_error: true,
+    let (stored_key, mut doc, version) =
+        match find_standing_instruction(cc.storage.client, owner, id) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return ToolRun::Finished {
+                    output: json!({"error": "instruction_not_found", "instruction_id": id})
+                        .to_string(),
+                    is_error: true,
+                }
             }
-        }
-        Err(err) => {
-            return ToolRun::Finished {
-                output: format!("Error reading instruction: {err}"),
-                is_error: true,
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error reading instruction: {err}"),
+                    is_error: true,
+                }
             }
-        }
-    };
-    let mut doc = row["value"].clone();
-    doc["status"] = json!(next_status);
-    doc["updated_at"] = json!(now_iso());
+        };
+    doc["owner"] = json!(owner);
+    doc["state"] = json!(next_state);
+    doc["status"] = json!(next_state);
+    let now = now_iso();
+    doc["updatedAt"] = json!(now);
+    doc["updated_at"] = json!(now);
     if let Some(r) = args.get("reason").and_then(Value::as_str) {
         doc["reason"] = json!(r);
     }
@@ -867,10 +1467,10 @@ pub(super) fn tool_router_instruction_cancel(
         cc.storage.client,
         owner,
         INSTRUCTION_NAMESPACE,
-        id.trim(),
+        &stored_key,
         doc.clone(),
-        row.get("version").and_then(Value::as_u64),
-        &cc.storage.cmd_id(&format!("instr-{next_status}:{id}")),
+        version,
+        &cc.storage.cmd_id(&format!("instr-{next_state}:{id}")),
     ) {
         Ok(_) => ToolRun::Finished {
             output: json!({"ok": true, "instruction": doc}).to_string(),
@@ -904,19 +1504,45 @@ pub(super) fn tool_owner_settings(cc: &CoordinationContext<'_>, args: &Value) ->
         })
         .unwrap_or_else(|| cc.storage.conversation_id.to_owned());
 
-    if action == "update" {
-        let mut patch = Map::new();
+    if matches!(action, "update" | "set") {
+        let mut updates = Map::new();
         for (arg_k, set_k) in [
+            ("model", "model"),
             ("worker_model", "workerModel"),
             ("fast_worker_model", "fastWorkerModel"),
             ("reviewer_model", "reviewerModel"),
             ("worker_thinking_depth", "workerThinkingDepth"),
         ] {
-            if let Some(v) = args.get(arg_k).and_then(Value::as_str) {
-                patch.insert(set_k.into(), json!(v));
+            if let Some(v) = args
+                .get(arg_k)
+                .or_else(|| args.get(set_k))
+                .and_then(Value::as_str)
+            {
+                updates.insert(set_k.into(), json!(v));
             }
         }
-        let upd = json!({"conv_id": target_conv, "user_id": owner, "settings_patch": Value::Object(patch.clone())});
+        if let Some(extra) = args
+            .get("updates")
+            .or_else(|| args.get("settings"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in extra {
+                updates.insert(k.clone(), v.clone());
+            }
+        }
+        if updates.is_empty() {
+            return ToolRun::Finished {
+                output:
+                    "Error: owner_settings(action=\"update\") requires at least one setting field"
+                        .into(),
+                is_error: true,
+            };
+        }
+        let upd = json!({
+            "conv_id": target_conv,
+            "user_id": owner,
+            "updates": Value::Object(updates.clone()),
+        });
         match cc.storage.client.command(
             "conversation.settings.update",
             upd.as_object(),
@@ -924,7 +1550,7 @@ pub(super) fn tool_owner_settings(cc: &CoordinationContext<'_>, args: &Value) ->
             None,
         ) {
             Ok(_) => ToolRun::Finished {
-                output: json!({"ok": true, "updated": patch}).to_string(),
+                output: json!({"ok": true, "updated": updates}).to_string(),
                 is_error: false,
             },
             Err(err) => ToolRun::Finished {
@@ -955,24 +1581,112 @@ pub(super) fn tool_owner_settings(cc: &CoordinationContext<'_>, args: &Value) ->
     }
 }
 
-// ── Channel tools ────────────────────────────────────────────────────────────
+// ── Channel tools (`channels.v1` canonical keys & C7/C11 policies) ───────────
+
+fn channel_role_gate(role: SessionRole, is_send: bool) -> Result<bool, ToolRun> {
+    match role {
+        SessionRole::GlobalRouterL0 | SessionRole::Unspecified => Ok(false),
+        SessionRole::ProjectCoordinatorL1 | SessionRole::AttendedCoordinator if is_send => {
+            // Coordinators may only send directly to the owner's command chat.
+            Ok(true)
+        }
+        SessionRole::ProjectCoordinatorL1 | SessionRole::AttendedCoordinator => {
+            Err(ToolRun::RefusedBeforeEntry {
+                reason: format!(
+                    "{:?} is not permitted to manage external channels; only GlobalRouterL0 may inspect or configure channels",
+                    role
+                ),
+            })
+        }
+        SessionRole::TaskWorkerL2 | SessionRole::Watchdog => Err(ToolRun::RefusedBeforeEntry {
+            reason: format!("{:?} is not permitted to access external channels", role),
+        }),
+    }
+}
+
+fn default_channel_thread_doc(
+    key: &tofu_channels_router::channels::model::ThreadKey,
+) -> Map<String, Value> {
+    json!({
+        "key": key.as_str_repr(),
+        "kind": key.kind,
+        "title": "",
+        "mode": Value::Null,
+        "replyPolicy": Value::Null,
+        "subscribers": [],
+        "watermark": Value::Null,
+        "sinceMs": Value::Null,
+        "lastEventAtMs": Value::Null,
+        "outboxSeq": 0,
+    })
+    .as_object()
+    .expect("default thread doc is object")
+    .clone()
+}
+
+fn channel_thread_arg<'a>(args: &'a Value) -> Option<&'a str> {
+    args.get("thread")
+        .or_else(|| args.get("thread_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn trigger_channel_outbox_wake(cc: &CoordinationContext<'_>) {
+    if let Some(wake) = cc.channel_outbox_wake {
+        wake(cc.storage.owner_user_id);
+    }
+}
 
 pub(super) fn tool_channel_threads(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
-    let channel_filter = args.get("channel").and_then(Value::as_str);
+    if let Err(refused) = channel_role_gate(cc.role, false) {
+        return refused;
+    }
+    let owner = cc.storage.owner_user_id;
+    let channel_filter = args
+        .get("channel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(50)
-        .clamp(1, 100) as usize;
-    let rows = match record_list(
+        .clamp(1, 200) as usize;
+
+    let account_prefix = match channel_filter {
+        Some(ch) => format!("u{owner}/account/{ch}"),
+        None => format!("u{owner}/account/"),
+    };
+    let thread_prefix = match channel_filter {
+        Some(ch) => format!("u{owner}/thread/{ch}:"),
+        None => format!("u{owner}/thread/"),
+    };
+
+    let account_rows = match record_list(
         cc.storage.client,
-        cc.storage.owner_user_id,
+        owner,
         CHANNELS_NAMESPACE,
-        None,
-        200,
+        Some(&account_prefix),
+        32,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error reading channel accounts: {err}"),
+                is_error: true,
+            }
+        }
+    };
+    let thread_rows = match record_list(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        Some(&thread_prefix),
+        limit,
     ) {
         Ok(r) => r,
         Err(err) => {
@@ -982,27 +1696,73 @@ pub(super) fn tool_channel_threads(cc: &CoordinationContext<'_>, args: &Value) -
             }
         }
     };
-    let mut threads = Vec::new();
-    let mut accounts = Vec::new();
-    for row in rows {
-        let key = row["key"].as_str().unwrap_or("");
-        let val = &row["value"];
-        if key.contains("account") {
-            accounts.push(json!({"key": key, "value": val}));
-        } else if key.contains("thread") {
-            if let Some(ch) = channel_filter {
-                if !key.contains(ch) && val["channel"].as_str() != Some(ch) {
-                    continue;
-                }
-            }
-            threads.push(json!({"key": key, "value": val}));
-            if threads.len() >= limit {
-                break;
-            }
-        }
-    }
+
+    let account_by_channel: std::collections::HashMap<String, Value> = account_rows
+        .iter()
+        .filter_map(|row| {
+            let key = row["key"].as_str()?;
+            let ch = key.strip_prefix(&format!("u{owner}/account/"))?;
+            Some((ch.to_owned(), row["value"].clone()))
+        })
+        .collect();
+    let accounts: Vec<Value> = account_rows
+        .into_iter()
+        .filter_map(|row| {
+            let key = row["key"].as_str()?;
+            let channel = key.strip_prefix(&format!("u{owner}/account/"))?;
+            let val = row.get("value")?;
+            Some(json!({
+                "channel": channel,
+                "key": key,
+                "enabled": val.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                "commandChat": val.get("commandChat").cloned().unwrap_or(Value::Null),
+                "identity": val.get("identity").cloned().unwrap_or(Value::Null),
+                "status": val.get("status").cloned().unwrap_or(Value::Null),
+                "value": val,
+            }))
+        })
+        .collect();
+    let threads: Vec<Value> = thread_rows
+        .into_iter()
+        .filter_map(|row| {
+            let key = row["key"].as_str()?;
+            let canonical = key.strip_prefix(&format!("u{owner}/thread/"))?;
+            let val = row.get("value")?;
+            let mode = tofu_channels_router::channels::model::ThreadKey::parse(canonical)
+                .ok()
+                .map(|tk| {
+                    let acc = account_by_channel.get(&tk.channel);
+                    tofu_channels_router::channels::policy::effective_mode(&tk, Some(val), acc)
+                })
+                .unwrap_or_else(|| {
+                    val.get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("off")
+                        .to_owned()
+                });
+            let reply_policy =
+                tofu_channels_router::channels::policy::effective_reply_policy(Some(val));
+            Some(json!({
+                "thread": canonical,
+                "key": key,
+                "title": val.get("title").and_then(Value::as_str).unwrap_or(""),
+                "kind": val.get("kind").and_then(Value::as_str).unwrap_or(""),
+                "mode": mode,
+                "replyPolicy": reply_policy,
+                "subscribers": val.get("subscribers").cloned().unwrap_or_else(|| json!([])),
+                "lastEventAtMs": val.get("lastEventAtMs").cloned().unwrap_or(Value::Null),
+                "value": val,
+            }))
+        })
+        .collect();
+
     ToolRun::Finished {
-        output: json!({"accounts": accounts, "threads": threads}).to_string(),
+        output: json!({
+            "accounts": accounts,
+            "count": threads.len(),
+            "threads": threads,
+        })
+        .to_string(),
         is_error: false,
     }
 }
@@ -1011,15 +1771,53 @@ pub(super) fn tool_channel_read(cc: &CoordinationContext<'_>, args: &Value) -> T
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    if let Err(refused) = channel_role_gate(cc.role, false) {
+        return refused;
+    }
     let owner = cc.storage.owner_user_id;
-    let thread_key = args.get("thread_key").and_then(Value::as_str);
-    let event_id = args.get("event_id").and_then(Value::as_str);
+    let raw_thread = channel_thread_arg(args);
+    let event_id = args
+        .get("event_id")
+        .or_else(|| args.get("eventId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(30)
-        .clamp(1, 100) as usize;
-    let rows = match record_list(cc.storage.client, owner, CHANNELS_NAMESPACE, None, 200) {
+        .clamp(1, 200) as usize;
+
+    // Resolve thread prefix (canonical `u{owner}/event/{thread}/`).
+    let thread_canonical = if let Some(t) = raw_thread {
+        match tofu_channels_router::channels::model::ThreadKey::parse(t) {
+            Ok(parsed) => Some(parsed.as_str_repr()),
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: json!({"error": err.code, "detail": err.message}).to_string(),
+                    is_error: true,
+                };
+            }
+        }
+    } else if let Some(eid) = event_id {
+        tofu_channels_router::channels::model::parse_event_id(eid)
+            .ok()
+            .map(|(tk, _)| tk.as_str_repr())
+    } else {
+        None
+    };
+
+    let prefix = match &thread_canonical {
+        Some(t) => format!("u{owner}/event/{t}/"),
+        None => format!("u{owner}/event/"),
+    };
+    let rows = match record_list(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        Some(&prefix),
+        if event_id.is_some() { 200 } else { limit },
+    ) {
         Ok(r) => r,
         Err(err) => {
             return ToolRun::Finished {
@@ -1032,24 +1830,30 @@ pub(super) fn tool_channel_read(cc: &CoordinationContext<'_>, args: &Value) -> T
     for row in rows {
         let key = row["key"].as_str().unwrap_or("");
         let val = &row["value"];
-        if let Some(eid) = event_id {
-            if key.contains(eid) || val["event_id"].as_str() == Some(eid) {
-                events.push(val.clone());
-            }
-        } else if let Some(tk) = thread_key {
-            if key.contains("event") && (key.contains(tk) || val["thread_key"].as_str() == Some(tk))
-            {
-                events.push(val.clone());
-            }
-        } else if key.contains("event") {
-            events.push(val.clone());
+        if !val.is_object() {
+            continue;
         }
+        if let Some(eid) = event_id {
+            let matches_id = val["eventId"].as_str() == Some(eid)
+                || val["id"].as_str() == Some(eid)
+                || val["externalId"].as_str() == Some(eid)
+                || key.ends_with(eid);
+            if !matches_id {
+                continue;
+            }
+        }
+        events.push(val.clone());
         if events.len() >= limit {
             break;
         }
     }
     ToolRun::Finished {
-        output: json!({"count": events.len(), "events": events}).to_string(),
+        output: json!({
+            "thread": thread_canonical,
+            "count": events.len(),
+            "events": events,
+        })
+        .to_string(),
         is_error: false,
     }
 }
@@ -1058,17 +1862,27 @@ pub(super) fn tool_channel_send(cc: &CoordinationContext<'_>, args: &Value) -> T
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    let require_command_chat = match channel_role_gate(cc.role, true) {
+        Ok(req) => req,
+        Err(refused) => return refused,
+    };
     let owner = cc.storage.owner_user_id;
-    let Some(thread_key) = args
-        .get("thread_key")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
+    let Some(raw_thread) = channel_thread_arg(args) else {
         return ToolRun::Finished {
-            output: "Error: channel_send requires `thread_key`".into(),
+            output: "Error: channel_send requires `thread` (e.g. dx:gid:<digits> or github:<owner>/<repo>#<number>)".into(),
             is_error: true,
         };
     };
+    let key = match tofu_channels_router::channels::model::ThreadKey::parse(raw_thread) {
+        Ok(k) => k,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: json!({"error": err.code, "detail": err.message}).to_string(),
+                is_error: true,
+            };
+        }
+    };
+    let canonical = key.as_str_repr();
     let Some(text) = args
         .get("text")
         .or_else(|| args.get("message"))
@@ -1076,58 +1890,335 @@ pub(super) fn tool_channel_send(cc: &CoordinationContext<'_>, args: &Value) -> T
         .filter(|s| !s.trim().is_empty())
     else {
         return ToolRun::Finished {
-            output: "Error: channel_send requires `text`".into(),
+            output: "Error: channel_send requires non-empty `text`".into(),
             is_error: true,
         };
     };
-    let item_id = short_id(
-        "outbox",
-        &format!(
-            "{owner}:{thread_key}:{}",
-            args.get("idempotency_key")
-                .and_then(Value::as_str)
-                .unwrap_or(cc.storage.call_id)
-        ),
-    );
-    let key = format!("outbox:{owner}:{item_id}");
-    let require_approval = args
-        .get("require_approval")
+    let idempotency_key = args
+        .get("idempotency_key")
+        .or_else(|| args.get("idempotencyKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("call:{}", cc.storage.call_id));
+    let reply_to = args
+        .get("reply_to")
+        .or_else(|| args.get("reply_to_event_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let needs_approval = args
+        .get("needs_approval")
+        .or_else(|| args.get("require_approval"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let status = if require_approval {
-        "awaiting_approval"
-    } else {
-        "pending"
+    let attachments: Vec<Value> = args
+        .get("attachments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let authority = args
+        .get("authority")
+        .and_then(Value::as_str)
+        .unwrap_or("owner");
+    let review: Vec<String> = args
+        .get("review")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Load canonical account `u{owner}/account/{channel}` and thread `u{owner}/thread/{canonical}`.
+    let account_key = format!("u{owner}/account/{}", key.channel);
+    let account_row = match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &account_key) {
+        Ok(r) => r,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error reading channel account: {err}"),
+                is_error: true,
+            };
+        }
     };
-    let rec = json!({
-        "id": item_id,
-        "user_id": owner,
-        "thread_key": thread_key,
-        "text": text,
-        "reply_to_event_id": args.get("reply_to_event_id").cloned().unwrap_or(Value::Null),
-        "status": status,
-        "created_at": now_iso(),
-        "created_at_ms": now_unix_ms(),
-        "source_conversation_id": cc.storage.conversation_id,
-    });
-    match record_put(
+    let account_val = account_row
+        .get("value")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    // L1 coordinators may send ONLY to the owner's command chat.
+    if require_command_chat
+        && !tofu_channels_router::channels::policy::is_command_chat(&canonical, Some(&account_val))
+    {
+        return ToolRun::RefusedBeforeEntry {
+            reason: format!(
+                "{:?} may only send to the owner's command chat; thread {canonical} is not the command chat",
+                cc.role
+            ),
+        };
+    }
+
+    let thread_storage_key = format!("u{owner}/thread/{canonical}");
+    let thread_row = match record_get(
         cc.storage.client,
         owner,
         CHANNELS_NAMESPACE,
-        &key,
-        rec.clone(),
-        None,
-        &cc.storage.cmd_id(&format!("ch-send:{item_id}")),
+        &thread_storage_key,
     ) {
-        Ok(_) => ToolRun::Finished {
-            output: json!({"ok": true, "item_id": item_id, "status": status, "outbox_item": rec})
+        Ok(r) => r,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error reading channel thread: {err}"),
+                is_error: true,
+            };
+        }
+    };
+    let thread_version = thread_row
+        .get("version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let thread_val_opt = thread_row.get("value").filter(|v| v.is_object()).cloned();
+
+    // Enforce C7/C11 admission policies via the single shared `tofu-channels-router` authority.
+    let prepared = match tofu_channels_router::channels::outbox::dispatch(
+        "channels.outbox.prepare_enqueue",
+        &json!({
+            "thread": canonical,
+            "text": text,
+            "idempotency_key": idempotency_key,
+            "account": account_val,
+            "thread_record": thread_val_opt,
+            "authority": authority,
+            "review": review,
+            "reply_to": reply_to,
+            "needs_approval": needs_approval,
+            "attachments": attachments,
+            "require_command_chat": require_command_chat,
+        }),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: json!({"ok": false, "error": err.code, "detail": err.message}).to_string(),
+                is_error: true,
+            };
+        }
+    };
+
+    let command = prepared["command"].as_bool().unwrap_or(false);
+    let state = prepared["state"].as_str().unwrap_or("draft");
+    let decided_by = prepared["decided_by"].as_str().unwrap_or("");
+    let reply_external = prepared
+        .get("reply_external")
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    // Deterministic `ob<24 hex>` id so `approval_code(&item_id)` is canonical 6-char hex
+    // and idempotency retries resolve the same canonical key `u{owner}/outbox/{item_id}`.
+    let item_id = format!(
+        "ob{}",
+        &sha256_hex(format!("{owner}:{canonical}:{idempotency_key}").as_bytes())[..24]
+    );
+    let outbox_key = format!("u{owner}/outbox/{item_id}");
+
+    // Idempotency replay / conflict check.
+    if let Ok(existing_row) = record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &outbox_key)
+    {
+        if existing_row.get("value").is_some_and(Value::is_object) {
+            let stored = &existing_row["value"];
+            if let Err(err) = tofu_channels_router::channels::outbox::dispatch(
+                "channels.outbox.check_idempotency",
+                &json!({
+                    "stored": stored,
+                    "text": text,
+                    "reply_to": reply_to,
+                    "attachments": attachments,
+                }),
+            ) {
+                return ToolRun::Finished {
+                    output: json!({"ok": false, "error": err.code, "detail": err.message})
+                        .to_string(),
+                    is_error: true,
+                };
+            }
+            let title = thread_val_opt
+                .as_ref()
+                .and_then(|t| t["title"].as_str())
+                .unwrap_or("");
+            let view = tofu_channels_router::channels::model::outbox_item_view(stored, title)
+                .unwrap_or_else(|_| stored.clone());
+            return ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "replayed": true,
+                    "item_id": item_id,
+                    "state": stored["state"],
+                    "approval_code": if stored["state"] == "draft" {
+                        json!(tofu_channels_router::channels::model::approval_code(&item_id))
+                    } else {
+                        Value::Null
+                    },
+                    "item": view,
+                })
                 .to_string(),
-            is_error: false,
-        },
-        Err(err) => ToolRun::Finished {
-            output: format!("Error enqueueing channel message: {err}"),
+                is_error: false,
+            };
+        }
+    }
+
+    let now_ms = now_unix_ms();
+    let mut thread_obj = thread_val_opt
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| default_channel_thread_doc(&key));
+    let queue_seq = if state == "queued" {
+        let next_seq = thread_obj
+            .get("outboxSeq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        thread_obj.insert("outboxSeq".into(), json!(next_seq));
+        next_seq
+    } else {
+        // Drafts reserve queueSeq=0 so atomic `channels_approval` can promote them
+        // to `thread.outboxSeq + 1 > 0` and clean up `outbox-active/{thread}/0000...-{id}`.
+        0
+    };
+
+    let origin = json!({
+        "conversationId": cc.storage.conversation_id,
+        "taskId": cc.storage.task_id,
+        "role": cc.role.as_str(),
+    });
+    let built = match tofu_channels_router::channels::outbox::dispatch(
+        "channels.outbox.build_enqueue_record",
+        &json!({
+            "item_id": item_id,
+            "thread": canonical,
+            "text": text,
+            "idempotency_key": idempotency_key,
+            "state": state,
+            "decided_by": decided_by,
+            "command": command,
+            "origin": origin,
+            "created_at_ms": now_ms,
+            "queue_seq": queue_seq,
+            "reply_to": reply_to,
+            "reply_external": reply_external,
+            "authority": authority,
+            "attachments": attachments,
+            "account": account_val,
+        }),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: json!({"ok": false, "error": err.code, "detail": err.message}).to_string(),
+                is_error: true,
+            };
+        }
+    };
+    let record = built["record"].clone();
+
+    // Persist thread `outboxSeq` (when advancing or creating thread doc).
+    if state == "queued" || thread_version == 0 {
+        if let Err(err) = record_put(
+            cc.storage.client,
+            owner,
+            CHANNELS_NAMESPACE,
+            &thread_storage_key,
+            Value::Object(thread_obj.clone()),
+            Some(thread_version),
+            &cc.storage.cmd_id(&format!("ch-send-thread:{item_id}")),
+        ) {
+            return ToolRun::Finished {
+                output: format!("Error updating channel thread outboxSeq: {err}"),
+                is_error: true,
+            };
+        }
+    }
+
+    // Persist canonical outbox record `u{owner}/outbox/{item_id}`.
+    if let Err(err) = record_put(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        &outbox_key,
+        record.clone(),
+        Some(0),
+        &cc.storage.cmd_id(&format!("ch-send-outbox:{item_id}")),
+    ) {
+        return ToolRun::Finished {
+            output: format!("Error writing canonical channel outbox record: {err}"),
             is_error: true,
-        },
+        };
+    }
+
+    // Persist canonical active index `u{owner}/outbox-active/{thread}/{seq:020}-{item_id}`.
+    let active_index_key = format!("u{owner}/outbox-active/{canonical}/{queue_seq:020}-{item_id}");
+    if let Err(err) = record_put(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        &active_index_key,
+        json!({"itemId": item_id}),
+        Some(0),
+        &cc.storage.cmd_id(&format!("ch-send-active:{item_id}")),
+    ) {
+        return ToolRun::Finished {
+            output: format!("Error writing channel outbox-active index: {err}"),
+            is_error: true,
+        };
+    }
+
+    // Persist canonical audit index `u{owner}/audit/{channel}/{created_ms:013}-{item_id}` outside command chat.
+    if !command {
+        let audit_key = format!("u{owner}/audit/{}/{now_ms:013}-{item_id}", key.channel);
+        let _ = record_put(
+            cc.storage.client,
+            owner,
+            CHANNELS_NAMESPACE,
+            &audit_key,
+            json!({"itemId": item_id}),
+            Some(0),
+            &cc.storage.cmd_id(&format!("ch-send-audit:{item_id}")),
+        );
+    }
+
+    if state == "queued" {
+        trigger_channel_outbox_wake(cc);
+    }
+
+    let title = thread_obj
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let view = tofu_channels_router::channels::model::outbox_item_view(&record, title)
+        .unwrap_or_else(|_| record.clone());
+    let approval_code = if state == "draft" {
+        Some(tofu_channels_router::channels::model::approval_code(
+            &item_id,
+        ))
+    } else {
+        None
+    };
+
+    ToolRun::Finished {
+        output: json!({
+            "ok": true,
+            "item_id": item_id,
+            "thread": canonical,
+            "state": state,
+            "approval_code": approval_code,
+            "item": view,
+        })
+        .to_string(),
+        is_error: false,
     }
 }
 
@@ -1135,46 +2226,117 @@ pub(super) fn tool_channel_configure_thread(cc: &CoordinationContext<'_>, args: 
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    if let Err(refused) = channel_role_gate(cc.role, false) {
+        return refused;
+    }
     let owner = cc.storage.owner_user_id;
-    let Some(thread_key) = args
-        .get("thread_key")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
+    let Some(raw_thread) = channel_thread_arg(args) else {
         return ToolRun::Finished {
-            output: "Error: channel_configure_thread requires `thread_key`".into(),
+            output: "Error: channel_configure_thread requires `thread`".into(),
             is_error: true,
         };
     };
-    let key = format!("thread_cfg:{owner}:{thread_key}");
-    let existing = record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &key).ok();
-    let version = existing
-        .as_ref()
-        .and_then(|r| r.get("version"))
-        .and_then(Value::as_u64);
-    let mut doc = existing
-        .as_ref()
-        .and_then(|r| r.get("value"))
-        .filter(|v| v.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({"thread_key": thread_key}));
-    for k in ["mode", "project_path", "auto_reply"] {
-        if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
-            doc[k] = v.clone();
+    let key = match tofu_channels_router::channels::model::ThreadKey::parse(raw_thread) {
+        Ok(k) => k,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: json!({"error": err.code, "detail": err.message}).to_string(),
+                is_error: true,
+            };
+        }
+    };
+    let canonical = key.as_str_repr();
+    let storage_key = format!("u{owner}/thread/{canonical}");
+
+    if let Some(mode_val) = args.get("mode").and_then(Value::as_str) {
+        if !matches!(mode_val, "off" | "watch" | "mention" | "auto") {
+            return ToolRun::Finished {
+                output: format!(
+                    "Error: invalid mode {mode_val:?}; expected one of off, watch, mention, auto"
+                ),
+                is_error: true,
+            };
         }
     }
-    doc["updated_at"] = json!(now_iso());
+    let reply_policy_arg = args.get("reply_policy").or_else(|| args.get("replyPolicy"));
+    if let Some(rp_val) = reply_policy_arg.and_then(Value::as_str) {
+        if !matches!(rp_val, "never" | "notify" | "draft" | "auto") {
+            return ToolRun::Finished {
+                output: format!(
+                    "Error: invalid reply_policy {rp_val:?}; expected one of never, notify, draft, auto"
+                ),
+                is_error: true,
+            };
+        }
+    }
+
+    let existing = match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &storage_key) {
+        Ok(r) => r,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error reading channel thread: {err}"),
+                is_error: true,
+            };
+        }
+    };
+    let version = existing.get("version").and_then(Value::as_u64);
+    let mut doc = existing
+        .get("value")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| default_channel_thread_doc(&key));
+    doc.insert("key".into(), json!(canonical));
+    doc.insert("kind".into(), json!(key.kind));
+
+    if let Some(mode_v) = args.get("mode") {
+        doc.insert("mode".into(), mode_v.clone());
+    }
+    if let Some(rp_v) = reply_policy_arg {
+        doc.insert("replyPolicy".into(), rp_v.clone());
+    }
+    if let Some(auto_reply) = args.get("auto_reply").and_then(Value::as_bool) {
+        if reply_policy_arg.is_none() {
+            doc.insert(
+                "replyPolicy".into(),
+                json!(if auto_reply { "auto" } else { "draft" }),
+            );
+        }
+    }
+    if let Some(title) = args.get("title").and_then(Value::as_str) {
+        doc.insert("title".into(), json!(title));
+    }
+
+    let account_opt = record_get(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        &format!("u{owner}/account/{}", key.channel),
+    )
+    .ok()
+    .and_then(|r| r.get("value").filter(|v| v.is_object()).cloned());
+    let doc_val = Value::Object(doc);
     match record_put(
         cc.storage.client,
         owner,
         CHANNELS_NAMESPACE,
-        &key,
-        doc.clone(),
+        &storage_key,
+        doc_val.clone(),
         version,
-        &cc.storage.cmd_id(&format!("ch-cfg:{thread_key}")),
+        &cc.storage.cmd_id(&format!("ch-cfg:{canonical}")),
     ) {
         Ok(_) => ToolRun::Finished {
-            output: json!({"ok": true, "thread_config": doc}).to_string(),
+            output: json!({
+                "ok": true,
+                "thread": canonical,
+                "mode": tofu_channels_router::channels::policy::effective_mode(
+                    &key,
+                    Some(&doc_val),
+                    account_opt.as_ref(),
+                ),
+                "replyPolicy": tofu_channels_router::channels::policy::effective_reply_policy(Some(&doc_val)),
+                "thread_record": doc_val,
+            })
+            .to_string(),
             is_error: false,
         },
         Err(err) => ToolRun::Finished {
@@ -1192,45 +2354,107 @@ pub(super) fn tool_channel_subscription(
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    if let Err(refused) = channel_role_gate(cc.role, false) {
+        return refused;
+    }
     let owner = cc.storage.owner_user_id;
-    let Some(thread_key) = args
-        .get("thread_key")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
+    let Some(raw_thread) = channel_thread_arg(args) else {
         return ToolRun::Finished {
-            output: "Error: thread_key is required".into(),
+            output: "Error: `thread` is required".into(),
             is_error: true,
         };
     };
-    let key = format!("sub:{owner}:{thread_key}");
-    let existing = record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &key).ok();
-    let version = existing
-        .as_ref()
-        .and_then(|r| r.get("version"))
-        .and_then(Value::as_u64);
-    let doc = json!({
-        "thread_key": thread_key,
-        "subscribed": subscribe,
-        "project_path": args.get("project_path").cloned().unwrap_or(Value::Null),
-        "updated_at": now_iso(),
-    });
+    let key = match tofu_channels_router::channels::model::ThreadKey::parse(raw_thread) {
+        Ok(k) => k,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: json!({"error": err.code, "detail": err.message}).to_string(),
+                is_error: true,
+            };
+        }
+    };
+    let canonical = key.as_str_repr();
+    let conversation_id = args
+        .get("conversation_id")
+        .or_else(|| args.get("conversationId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let proj = args.get("project_path").and_then(Value::as_str)?;
+            record_get(
+                cc.storage.client,
+                owner,
+                COORDINATION_BINDING_NAMESPACE,
+                &binding_key(owner, proj),
+            )
+            .ok()
+            .and_then(|r| r["value"]["conversationId"].as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| cc.storage.conversation_id.to_owned());
+
+    let storage_key = format!("u{owner}/thread/{canonical}");
+    let existing = match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &storage_key) {
+        Ok(r) => r,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error reading channel thread: {err}"),
+                is_error: true,
+            };
+        }
+    };
+    let version = existing.get("version").and_then(Value::as_u64);
+    let mut doc = existing
+        .get("value")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| default_channel_thread_doc(&key));
+    doc.insert("key".into(), json!(canonical));
+    doc.insert("kind".into(), json!(key.kind));
+
+    let mut subscribers: Vec<String> = doc
+        .get("subscribers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if subscribe {
+        if !subscribers.iter().any(|s| s == &conversation_id) {
+            subscribers.push(conversation_id.clone());
+        }
+    } else {
+        subscribers.retain(|s| s != &conversation_id);
+    }
+    doc.insert("subscribers".into(), json!(subscribers));
+
     match record_put(
         cc.storage.client,
         owner,
         CHANNELS_NAMESPACE,
-        &key,
-        doc.clone(),
+        &storage_key,
+        Value::Object(doc),
         version,
         &cc.storage
-            .cmd_id(&format!("ch-sub:{subscribe}:{thread_key}")),
+            .cmd_id(&format!("ch-sub:{subscribe}:{canonical}:{conversation_id}")),
     ) {
         Ok(_) => ToolRun::Finished {
-            output: json!({"ok": true, "subscription": doc}).to_string(),
+            output: json!({
+                "ok": true,
+                "thread": canonical,
+                "conversation_id": conversation_id,
+                "subscribed": subscribe,
+                "subscribers": subscribers,
+            })
+            .to_string(),
             is_error: false,
         },
         Err(err) => ToolRun::Finished {
-            output: format!("Error updating channel subscription: {err}"),
+            output: format!("Error updating channel thread subscribers: {err}"),
             is_error: true,
         },
     }
@@ -1240,34 +2464,161 @@ pub(super) fn tool_channel_outbox(cc: &CoordinationContext<'_>, args: &Value) ->
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    if let Err(refused) = channel_role_gate(cc.role, false) {
+        return refused;
+    }
     let owner = cc.storage.owner_user_id;
-    let status_filter = args.get("status").and_then(Value::as_str);
+    if let Some(item_id) = args
+        .get("item_id")
+        .or_else(|| args.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let outbox_key = format!("u{owner}/outbox/{item_id}");
+        return match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &outbox_key) {
+            Ok(row) if row.get("value").is_some_and(Value::is_object) => {
+                let item = &row["value"];
+                let thread = item["thread"].as_str().unwrap_or("");
+                let title = record_get(
+                    cc.storage.client,
+                    owner,
+                    CHANNELS_NAMESPACE,
+                    &format!("u{owner}/thread/{thread}"),
+                )
+                .ok()
+                .and_then(|t| t["value"]["title"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+                let view = tofu_channels_router::channels::model::outbox_item_view(item, &title)
+                    .unwrap_or_else(|_| item.clone());
+                ToolRun::Finished {
+                    output: json!({"count": 1, "items": [view]}).to_string(),
+                    is_error: false,
+                }
+            }
+            Ok(_) => ToolRun::Finished {
+                output: json!({"error": "outbox_item_not_found", "item_id": item_id}).to_string(),
+                is_error: true,
+            },
+            Err(err) => ToolRun::Finished {
+                output: format!("Error reading outbox item: {err}"),
+                is_error: true,
+            },
+        };
+    }
+
+    let thread_filter = match channel_thread_arg(args) {
+        Some(raw) => match tofu_channels_router::channels::model::ThreadKey::parse(raw) {
+            Ok(k) => Some(k.as_str_repr()),
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: json!({"error": err.code, "detail": err.message}).to_string(),
+                    is_error: true,
+                };
+            }
+        },
+        None => None,
+    };
+    let state_filter = args
+        .get("state")
+        .or_else(|| args.get("status"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(50)
         .clamp(1, 100) as usize;
-    let rows = match record_list(
+
+    let active_prefix = match &thread_filter {
+        Some(t) => format!("u{owner}/outbox-active/{t}/"),
+        None => format!("u{owner}/outbox-active/"),
+    };
+    let active_rows = match record_list(
         cc.storage.client,
         owner,
         CHANNELS_NAMESPACE,
-        Some(&format!("outbox:{owner}:")),
+        Some(&active_prefix),
         200,
     ) {
         Ok(r) => r,
         Err(err) => {
             return ToolRun::Finished {
-                output: format!("Error reading channel outbox: {err}"),
+                output: format!("Error listing channel outbox-active: {err}"),
                 is_error: true,
-            }
+            };
         }
     };
-    let items: Vec<Value> = rows
-        .into_iter()
-        .filter_map(|r| r.get("value").cloned())
-        .filter(|v| status_filter.is_none_or(|st| v["status"].as_str() == Some(st)))
-        .take(limit)
-        .collect();
+
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for row in active_rows {
+        let Some(item_id) = row["value"]["itemId"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !seen.insert(item_id.to_owned()) {
+            continue;
+        }
+        if let Ok(item_row) = record_get(
+            cc.storage.client,
+            owner,
+            CHANNELS_NAMESPACE,
+            &format!("u{owner}/outbox/{item_id}"),
+        ) {
+            if let Some(item) = item_row.get("value").filter(|v| v.is_object()) {
+                if state_filter.is_some_and(|st| item["state"].as_str() != Some(st)) {
+                    continue;
+                }
+                let view = tofu_channels_router::channels::model::outbox_item_view(item, "")
+                    .unwrap_or_else(|_| item.clone());
+                items.push(view);
+                if items.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    // If the caller specifically asked for terminal states (e.g. `sent`, `discarded`),
+    // also scan `u{owner}/outbox/` directly.
+    if items.len() < limit
+        && state_filter.is_some_and(|st| matches!(st, "sent" | "discarded" | "failed"))
+    {
+        if let Ok(all_rows) = record_list(
+            cc.storage.client,
+            owner,
+            CHANNELS_NAMESPACE,
+            Some(&format!("u{owner}/outbox/")),
+            200,
+        ) {
+            for row in all_rows {
+                let Some(item) = row.get("value").filter(|v| v.is_object()) else {
+                    continue;
+                };
+                let id = item["id"].as_str().unwrap_or("");
+                if id.is_empty() || !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                if thread_filter
+                    .as_deref()
+                    .is_some_and(|tf| item["thread"].as_str() != Some(tf))
+                {
+                    continue;
+                }
+                if state_filter.is_some_and(|st| item["state"].as_str() != Some(st)) {
+                    continue;
+                }
+                let view = tofu_channels_router::channels::model::outbox_item_view(item, "")
+                    .unwrap_or_else(|_| item.clone());
+                items.push(view);
+                if items.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
     ToolRun::Finished {
         output: json!({"count": items.len(), "items": items}).to_string(),
         is_error: false,
@@ -1278,66 +2629,291 @@ pub(super) fn tool_channel_outbox_approve(cc: &CoordinationContext<'_>, args: &V
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    if let Err(refused) = channel_role_gate(cc.role, false) {
+        return refused;
+    }
     let owner = cc.storage.owner_user_id;
     let Some(item_id) = args
         .get("item_id")
+        .or_else(|| args.get("id"))
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     else {
         return ToolRun::Finished {
             output: "Error: channel_outbox_approve requires `item_id`".into(),
             is_error: true,
         };
     };
-    let action = args
-        .get("action")
+    let decision = args
+        .get("decision")
+        .or_else(|| args.get("action"))
         .and_then(Value::as_str)
-        .unwrap_or("approve");
-    let key = format!("outbox:{owner}:{}", item_id.trim());
-    let row = match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &key) {
-        Ok(r) if r.get("value").is_some_and(Value::is_object) => r,
-        Ok(_) => {
-            return ToolRun::Finished {
-                output: json!({"error": "outbox_item_not_found", "item_id": item_id}).to_string(),
+        .unwrap_or("approve")
+        .trim();
+
+    let outbox_key = format!("u{owner}/outbox/{item_id}");
+
+    match decision {
+        "approve" => {
+            for attempt in 0..4u32 {
+                let row =
+                    match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &outbox_key) {
+                        Ok(r) if r.get("value").is_some_and(Value::is_object) => r,
+                        Ok(_) => {
+                            return ToolRun::Finished {
+                                output:
+                                    json!({"error": "outbox_item_not_found", "item_id": item_id})
+                                        .to_string(),
+                                is_error: true,
+                            }
+                        }
+                        Err(err) => {
+                            return ToolRun::Finished {
+                                output: format!("Error reading outbox item: {err}"),
+                                is_error: true,
+                            }
+                        }
+                    };
+                let item_version = row.get("version").and_then(Value::as_u64).unwrap_or(0);
+                let item = row["value"].clone();
+                let current_state = item["state"].as_str().unwrap_or("");
+                if matches!(current_state, "queued" | "sending" | "unknown" | "sent") {
+                    if current_state == "queued" {
+                        trigger_channel_outbox_wake(cc);
+                    }
+                    let view = tofu_channels_router::channels::model::outbox_item_view(&item, "")
+                        .unwrap_or(item);
+                    return ToolRun::Finished {
+                        output: json!({"ok": true, "changed": false, "item": view}).to_string(),
+                        is_error: false,
+                    };
+                }
+                if current_state != "draft" {
+                    return ToolRun::Finished {
+                        output: json!({
+                            "ok": false,
+                            "error": "invalid_state",
+                            "detail": format!("Only drafts can be approved (state {current_state})"),
+                        })
+                        .to_string(),
+                        is_error: true,
+                    };
+                }
+                let thread_id = item["thread"].as_str().unwrap_or("");
+                let key = match tofu_channels_router::channels::model::ThreadKey::parse(thread_id) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        return ToolRun::Finished {
+                            output: json!({"ok": false, "error": err.code, "detail": err.message})
+                                .to_string(),
+                            is_error: true,
+                        };
+                    }
+                };
+                let thread_storage_key = format!("u{owner}/thread/{thread_id}");
+                let thread_row = match record_get(
+                    cc.storage.client,
+                    owner,
+                    CHANNELS_NAMESPACE,
+                    &thread_storage_key,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return ToolRun::Finished {
+                            output: format!("Error reading thread for approval: {err}"),
+                            is_error: true,
+                        };
+                    }
+                };
+                let thread_version = thread_row
+                    .get("version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let mut thread_obj = thread_row
+                    .get("value")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_else(|| default_channel_thread_doc(&key));
+                let previous_seq = item["queueSeq"].as_u64().unwrap_or(0);
+                let next_seq = thread_obj
+                    .get("outboxSeq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .max(previous_seq)
+                    .saturating_add(1);
+                thread_obj.insert("key".into(), json!(thread_id));
+                thread_obj.insert("outboxSeq".into(), json!(next_seq));
+
+                let now_ms = now_unix_ms();
+                let transitioned = match tofu_channels_router::channels::outbox::dispatch(
+                    "channels.outbox.transition_approve",
+                    &json!({
+                        "record": item,
+                        "now_ms": now_ms,
+                        "queue_seq": next_seq,
+                        "by": "global_router_tool",
+                        "turn_id": "",
+                    }),
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return ToolRun::Finished {
+                            output: json!({"ok": false, "error": err.code, "detail": err.message})
+                                .to_string(),
+                            is_error: true,
+                        };
+                    }
+                };
+                let mut next_item = transitioned["record"].clone();
+                next_item["updatedAtMs"] = json!(now_ms);
+
+                // Atomic `channels_approval` commit (same transaction as `outbox_approval.rs`).
+                let approval_payload = json!({
+                    "namespace": CHANNELS_NAMESPACE,
+                    "user_id": owner,
+                    "channels_approval": {
+                        "item_id": item_id,
+                        "item_version": item_version,
+                        "previous_queue_seq": previous_seq,
+                        "item": next_item,
+                        "thread_version": thread_version,
+                        "thread": Value::Object(thread_obj),
+                    },
+                });
+                let cmd_id = cc
+                    .storage
+                    .cmd_id(&format!("ch-outbox-approve:{item_id}:{attempt}"));
+                match cc.storage.client.command(
+                    "record.put",
+                    approval_payload.as_object(),
+                    Some(&cmd_id),
+                    None,
+                ) {
+                    Ok(_) => {
+                        trigger_channel_outbox_wake(cc);
+                        let view =
+                            tofu_channels_router::channels::model::outbox_item_view(&next_item, "")
+                                .unwrap_or(next_item);
+                        return ToolRun::Finished {
+                            output: json!({"ok": true, "decision": "approve", "item": view})
+                                .to_string(),
+                            is_error: false,
+                        };
+                    }
+                    Err(err) if err.code == "database_conflict" && attempt < 3 => continue,
+                    Err(err) => {
+                        return ToolRun::Finished {
+                            output: format!(
+                                "Error committing atomic channel outbox approval: {}",
+                                err.diagnostic()
+                            ),
+                            is_error: true,
+                        };
+                    }
+                }
+            }
+            ToolRun::Finished {
+                output: "Error: channel outbox approval CAS conflict did not converge".into(),
                 is_error: true,
             }
         }
-        Err(err) => {
-            return ToolRun::Finished {
-                output: format!("Error reading outbox item: {err}"),
-                is_error: true,
+        "discard" | "cancel" => {
+            let row = match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &outbox_key) {
+                Ok(r) if r.get("value").is_some_and(Value::is_object) => r,
+                Ok(_) => {
+                    return ToolRun::Finished {
+                        output: json!({"error": "outbox_item_not_found", "item_id": item_id})
+                            .to_string(),
+                        is_error: true,
+                    }
+                }
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Error reading outbox item: {err}"),
+                        is_error: true,
+                    }
+                }
+            };
+            let item_version = row.get("version").and_then(Value::as_u64);
+            let item = &row["value"];
+            let now_ms = now_unix_ms();
+            let transitioned = match tofu_channels_router::channels::outbox::dispatch(
+                "channels.outbox.transition_discard",
+                &json!({
+                    "record": item,
+                    "now_ms": now_ms,
+                    "by": "global_router_tool",
+                    "turn_id": "",
+                }),
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: json!({"ok": false, "error": err.code, "detail": err.message})
+                            .to_string(),
+                        is_error: true,
+                    };
+                }
+            };
+            if transitioned["changed"].as_bool() == Some(false) {
+                let view = tofu_channels_router::channels::model::outbox_item_view(item, "")
+                    .unwrap_or_else(|_| item.clone());
+                return ToolRun::Finished {
+                    output: json!({"ok": true, "changed": false, "item": view}).to_string(),
+                    is_error: false,
+                };
+            }
+            let mut next_item = transitioned["record"].clone();
+            next_item["updatedAtMs"] = json!(now_ms);
+            if let Err(err) = record_put(
+                cc.storage.client,
+                owner,
+                CHANNELS_NAMESPACE,
+                &outbox_key,
+                next_item.clone(),
+                item_version,
+                &cc.storage.cmd_id(&format!("ch-outbox-discard:{item_id}")),
+            ) {
+                return ToolRun::Finished {
+                    output: format!("Error discarding outbox item: {err}"),
+                    is_error: true,
+                };
+            }
+            if let Some(thread_id) = item["thread"].as_str().filter(|s| !s.is_empty()) {
+                let seq = item["queueSeq"].as_u64().unwrap_or(0);
+                let active_key = format!("u{owner}/outbox-active/{thread_id}/{seq:020}-{item_id}");
+                let _ = record_delete(
+                    cc.storage.client,
+                    owner,
+                    CHANNELS_NAMESPACE,
+                    &active_key,
+                    None,
+                    &cc.storage
+                        .cmd_id(&format!("ch-outbox-discard-idx:{item_id}")),
+                );
+            }
+            let view = tofu_channels_router::channels::model::outbox_item_view(&next_item, "")
+                .unwrap_or(next_item);
+            ToolRun::Finished {
+                output: json!({"ok": true, "decision": "discard", "item": view}).to_string(),
+                is_error: false,
             }
         }
-    };
-    let next_status = if action == "cancel" {
-        "cancelled"
-    } else {
-        "pending"
-    };
-    let mut doc = row["value"].clone();
-    doc["status"] = json!(next_status);
-    doc["approved_at"] = json!(now_iso());
-    match record_put(
-        cc.storage.client,
-        owner,
-        CHANNELS_NAMESPACE,
-        &key,
-        doc.clone(),
-        row.get("version").and_then(Value::as_u64),
-        &cc.storage.cmd_id(&format!("ch-outbox-{action}:{item_id}")),
-    ) {
-        Ok(_) => ToolRun::Finished {
-            output: json!({"ok": true, "item": doc}).to_string(),
-            is_error: false,
-        },
-        Err(err) => ToolRun::Finished {
-            output: format!("Error updating outbox item: {err}"),
+        other => ToolRun::Finished {
+            output: format!("Error: invalid decision {other:?}; expected `approve` or `discard`"),
             is_error: true,
         },
     }
 }
 
 // ── Watchdog tools ───────────────────────────────────────────────────────────
+
+fn format_once_schedule_utc(unix_ms: u64) -> String {
+    let iso = format_utc_iso8601((unix_ms / 1000) as i64);
+    let date_hm = iso.get(..16).unwrap_or(&iso).replace('T', " ");
+    format!("once:{date_hm}")
+}
 
 pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
@@ -1352,14 +2928,7 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
         200,
     )
     .unwrap_or_default();
-    let workers = record_list(
-        cc.storage.client,
-        owner,
-        WORKER_ASSIGNMENT_NAMESPACE,
-        None,
-        200,
-    )
-    .unwrap_or_default();
+    let workers = list_owned_assignments(cc.storage.client, owner).unwrap_or_default();
     let signals = record_list(
         cc.storage.client,
         owner,
@@ -1368,20 +2937,116 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
         100,
     )
     .unwrap_or_default();
-    let dag_heads =
-        record_list(cc.storage.client, owner, "project.dispatch.v1", None, 100).unwrap_or_default();
-    let active_jobs = cc
-        .storage
-        .client
-        .query(
-            "worker_job.active.list",
-            json!({"user_id": owner}).as_object(),
-            None,
-            None,
-        )
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    let active_jobs = match list_active_conversation_jobs(cc.storage.client, owner, None) {
+        Ok(jobs) => jobs,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error querying active conversation jobs: {err}"),
+                is_error: true,
+            };
+        }
+    };
+
+    // Query real `project.dispatch` heads + active `task_nodes` (NOT dead `project.dispatch.v1`).
+    let mut dag_heads = Vec::new();
+    let mut dag_nodes = Vec::new();
+    if let Ok(project_heads) = project_dispatch_projects(cc.storage.client, owner, 64) {
+        for head_row in project_heads {
+            let val = &head_row["value"];
+            let proj = val["projectPath"].as_str().unwrap_or("").to_owned();
+            if proj.is_empty() {
+                continue;
+            }
+            dag_heads.push(json!({
+                "project_path": proj,
+                "version": head_row.get("version"),
+                "state": val.get("state").cloned().unwrap_or(Value::Null),
+            }));
+            if let Ok(node_rows) =
+                project_dispatch_list(cc.storage.client, owner, &proj, "task_nodes", None, 64)
+            {
+                for nr in node_rows {
+                    let raw_key = nr["key"].as_str().unwrap_or("");
+                    let Some(node_id) = raw_key.rsplit(':').next().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if let Ok(doc) =
+                        project_dispatch_get(cc.storage.client, owner, &proj, "task_nodes", node_id)
+                    {
+                        if let Some(mut node_val) =
+                            doc.get("value").filter(|v| v.is_object()).cloned()
+                        {
+                            if let Some(obj) = node_val.as_object_mut() {
+                                obj.entry("project_path".to_owned())
+                                    .or_insert_with(|| json!(proj));
+                            }
+                            dag_nodes.push(node_val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Query real `channels.v1` account status + active/failed/unknown outbox items.
+    let mut channel_accounts = Vec::new();
+    if let Ok(acc_rows) = record_list(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        Some(&format!("u{owner}/account/")),
+        32,
+    ) {
+        for row in acc_rows {
+            let key = row["key"].as_str().unwrap_or("");
+            let channel = key
+                .strip_prefix(&format!("u{owner}/account/"))
+                .unwrap_or(key);
+            let val = &row["value"];
+            channel_accounts.push(json!({
+                "channel": channel,
+                "enabled": val.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                "commandChat": val.get("commandChat").cloned().unwrap_or(Value::Null),
+                "status": val.get("status").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
+    let mut outbox_active = Vec::new();
+    let mut outbox_issues = Vec::new();
+    if let Ok(active_rows) = record_list(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        Some(&format!("u{owner}/outbox-active/")),
+        100,
+    ) {
+        for row in active_rows {
+            let Some(item_id) = row["value"]["itemId"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Ok(item_row) = record_get(
+                cc.storage.client,
+                owner,
+                CHANNELS_NAMESPACE,
+                &format!("u{owner}/outbox/{item_id}"),
+            ) {
+                if let Some(item) = item_row.get("value").filter(|v| v.is_object()) {
+                    let st = item["state"].as_str().unwrap_or("");
+                    let summary = json!({
+                        "id": item_id,
+                        "thread": item["thread"],
+                        "state": st,
+                        "error": item["error"],
+                        "updatedAtMs": item["updatedAtMs"],
+                    });
+                    if matches!(st, "failed" | "unknown") {
+                        outbox_issues.push(summary.clone());
+                    }
+                    outbox_active.push(summary);
+                }
+            }
+        }
+    }
 
     let open_signals: Vec<Value> = signals
         .into_iter()
@@ -1390,59 +3055,77 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
         .collect();
     let active_workers: Vec<Value> = workers
         .iter()
-        .filter_map(|r| r.get("value").cloned())
+        .map(|(_, doc, _)| doc.clone())
         .filter(|w| matches!(w["status"].as_str(), Some("running" | "pending")))
         .collect();
+
+    let board_ns = tofu_contracts::coordinator_board::namespace();
+    let mut boards_summary = Vec::new();
     let leads: Vec<Value> = bindings
         .into_iter()
         .filter_map(|r| {
             let v = r.get("value")?;
             let conv_id = v["conversationId"].as_str()?;
             let proj = v["projectPath"].as_str()?;
+            if conv_id.is_empty() || proj.is_empty() {
+                return None;
+            }
             let running = active_jobs
                 .iter()
-                .any(|j| j["conversationId"].as_str() == Some(conv_id));
+                .any(|j| job_conversation_id(j) == Some(conv_id));
             let pending_workers = workers
                 .iter()
-                .filter(|w| {
-                    w["value"]["parent_conversation_id"].as_str() == Some(conv_id)
-                        && matches!(w["value"]["status"].as_str(), Some("completed" | "failed"))
-                        && w["value"]["review_status"].is_null()
+                .filter(|(_, w, _)| {
+                    w["parent_conversation_id"].as_str() == Some(conv_id)
+                        && matches!(w["status"].as_str(), Some("completed" | "failed"))
+                        && w["review_status"].is_null()
                 })
                 .count();
+            let running_workers_for_lead = workers
+                .iter()
+                .filter(|(_, w, _)| {
+                    w["parent_conversation_id"].as_str() == Some(conv_id)
+                        && matches!(w["status"].as_str(), Some("running" | "pending"))
+                })
+                .count();
+
+            // Read real `project.coordinator.progress.v1` board to detect stalled
+            // `in_progress` / ready tasks when no worker is running.
+            let board_key = tofu_contracts::coordinator_report::head_key(owner, proj, |s| {
+                sha256_hex(s.as_bytes())
+            });
+            let mut board_in_progress = 0usize;
+            let mut board_ready = 0usize;
+            if let Ok(board_row) = record_get(cc.storage.client, owner, board_ns, &board_key) {
+                if let Some(tasks) = board_row["value"]["tasks"].as_array() {
+                    for t in tasks {
+                        match t["status"].as_str().unwrap_or("") {
+                            "in_progress" => board_in_progress += 1,
+                            "pending" | "todo" | "ready" => board_ready += 1,
+                            _ => {}
+                        }
+                    }
+                    boards_summary.push(json!({
+                        "project_path": proj,
+                        "conversation_id": conv_id,
+                        "total_tasks": tasks.len(),
+                        "in_progress": board_in_progress,
+                        "ready": board_ready,
+                    }));
+                }
+            }
+            let stalled_board =
+                running_workers_for_lead == 0 && (board_in_progress > 0 || board_ready > 0);
             Some(json!({
                 "project_path": proj,
                 "conversation_id": conv_id,
                 "running": running,
+                "running_workers": running_workers_for_lead,
                 "unreviewed_worker_results": pending_workers,
-                "stalled": !running && pending_workers > 0,
+                "board_in_progress_tasks": board_in_progress,
+                "board_ready_tasks": board_ready,
+                "stalled": !running && (pending_workers > 0 || stalled_board),
             }))
-        })
-        .collect();
-
-    let dag_nodes: Vec<Value> = dag_heads
-        .into_iter()
-        .filter_map(|r| r.get("value").cloned())
-        .flat_map(|v| {
-            let proj = v
-                .get("projectPath")
-                .or_else(|| v.get("project_path"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            v.get("nodes")
-                .or_else(|| v.get("task_nodes"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(move |mut node| {
-                    if let Some(obj) = node.as_object_mut() {
-                        obj.entry("project_path".to_owned())
-                            .or_insert_with(|| Value::String(proj.clone()));
-                    }
-                    node
-                })
         })
         .collect();
 
@@ -1450,9 +3133,17 @@ pub(super) fn tool_watchdog_snapshot(cc: &CoordinationContext<'_>) -> ToolRun {
         output: json!({
             "captured_at": now_iso(),
             "leads": leads,
+            "boards": boards_summary,
             "active_workers": active_workers,
+            "dag_heads": dag_heads,
             "dag_task_nodes": dag_nodes,
             "active_jobs_count": active_jobs.len(),
+            "active_jobs": active_jobs,
+            "channels": {
+                "accounts": channel_accounts,
+                "outbox_active": outbox_active,
+                "outbox_issues": outbox_issues,
+            },
             "open_signals": open_signals,
         })
         .to_string(),
@@ -1527,45 +3218,67 @@ pub(super) fn tool_watchdog_schedule_recheck(
         .get("reason")
         .and_then(Value::as_str)
         .unwrap_or("watchdog recheck");
-    let due_at_ms = now_unix_ms().saturating_add(delay_min * 60_000);
-    let id = short_id("recheck", &format!("{owner}:{}:{reason}", now_unix_ms()));
+    let now_ms = now_unix_ms();
+    // Round up onto a clean future UTC minute so `once:YYYY-MM-DD HH:MM` is strictly > now.
+    let due_at_ms = ((now_ms / 60_000) + delay_min.max(1) + 1) * 60_000;
+    let schedule = format_once_schedule_utc(due_at_ms);
+    let id = short_id("recheck", &format!("{owner}:{now_ms}:{reason}"));
+    let task_id = format!("wd-recheck-{id}");
+    let command = format!(
+        "[Watchdog Scheduled Recheck]\nReason: {reason}\nRun watchdog_snapshot and verify recovery."
+    );
+    let now_s = now_iso();
     let rec = json!({
         "id": id,
+        "owner": owner,
+        "task_id": task_id,
+        "target_conv_id": cc.storage.conversation_id,
         "delay_minutes": delay_min,
         "reason": reason,
-        "scheduled_at": now_iso(),
+        "schedule": schedule,
+        "scheduled_at": now_s,
         "due_at_ms": due_at_ms,
         "status": "scheduled",
     });
-    // Wire a real one-shot `tofu-scheduler` wake task so the Watchdog actually
-    // wakes up at `due_at_ms` rather than leaving a passive dead-letter record.
+
+    // Call real `scheduler.task.create` with canonical `once:YYYY-MM-DD HH:MM`,
+    // `target_conv_id`, and `command`.
     let sched_payload = json!({
         "user_id": owner,
-        "task_id": format!("wd-recheck-{id}"),
+        "task_id": task_id,
         "name": format!("Watchdog recheck: {reason}"),
-        "task_type": "project_wake",
-        "conversation_id": cc.storage.conversation_id,
-        "prompt": format!("[Watchdog Scheduled Recheck]\nReason: {reason}\nRun watchdog_snapshot and verify recovery."),
-        "schedule": format!("@once:{due_at_ms}"),
-        "next_run_at_ms": due_at_ms,
+        "schedule": schedule,
+        "task_type": "prompt",
+        "target_conv_id": cc.storage.conversation_id,
+        "source_conv_id": cc.storage.conversation_id,
+        "command": command,
+        "description": format!("Watchdog scheduled recheck: {reason}"),
         "max_executions": 1,
         "enabled": true,
+        "created_at": now_s,
+        "updated_at": now_s,
     });
-    let scheduler_armed = cc
-        .storage
-        .client
-        .command(
-            "scheduler.task.upsert",
-            sched_payload.as_object(),
-            Some(&cc.storage.cmd_id(&format!("wd-recheck-sched:{id}"))),
-            None,
-        )
-        .is_ok();
+    if let Err(err) = cc.storage.client.command(
+        "scheduler.task.create",
+        sched_payload.as_object(),
+        Some(&cc.storage.cmd_id(&format!("wd-recheck-sched:{id}"))),
+        None,
+    ) {
+        return ToolRun::Finished {
+            output: format!(
+                "Error arming scheduler.task.create for watchdog recheck: {}",
+                err.diagnostic()
+            ),
+            is_error: true,
+        };
+    }
+
+    // Store rechecks in dedicated `watchdog.rechecks.v1` (NEVER pollute `watchdog.signals.v1`).
     match record_put(
         cc.storage.client,
         owner,
-        WATCHDOG_SIGNALS_NAMESPACE,
-        &format!("recheck:{id}"),
+        WATCHDOG_RECHECKS_NAMESPACE,
+        &format!("{owner}:{id}"),
         rec.clone(),
         None,
         &cc.storage.cmd_id(&format!("wd-recheck:{id}")),
@@ -1573,14 +3286,15 @@ pub(super) fn tool_watchdog_schedule_recheck(
         Ok(_) => ToolRun::Finished {
             output: json!({
                 "ok": true,
-                "scheduler_armed": scheduler_armed,
+                "scheduler_armed": true,
+                "namespace": WATCHDOG_RECHECKS_NAMESPACE,
                 "recheck": rec
             })
             .to_string(),
             is_error: false,
         },
         Err(err) => ToolRun::Finished {
-            output: format!("Error scheduling recheck: {err}"),
+            output: format!("Error storing watchdog recheck record: {err}"),
             is_error: true,
         },
     }
@@ -1590,6 +3304,7 @@ pub(super) fn tool_watchdog_message(cc: &CoordinationContext<'_>, args: &Value) 
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
     }
+    let owner = cc.storage.owner_user_id;
     let Some(conv_id) = args
         .get("conversation_id")
         .and_then(Value::as_str)
@@ -1611,29 +3326,33 @@ pub(super) fn tool_watchdog_message(cc: &CoordinationContext<'_>, args: &Value) 
         };
     };
     let kind = args.get("kind").and_then(Value::as_str).unwrap_or("notice");
-    let id = short_id(
-        "wdmsg",
-        &format!("{}:{conv_id}:{}", cc.storage.owner_user_id, now_unix_ms()),
-    );
+    let id = short_id("wdmsg", &format!("{owner}:{conv_id}:{}", now_unix_ms()));
     let rec = json!({
         "id": id,
+        "owner": owner,
         "conversation_id": conv_id.trim(),
         "kind": kind,
         "message": message,
         "created_at": now_iso(),
         "status": "pending",
     });
+    // Store watchdog messages in dedicated `watchdog.messages.v1` (NEVER pollute `watchdog.signals.v1`).
     match record_put(
         cc.storage.client,
-        cc.storage.owner_user_id,
-        WATCHDOG_SIGNALS_NAMESPACE,
-        &format!("msg:{id}"),
+        owner,
+        WATCHDOG_MESSAGES_NAMESPACE,
+        &format!("{owner}:msg:{id}"),
         rec.clone(),
         None,
         &cc.storage.cmd_id(&format!("wd-msg:{id}")),
     ) {
         Ok(_) => ToolRun::Finished {
-            output: json!({"ok": true, "queued": rec}).to_string(),
+            output: json!({
+                "ok": true,
+                "namespace": WATCHDOG_MESSAGES_NAMESPACE,
+                "queued": rec
+            })
+            .to_string(),
             is_error: false,
         },
         Err(err) => ToolRun::Finished {
@@ -1692,19 +3411,17 @@ pub(crate) fn emit_watchdog_fault_signal(
     );
 }
 
-/// Drain pending `watchdog_message` advisories queued for `conversation_id`,
-/// marking them `delivered` and formatting them for Layer 4 tail injection
-/// (preserving Layer 1–3 KV prefix cache invariance).
-pub(crate) fn drain_pending_watchdog_messages(
+fn drain_watchdog_messages_from_namespace(
     client: &tofu_storage_client::StorageV2Client,
     owner: u64,
+    namespace: &str,
+    prefix: &str,
     conversation_id: &str,
-) -> Option<String> {
-    if owner == 0 || conversation_id.is_empty() {
-        return None;
-    }
-    let rows = record_list(client, owner, WATCHDOG_SIGNALS_NAMESPACE, Some("msg:"), 64).ok()?;
-    let mut delivered_lines = Vec::new();
+    out: &mut Vec<String>,
+) {
+    let Ok(rows) = record_list(client, owner, namespace, Some(prefix), 64) else {
+        return;
+    };
     for row in rows {
         let Some(val) = row.get("value").filter(|v| v.is_object()) else {
             continue;
@@ -1718,24 +3435,57 @@ pub(crate) fn drain_pending_watchdog_messages(
         let msg = val["message"].as_str().unwrap_or("").trim();
         let kind = val["kind"].as_str().unwrap_or("notice");
         let id = val["id"].as_str().unwrap_or("");
+        let row_key = row["key"].as_str().unwrap_or("");
         if !msg.is_empty() {
-            delivered_lines.push(format!("- [{kind}] {msg}"));
+            out.push(format!("- [{kind}] {msg}"));
         }
-        if !id.is_empty() {
+        if !row_key.is_empty() {
             let mut updated = val.clone();
             updated["status"] = json!("delivered");
             updated["delivered_at"] = json!(now_iso());
             let _ = record_put(
                 client,
                 owner,
-                WATCHDOG_SIGNALS_NAMESPACE,
-                &format!("msg:{id}"),
+                namespace,
+                row_key,
                 updated,
                 row.get("version").and_then(Value::as_u64),
                 &format!("wd-msg-deliver:{id}:{}", now_unix_ms()),
             );
         }
     }
+}
+
+/// Drain pending `watchdog_message` advisories queued for `conversation_id`,
+/// marking them `delivered` and formatting them for Layer 4 tail injection
+/// (preserving Layer 1–3 KV prefix cache invariance).
+pub(crate) fn drain_pending_watchdog_messages(
+    client: &tofu_storage_client::StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+) -> Option<String> {
+    if owner == 0 || conversation_id.is_empty() {
+        return None;
+    }
+    let mut delivered_lines = Vec::new();
+    // Primary canonical namespace `watchdog.messages.v1`.
+    drain_watchdog_messages_from_namespace(
+        client,
+        owner,
+        WATCHDOG_MESSAGES_NAMESPACE,
+        &format!("{owner}:msg:"),
+        conversation_id,
+        &mut delivered_lines,
+    );
+    // Legacy read-fallback drain for any pre-migration messages in `watchdog.signals.v1`.
+    drain_watchdog_messages_from_namespace(
+        client,
+        owner,
+        WATCHDOG_SIGNALS_NAMESPACE,
+        "msg:",
+        conversation_id,
+        &mut delivered_lines,
+    );
     if delivered_lines.is_empty() {
         None
     } else {
@@ -1799,30 +3549,32 @@ pub(super) fn tool_watchdog_notify_router(cc: &CoordinationContext<'_>, args: &V
     cfg.insert("projectPath".into(), json!(home));
     cfg.insert("workspace".into(), json!(home));
     if let Some(rev) = row.get("version").and_then(Value::as_u64) {
-        cfg.insert(
-            tofu_contracts::coordinator_report::ATTEMPT_SCOPE.into(),
-            json!({
-                "owner": owner,
-                "projectPath": home,
-                "coordinatorId": router_conv,
-                "bindingRevision": rev,
-            }),
-        );
+        cfg.insert("coordinatorBindingRevision".into(), json!(rev));
     }
     let text = format!("[Watchdog Notice · severity={severity}]\nSubject: {subject}\n\n{summary}");
-    match enqueue_live_turn(
+    match enqueue_or_steer_live_turn(
         cc.storage.client,
         owner,
         router_conv,
         &text,
+        "virtual_user",
         cfg,
         None,
+        None,
         false,
-        false,
+        true,
+        "peer_msg",
         &cc.storage.cmd_id("wd-notify-router"),
     ) {
         Ok(res) => ToolRun::Finished {
-            output: json!({"ok": true, "router_conversation_id": router_conv, "attempt_id": res["attempt"]["attemptId"]}).to_string(),
+            output: json!({
+                "ok": true,
+                "router_conversation_id": router_conv,
+                "delivery": res["delivery"],
+                "attempt_id": res["attempt"]["attemptId"].as_str().or_else(|| res["attempt_id"].as_str()),
+                "queue_id": res["queue_id"],
+            })
+            .to_string(),
             is_error: false,
         },
         Err(err) => ToolRun::Finished {
@@ -1931,18 +3683,16 @@ pub(super) fn tool_resume_stalled_continuation(
             is_error: true,
         };
     };
-    let active_jobs = cc
-        .storage
-        .client
-        .query(
-            "worker_job.active.list",
-            json!({"user_id": owner, "conversation_id": conv_id}).as_object(),
-            None,
-            None,
-        )
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    let active_jobs = match list_active_conversation_jobs(cc.storage.client, owner, Some(&conv_id))
+    {
+        Ok(jobs) => jobs,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error checking active jobs for conversation {conv_id}: {err}"),
+                is_error: true,
+            };
+        }
+    };
     if !active_jobs.is_empty() {
         return ToolRun::Finished {
             output: json!({"ok": false, "skipped": "already_running", "conversation_id": conv_id})
@@ -1986,15 +3736,7 @@ pub(super) fn tool_resume_stalled_continuation(
             &binding_key(owner, &proj),
         ) {
             if let Some(rev) = row.get("version").and_then(Value::as_u64) {
-                cfg.insert(
-                    tofu_contracts::coordinator_report::ATTEMPT_SCOPE.into(),
-                    json!({
-                        "owner": owner,
-                        "projectPath": proj,
-                        "coordinatorId": conv_id,
-                        "bindingRevision": rev,
-                    }),
-                );
+                cfg.insert("coordinatorBindingRevision".into(), json!(rev));
             }
         }
     }
@@ -2006,10 +3748,12 @@ pub(super) fn tool_resume_stalled_continuation(
         owner,
         &conv_id,
         &text,
+        "virtual_user",
         cfg,
         None,
+        None,
         false,
-        false,
+        true,
         &cc.storage.cmd_id(&format!("wd-resume:{conv_id}")),
     ) {
         Ok(res) => ToolRun::Finished {

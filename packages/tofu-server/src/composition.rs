@@ -153,17 +153,47 @@ fn native_execution(
     (execution, factory)
 }
 
+/// Discover `data/execution-service.json` whenever `TOFU_PROCESS_ROLE == "api"`
+/// OR the published service state file exists, represents a live incarnation,
+/// and responds `"ready"` to a `"health"` control probe.
+pub(crate) fn discover_resident_control(config: &ServerConfig) -> Option<PathBuf> {
+    let candidate = std::env::var_os("TOFU_PROJECT_PATH")
+        .filter(|path| !path.is_empty())
+        .map(|project| PathBuf::from(project).join("data"))
+        .unwrap_or_else(|| config.data_dir.clone())
+        .join(crate::execution_host::engine::EXECUTION_SERVICE_STATE_NAME);
+    if std::env::var("TOFU_PROCESS_ROLE").as_deref() == Ok("api") {
+        return Some(candidate);
+    }
+    if !candidate.is_file() {
+        return None;
+    }
+    let owner = config
+        .storage
+        .as_ref()
+        .and_then(|storage| u64::try_from(storage.owner_id).ok())
+        .filter(|id| *id > 0)
+        .unwrap_or(1);
+    let endpoint =
+        crate::execution_host::engine::ControlEndpoint::probe_current_service_state(&candidate)
+            .ok()
+            .flatten()?;
+    let healthy = crate::execution_host::engine::CommandControlClient::call(
+        &endpoint,
+        "health",
+        "",
+        owner,
+        serde_json::json!({}),
+        None,
+    )
+    .is_ok_and(|res| res["state"].as_str() == Some("ready"));
+    healthy.then_some(candidate)
+}
+
 /// Build the composition. Configuration/storage errors are typed and abort
 /// startup; no fallback owner is selected.
 pub fn compose(config: ServerConfig) -> Result<Composition, ServerError> {
-    let resident_control =
-        (std::env::var("TOFU_PROCESS_ROLE").as_deref() == Ok("api")).then(|| {
-            std::env::var_os("TOFU_PROJECT_PATH")
-                .filter(|path| !path.is_empty())
-                .map(|project| PathBuf::from(project).join("data"))
-                .unwrap_or_else(|| config.data_dir.clone())
-                .join(crate::execution_host::engine::EXECUTION_SERVICE_STATE_NAME)
-        });
+    let resident_control = discover_resident_control(&config);
     compose_with_resident(config, resident_control)
 }
 
@@ -188,6 +218,7 @@ pub fn compose_with_resident(
     };
     #[cfg(target_os = "linux")]
     let resource_egress_resident_state = resident_control.clone();
+    let dispatch_resident_control = resident_control.clone();
     let (execution, model_factory) = native_execution(
         &config,
         storage.client.clone(),
@@ -205,7 +236,8 @@ pub fn compose_with_resident(
                 )) as Arc<dyn crate::dispatch_effects::WorkerConversationPort>
             }),
         )
-        .with_worktree_root(config.data_dir.join("integration/dag-workers")),
+        .with_worktree_root(config.data_dir.join("integration/dag-workers"))
+        .with_resident_control(dispatch_resident_control),
     );
     let engine: Arc<dyn EnginePort> = Arc::new(UnavailableEngine);
     let supervisor_port = std::env::var("TOFU_SUPERVISOR_PORT")
@@ -415,9 +447,57 @@ pub fn compose_with_resident(
             }))
         }));
         let routes = Arc::downgrade(&routes);
+        let settle_storage = storage.client.clone();
+        let settle_data_dir = config.data_dir.clone();
         execution
             .host()
             .observe_settlements(Arc::new(move |task, report| {
+                if let Some(client) = settle_storage.as_ref() {
+                    // 1. Delegated worker settlement parity with `tofu-engine serve`.
+                    if let Some(worker_scope) = task.context.get(
+                        tofu_core_rs::engine::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY,
+                    ) {
+                        let worker_terminal = match report.terminal {
+                            "done" => "completed",
+                            "aborted" => "cancelled",
+                            _ => "failed",
+                        };
+                        tofu_core_rs::engine::tools::coordination_runtime::settle_delegated_worker_turn(
+                            client,
+                            task.identity.owner_user_id,
+                            &task.identity.conversation_id,
+                            worker_scope,
+                            worker_terminal,
+                            &report.content,
+                            report.error_detail.as_deref(),
+                            &settle_data_dir,
+                        );
+                    }
+                    // 2. Watchdog fault signal parity for failed embedded sessions.
+                    let is_watchdog = task
+                        .context
+                        .get("sessionRole")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("watchdog");
+                    if report.terminal != "done" && !is_watchdog {
+                        let detail = report
+                            .error_detail
+                            .as_deref()
+                            .unwrap_or(report.terminal);
+                        let code = report
+                            .error_kind
+                            .as_deref()
+                            .unwrap_or(report.terminal);
+                        tofu_core_rs::engine::serve::emit_watchdog_fault_signal(
+                            client,
+                            task.identity.owner_user_id,
+                            "embedded_turn_failure",
+                            &task.identity.conversation_id,
+                            code,
+                            detail,
+                        );
+                    }
+                }
                 let (
                     Some(routes),
                     Some(project),
@@ -452,8 +532,38 @@ pub fn compose_with_resident(
                         .is_some_and(|scopes| !scopes.is_empty())
                 {
                     match crate::dispatch_effects::scoped_checkpoint(task) {
-                        Ok(value) => checkpoint_sha = Some(value),
+                        Ok(value) => {
+                            if let Some(client) = settle_storage.as_ref() {
+                                let convs =
+                                    crate::dispatch_effects::StorageWorkerConversations::new(
+                                        Arc::clone(client),
+                                    );
+                                use crate::dispatch_effects::WorkerConversationPort as _;
+                                convs.persist_worker_checkpoint(
+                                    owner,
+                                    &worker,
+                                    &task.identity.turn_id,
+                                    Some(&value),
+                                    None,
+                                );
+                            }
+                            checkpoint_sha = Some(value);
+                        }
                         Err(error) => {
+                            if let Some(client) = settle_storage.as_ref() {
+                                let convs =
+                                    crate::dispatch_effects::StorageWorkerConversations::new(
+                                        Arc::clone(client),
+                                    );
+                                use crate::dispatch_effects::WorkerConversationPort as _;
+                                convs.persist_worker_checkpoint(
+                                    owner,
+                                    &worker,
+                                    &task.identity.turn_id,
+                                    None,
+                                    Some(&error),
+                                );
+                            }
                             success = false;
                             detail = error;
                         }
@@ -822,5 +932,76 @@ mod tests {
         assert_eq!(json["manager"]["kind"], "external-supervisor");
         assert_eq!(json["manager"]["restartSupported"], false);
         assert_eq!(json["lifecycle"], "starting");
+    }
+
+    #[test]
+    fn discover_resident_control_attaches_when_live_and_ignores_stale_without_api_role() {
+        use tofu_core_rs::engine::resident::{
+            ActiveTurnRegistry, CommandControlServer, ResidentControlHandler,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = test_config();
+        cfg.data_dir = tmp.path().to_path_buf();
+
+        // Missing file -> None.
+        assert!(discover_resident_control(&cfg).is_none());
+
+        // Stale/dead file -> None.
+        let state_path = tmp
+            .path()
+            .join(crate::execution_host::engine::EXECUTION_SERVICE_STATE_NAME);
+        std::fs::write(
+            &state_path,
+            json!({
+                "format": "tofu.execution-service/v1",
+                "serviceId": "stale-svc",
+                "state": "ready",
+                "pid": 999_999,
+                "processStartTime": 1,
+                "commandControl": {
+                    "format": "tofu.execution-command-control/v1",
+                    "serviceId": "stale-svc",
+                    "token": "tok",
+                    "host": "127.0.0.1",
+                    "port": 1
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(discover_resident_control(&cfg).is_none());
+
+        // Live healthy resident server -> attaches even without TOFU_PROCESS_ROLE=api.
+        let registry = ActiveTurnRegistry::new();
+        let handler = ResidentControlHandler::new(Arc::clone(&registry));
+        let server = CommandControlServer::start_with_token(
+            "live-svc",
+            "live-tok",
+            handler.clone(),
+            Some(registry),
+        )
+        .unwrap();
+        let ep = server.endpoint().clone();
+        handler.bind_endpoint(ep.clone());
+        let mut state = json!({
+            "format": "tofu.execution-service/v1",
+            "serviceId": ep.service_id,
+            "state": "ready",
+            "commandControl": ep.to_json(),
+            "pid": std::process::id(),
+        });
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(started) =
+                tofu_core_rs::engine::serve::read_proc_start_ticks(std::process::id())
+            {
+                state["processStartTime"] = json!(started);
+            }
+        }
+        std::fs::write(&state_path, state.to_string()).unwrap();
+        assert_eq!(discover_resident_control(&cfg), Some(state_path));
+
+        server.close();
     }
 }

@@ -535,7 +535,7 @@ fn valid_project_message(msg: &Value) -> bool {
     if let Some(dec) = m.get("decision").filter(|v| !v.is_null()) {
         if !matches!(
             dec.as_str(),
-            Some("accept" | "reject" | "defer" | "supersede")
+            Some("accepted" | "rejected" | "deferred" | "conflict")
         ) {
             return false;
         }

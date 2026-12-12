@@ -7,6 +7,7 @@ use crate::managed_repo_core::validate_manifest;
 use managed_adoption::{AdminFile, AdminWrite};
 
 pub(super) fn policy_journal_path(index: &Path) -> PathBuf {
+    // landing-fix: a321c3ca3 tofu-managed-input-pending
     index.with_file_name("tofu-managed-input-pending.json")
 }
 

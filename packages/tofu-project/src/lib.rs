@@ -47,6 +47,7 @@ pub mod insertion_conflicts;
 pub mod journal_core;
 pub mod landing_core;
 pub mod landing_ops_core;
+pub mod landing_source_pin;
 pub mod landing_verification;
 pub mod managed_repo_core;
 pub mod modifications_cmd_core;

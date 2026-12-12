@@ -9,6 +9,8 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use tofu_contracts::assignment_publication::DeliveryMode;
 
+use crate::landing_source_pin::{self, SourcePin};
+
 #[path = "git_landing_publication/assignment.rs"]
 mod assignment;
 pub use assignment::{deliver_assignment_delta, AssignmentDelta};
@@ -41,6 +43,7 @@ impl IndexLock {
             .truncate(false)
             .write(true)
             .mode(0o600)
+            // landing-fix: 166d58ed5 tofu-landing-publication.lock
             .open(index.with_file_name("tofu-landing-publication.lock"))?;
         // Serialize competing native publishers cleanly via blocking flock
         // instead of failing immediately with WorkspaceBusy; an external Git
@@ -668,6 +671,7 @@ fn index_content_tree(
     if index_bytes.is_empty() {
         return Some(EMPTY_INDEX_TREE.to_owned());
     }
+    // landing-fix: 7b0483e45 tofu-landing-index-tree-
     let scratch = TempDirGuard::new("tofu-landing-index-tree-").ok()?;
     let staged = scratch.path().join("index");
     fs::write(&staged, index_bytes).ok()?;
@@ -1007,10 +1011,33 @@ fn publish(
     mode: PublicationMode<'_>,
     env: &HashMap<String, String>,
 ) -> ProjectResult<Value> {
+    publish_with_pin(start, branch, mode, env, &SourcePin::running())
+}
+
+/// Verify the running binary can contain the checkout's own landing fixes
+/// before anything is planned, written or locked, then publish.
+fn publish_with_pin(
+    start: &Path,
+    branch: &str,
+    mode: PublicationMode<'_>,
+    env: &HashMap<String, String>,
+    pin: &SourcePin,
+) -> ProjectResult<Value> {
     if branch.is_empty() || branch.starts_with('-') {
         return Err(ProjectError::value("expected a branch name or commit"));
     }
     let (top, index) = checkout(start, env)?;
+    landing_source_pin::verify(Path::new(&top), pin)?;
+    publish_verified(top, index, branch, mode, env)
+}
+
+fn publish_verified(
+    top: String,
+    index: PathBuf,
+    branch: &str,
+    mode: PublicationMode<'_>,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
     let record_path = pending_path(&index);
     if record_path.exists()
         || managed_adoption::pending(Path::new(&top))
@@ -1394,7 +1421,28 @@ fn publish(
 }
 
 pub fn recover(start: &Path, env: &HashMap<String, String>) -> ProjectResult<Value> {
+    recover_with_pin(start, env, &SourcePin::running())
+}
+
+/// Recovery is the path that a stale binary breaks silently: it compares a
+/// re-serialized index against its own old byte digest and refuses a landing
+/// that is in fact safe. Verify the running binary first, before the recovery
+/// record, the index or any working file is read for action.
+fn recover_with_pin(
+    start: &Path,
+    env: &HashMap<String, String>,
+    pin: &SourcePin,
+) -> ProjectResult<Value> {
     let (top, index) = checkout(start, env)?;
+    landing_source_pin::verify(Path::new(&top), pin)?;
+    recover_verified(top, index, env)
+}
+
+fn recover_verified(
+    top: String,
+    index: PathBuf,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
     if managed_adoption::pending(Path::new(&top)) {
         return Ok(
             match managed_adoption::recover(Path::new(&top), env, || Ok(()))? {
@@ -2357,5 +2405,149 @@ mod tests {
         assert_eq!(retired["status"], "already-landed", "{retired}");
         assert_eq!(retired["source"], source);
         assert!(!journal.exists());
+    }
+
+    /// A checkout that carries the landing tool's crate, as the canonical
+    /// checkout does, with a `topic` branch ready to land.
+    fn checkout_with_landing_source() -> TempDirGuard {
+        let directory = TempDirGuard::new("tofu-publication-source-pin-").unwrap();
+        let top = directory.path();
+        git(top, &["init", "-b", "main"]);
+        git(top, &["config", "user.name", "Landing Test"]);
+        git(
+            top,
+            &["config", "user.email", "landing-test@example.invalid"],
+        );
+        fs::write(top.join("one.txt"), "base\n").unwrap();
+        fs::create_dir_all(top.join("packages/tofu-project/src")).unwrap();
+        fs::write(
+            top.join("packages/tofu-project/Cargo.toml"),
+            "[package]\nname = \"tofu-project\"\n",
+        )
+        .unwrap();
+        fs::write(
+            top.join("packages/tofu-project/src/lib.rs"),
+            format!(
+                "{} 7b0483e45 tofu-landing-index-tree-\npub fn landing() {{}}\n",
+                landing_source_pin::MARKER
+            ),
+        )
+        .unwrap();
+        git(top, &["add", "-A"]);
+        git(top, &["commit", "-qm", "base with the landing source"]);
+        git(top, &["switch", "-c", "topic"]);
+        fs::write(top.join("one.txt"), "topic\n").unwrap();
+        git(top, &["commit", "-am", "topic"]);
+        git(top, &["switch", "main"]);
+        directory
+    }
+
+    /// Every file under `root`, `.git` included, with its bytes.
+    fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(base: &Path, directory: &Path, into: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(base, &path, into);
+                } else {
+                    let relative = path.strip_prefix(base).unwrap().to_path_buf();
+                    into.push((relative, fs::read(&path).unwrap_or_default()));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(root, root, &mut files);
+        files.sort();
+        files
+    }
+
+    /// The identity of a binary built from this checkout before its source moved
+    /// on: the 2026-12-12 shape, where `recover-landing` ran pre-fix code.
+    fn stale_pin(root: &Path) -> SourcePin {
+        SourcePin::new(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            root.join("packages/tofu-project"),
+        )
+    }
+
+    #[test]
+    fn a_current_binary_lands_into_a_checkout_that_carries_the_landing_source() {
+        let directory = checkout_with_landing_source();
+        let root = directory.path();
+        let env = HashMap::new();
+        let receipt = publish_with_pin(
+            root,
+            "topic",
+            PublicationMode::Publish,
+            &env,
+            &SourcePin::running(),
+        )
+        .unwrap();
+        assert_eq!(receipt["status"], json!("landed"), "{receipt}");
+        assert_eq!(git(root, &["show", "main:one.txt"]), "topic");
+    }
+
+    #[test]
+    fn a_current_binary_recovers_a_checkout_that_carries_the_landing_source() {
+        let directory = checkout_with_landing_source();
+        let root = directory.path();
+        let env = HashMap::new();
+        let recovered = recover_with_pin(root, &env, &SourcePin::running()).unwrap();
+        assert_eq!(recovered["status"], json!("no_pending_landing"));
+    }
+
+    #[test]
+    fn a_stale_binary_refuses_to_land_and_touches_nothing() {
+        let directory = checkout_with_landing_source();
+        let root = directory.path();
+        let env = HashMap::new();
+        let (_, index) = checkout(root, &env).unwrap();
+        let journal = pending_path(&index);
+        let main_before = cl_rev(root, "refs/heads/main", &env).unwrap();
+        let before = snapshot(root);
+
+        let error = publish_with_pin(
+            root,
+            "topic",
+            PublicationMode::Publish,
+            &env,
+            &stale_pin(root),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.error_type(), "ToolStale");
+        let text = error.to_string();
+        assert!(
+            text.starts_with("tool-stale: landings would run pre-fix behavior;"),
+            "{text}"
+        );
+        assert!(text.contains(landing_source_pin::REBUILD), "{text}");
+        assert_eq!(cl_rev(root, "refs/heads/main", &env).unwrap(), main_before);
+        assert!(!journal.exists(), "a refusal must not write a journal");
+        assert!(!root.join(".git/index.lock").exists());
+        assert_eq!(snapshot(root), before, "a refusal must touch nothing");
+    }
+
+    #[test]
+    fn a_stale_binary_refuses_recovery_before_it_reads_the_journal() {
+        let directory = checkout_with_landing_source();
+        let root = directory.path();
+        let env = HashMap::new();
+        let (_, index) = checkout(root, &env).unwrap();
+        let journal = pending_path(&index);
+        // Junk on purpose: the guard must refuse before the record is read, so
+        // the refusal is `tool-stale` and not the record's own parse error.
+        fs::write(&journal, b"{\"branch_ref\":\"refs/heads/main\"}\n").unwrap();
+        let main_before = cl_rev(root, "refs/heads/main", &env).unwrap();
+        let before = snapshot(root);
+
+        let error = recover_with_pin(root, &env, &stale_pin(root)).unwrap_err();
+        assert_eq!(error.error_type(), "ToolStale", "{error}");
+        assert_eq!(cl_rev(root, "refs/heads/main", &env).unwrap(), main_before);
+        assert_eq!(snapshot(root), before, "a refusal must touch nothing");
+
+        // The same repo does read that journal once the source pin matches.
+        let read = recover_with_pin(root, &env, &SourcePin::running()).unwrap_err();
+        assert_ne!(read.error_type(), "ToolStale", "{read}");
     }
 }

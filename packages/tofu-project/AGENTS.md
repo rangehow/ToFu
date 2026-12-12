@@ -32,6 +32,12 @@ Entry points:
   live runtime undo store. Never delete it during cache cleanup.
 - A rejected command/landing names its cause and leaves the workspace and
   durable rows unchanged.
+- `land`/`recover-landing` first verify the running binary against the target
+  checkout: a `tool-stale` refusal means the binary predates a landing fix, so
+  rebuild it (`cargo build --locked --release -p tofu-project --bin
+  tofu-project-cli`) instead of retrying. A new landing fix declares its
+  behavior marker as `// landing-fix: <commit> <literal>` beside the code that
+  emits the literal (see `src/landing_source_pin.rs`).
 
 ## Verification
 

@@ -126,10 +126,27 @@ before changing the checkout.
 ### Rust publication and recovery
 
 From the chosen target checkout, run `tofu-project-cli land <branch>`.
-Build it with `cargo build --release --manifest-path
-packages/tofu-project/Cargo.toml` when absent; the executable is under the
-workspace `target/release/` directory. `--into <checkout>` selects the target
-explicitly from another directory.
+Build it with `cargo build --locked --release -p tofu-project --bin
+tofu-project-cli` when absent; the executable is under the workspace
+`target/release/` directory. `--into <checkout>` selects the target explicitly
+from another directory.
+
+### The landing tool is a binary, so a stale one reinstates fixed behavior
+
+The tool that lands is the executed artifact, not the source beside it: on
+2026-12-12 a `target/release/tofu-project-cli` built at 14:25 reproduced the
+byte-level `recover-landing` refusal that merge `7b0483e45` removed at 15:30.
+`land`/`prepare-landing`/`recover-landing` now verify the binary before they
+plan, lock or write, refusing with `tool-stale: landings would run pre-fix
+behavior; ...; rebuild with: cargo build --locked --release -p tofu-project
+--bin tofu-project-cli` (exit 1, refs and journal untouched). `build.rs`
+embeds `TOFU_PROJECT_SOURCE_FINGERPRINT` (crate `src/`, `Cargo.toml`,
+`build.rs`, workspace `Cargo.toml`/`Cargo.lock`); because a worktree-built
+binary legitimately differs from canonical, each landing fix also declares
+`// landing-fix: <commit> <literal>` beside the literal's code and the guard
+counts it in its own bytes, naming the fix when it finds none.
+`tofu-project-cli landing-source-pin --into <checkout>` prints the verdict and
+counts instead of a hand grep of the release binary.
 
 The publisher plans the committed merge and local carry-forward outside the
 index lock. Under `index.lock` it rechecks `HEAD`, the affected index entries

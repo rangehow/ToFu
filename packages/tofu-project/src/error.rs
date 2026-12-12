@@ -20,17 +20,32 @@ pub enum ProjectError {
     Permission(String),
     Aborted(String),
     GlobPattern(String),
-    ShellStructureUnknown { reason: String, offset: usize },
+    ShellStructureUnknown {
+        reason: String,
+        offset: usize,
+    },
     WorkspaceBusy(String),
     ProjectDispatch(String),
     AcceptanceRefused(Box<AcceptanceRefusedError>),
-    PublicationRefused { reason: String, recovery: String },
+    PublicationRefused {
+        reason: String,
+        recovery: String,
+    },
+    /// The running binary cannot contain the landing behavior its own source
+    /// promises, so acting would publish with pre-fix code.
+    ToolStale {
+        message: String,
+        details: Value,
+    },
     ToolchainRegistry(String),
     WorkspacePolicy(String),
     Intent(String),
     FileReceipt(String),
     AbsPathDenied(String),
-    OutsideWorkspace { message: String, path: String },
+    OutsideWorkspace {
+        message: String,
+        path: String,
+    },
     FileNotFound(String),
     Os(String),
 }
@@ -108,6 +123,13 @@ impl ProjectError {
         }
     }
 
+    pub fn tool_stale(message: impl Into<String>, details: Value) -> Self {
+        Self::ToolStale {
+            message: message.into(),
+            details,
+        }
+    }
+
     pub fn toolchain_registry(msg: impl Into<String>) -> Self {
         Self::ToolchainRegistry(msg.into())
     }
@@ -149,6 +171,7 @@ impl ProjectError {
             Self::ProjectDispatch(_) => "ProjectDispatchError",
             Self::AcceptanceRefused(_) => "AcceptanceRefused",
             Self::PublicationRefused { .. } => "PublicationRefused",
+            Self::ToolStale { .. } => "ToolStale",
             Self::ToolchainRegistry(_) => "ToolchainRegistryError",
             Self::WorkspacePolicy(_) => "WorkspacePolicyError",
             Self::Intent(_) => "IntentError",
@@ -178,6 +201,14 @@ impl ProjectError {
             Self::PublicationRefused { reason, recovery } => {
                 obj.insert("reason".into(), Value::String(reason.clone()));
                 obj.insert("recovery".into(), Value::String(recovery.clone()));
+            }
+            Self::ToolStale { message, details } => {
+                obj.insert("reason".into(), Value::String(message.clone()));
+                obj.insert("details".into(), details.clone());
+                obj.insert(
+                    "rebuild".into(),
+                    Value::String(crate::landing_source_pin::REBUILD.to_owned()),
+                );
             }
             Self::OutsideWorkspace { path, .. } => {
                 obj.insert("path".into(), Value::String(path.clone()));
@@ -219,6 +250,11 @@ impl fmt::Display for ProjectError {
             Self::PublicationRefused { reason, .. } => {
                 write!(f, "Publication cannot start: {reason}")
             }
+            Self::ToolStale { message, .. } => write!(
+                f,
+                "tool-stale: landings would run pre-fix behavior; {message}; rebuild with: {}",
+                crate::landing_source_pin::REBUILD
+            ),
             Self::OutsideWorkspace { message, .. } => f.write_str(message),
         }
     }

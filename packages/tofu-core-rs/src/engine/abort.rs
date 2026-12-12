@@ -46,6 +46,13 @@ const SERVER_RESTART: AbortCause = AbortCause {
     label: "server restart",
     error_kind: None,
 };
+/// A planned restart that force-settled a still-running attempt: the same
+/// resumable restart verdict, labelled as the plan it is.
+const PLANNED_RESTART_CAUSE: AbortCause = AbortCause {
+    initiator: AbortInitiator::ServerRestart,
+    label: "planned restart",
+    error_kind: None,
+};
 const STORAGE_FENCE: AbortCause = AbortCause {
     initiator: AbortInitiator::StorageFence,
     label: "storage authority fence ({reason})",
@@ -55,6 +62,10 @@ const STORAGE_FENCE: AbortCause = AbortCause {
 pub const DISPATCH_GRANT_REVOKED: &str = "dispatch_grant_revoked";
 pub const DISPATCH_AUTHORITY_LOST: &str = "dispatch_authority_lost";
 pub const RESTART_RECOVERY: &str = "restart_recovery";
+/// The reason a bounded restart drain stamps on every attempt still running
+/// when a planned restart's budget expired (`engine::restart_drain`): the stop
+/// names the plan instead of reading as an arbitrary cancellation.
+pub const PLANNED_RESTART: &str = "planned_restart";
 pub const STOPPED_ELSEWHERE: &str = "attempt_stopped_by_user";
 pub const STUCK_NO_PROGRESS: &str = "stuck_no_progress";
 pub const LEAD_HOLD: &str = "lead_hold";
@@ -74,6 +85,7 @@ pub const ABORT_CAUSES: &[(&str, AbortCause)] = &[
     ("real_message_preempts_vu", PERSON),
     ("server_shutdown", SERVER_RESTART),
     (RESTART_RECOVERY, SERVER_RESTART),
+    (PLANNED_RESTART, PLANNED_RESTART_CAUSE),
     (
         LEAD_HOLD,
         AbortCause {
@@ -377,6 +389,12 @@ mod tests {
             | "real_message_preempts_vu"
             | "user_abort" => fixed(PERSON_ROW),
             "server_shutdown" | "restart_recovery" => fixed(RESTART_ROW),
+            "planned_restart" => fixed((
+                ("interrupted", "server_restart", "system_recovery"),
+                "planned restart",
+                "aborted",
+                None,
+            )),
             "lead_hold" => fixed((
                 ("interrupted", "lead_hold", "system_recovery"),
                 "project lead hold",
@@ -459,7 +477,7 @@ mod tests {
     fn the_table_has_one_row_per_reason_with_no_duplicates() {
         let names: HashSet<&str> = ABORT_CAUSES.iter().map(|(n, _)| *n).collect();
         assert_eq!(names.len(), ABORT_CAUSES.len());
-        assert_eq!(ABORT_CAUSES.len(), 22);
+        assert_eq!(ABORT_CAUSES.len(), 23);
     }
 
     /// Row "an unknown reason reads as a person's Stop and logs ERROR once";

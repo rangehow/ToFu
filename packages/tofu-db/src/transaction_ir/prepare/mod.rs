@@ -175,6 +175,8 @@ fn needs_identity_claim_scopes(ir: &TransactionIr) -> bool {
                 | TransactionIrStep::ResearchDiscoveryBirth { .. }
                 | TransactionIrStep::ResearchDiscoveryHarvest { .. }
                 | TransactionIrStep::ResearchSurveyMap { .. }
+                | TransactionIrStep::ResearchIdeateTransition { .. }
+                | TransactionIrStep::ResearchDiscoverySeeds { .. }
                 | TransactionIrStep::WorkerJobGet { .. }
                 | TransactionIrStep::WorkerJobClaimNext { .. }
                 | TransactionIrStep::WorkerJobClaimHorizon { .. }

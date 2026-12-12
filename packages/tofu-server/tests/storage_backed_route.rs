@@ -252,6 +252,9 @@ mod research_discovery_birth;
 #[cfg(target_os = "linux")]
 #[path = "support/research_discovery_budget.rs"]
 mod research_discovery_budget;
+
+#[path = "support/research_ideate_transitions.rs"]
+mod research_ideate_transitions;
 #[path = "support/research_manuscript_scaffold.rs"]
 mod research_manuscript_scaffold;
 #[path = "support/research_mcp_capabilities.rs"]

@@ -7,6 +7,8 @@
 //! - [`client`]: one socket's lanes and backlog (`PushClient`).
 //! - [`socket`]: handshake and the sender/receiver halves.
 //! - [`rpc`]: the control-RPC lane boundary.
+//! - [`command_output`]: demand-driven out-of-band command output hub.
+//! - [`commit_batch`]: viewed-conversation-prioritized snapshot coalescing queue.
 //!
 //! Caller contract: a host integrating [`PushFrontDoor`] routes a request to
 //! [`PushFrontDoor::handle_native`] when [`PushFrontDoor::accepts`] holds and
@@ -15,6 +17,8 @@
 //! one task per socket and sizes no pool.
 
 pub mod client;
+pub mod command_output;
+pub mod commit_batch;
 pub mod hub;
 pub mod rpc;
 pub mod socket;

@@ -751,6 +751,7 @@ fn record_approve_channel_item(session: &Session<'_>, payload: &Payload) -> OpRe
 
 mod discovery_birth;
 mod discovery_publication;
+mod ideate_map;
 mod survey_map;
 
 fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -872,6 +873,14 @@ pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }
     if payload.get("expected_version").and_then(Value::as_str) == Some(tofu_contracts::research_survey_map::PROTOCOL) {
         return survey_map::transition(session, payload);
+    }
+    if payload.get("expected_version").and_then(Value::as_str) == Some(tofu_contracts::research_ideate::PROTOCOL) {
+        return ideate_map::transition(session, payload);
+    }
+    if payload.get("expected_version").and_then(Value::as_str)
+        == Some(tofu_contracts::research_discovery_birth::SEEDS_PROTOCOL)
+    {
+        return discovery_birth::commit_seeds(session, payload);
     }
     use tofu_contracts::research_review_dispatch::{protocol as review_protocol, scoped_task, DispatchCommand};
     if payload.get("expected_version").and_then(Value::as_str) == Some(review_protocol()) {

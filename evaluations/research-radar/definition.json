@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "research-radar",
+  "name": "Research Radar (weekly direction discovery)",
+  "description": "Fixed rolling mechanism for finding new directions, problems and methods: every Monday the resident agent runs autonomous discovery (produce_research with discovery_target, no seeds) for each configured direction, resumes interrupted runs to completion, and reports accepted ideas with their linked gaps. Portfolio fingerprinting in the ideate stage rejects mechanisms already accepted in earlier runs. Edit `directions` in the objective to retarget the scan; the schedule, budgets and overlap policy stay frozen here.",
+  "enabled": true,
+  "trigger": {
+    "kind": "schedule",
+    "schedule": "0 9 * * 1",
+    "timezone": "Asia/Shanghai",
+    "catchUp": "latest"
+  },
+  "steps": [
+    {
+      "id": "radar-scan",
+      "action": "agent.run",
+      "after": [],
+      "arguments": {
+        "conversationPolicy": "new",
+        "objective": "You are the Research Radar. For EACH direction in this list: [\"long-context KV cache compression\", \"diffusion model inference acceleration\", \"speculative decoding reliability\", \"retrieval-augmented generation evaluation\", \"mixture-of-experts routing stability\", \"LLM agent tool-use reliability\"], call produce_research with that direction, discovery_target=60, n_ideas=6 and NO seed_arxiv_ids (autonomous harvesting). Poll each returned task until it settles; if a run stalls as interrupted, resume it via the research resume endpoint instead of starting a duplicate. Do not invent seeds or papers. When all runs settle, report per direction: corpus size, open gaps found, accepted ideas (title, linked gap, mechanism delta, novelty scores) and rejected duplicates. Explicitly state where coverage is incomplete. Never claim conference-level novelty or acceptance probability from internal scores."
+      }
+    }
+  ],
+  "policy": {
+    "maxRuntimeSeconds": 86400,
+    "maxModelTokens": 4000000,
+    "overlap": "serialize",
+    "permissionMode": "auto",
+    "maxStepAttempts": 1
+  }
+}

@@ -40,7 +40,7 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | `tofu-paper` | [`packages/tofu-paper`](../packages/tofu-paper) | First-party academic paper engine: parsing, BibTeX/arXiv/citation verification, LaTeX/SyncTeX/build diagnostics, PDF fidelity, review/report/podcast/terminology/QA. | — | root | [AGENTS.md](../packages/tofu-paper/AGENTS.md) | `cargo test --locked --offline -p tofu-paper` |
 | `tofu-process-identity` | [`packages/tofu-process-identity`](../packages/tofu-process-identity) | Shared kernel process-identity proof for durable writer recovery | — | root | [AGENTS.md](../packages/tofu-process-identity/AGENTS.md) | `cargo test --locked --offline -p tofu-process-identity` |
 | `tofu-project` | [`packages/tofu-project`](../packages/tofu-project) | First-party project engine: shell structure/command analysis, delete and dangerous-command guards, Git scope/classification, glob/grep translation, network/download intent and insertion conflict resolution. | `tofu-project-cli` | root | [AGENTS.md](../packages/tofu-project/AGENTS.md) | `cargo test --locked --offline -p tofu-project` |
-| `tofu-research` | [`packages/tofu-research`](../packages/tofu-research) | First-party research engine: research program, observation audit, evidence reduction, discovery, evaluation, revision and longform/venue/conformance/provenance pipeline. | — | root | [AGENTS.md](../packages/tofu-research/AGENTS.md) | `cargo test --locked --offline -p tofu-research` |
+| `tofu-research` | [`packages/tofu-research`](../packages/tofu-research) | First-party research engine: research program, observation audit, evidence reduction, discovery, evaluation, revision and longform/venue/conformance/provenance pipeline. | `tofu-research-quality-compare` | root | [AGENTS.md](../packages/tofu-research/AGENTS.md) | `cargo test --locked --offline -p tofu-research` |
 | `tofu-resource-fabric` | [`packages/tofu-resource-fabric`](../packages/tofu-resource-fabric) | Resource fabric: nodes, capabilities, workspace bindings and cross-node placement | `tofu-fabric` | root | [README.md](../packages/tofu-resource-fabric/README.md) | `cargo test --locked --offline -p tofu-resource-fabric` |
 | `tofu-runtime` | [`packages/tofu-runtime`](../packages/tofu-runtime) | Native checkpoint journal, lease control, goal handoff, and session/task terminal fence primitives shared by tofu-db and tofu-sql-authority. | — | root | [AGENTS.md](../packages/tofu-runtime/AGENTS.md) | `cargo test --locked --offline -p tofu-runtime` |
 | `tofu-runtime-ops` | [`packages/tofu-runtime-ops`](../packages/tofu-runtime-ops) | First-party runtime operations engine for rootless VMs, desktop/remote execution and runtime distribution. | `tofu-runtime-ops-cli` | root | [AGENTS.md](../packages/tofu-runtime-ops/AGENTS.md) | `cargo test --locked --offline -p tofu-runtime-ops` |
@@ -63,7 +63,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 
 | Crate | Modules |
 |---|---|
-| `tofu-agent-runtime` | `acp`, `approval`, `codex`, `context`, `contracts`, `process`, `routing`, `session` |
+| `tofu-agent-runtime` | `acp`, `approval`, `claude`, `codex`, `context`, `contracts`, `pool`, `process`, … |
 | `tofu-browser` | `access`, `bridge`, `content`, `content_contract`, `dispatch`, `error`, `network_evidence`, `page`, … |
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
 | `tofu-bytes-util` | `zip` |
@@ -82,7 +82,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `health_probe`, `host`, … |
 | `tofu-media-studio` | `common`, `motion`, `slides` |
 | `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `project_memory`, `redact`, `storage`, `working_facts` |
-| `tofu-model-routing` | `candidate`, `catalog`, `controls`, `creator_identity`, `display_names`, `domain`, `envelope`, `error`, … |
+| `tofu-model-routing` | `candidate`, `catalog`, `cli_catalog`, `controls`, `creator_identity`, `display_names`, `domain`, `envelope`, … |
 | `tofu-node` | `autostart`, `cli`, `commands`, `config`, `contract`, `host_identity`, `http`, `inventory`, … |
 | `tofu-oauth` | `account_usage`, `accounts`, `antigravity`, `cloaking`, `codex_native`, `error`, `flow_manager`, `json_util`, … |
 | `tofu-orchestration` | `chat_projection`, `contracts`, `engine_runtime`, `events`, `graph`, `io_plane`, `journal`, `lifecycle`, … |

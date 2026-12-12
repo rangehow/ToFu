@@ -84,6 +84,7 @@ mod adapters;
 mod bootstrap_turn;
 mod execute_job;
 mod resource_context;
+mod restart_forensics;
 mod signals_and_leases;
 
 use adapters::{
@@ -147,6 +148,12 @@ mod orchestration_text_role;
 mod research_review;
 
 mod research_harvest;
+
+mod research_discovery_search;
+
+mod research_document;
+
+mod research_ideate;
 
 mod research_survey_map;
 
@@ -251,14 +258,32 @@ pub(super) fn evaluate_and_record_boot_history(
         })
         .unwrap_or_default();
 
-    let prev_verdict = existing
-        .pointer("/lastRun/verdict")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let prev_reason = existing
-        .pointer("/lastRun/reason")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let prev_last_run = existing.get("lastRun").cloned().unwrap_or(Value::Null);
+    // Prefer concrete evidence (exit code / terminating signal / captured panic)
+    // over whatever verdict the dying process managed to leave behind, so the
+    // restart guard and post-mortems see the real cause.
+    let prev_classification = restart_forensics::classify(
+        &restart_forensics::ExitObservation::from_record(&prev_last_run),
+    );
+    let prev_verdict = match &prev_classification {
+        Some(classification) => classification.verdict,
+        None => prev_last_run
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    };
+    let prev_reason_owned;
+    let prev_reason = match &prev_classification {
+        Some(classification) => classification.reason.as_str(),
+        None => {
+            prev_reason_owned = prev_last_run
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            prev_reason_owned.as_str()
+        }
+    };
 
     // A clean manual shutdown resets the crash-loop counter; otherwise keep
     // recent start timestamps so repeated SIGKILL/crash loops trip the guard.
@@ -278,15 +303,50 @@ pub(super) fn evaluate_and_record_boot_history(
     let next_state = json!({
         "version": 1,
         "recentStartMs": recent_starts,
+        // Keep the previous run's record (including any exit evidence a
+        // supervisor or the panic hook persisted) so forensics survive the boot
+        // marker overwrite.
+        "previousRun": prev_last_run,
         "lastRun": {
             "pid": pid,
             "startedAtMs": started_at_ms,
             "verdict": "crash",
+            // Placeholder for a run that is still in flight; replaced by
+            // `record_exit_evidence` / `record_clean_shutdown_history` as soon as
+            // any observable exit evidence exists.
             "reason": "unclear",
+            "inFlight": true,
         }
     });
     let _ = write_control_file_atomic(&path, &next_state);
     pause_guard
+}
+
+/// Supervisor-side (parent) recorder for a supervised `tofu-engine serve` child.
+///
+/// A supervisor that reaped the child knows its real [`std::process::ExitStatus`],
+/// which is strictly better evidence than anything the dying process can leave
+/// behind: exit `0` → `clean`/`clean_exit`; `SIGTERM`/`SIGINT` → the signal name;
+/// `SIGKILL` → `sigkill` (with an `oom_or_external_kill` hint); a nonzero exit
+/// code → `exit_code:<n>`. Evidence the child itself persisted (a captured
+/// panic) is preserved and outranks the exit code.
+///
+/// Returns the recorded `reason`, or `None` when the status carries no evidence
+/// (then the `"unclear"` placeholder stands, because the process truly vanished).
+pub fn record_supervised_run_outcome(
+    data_root: &Path,
+    pid: u32,
+    started_at_ms: u64,
+    status: std::process::ExitStatus,
+) -> Option<String> {
+    let observation = restart_forensics::ExitObservation::from_status(status);
+    restart_forensics::record_exit_evidence(
+        data_root,
+        pid,
+        started_at_ms,
+        &observation,
+        "supervisor",
+    )
 }
 
 pub(super) fn record_clean_shutdown_history(
@@ -439,6 +499,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     if let Some(ref guard) = auto_resume_pause_guard {
         eprintln!("tofu-engine serve: automatic restart resume paused: {guard}");
     }
+    // From here on a Rust panic must never look like an unexplained crash: the
+    // hook persists the panic message + location before the process dies.
+    restart_forensics::install_panic_recorder(config.data_root.clone(), pid, started_at_ms);
     let worker_id = config
         .worker_id
         .clone()
@@ -571,6 +634,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         kinds.push(tofu_contracts::research_survey_map::REDUCE_GROUP_JOB);
         kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
         kinds.push(tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB);
+        kinds.push(tofu_contracts::research_discovery_birth::SEARCH_JOB);
+        kinds.push(tofu_contracts::research_document::JOB_KIND);
+        kinds.push(tofu_contracts::research_ideate::JOB_KIND);
     }
     if authority.backend == StorageBackend::TofuDb
         || storage_health["ownerScopedProjectIntegration"] == 1
@@ -712,7 +778,17 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     #[cfg(unix)]
     let _signal_guard = {
         let stop_fn = Arc::clone(&trigger_shutdown);
+        let intent_root = config.data_root.clone();
         signals::SignalGuard::install(move || {
+            // Runs on the signal-watcher thread: name the signal NOW so a drain
+            // that is itself killed still says `sigterm_shutdown_unfinished`
+            // rather than `unclear`.
+            let stop_token = match signals::stop_signal() {
+                Some(libc::SIGINT) => "sigint",
+                Some(libc::SIGTERM) => "sigterm",
+                _ => "signal",
+            };
+            restart_forensics::record_shutdown_intent(&intent_root, pid, started_at_ms, stop_token);
             stop_fn("server_shutdown");
         })
         .map_err(|err| format!("failed installing signal handlers: {err}"))?
@@ -1098,10 +1174,36 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }
     }
 
-    // Graceful shutdown: cancel any still-active turns & swarms, join every worker
-    // thread, reap background commands, close MCP host, close command control server,
-    // publish/clean state & control files, close storage, then release lease fd.
-    registry.cancel_all("server_shutdown");
+    // Graceful shutdown: drain before restart, then cancel any still-active
+    // turns & swarms, join every worker thread, reap background commands, close
+    // MCP host, close command control server, publish/clean state & control
+    // files, close storage, then release lease fd.
+    //
+    // Drain-before-restart: a planned restart quiesces admission (the successor
+    // owns new attempts), gives in-flight attempts a bounded window to settle,
+    // then force-settles the remainder with the explicit `planned_restart`
+    // cause, so an in-flight attempt's settlement names the plan instead of
+    // reading as an arbitrary cancellation, and the loss is countable.
+    let drain = crate::engine::restart_drain::drain_for_planned_restart(
+        &registry,
+        crate::engine::restart_drain::DrainBudget::from_env(),
+    );
+    eprintln!(
+        "tofu-engine serve: planned restart drain reason={} quiesced={} runningAtStart={} settledQuietly={} forceSettled={} stillRunning={} timedOut={} waitedMs={}",
+        drain.reason,
+        drain.quiesced,
+        drain.running_at_start,
+        drain.settled_quietly,
+        drain.force_settled,
+        drain.still_running,
+        drain.timed_out,
+        drain.waited_ms
+    );
+    if drain.still_running > 0 {
+        // Bounded drain could not settle these; keep the restart semantics and
+        // record the loss rather than hanging the restart.
+        registry.cancel_all("server_shutdown");
+    }
     handler.swarms.cancel_all("server_shutdown");
     for handle in worker_threads {
         let _ = handle.join();

@@ -26645,3 +26645,123 @@ fn verify_research_action_settlement(analysis: bool) {
             )
         );
     }
+
+    /// Regression: a `turn.create_pair` that asks for a dispatched Worker but
+    /// omits `dispatch_mode` must still start a runnable attempt.
+    ///
+    /// `enqueue_live_turn` — the single helper every Coordinator tool
+    /// (`delegate_project_work`, `control_conversation`, wake/mailbox notices)
+    /// uses to start a Turn — sent exactly this payload shape until the
+    /// 2026-12-10 producer pairing fix. The old fence answered it with
+    /// `database_protocol_error` (`turn.create_pair: dispatch_worker requires
+    /// conversation_executor dispatch without a queue binding`), which is
+    /// non-retryable: every delegated Worker birth failed, the tool rolled the
+    /// assignment back (`assignment_not_found` on the next
+    /// `dispatch_project_assignment`), and no caller had a recovery path.
+    /// An unstated mode is not a contradiction — `dispatch_worker` means
+    /// "run this Turn's attempt", which only the conversation executor may do.
+    #[test]
+    fn turn_create_pair_dispatches_when_the_producer_omitted_the_dispatch_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let mut call = |operation, payload, command| {
+            execute(&mut database, &request(operation, 11, payload, command), 2_000)
+        };
+        let conversation = "worker-delegated";
+        // The pre-fix `enqueue_live_turn` payload, verbatim: `dispatch_worker`
+        // with no `dispatch_mode` at all.
+        let pair = call(
+            "turn.create_pair",
+            json!({
+                "conversation_id":conversation,"user_id":11,"command_id":"delegate-worker-turn",
+                "lane_id":"main","output_actor":"assistant","kind":"reply",
+                "input_actor":"virtual_user","input_kind":"input",
+                "dispatch_worker":true,"require_new_conversation":true,
+                "require_lane_idle":false,"reject_if_human_queued":false,
+                "input_projection":{"content":"Implement the delegated fix"},
+                "conversation_defaults":{"allowCreate":true,"title":"Delegated Worker"},
+                "config":{"model":"worker-model"},
+            }),
+            Some("delegate-worker-turn"),
+        )
+        .unwrap();
+        let task = pair["attempt"]["taskId"].clone();
+        assert_eq!(pair["attempt"]["conversationId"], json!(conversation));
+        assert!(
+            pair["attempt"]["attemptId"].as_str().is_some_and(|id| !id.is_empty()),
+            "the dispatched pair must carry an attempt: {pair}"
+        );
+        // The whole point of the birth: the Worker job is claimable, i.e. a
+        // runnable attempt exists rather than a refused command.
+        let job = call(
+            "worker_job.claim_next",
+            json!({
+                "user_id":11,"worker_id":"delegated-worker",
+                "task_kinds":["conversation-attempt"],"now_ms":5_000,"lease_ms":60_000,
+            }),
+            Some("delegated-worker-claim"),
+        )
+        .unwrap();
+        assert_eq!(job["taskId"], task, "claimed job must be the delegated attempt");
+
+        // The durability guard the fence really protects stays intact: a Turn
+        // that is delivered into a lane queue must not dispatch immediately.
+        call(
+            "conversation.create",
+            json!({"conv_id":"worker-busy","user_id":11,"settings":{"model":"worker-model"}}),
+            Some("create-busy"),
+        )
+        .unwrap();
+        let queued = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id":"worker-busy","user_id":11,"command_id":"queued-worker-turn",
+                    "input_projection":{"content":"Queued delivery"},
+                    "dispatch_worker":true,
+                    "queue_binding":{"queueId":"busy-worker-queue","kind":"real","priority":1},
+                    "conversation_defaults":{"allowCreate":true},
+                    "config":{"model":"worker-model"},
+                }),
+                Some("queued-worker-turn"),
+            ),
+            2_100,
+        )
+        .unwrap_err();
+        assert_eq!(queued.code(), "database_protocol_error");
+        assert_eq!(
+            queued,
+            SemanticExecutionError::InvalidPayloadFence(
+                "turn.create_pair: dispatch_worker requires conversation_executor dispatch without a queue binding; the queued Turn dispatches when its queue row drains".to_owned()
+            )
+        );
+
+        // A *stated* foreign mode is still refused, so the tolerance above can
+        // never silently run a Turn under somebody else's dispatch contract.
+        let foreign = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                json!({
+                    "conversation_id":"worker-busy","user_id":11,"command_id":"foreign-mode-turn",
+                    "input_projection":{"content":"Foreign mode"},
+                    "dispatch_worker":true,
+                    "dispatch_mode":"managed_planner_typo",
+                    "conversation_defaults":{"allowCreate":true},
+                    "config":{"model":"worker-model"},
+                }),
+                Some("foreign-mode-turn"),
+            ),
+            2_200,
+        )
+        .unwrap_err();
+        assert_eq!(
+            foreign,
+            SemanticExecutionError::InvalidPayloadFence(
+                "turn.create_pair: unsupported dispatch_mode \"managed_planner_typo\"".to_owned()
+            )
+        );
+    }

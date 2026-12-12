@@ -528,6 +528,31 @@ differs from the running commit. Manager restart remains one approval →
 prepare → atomic switch of server+engine+storage; builds run in the
 background prewarm/monitor while the current generation keeps serving.
 
+**Multi-CLI coordination and runtime hardening (2026-12-12).**
+- **Pure transition planner (`packages/tofu-agent-runtime/src/transition.rs`)**:
+  `decide_session_transition` classifies live session switches (`reuse`,
+  `switch_model_in_session`, `restart_and_resume`, `create_with_handoff`,
+  `reject`) without I/O, enforcing owner and instance isolation.
+- **Incremental delta handoff (`packages/tofu-agent-runtime/src/context.rs`)**:
+  returning to a previously bound native runtime (`Codex -> Claude -> Codex`)
+  uses `HandoffStrategy::DeltaSinceLastSeen` and `project_delta_handoff` to
+  deliver only turns after `last_committed_turn_id`, preserving command output
+  tails (`tail_command_evidence`) where verdicts appear.
+- **Owner-scoped daemon pooling (`packages/tofu-agent-runtime/src/pool.rs`)**:
+  `RuntimeSessionPool` multiplexes conversations of the same
+  `(owner_id, runtime_instance_id, environment_id)` onto one resident daemon
+  (`codex app-server`), detaching individual sessions via `thread/unsubscribe`
+  and retiring instances cleanly on settings/credential changes.
+- **Claude Code CLI adapter (`packages/tofu-agent-runtime/src/claude.rs`)**:
+  first-party `claude_code` driver over `claude -p --output-format stream-json`,
+  stripping ambient API keys, supporting `--resume`/`--fork-session`, MCP
+  config injection, usage accounting, and typed rate-limit/auth errors.
+- **Process-tree scope isolation (`packages/tofu-agent-runtime/src/scope.rs`)**:
+  wraps Linux child agents in transient `systemd-run --user --scope` units with
+  `oom_score_adj=300` (and `OOMPolicy=continue` for shared daemons) when a user
+  bus is present, reaping `setsid` descendants and classifying `Result=oom-kill`,
+  with transparent fallback to POSIX `process_group(0)`.
+
 ## Verification
 
 ```sh

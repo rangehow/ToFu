@@ -22,7 +22,7 @@ mod protocol_draft;
 mod published_resume;
 mod workspace_save;
 
-pub(super) use published_resume::survey_resume_ready;
+pub(super) use published_resume::{ideate_resume_ready, survey_resume_ready};
 
 const RUNS_NAMESPACE: &str = "research.runs.v1";
 

@@ -307,11 +307,14 @@ fn create_pair_owned(
     // Same contract as the canonical authority: `dispatch_worker` already names
     // direct conversation-executor admission, so an omitted `dispatch_mode` is
     // normalized instead of refused, and only a real queue binding or a foreign
-    // declared mode stays a protocol error.
-    if dispatch_worker && dispatch_mode.is_empty() {
-        dispatch_mode = "conversation_executor".to_owned();
-    }
-    if dispatch_worker && (dispatch_mode != "conversation_executor" || !queue_id.is_empty()) {
+    // declared mode stays a protocol error. Both authorities read the shared
+    // contract resolver so the two wire values cannot drift apart.
+    dispatch_mode =
+        tofu_contracts::conversation_dispatch::resolved_dispatch_mode(&dispatch_mode, dispatch_worker).to_owned();
+    if dispatch_worker
+        && (dispatch_mode != tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE
+            || !queue_id.is_empty())
+    {
         return fail("database_protocol_error", "Worker admission requires a non-queued executor Turn");
     }
     let dispatch_principal = payload.get("dispatch_principal");

@@ -369,7 +369,7 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
             "input_actor": "virtual_user",
             "input_kind": "notice",
             "dispatch_worker": true,
-            "dispatch_mode": "conversation_executor",
+            "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
             "require_lane_idle": true,
             "reject_if_human_queued": false,
             "input_projection": {
@@ -504,6 +504,10 @@ fn dispatch_specialized_job(
         research_harvest::execute(ctx, job, task_id, claim);
         return true;
     }
+    if job["taskKind"] == tofu_contracts::research_discovery_birth::SEARCH_JOB {
+        research_discovery_search::execute(ctx, job, task_id, claim);
+        return true;
+    }
     if matches!(
         job["taskKind"].as_str(),
         Some(
@@ -520,6 +524,14 @@ fn dispatch_specialized_job(
     }
     if job["taskKind"] == tofu_contracts::research_review_dispatch::JOB_KIND {
         research_review::execute(ctx, job, task_id, claim);
+        return true;
+    }
+    if job["taskKind"] == tofu_contracts::research_ideate::JOB_KIND {
+        research_ideate::execute(ctx, job, task_id, claim);
+        return true;
+    }
+    if job["taskKind"] == tofu_contracts::research_document::JOB_KIND {
+        research_document::execute(ctx, job, task_id, claim);
         return true;
     }
     false
@@ -1600,6 +1612,8 @@ fn execute_conversation_attempt(
             specs.retain(|tool| tool["function"]["name"] != "produce_research");
             if ctx.research_harvest_available {
                 specs.push(super::super::tools::research_discovery::specification());
+                specs.push(super::super::tools::research_workspace::specification());
+                specs.push(super::super::tools::research_document::specification());
             }
             ProductionToolPort::advertise_resources(specs, colab_host.is_some());
         }
@@ -4262,7 +4276,10 @@ pub(super) fn drain_next_queued_turn(
     pair_payload.insert("input_kind".into(), json!("input"));
     pair_payload.insert("input_projection".into(), Value::Object(input_projection));
     pair_payload.insert("dispatch_worker".into(), json!(true));
-    pair_payload.insert("dispatch_mode".into(), json!("conversation_executor"));
+    pair_payload.insert(
+        "dispatch_mode".into(),
+        json!(tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE),
+    );
     pair_payload.insert("require_lane_idle".into(), json!(true));
     pair_payload.insert("reject_if_human_queued".into(), json!(false));
     if is_human {

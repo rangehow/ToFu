@@ -87,6 +87,7 @@ mod tests {
 
     /// The digest is of the running inode, and it is the same bytes the kernel
     /// names — not a path lookup.
+    #[cfg(target_os = "linux")]
     #[test]
     fn executable_sha256_is_the_digest_of_this_process_image() {
         let measured = executable_sha256().expect("a running process can read /proc/self/exe");

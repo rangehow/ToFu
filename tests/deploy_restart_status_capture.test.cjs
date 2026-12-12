@@ -131,6 +131,18 @@ case "$url" in
         exit 0
         ;;
     */api/ready) emit '{"ok":true,"ready":true,"checks":{}}' "200" 0 ;;
+    */static/vite/manifest.json)
+        # The deployed bundle, byte for byte (no command substitution: a trailing
+        # newline is part of the digest), so the frontend-serve gate sees exactly
+        # the manifest the deploy measured.
+        live="$STUB_PROJECT/static/vite/manifest.json"
+        if [ -f "$live" ]; then
+            if [ -n "$out_file" ]; then cat "$live" > "$out_file"; else cat "$live"; fi
+            if [ "$want_status" = 1 ]; then printf '200'; fi
+            exit 0
+        fi
+        emit '{"code":"not_found"}' "404" 0
+        ;;
     */api/v4/auth/mode) emit '{"ok":true,"mode":"local"}' "200" 0 ;;
     *) emit '{"ok":true}' "200" 0 ;;
 esac
@@ -203,7 +215,7 @@ echo "smoke gate passed (stub, scratch under \${TMPDIR:-/tmp})"
 
 // Scripts copied from the repository as-is, so the code under test is the
 // shipped code: the deploy flow, the receipt writer, and the restart gate.
-const SHIPPED_SCRIPTS = ['deploy_local.sh', 'deploy_receipt.sh', 'supervisor_restart.sh'];
+const SHIPPED_SCRIPTS = ['deploy_local.sh', 'deploy_receipt.sh', 'supervisor_restart.sh', 'frontend_bundle_digest.mjs'];
 
 // Scripts replaced by stubs, each standing in for the piece this file is not
 // about (publish, activation proof, smoke gate).
@@ -237,7 +249,28 @@ function makeFixture() {
   }
   writeExecutable(path.join(bin, 'curl'), STUB_CURL);
   writeExecutable(path.join(bin, 'cargo'), STUB_CARGO);
+  installFrontendBundle(project);
   return { root, project, scripts, bin, state, tmp, curlLog: path.join(root, 'curl.log') };
+}
+
+// The frontend bundle `static/vite`, in the shape `npm run build:frontend` leaves
+// behind: the deploy asserts it exists even under `--skip-frontend` and then
+// proves the live server serves this manifest. `static/vite` is gitignored build
+// output, which is why a throwaway project has to write it explicitly.
+function installFrontendBundle(project) {
+  const vite = path.join(project, 'static', 'vite');
+  fs.mkdirSync(path.join(vite, 'assets'), { recursive: true });
+  fs.writeFileSync(
+    path.join(vite, 'assets', 'main-fixture.js'),
+    `/* entry chunk */\nconst pad = "${"x".repeat(4096)}";\nexport default pad;\n`,
+  );
+  fs.writeFileSync(path.join(vite, 'assets', 'main-fixture.css'), 'body{margin:0}\n');
+  fs.writeFileSync(
+    path.join(vite, 'manifest.json'),
+    `${JSON.stringify({
+      'frontend/src/main.ts': { file: 'assets/main-fixture.js', isEntry: true, css: ['assets/main-fixture.css'] },
+    }, null, 2)}\n`,
+  );
 }
 
 // Run the real deploy script against the stub PATH. Ports are 1/2 so nothing the

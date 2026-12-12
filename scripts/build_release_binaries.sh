@@ -27,9 +27,19 @@
 #  from `deploy_local.sh --print-build-plan`, so this script cannot record a
 #  build the deploy would not recognize.
 #
+#  The artifact set includes the FRONTEND BUNDLE (`static/vite`, role
+#  `frontend`), because a release that publishes binaries and says nothing about
+#  the bundle has published half a release — that is how a checkout with no
+#  manifest reached a browser. A tree artifact is measured by
+#  `scripts/frontend_bundle_digest.mjs` (the manifest digest plus the digest of
+#  every file the manifest names) and the receipt then declares where the served
+#  bytes come from (`frontend.source`, `checkout`), so `--reuse-build` can refuse
+#  a bundle that is not the audited one, by name.
+#
 #  Exit codes: 0 receipt written; 2 usage/build-plan problem; 3 the source
 #  revision cannot be measured (no receipt is written without it); 4 an artifact
-#  the build was supposed to produce is missing; 5 the receipt could not be
+#  the build was supposed to produce is missing (including a frontend bundle that
+#  is absent or does not describe a servable bundle); 5 the receipt could not be
 #  written.
 #
 #  Output: the receipt path is the LAST line on stdout, so a caller can capture
@@ -101,6 +111,7 @@ mkdir -p -- "$RELEASE_ROOT" || { echo "build_release_binaries: cannot create $RE
 RECEIPT_PATH="$(
     DEPLOY_BUILD_PLAN="$PLAN" \
     DEPLOY_BUILD_PROJECT="$PROJECT" \
+    DEPLOY_BUILD_FRONTEND_TOOL="$PROJECT/scripts/frontend_bundle_digest.mjs" \
     DEPLOY_BUILD_RELEASE_ROOT="$RELEASE_ROOT" \
     DEPLOY_BUILD_STARTED_AT="$STARTED_AT" \
         node - <<'NODE'
@@ -111,6 +122,7 @@ const path = require("node:path");
 
 const plan = JSON.parse(process.env.DEPLOY_BUILD_PLAN || "{}");
 const project = String(process.env.DEPLOY_BUILD_PROJECT || "");
+const frontendTool = String(process.env.DEPLOY_BUILD_FRONTEND_TOOL || "");
 const releaseRoot = String(process.env.DEPLOY_BUILD_RELEASE_ROOT || "");
 const startedAt = String(process.env.DEPLOY_BUILD_STARTED_AT || "");
 
@@ -155,14 +167,70 @@ const dirty = run([
   ...plan.generatedPaths.map((value) => `:(exclude)${value}`),
 ]);
 
-const artifacts = plan.artifacts.map((entry) => {
+// A `file` artifact is one hashed byte sequence. The `frontend` role is a TREE:
+// it is measured by scripts/frontend_bundle_digest.mjs — the same implementation
+// the deploy's gate uses — so "the bundle this build produced" means the same
+// thing on both sides. A build that produced no servable bundle fails here (4)
+// instead of writing a receipt for a release with nothing to serve.
+function measureTree(entry) {
+  const tool = path.isAbsolute(frontendTool) ? frontendTool : path.join(project, frontendTool);
+  const result = childProcess.spawnSync(process.execPath, [tool, "--project", project, "--path", entry.path], {
+    encoding: "utf8",
+  });
+  if (result.error || result.status !== 0) {
+    const reason = String(result.stderr || result.error || "").trim() || "no reason given";
+    fail(
+      `the build did not produce a servable '${entry.path}' (role '${entry.role}'): ${reason}`,
+      4,
+    );
+  }
+  const printed = String(result.stdout || "").split("\n").filter((line) => line.trim() !== "");
+  let bundle;
+  try {
+    bundle = JSON.parse(printed[printed.length - 1] || "{}");
+  } catch (error) {
+    fail(`the frontend bundle measurement for '${entry.path}' printed no usable JSON (${error.message})`, 4);
+  }
+  if (!/^[0-9a-f]{64}$/.test(String(bundle.treeSha256 || ""))) {
+    fail(`the frontend bundle measurement for '${entry.path}' returned no digest`, 4);
+  }
+  return {
+    role: entry.role,
+    path: entry.path,
+    kind: "tree",
+    source: String((plan.frontend || {}).source || ""),
+    sha256: String(bundle.treeSha256),
+    size: Number(bundle.bytes) || 0,
+    manifestSha256: String(bundle.manifestSha256),
+    files: Number(bundle.files) || 0,
+    entries: Number(bundle.entries) || 0,
+    entryChunk: String(bundle.entryChunk || ""),
+  };
+}
+
+function measureFile(entry) {
   const file = path.isAbsolute(entry.path) ? entry.path : path.join(project, entry.path);
   const digest = sha256(file);
   if (!digest) {
     fail(`the build did not produce '${entry.path}' (role '${entry.role}'), so no receipt can describe it`, 4);
   }
-  return { role: entry.role, path: entry.path, sha256: digest, size: fs.statSync(file).size };
-});
+  return { role: entry.role, path: entry.path, kind: "file", sha256: digest, size: fs.statSync(file).size };
+}
+
+const artifacts = plan.artifacts.map((entry) => (entry.kind === "tree" ? measureTree(entry) : measureFile(entry)));
+const frontend = artifacts.find((artifact) => artifact.kind === "tree");
+const frontendBlock = frontend
+  ? {
+      source: frontend.source,
+      path: frontend.path,
+      manifestPath: String((plan.frontend || {}).manifestPath || ""),
+      manifestSha256: frontend.manifestSha256,
+      treeSha256: frontend.sha256,
+      files: frontend.files,
+      entries: frontend.entries,
+      entryChunk: frontend.entryChunk,
+    }
+  : null;
 
 const receipt = {
   schema: "tofu.build-receipt/v1",
@@ -185,6 +253,7 @@ const receipt = {
   startedAt,
   finishedAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
   artifacts,
+  ...(frontendBlock ? { frontend: frontendBlock } : {}),
 };
 
 // Keyed by source revision AND the server digest: two builds of the same commit
@@ -227,8 +296,11 @@ try {
 }
 
 for (const artifact of artifacts) {
+  const detail = artifact.kind === "tree"
+    ? ` (manifest ${String(artifact.manifestSha256).slice(0, 12)}, ${artifact.files} files, ${artifact.entries} entries, source '${artifact.source}')`
+    : "";
   process.stderr.write(
-    `[build] artifact ${artifact.role.padEnd(13)} ${artifact.sha256} ${artifact.size} bytes ${artifact.path}\n`,
+    `[build] artifact ${artifact.role.padEnd(13)} ${artifact.sha256} ${artifact.size} bytes ${artifact.path}${detail}\n`,
   );
 }
 process.stdout.write(`${target}\n`);

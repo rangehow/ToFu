@@ -73,7 +73,9 @@ impl ReportScope {
             WakeAttribution::ExplicitScope => config.get(ATTEMPT_SCOPE) == Some(&json!(self)),
             WakeAttribution::CoordinatorWake => self.matches_config_project_path(config),
             WakeAttribution::Worker => false,
-            WakeAttribution::Unattributed => live_attempt && self.matches_config_project_path(config),
+            WakeAttribution::Unattributed => {
+                live_attempt && self.matches_config_project_path(config)
+            }
         }
     }
 

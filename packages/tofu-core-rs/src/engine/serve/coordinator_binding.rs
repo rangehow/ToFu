@@ -172,7 +172,12 @@ pub(crate) fn resolve_scope(
 }
 
 /// The exact storage write that binds `conversation_id` as the project's Coordinator.
-fn how_to_bind(owner: u64, conversation_id: &str, project_path: &str, bound: Option<&str>) -> String {
+fn how_to_bind(
+    owner: u64,
+    conversation_id: &str,
+    project_path: &str,
+    bound: Option<&str>,
+) -> String {
     let project = project_path.trim().trim_end_matches('/');
     let digest = format!("{:x}", Sha256::digest(project.as_bytes()));
     let replace = match bound {

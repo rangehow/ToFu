@@ -60,6 +60,18 @@ if [[ -z "${TOFU_SERVER_BINARY:-}" && -x "$BASE_DIR/data/releases/current/tofu-s
     export TOFU_SERVER_BINARY="$BASE_DIR/data/releases/current/tofu-server"
 fi
 
+# Publishing and verification are two steps, and this bounce is what made a
+# killed deploy's release live on 2026-12-12. Read the release receipt
+# (scripts/deploy_receipt.sh, schema tofu.deploy-receipt/v1) and say out loud
+# when the slot `current` names never finished verifying.
+if [[ -e "$BASE_DIR/data/releases/current" ]] && [[ -x "$BASE_DIR/scripts/deploy_receipt.sh" ]] && command -v node >/dev/null 2>&1; then
+    if ! _release_trust="$(bash "$BASE_DIR/scripts/deploy_receipt.sh" show \
+            --release-root "$BASE_DIR/data/releases" 2>/dev/null)"; then
+        echo "supervisor: WARNING: ${_release_trust:-the current release has no completed deploy receipt}; the supervisor would serve an unverified release" >&2
+    fi
+    unset _release_trust
+fi
+
 # Resolve the sole Rust lifecycle manager binary, failing closed if absent.
 # Called only by launch actions so status/stop/uninstall remain usable without
 # a built binary on disk.

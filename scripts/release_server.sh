@@ -6,11 +6,20 @@
 # Layout:
 #   <release-root>/<sha256>/tofu-server
 #   <release-root>/<sha256>/manifest.json
+#   <release-root>/<sha256>/deploy-receipt.json   (scripts/deploy_receipt.sh)
 #   <release-root>/current -> <sha256>
 #
 # The manager discovers `data/releases/current/tofu-server` first, and
 # supervisor.sh pins the same path, so a published release is the serving
 # authority instead of a mutable checkout build output.
+#
+# Publishing is not verification. The flip of `current` happens before the
+# restart and before the smoke gate, so this script writes a durable receipt
+# (`deploy-receipt.json`, schema tofu.deploy-receipt/v1) inside the slot and
+# marks it `verified` only after the live worker serves the published digest
+# and `smoke_server.sh` passes. A deploy killed anywhere in between leaves
+# `state=published`/`state=restarting`, which the manager reports as an
+# unverified release instead of silently trusting it.
 #
 # Usage:
 #   scripts/release_server.sh <tofu-server> [options]
@@ -28,7 +37,8 @@
 #                          restarts skip source rebuilds when HEAD matches
 #   --sql-authority BIN    also co-publish tofu-sql-authority into the release dir
 #   --require-clean        refuse when the project has tracked modifications
-#   --no-restart           publish the release without restarting the worker
+#   --no-restart           publish without restarting; the slot stays UNVERIFIED
+#                          and the caller must confirm the receipt itself
 set -euo pipefail
 
 PROJECT="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -45,7 +55,7 @@ ENGINE_BIN=""
 SQL_AUTHORITY_BIN=""
 
 usage() {
-    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -107,6 +117,27 @@ if [ -n "$MANAGER_BIN" ]; then
 fi
 REL="$ROOT/$SHA"
 mkdir -p "$REL"
+
+# The receipt is what separates "published" from "verified". It lives inside
+# the slot it describes, so `current` can never point at a slot without one,
+# and it is written before the flip: a kill after `ln -sfn` leaves
+# `state=published`, never a claim of verification.
+RECEIPT="$PROJECT/scripts/deploy_receipt.sh"
+receipt() {
+    [ -x "$RECEIPT" ] || die "deploy receipt writer is missing: $RECEIPT"
+    "$RECEIPT" "$@" >/dev/null || die "cannot record the deploy receipt ($*)"
+}
+PREVIOUS="$(readlink -f "$ROOT/current" 2>/dev/null || true)"
+if [ -n "$PREVIOUS" ] && [ ! -d "$PREVIOUS" ]; then
+    PREVIOUS=""
+fi
+receipt begin \
+    --release-dir "$REL" \
+    --revision "$SOURCE_REVISION" \
+    --server-sha "$SHA" \
+    --manager-sha "$MANAGER_SHA" \
+    --previous-sha "$(if [ -n "$PREVIOUS" ]; then basename "$PREVIOUS"; fi)" \
+    --detail "publishing release $SHA (previous ${PREVIOUS:-none})"
 if [ ! -x "$REL/tofu-server" ]; then
     cp -p "$BIN" "$REL/tofu-server.new"
     chmod 0755 "$REL/tofu-server.new"
@@ -184,11 +215,13 @@ if [ -n "$MANAGER_BIN" ]; then
     say "published manager $MANAGER_SHA"
 fi
 
-PREVIOUS="$(readlink -f "$ROOT/current" 2>/dev/null || true)"
 ln -sfn "$REL" "$ROOT/current"
 say "published $SHA (previous ${PREVIOUS:-none})"
+receipt stage --release-dir "$REL" --state published \
+    --detail "current -> $REL (previous ${PREVIOUS:-none})"
 if [ "$RESTART" -eq 0 ]; then
-    say "release published without restart; current -> $REL"
+    say "release published but UNVERIFIED; current -> $REL"
+    say "the caller must restart the worker, run the smoke gate and then: scripts/deploy_receipt.sh confirm --release-dir $REL"
     exit 0
 fi
 
@@ -241,6 +274,13 @@ run_smoke() {
 rollback() {
     local reason="$1"
     say "$reason; rolling back"
+    # Record why this slot is not verified before `current` moves back; a kill
+    # in the middle of the rollback then still reads as rolled-back, never as a
+    # verified release.
+    if ! "$RECEIPT" fail --release-dir "$REL" --state rolled-back \
+        --detail "$reason; current restored to ${PREVIOUS:-none}" >/dev/null; then
+        say "could not record the rolled-back receipt for $REL"
+    fi
     if [ -n "$PREVIOUS" ] && [ -d "$PREVIOUS" ]; then
         ln -sfn "$PREVIOUS" "$ROOT/current"
         if ! restart_manager; then
@@ -259,6 +299,8 @@ rollback() {
 }
 
 say "restarting the managed worker onto $SHA"
+receipt stage --release-dir "$REL" --state restarting \
+    --detail "POST $SUPERVISOR/restart requested for $SHA"
 if ! restart_manager; then
     rollback "manager restart request failed"
     exit 1
@@ -272,4 +314,6 @@ if ! run_smoke; then
     exit 1
 fi
 
+receipt confirm --release-dir "$REL" --live-digest "$SHA" \
+    --detail "live digest $SHA matched the published release and smoke_server.sh passed"
 say "release $SHA deployed and smoke-verified"

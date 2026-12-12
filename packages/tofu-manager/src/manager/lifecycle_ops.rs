@@ -1245,6 +1245,9 @@ impl LifecycleManager {
             "workerLog": self.worker_log.to_string_lossy(),
             "managerLog": self.logs_dir.join("server-manager.log").to_string_lossy(),
             "stateFile": self.state_path.to_string_lossy(),
+            // Publishing and verification are two steps, so a release that is
+            // merely published must say so here instead of looking confirmed.
+            "releaseVerification": crate::deploy_receipt::evaluate(&self.project).status_projection(),
         });
         let mut out = merge(low, obj(fields));
         if let Some(fd) = front_door_status {

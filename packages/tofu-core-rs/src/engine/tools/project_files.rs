@@ -305,6 +305,12 @@ mod tests {
             .canonicalize()
             .unwrap();
         let source = root.join("project");
+        if let Some(gap) = super::super::tests::repository_free_scratch_gap(&root) {
+            eprintln!(
+                "SKIPPED (host_only) managed_references_use_live_scoped_reads_and_refuse_writes: {gap}"
+            );
+            return;
+        }
         let checkout = root.join("checkout");
         fs::create_dir_all(source.join("reference")).unwrap();
         fs::create_dir_all(checkout.join("reference")).unwrap();

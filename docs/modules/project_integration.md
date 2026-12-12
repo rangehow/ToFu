@@ -236,6 +236,16 @@ dedicated linked checkout. Startup binds the queue there and uses the server's
 selected storage authority. The integration branch must already be checked out
 in that checkout; developer checkouts and their branch bindings stay in place.
 
+A repository that was never bound to a queue has no document at all. The first
+`integration_checkpoint` then creates `tofu-merge-queue.json` exactly as
+startup does, binding `targetRef` to the target branch and `targetCheckout` to
+the configured integration checkout (`TOFU_INTEGRATION_CHECKOUTS` /
+`TOFU_INTEGRATION_CHECKOUT`) when it belongs to that repository, otherwise to
+the repository's canonical checkout. A document that is present and bound is
+never rewritten. Only a bootstrap that genuinely cannot run (no checkout to
+bind, or a Git directory that refuses the write) is refused, and that refusal
+names the cause instead of reporting a missing configuration.
+
 The driver reconciles at startup and rechecks for durable changes after one
 second of idle time, including changes made while it was stopped. Startup
 resumes an interrupted publication. Before publication it checks that its

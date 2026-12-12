@@ -54,6 +54,66 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
 }
 
+/// Whether the queue document carries no target metadata yet: either the file
+/// does not exist (`mq_read_doc` serves an empty document for a missing file)
+/// or the fields that bind it to a checkout are blank. Only this state is
+/// bootstrapped; a bound document is never rewritten.
+fn mq_doc_unbound(doc: &Value) -> bool {
+    doc["targetRef"].is_null() || field(doc, "targetCheckout").is_empty()
+}
+
+/// The checkout that owns a queue document bootstrapped from `common`: the
+/// configured integration checkout when it belongs to this repository,
+/// otherwise the repository's own canonical (main worktree) checkout.
+fn mq_bootstrap_checkout(common: &Path, env: &HashMap<String, String>) -> Result<PathBuf, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for key in ["TOFU_INTEGRATION_CHECKOUTS", "TOFU_INTEGRATION_CHECKOUT"] {
+        candidates.extend(
+            env.get(key)
+                .map(String::as_str)
+                .unwrap_or_default()
+                .split([',', ':'])
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+        );
+    }
+    candidates.push(PathBuf::from(wt_main_worktree(&common.to_string_lossy())));
+    let shared = common
+        .canonicalize()
+        .unwrap_or_else(|_| common.to_path_buf());
+    for candidate in candidates {
+        let Ok(checkout) = candidate.canonicalize() else {
+            continue;
+        };
+        let Ok(found) = bl_common_dir(&checkout, env) else {
+            continue;
+        };
+        if found.canonicalize().unwrap_or(found) == shared {
+            return Ok(checkout);
+        }
+    }
+    Err(format!(
+        "no checkout of {} can own the merge queue",
+        common.display()
+    ))
+}
+
+fn mq_bootstrap_err(path: &Path, detail: impl std::fmt::Display) -> ProjectError {
+    landing_err(format!(
+        "cannot create the merge queue document {}: {detail}",
+        path.display()
+    ))
+}
+
+fn mq_error_detail(error: ProjectError) -> String {
+    let text = error.to_string();
+    match text.strip_prefix("LANDING_ERROR:") {
+        Some(detail) => detail.to_owned(),
+        None => text,
+    }
+}
+
 impl LandingQueue {
     pub fn open_service(checkout: &Path, env: HashMap<String, String>) -> ProjectResult<Self> {
         let checkout = checkout.canonicalize()?;
@@ -67,6 +127,15 @@ impl LandingQueue {
     }
 
     pub fn open(checkout: &Path, env: HashMap<String, String>) -> ProjectResult<Self> {
+        let queue = Self::probe(checkout, env)?;
+        // The queue document is replaced atomically via rename, so already-
+        // initialized readers and `status()` calls can validate lock-free and
+        // acquire `state_lock` only when bootstrapping target metadata.
+        queue.bootstrap()?;
+        Ok(queue)
+    }
+
+    fn probe(checkout: &Path, env: HashMap<String, String>) -> ProjectResult<Self> {
         let checkout = checkout.canonicalize()?;
         let (top, index) = publication::checkout(&checkout, &env)?;
         if Path::new(&top).canonicalize()? != checkout {
@@ -79,28 +148,31 @@ impl LandingQueue {
             .to_str()
             .ok_or_else(|| landing_err("the merge queue requires a UTF-8 Git directory"))?
             .to_owned();
-        let queue = Self {
+        Ok(Self {
             checkout,
             pending_publication: publication::pending_path(&index),
             queue_file,
             common,
             target,
             env,
-        };
-        // The queue document is replaced atomically via rename, so already-
-        // initialized readers and `status()` calls can validate lock-free and
-        // acquire `state_lock` only when bootstrapping target metadata.
-        let doc = queue.read()?;
-        if doc["targetRef"].is_null() {
-            let _lock = queue.state_lock()?;
-            let mut doc = queue.read()?;
-            if doc["targetRef"].is_null() {
-                doc["targetRef"] = json!(queue.target);
-                doc["targetCheckout"] = json!(queue.checkout);
-                queue.save(&doc)?;
-            }
+        })
+    }
+
+    /// Bind the document to this checkout the first time the repository is
+    /// used. A missing document and a document whose target metadata is blank
+    /// are the same state: nothing has bound the repository to a queue yet.
+    fn bootstrap(&self) -> ProjectResult<()> {
+        if !mq_doc_unbound(&self.read()?) {
+            return Ok(());
         }
-        Ok(queue)
+        let _lock = self.state_lock()?;
+        let mut doc = self.read()?;
+        if mq_doc_unbound(&doc) {
+            doc["targetRef"] = json!(self.target);
+            doc["targetCheckout"] = json!(self.checkout);
+            self.save(&doc)?;
+        }
+        Ok(())
     }
 
     fn current_branch(checkout: &Path, env: &HashMap<String, String>) -> ProjectResult<String> {
@@ -141,7 +213,7 @@ impl LandingQueue {
 
     fn read(&self) -> ProjectResult<Value> {
         let doc = mq_read_doc(&self.queue_file)?;
-        if !doc["targetRef"].is_null()
+        if !mq_doc_unbound(&doc)
             && (doc["targetRef"] != self.target || doc["targetCheckout"] != json!(self.checkout))
         {
             return Err(landing_err(
@@ -194,13 +266,19 @@ impl LandingQueue {
         }
         let path = Path::new(common.as_ref()).join("tofu-merge-queue.json");
         let configured = mq_read_doc(&path.to_string_lossy())?;
-        let target = field(&configured, "targetCheckout");
-        if target.is_empty() {
-            return Err(landing_err(
-                "the repository has no configured integration checkout",
-            ));
-        }
-        let queue = Self::open(Path::new(target), env)?;
+        let target = field(&configured, "targetCheckout").to_owned();
+        let queue = if target.is_empty() {
+            // `mq_read_doc` serves an empty document for a missing file, so a
+            // repository that was never bound to a queue and a document without
+            // target metadata are the same state. Bootstrap it exactly as
+            // `open` does instead of reporting configuration that never existed.
+            let checkout = mq_bootstrap_checkout(Path::new(common.as_ref()), &env)
+                .map_err(|detail| mq_bootstrap_err(&path, detail))?;
+            Self::open(&checkout, env)
+                .map_err(|error| mq_bootstrap_err(&path, mq_error_detail(error)))?
+        } else {
+            Self::open(Path::new(&target), env)?
+        };
         if queue.common.canonicalize()? != Path::new(common.as_ref()).canonicalize()?
             || queue.checkout == writer
         {
@@ -694,6 +772,35 @@ mod tests {
             .to_owned()
     }
 
+    fn env() -> HashMap<String, String> {
+        std::env::vars().collect()
+    }
+
+    /// A repository whose canonical checkout is `main` and whose writer is a
+    /// dedicated linked worktree holding one committed change.
+    fn repository(root: &TempDirGuard) -> (PathBuf, PathBuf) {
+        let main = root.path().join("main");
+        fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-qb", "main"]);
+        git(&main, &["config", "user.name", "Test"]);
+        git(&main, &["config", "user.email", "tests@example.invalid"]);
+        fs::write(main.join("file"), "base\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "base"]);
+        let writer = root.path().join("writer");
+        git(
+            &main,
+            &["worktree", "add", "-qb", "writer", writer.to_str().unwrap()],
+        );
+        fs::write(writer.join("file"), "writer\n").unwrap();
+        git(&writer, &["commit", "-qam", "writer edit"]);
+        (main.canonicalize().unwrap(), writer.canonicalize().unwrap())
+    }
+
+    fn queue_document(main: &Path) -> PathBuf {
+        main.join(".git").join("tofu-merge-queue.json")
+    }
+
     #[test]
     fn blocked_branch_does_not_hold_ready_commits_or_dispatch_again_after_an_unrelated_merge() {
         let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
@@ -801,5 +908,110 @@ printf '{"commandId":"%s","disposition":"replayed"}\n' "$id"
         );
         assert_eq!(queue.status().unwrap()["records"], json!({}));
         assert!(git(&target, &["for-each-ref", "refs/tofu/merge-queue"]).is_empty());
+    }
+
+    #[test]
+    fn a_missing_queue_document_is_bootstrapped_instead_of_refused() {
+        let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
+        let (main, writer) = repository(&root);
+        let path = queue_document(&main);
+        assert!(!path.exists());
+
+        let receipt = LandingQueue::checkpoint(&writer, "conversation", 1, env())
+            .expect("an unbound repository bootstraps its queue document");
+
+        assert_eq!(
+            receipt["sourceTip"],
+            json!(git(&writer, &["rev-parse", "HEAD"]))
+        );
+        let doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(doc["targetRef"], json!("refs/heads/main"));
+        assert_eq!(doc["targetCheckout"], json!(main.to_str().unwrap()));
+        assert!(!field(&doc, "targetCheckout").is_empty());
+    }
+
+    #[test]
+    fn a_blank_target_checkout_is_bootstrapped_instead_of_refused() {
+        let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
+        let (main, writer) = repository(&root);
+        let path = queue_document(&main);
+        fs::write(
+            &path,
+            br#"{"targetRef":"refs/heads/main","targetCheckout":"","records":{}}"#,
+        )
+        .unwrap();
+
+        let receipt = LandingQueue::checkpoint(&writer, "conversation", 1, env())
+            .expect("a document without target metadata bootstraps itself");
+
+        assert_eq!(
+            receipt["sourceTip"],
+            json!(git(&writer, &["rev-parse", "HEAD"]))
+        );
+        let doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(doc["targetCheckout"], json!(main.to_str().unwrap()));
+        assert_eq!(doc["targetRef"], json!("refs/heads/main"));
+    }
+
+    #[test]
+    fn a_bound_queue_document_is_never_rewritten() {
+        let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
+        let (main, writer) = repository(&root);
+        let path = queue_document(&main);
+        let bound = format!(
+            r#"{{"targetRef":"refs/heads/main","targetCheckout":{},"records":{{}},"note":"keep"}}"#,
+            json!(main.to_str().unwrap())
+        );
+        fs::write(&path, &bound).unwrap();
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let queue = LandingQueue::open(&main, env()).unwrap();
+        assert_eq!(field(&queue.status().unwrap(), "note"), "keep");
+
+        // A checkpoint that refuses before submission must leave the bound
+        // document byte-identical instead of bootstrapping over it.
+        fs::write(writer.join("file"), "uncommitted\n").unwrap();
+        let error = LandingQueue::checkpoint(&writer, "conversation", 1, env())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("commit the verified writer changes before submitting"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), bound);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+    }
+
+    #[test]
+    fn a_failed_bootstrap_names_what_failed_instead_of_a_missing_configuration() {
+        let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
+        let (main, writer) = repository(&root);
+        let common = main.join(".git");
+        let path = queue_document(&main);
+        assert!(!path.exists());
+
+        // Seal the common Git directory so the bootstrap can create neither its
+        // lock nor the document. A privileged run ignores the mode bits, so it
+        // gets a canonical checkout with no branch to bind instead: both are a
+        // genuine bootstrap failure rather than a missing configuration.
+        fs::set_permissions(&common, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(common.join("probe"), b"").is_ok() {
+            fs::remove_file(common.join("probe")).unwrap();
+            git(&main, &["checkout", "-q", "--detach"]);
+        }
+        let error = LandingQueue::checkpoint(&writer, "conversation", 1, env())
+            .unwrap_err()
+            .to_string();
+        fs::set_permissions(&common, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            error.contains("cannot create the merge queue document"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("no configured integration checkout"),
+            "{error}"
+        );
+        assert!(!path.exists());
     }
 }

@@ -12,15 +12,24 @@
 
 pub mod acp;
 pub mod approval;
+pub mod claude;
 pub mod codex;
 pub mod context;
 pub mod contracts;
+pub mod pool;
 pub mod process;
 pub mod routing;
+pub mod scope;
 pub mod session;
+pub mod transition;
 
 pub use contracts::{
     ContextAuthority, EventKind, ExecutionOrigin, RuntimeBinding, RuntimeCapabilities,
     RuntimeError, RuntimeEvent, RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult,
     RuntimeUsage, TurnRequest, TurnStatus,
+};
+pub use pool::{PoolAttachment, PoolKey, PooledRuntime, RuntimeSessionPool};
+pub use transition::{
+    decide_session_transition, HandoffStrategy, SessionTransition, SessionTransitionState,
+    SessionTransitionTarget, TransitionRejectReason,
 };

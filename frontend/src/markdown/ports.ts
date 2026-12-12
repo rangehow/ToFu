@@ -39,6 +39,8 @@ export interface MarkdownRendererPorts {
   readonly ensureMath: () => void | Promise<unknown>;
   readonly ensureHighlightLanguage?: (language: string) => Promise<boolean>;
   readonly canEnsureHighlightLanguage?: (language: string) => boolean;
+  /** Optional off-main-thread code highlighter; returns null when unavailable. */
+  readonly highlightCodeAsync?: (code: string, language?: string) => Promise<string | null>;
   readonly reportFailure?: (error: unknown) => void;
 }
 

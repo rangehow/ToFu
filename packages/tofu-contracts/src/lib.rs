@@ -53,6 +53,8 @@ pub mod project_responsibility;
 pub mod research_analysis_resume;
 pub mod research_discovery;
 pub mod research_discovery_birth;
+pub mod research_document;
+pub mod research_ideate;
 pub mod research_protocol_draft;
 pub mod research_review_dispatch;
 pub mod research_survey_map;

@@ -481,9 +481,21 @@ pub(super) mod signals {
 
     static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
     static SIGNAL_PIPE_WRITER: AtomicI32 = AtomicI32::new(-1);
+    /// Signal number that requested the shutdown (`SIGTERM` vs `SIGINT`) so the
+    /// restart record can name the real cause instead of `unclear`.
+    static STOP_SIGNAL: AtomicI32 = AtomicI32::new(-1);
 
-    extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+    /// Which stop signal arrived, if any. Read from the watcher thread.
+    pub(crate) fn stop_signal() -> Option<libc::c_int> {
+        match STOP_SIGNAL.load(Ordering::Acquire) {
+            sig if sig > 0 => Some(sig),
+            _ => None,
+        }
+    }
+
+    extern "C" fn handle_stop_signal(sig: libc::c_int) {
         SHUTDOWN_SIGNALED.store(true, Ordering::SeqCst);
+        STOP_SIGNAL.store(sig, Ordering::Release);
         let fd = SIGNAL_PIPE_WRITER.load(Ordering::Acquire);
         if fd >= 0 {
             let byte: u8 = 1;
@@ -502,6 +514,7 @@ pub(super) mod signals {
     impl SignalGuard {
         pub fn install(on_stop: impl Fn() + Send + 'static) -> io::Result<Self> {
             SHUTDOWN_SIGNALED.store(false, Ordering::SeqCst);
+            STOP_SIGNAL.store(-1, Ordering::Release);
             let mut fds = [0 as libc::c_int; 2];
             // SAFETY: `pipe` writes two valid file descriptors on success.
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {

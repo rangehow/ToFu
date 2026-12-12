@@ -1,90 +1,105 @@
 ---
 name: document-pipeline
-description: End-to-end CCF-A research paper and conference talk pipeline: survey/ideation bridge → experiments → pure-vector TikZ/pgfplots figures → 11-stage CCF-A LaTeX drafting with monotonic critique-revise convergence and blind A/B → multi-reviewer frontier-model simulated PC review → native conference PPTX. Use for 论文写作/paper drafting, 文献调研到论文全流程, 模拟审稿, 论文转PPT, or polishing a paper for ACL/EMNLP/ICLR/NeurIPS/ICML.
-requires_tools: [produce_research, produce_slides, run_command, read_files]
+description: Tofu-native research-to-paper workflow on the current Rust stack: build a parsed paper corpus → produce_research (harvest → survey → ideate → evaluate → publish) → frozen-protocol experiments in Research Foundry → LaTeX draft with paper_build/paper_check/paper_review gates and verified citations → conference slides. Use for 论文写作/paper drafting, 文献调研到论文全流程, 找研究方向/新问题/新方法, or polishing a paper for ACL/EMNLP/ICLR/NeurIPS/ICML.
+requires_tools: [produce_research, produce_slides, paper_import_arxiv, paper_cite_search, paper_build, paper_check, paper_review, research_workspace, research_document, web_search, run_command, read_files]
 ---
 
-# End-to-End Research, Paper, Simulated Review & Slides Pipeline
+# Research-to-Paper Workflow (current Rust stack)
 
-Authority: `docs/DOCUMENT_PIPELINE.md` and `docs/MECHANISM_ARCHITECTURE.md` in
-the Tofu repository. Code: `packages/tofu-research/src/research/`,
-`packages/tofu-paper/`, and `packages/tofu-media-studio/`.
+Authority: `docs/RESEARCH_CYCLE.md` (discovery chain, experiment validity),
+`docs/PAPER_QUALITY.md` (paper gates), `docs/PAPER_CITATIONS.md` (citation
+verification). Code: `packages/tofu-research/`, `packages/tofu-paper/`,
+`packages/tofu-core-rs/src/engine/serve/research_*.rs`.
 
-## Prerequisites
+**Retired paths — do not use:** there is no `scripts/document_pipeline.py`,
+no `.venv/bin/python3` entry point, and no venue-template pin registry in the
+current Rust build (the Python pipeline was retired 2026-12-04 and its Rust
+longform successor was removed in the 2026-12-08 wave6 purge). Verify the
+target venue's current-year template, page limit and anonymity rules directly
+from the official CFP/kit before claiming submission readiness; never infer
+them from memory or a previous year.
 
-- Tofu repository root (`TOFU`) and the
-  running Tofu server (`http://127.0.0.1:15000/v1/chat/completions`).
-- TeX Live (`latexmk`, `pdflatex`, `pgfplots`, `natbib`) and poppler
-  (`pdftotext`, `pdffonts`, `pdfimages`, `pdftoppm`).
-- Always specify a writer model different from the frontier judge model
-  (e.g. `--writer-model deepseek-v4.1-flash-1017` paired with
-  `judge_model: gpt-5.5`, or `gpt-6.1-sol` for multi-model simulated PC review).
+## 1. Build the corpus (parsed papers are the entry ticket)
 
-## End-to-End CCF-A Workflow
+`produce_research` starts from already-parsed papers in the library
+(at least three unique arXiv seeds). Discover and ingest them first:
 
-### 1. Survey & Ideation → Paper Directory (`from-research`)
+- `web_search` (depth `standard`/`deep`) for field surveys, official sources
+  and recent work; `paper_cite_search` (OpenAlex) for scholarly retrieval.
+- `paper_import_arxiv` to fetch and parse a paper into the library
+  (`parsedText` + hash are pinned at harvest; a changed source refuses the run).
 
-Run `produce_research` (via `search_tools("produce_research")` + `execute_tools`)
-to harvest papers, map open gaps, and score novel hypotheses, then initialize
-the paper directory deterministically through the native paper/research pipeline
-(`packages/tofu-research/src/research/` + `packages/tofu-paper/`):
+## 2. Direction discovery: harvest → survey → ideate → evaluate → publish
 
-This creates validated `direction.json` (`tofu.research-direction/v1`),
-canonical author-year `references.bib`, `survey.md`, and `document_brief.json`
-(pre-wired with `"previous_pdf": "initial_draft"` for brand-new papers).
+`produce_research {direction, lang, n_ideas, seed_arxiv_ids}` (via
+`search_tools("produce_research")` + `execute_tools`) starts a durable run.
+With **no seeds**, pass `discovery_target` (3..200) instead: the resident
+search job autonomously harvests the field (query rounds + citation graph),
+parses papers into the library, and pins the discovered corpus before
+harvest. Cross-run portfolio fingerprinting rejects mechanisms already
+accepted in earlier runs before judging spends budget on them. A weekly
+rolling scan is preconfigured in `evaluations/research-radar/definition.json`:
 
-### 2. Experiments & Pure-Vector Figures (`generate-figures`)
+1. **harvest** — zero-model verification of pinned parsed sources.
+2. **survey** — map/reduce/synthesis over the corpus; gaps must cite evidence
+   cards bound to exact source spans. Excerpt coverage is not full-text proof.
+3. **ideate** — candidates must link a real survey gap, name a failure cause
+   and a new invariant, and survive structural gates plus novelty judging
+   against retrieved neighbours (parameter-level deltas are capped).
+4. **evaluate** — independent judges critique; evidenced objections trigger
+   targeted revision; silence is not resolution.
+5. **publish** — survey + accepted/rejected idea artifacts.
 
-Record verified experiment measurements in `<paper_dir>/results/summary.json`
-and/or numeric CSVs (`results/*.csv`), then compile publication-grade
-pure-vector TikZ/pgfplots figures (+ 200-DPI PNG previews & PDF font/vector QA)
-using the paper build tools (`packages/tofu-paper/`).
+Poll the returned `task_id` (`GET /api/v4/research/records/{task_id}`); if a
+stage stalls as interrupted, resume it through the research resume endpoint
+instead of starting a duplicate run. Novelty/value labels are provisional and
+limited to retrieved evidence — they are not proof of conference novelty.
 
-Register each figure (`label`, `file`, `caption`, `supports`) and each sourced
-fact in `<paper_dir>/dossier.json`.
+## 3. Experiments: Research Foundry frozen protocols
 
-### 3. CCF-A Venue Verification (`venues` / `check-venue`)
+Accepted ideas become hypotheses only through a frozen protocol
+(dataset/split fingerprints, matched budgets, decision rule with direction,
+minimum effect and uncertainty multiplier, paired seeds). Run experiments
+through the research workspace actions; the server audits reported
+observations against the frozen protocol. A compiled PDF or a self-reported
+`status=verified` is never scientific support. Refuted hypotheses with scoped
+negative results are valid outcomes — do not cherry-pick favourable runs.
 
-Verify venue template pins and conformance via the paper build venue registry in
-`packages/tofu-paper/` (`venues` / `check-venue` checks).
+## 4. Write and gate the paper
 
-### 4. 11-Stage Paper Writing, Monotonic Revision & Delivery (`run`)
+Two paths:
 
-Run the 11-stage paper writing, monotonic revision, and delivery graph
-(`packages/tofu-research/src/research/` and `packages/tofu-paper/`) from
-`<paper_dir>/dossier.json` (or an existing LaTeX draft `main.tex`), specifying
-distinct writer and judge models:
+- **Fixed pipeline job** — `research_document {title, direction, idea,
+  survey_md, sources_text, references_bib, page_limit, venue_label,
+  judge_model}` runs intake → dossier → evidence → novelty → outline →
+  draft → critique → monotonic revise → render (shared paper build) →
+  blind A/B → deliver as one durable record. Any gate failure (unsourced
+  numbers, unresolved citations, page limit, blind loss) refuses delivery
+  with the stage artifact retained. The template is a draft `article`
+  class: venue conformance (official kit, page limits, anonymity) stays a
+  manual pre-submission check against the current CFP.
+- **Agent-driven drafting** — scaffold, write, and iterate with the paper
+  tools below, using `research_workspace` (`get` / `save_draft`) to draft
+  frozen Foundry protocols for accepted ideas.
 
-Key protections active for small and frontier writers alike:
-- `draft.latex-syntax` catches unescaped `%`/`_` and unbalanced braces/environments before compile, with instant per-section micro-repair (`draft-fix:*` / `revise-fix:*`).
-- Parallel section drafting/revision after shared-prefix warmup.
-- Canonical author-year novelty citations + resolved `### References` in judge prompts.
-- Monotonic multi-round critique → revise → re-critique convergence bounded strictly by lexicographic review badness and two-order style-blind A/B adoption.
-- Delivery gate verifies 0 unsourced numbers (`deliver.provenance`), 100% public-index citation truth (`deliver.references`, with Crossref/arXiv fallback on OpenAlex 429), and official venue template conformance.
+Frozen-protocol experiments still run through Foundry action tasks;
+`research_workspace` draft saves are refused once a workspace carries
+evidence (runs/claims/selection are protected fields).
 
-Exit codes: `0` delivered (`<paper_dir>/delivered/`); `2` stage gate refused
-(inspect `<paper_dir>/.pipeline/artifacts/`, fix input, rerun to resume);
-`1` setup/preflight failure.
+- `paper_scaffold` for a LaTeX skeleton; draft in the project tree.
+- `paper_build` to compile through the shared build runner (retained,
+  source-pinned receipts); `paper_check` for source/PDF quality rows
+  (figures referenced, fonts embedded, overfull boxes, undefined refs).
+- `paper_review` to get the structured review dossier; fill every rubric row
+  and the claims-audit protocol, then revise against it.
+- Citations: `paper_cite_search` / `paper_cite_insert` (DOI/OpenAlex/arXiv
+  anchored) and `paper_citation_audit` before delivery. A resolved DOI proves
+  the work exists — not that the citing sentence is supported by it.
+- No invented numbers: every number in the text must trace to a dossier fact,
+  result file or figure caption.
 
-### 5. Multi-Reviewer Top-Model Simulated CCF-A Peer Review (`simulate-review`)
+## 5. Conference talk
 
-Run a 3-specialist Program Committee (Technical Soundness & Experiments,
-Novelty & Positioning, Clarity & Visual Presentation inspecting rendered PDF
-page PNGs) + Senior Area Chair meta-review across top frontier models through
-the review stage in `packages/tofu-research/src/research/`.
-
-Writes `simulated_pc_review.json` and `simulated_pc_review.md` with consensus
-decision, per-reviewer scores, fatal flaws, and prioritized revision actions.
-
-### 6. Conference Talk Slides (`slides`)
-
-Convert the delivered paper and rendered figure PNGs into verbatim evidence
-cards and build a native editable conference PPTX (`conference_talk.pptx`) via
-ToFu's slide tool (`produce_slides`, backed by `packages/tofu-media-studio/`).
-
-### Diagnostics
-
-- `status <paper_dir>/.pipeline`: stage artifacts and per-call model provenance.
-- `rules paper`: active `lint`, `gate`, and `checklist` rules with origins.
-- `provenance <paper_dir>/.pipeline`: read-only source-tracing audit.
-- `conformance <paper_dir>/delivered/source --venue <v> --stage submission`: standalone official template conformance audit.
+`produce_slides` with the delivered paper as `material` produces a native
+editable PPTX with the paper's own figures; do not re-derive numbers from
+memory when the manuscript exists.

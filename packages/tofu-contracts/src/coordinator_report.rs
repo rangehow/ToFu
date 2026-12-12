@@ -55,62 +55,104 @@ impl ReportScope {
     ///   main-lane `conversation_executor` attempt, and current
     ///   `project.coordination.binding.v1` revision atomically.
     pub fn authorizes_attempt_config(&self, config: &Value) -> bool {
-        if let Some(explicit) = config.get(ATTEMPT_SCOPE) {
-            return explicit == &json!(self);
+        match wake_attribution(config) {
+            WakeAttribution::ExplicitScope => config.get(ATTEMPT_SCOPE) == Some(&json!(self)),
+            WakeAttribution::CoordinatorWake => self.matches_config_project_path(config),
+            WakeAttribution::Worker | WakeAttribution::Unattributed => false,
         }
-        if config
-            .get("_delegatedWorkerScope")
-            .is_some_and(Value::is_object)
-            || config
-                .get("dagNodeId")
-                .or_else(|| config.get("dag_node_id"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-        {
-            return false;
+    }
+
+    /// Whether a Turn whose *live attempt identity* the storage already proved (the
+    /// main-lane Turn's `currentAttemptId` is the attempt executing this Turn, plus a
+    /// matching `project.coordination.binding.v1` revision) may act under this scope.
+    /// The identity comes from the calling conversation/turn, never from a value the
+    /// caller invents, so an unattributed config is authorised **only** while that
+    /// proof holds; a worker or DAG-node Turn never inherits Coordinator authority.
+    pub fn authorizes_live_turn(&self, config: &Value, live_attempt: bool) -> bool {
+        match wake_attribution(config) {
+            WakeAttribution::ExplicitScope => config.get(ATTEMPT_SCOPE) == Some(&json!(self)),
+            WakeAttribution::CoordinatorWake => self.matches_config_project_path(config),
+            WakeAttribution::Worker => false,
+            WakeAttribution::Unattributed => live_attempt && self.matches_config_project_path(config),
         }
-        let role = config
-            .get("sessionRole")
-            .or_else(|| config.get("session_role"))
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
-        if matches!(
-            role.as_deref(),
-            Some("task_worker_l2" | "l2" | "task_worker")
-        ) {
-            return false;
-        }
-        let has_coordinator_wake_provenance = config.get("dagCoordinatorWake")
-            == Some(&Value::Bool(true))
-            || matches!(
-                role.as_deref(),
-                Some(
-                    "project_coordinator_l1"
-                        | "l1"
-                        | "project_coordinator"
-                        | "attended_project_coordinator"
-                        | "attended_coordinator"
-                        | "global_router_l0"
-                        | "l0"
-                        | "global_router"
-                        | "watchdog"
-                        | "router_watchdog"
-                )
-            );
-        if !has_coordinator_wake_provenance {
-            return false;
-        }
-        if let Some(cfg_path) = config
+    }
+
+    fn matches_config_project_path(&self, config: &Value) -> bool {
+        config
             .get("projectPath")
             .and_then(Value::as_str)
             .map(|p| p.trim().trim_end_matches('/'))
             .filter(|p| !p.is_empty())
-        {
-            if cfg_path != self.project_path.trim().trim_end_matches('/') {
-                return false;
-            }
-        }
-        true
+            .is_none_or(|cfg_path| cfg_path == self.project_path.trim().trim_end_matches('/'))
+    }
+}
+
+/// What an attempt's stored `config` says about who is running the Turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeAttribution {
+    /// The config names the Turn's Coordinator scope explicitly (`ATTEMPT_SCOPE`).
+    ExplicitScope,
+    /// The config carries Coordinator wake provenance (`dagCoordinatorWake` or a
+    /// Coordinator `sessionRole`).
+    CoordinatorWake,
+    /// The config attributes the Turn to a delegated worker or a DAG node.
+    Worker,
+    /// Nothing in the config attributes the Turn at all.
+    Unattributed,
+}
+
+/// Classify an attempt config's Turn attribution.
+///
+/// `Unattributed` is the normal shape of a Turn dispatched straight onto the
+/// project's bound Coordinator conversation by the `conversation_executor` (it
+/// carries no `sessionRole` and no `dagCoordinatorWake`); such a Turn can only be
+/// authorised by proving its live attempt identity against storage.
+pub fn wake_attribution(config: &Value) -> WakeAttribution {
+    if config.get(ATTEMPT_SCOPE).is_some() {
+        return WakeAttribution::ExplicitScope;
+    }
+    if config
+        .get("_delegatedWorkerScope")
+        .is_some_and(Value::is_object)
+        || config
+            .get("dagNodeId")
+            .or_else(|| config.get("dag_node_id"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return WakeAttribution::Worker;
+    }
+    let role = config
+        .get("sessionRole")
+        .or_else(|| config.get("session_role"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if matches!(
+        role.as_deref(),
+        Some("task_worker_l2" | "l2" | "task_worker")
+    ) {
+        return WakeAttribution::Worker;
+    }
+    let coordinator_wake = config.get("dagCoordinatorWake") == Some(&Value::Bool(true))
+        || matches!(
+            role.as_deref(),
+            Some(
+                "project_coordinator_l1"
+                    | "l1"
+                    | "project_coordinator"
+                    | "attended_project_coordinator"
+                    | "attended_coordinator"
+                    | "global_router_l0"
+                    | "l0"
+                    | "global_router"
+                    | "watchdog"
+                    | "router_watchdog"
+            )
+        );
+    if coordinator_wake {
+        WakeAttribution::CoordinatorWake
+    } else {
+        WakeAttribution::Unattributed
     }
 }
 

@@ -82,6 +82,7 @@ use tofu_storage_client::{Cancellation, StorageBackend, StorageV2Client};
 
 mod adapters;
 mod bootstrap_turn;
+mod coordinator_binding;
 mod execute_job;
 mod resource_context;
 mod restart_forensics;
@@ -1284,53 +1285,19 @@ pub fn attach_embedded_coordinator_report(
     turn_id: &str,
     attempt_id: &str,
 ) -> ProductionToolPort {
-    let explicit_scope = config
-        .get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
-        .and_then(|scope| {
-            serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(scope.clone())
-                .ok()
-        })
-        .filter(|scope| scope.owner == owner && scope.coordinator_id == conversation_id);
-    let resolved_scope = explicit_scope.or_else(|| {
-        let client = client?;
-        let project = config
-            .get("projectPath")
-            .or_else(|| config.get("workspace"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|p| !p.is_empty())?;
-        let norm = project.trim_end_matches('/');
-        let digest = format!("{:x}", Sha256::digest(norm.as_bytes()));
-        let key = format!("{owner}:{digest}");
-        let query = json!({
-            "namespace": "project.coordination.binding.v1",
-            "user_id": owner,
-            "key": key,
-        });
-        let row = client
-            .query("record.get", query.as_object(), None, None)
-            .ok()?;
-        let version = row
-            .get("version")
-            .and_then(Value::as_u64)
-            .filter(|&v| v > 0)?;
-        let val = row.get("value")?;
-        if val["conversationId"].as_str() != Some(conversation_id) {
-            return None;
-        }
-        let project_path = val["projectPath"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(norm)
-            .to_owned();
-        Some(tofu_contracts::coordinator_report::ReportScope {
-            owner,
-            project_path,
-            coordinator_id: conversation_id.to_owned(),
-            binding_revision: version,
-        })
-    });
-    let Some(scope) = resolved_scope else {
+    // Same resolution as `serve`'s own Turn path: the Turn's explicit scope, else the
+    // project's bound-Coordinator record, else a refusal — never a caller-crafted value.
+    let Some(client) = client else {
+        return tools;
+    };
+    let Ok(scope) = coordinator_binding::resolve_scope(
+        client,
+        owner,
+        conversation_id,
+        turn_id,
+        attempt_id,
+        config,
+    ) else {
         return tools;
     };
     tools.with_coordinator_report(super::tools::coordinator_report::Binding {

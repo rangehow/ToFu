@@ -36,6 +36,19 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+/// Pin an ancestor directory without opening it for reading.
+///
+/// `O_PATH` binds the inode so a concurrent rename cannot redirect the walk,
+/// but needs only search (`x`) permission on the ancestors, never read (`r`).
+/// A host that lets the process traverse a directory while withholding its
+/// listing — a hardened container root, or an outer sandbox that grants `x`
+/// on `/` but not `r` — can therefore still confine a workspace instead of
+/// failing every file operation.
+const PIN: OFlags = OFlags::PATH
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
 pub fn tree_version(root: &Path) -> io::Result<TreeVersion> {
     let root = open_absolute(&root.canonicalize()?)?;
     measure(&root, None)
@@ -129,17 +142,29 @@ fn install(
 }
 
 fn open_absolute(path: &Path) -> io::Result<OwnedFd> {
-    let mut directory = open("/", DIRECTORY, Mode::empty())?;
     let tail = path
         .strip_prefix("/")
         .map_err(|_| invalid("The workspace path must be absolute."))?;
+    let mut names = Vec::new();
     for component in tail.components() {
         let Component::Normal(name) = component else {
             return Err(invalid("The workspace path contains an invalid component."));
         };
-        directory = openat(&directory, name, DIRECTORY, Mode::empty())?;
+        names.push(name);
     }
-    Ok(directory)
+    // The ancestors are pinned rather than read: only the final component has to
+    // be openable for reading, because that is the descriptor callers descend
+    // through, `fchmod`, and `fsync`. Requiring read permission on `/` itself
+    // used to make every workspace operation fail on hosts whose root cannot be
+    // listed (see `PIN`).
+    let Some((last, ancestors)) = names.split_last() else {
+        return Ok(open("/", DIRECTORY, Mode::empty())?);
+    };
+    let mut directory = open("/", PIN, Mode::empty())?;
+    for name in ancestors {
+        directory = openat(&directory, *name, PIN, Mode::empty())?;
+    }
+    Ok(openat(&directory, *last, DIRECTORY, Mode::empty())?)
 }
 
 /// Open from the registered root descriptor. Every component is confined even

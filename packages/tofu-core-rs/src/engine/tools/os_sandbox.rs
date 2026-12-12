@@ -268,28 +268,9 @@ mod linux {
     /// these well-known roots individually keeps toolchains usable while still
     /// withholding the sensitive subpaths.
     const SYSTEM_READ_ROOTS: &[&str] = &[
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/lib",
-        "/lib32",
-        "/lib64",
-        "/etc",
-        "/proc",
-        "/sys",
-        "/dev",
-        "/run",
-        "/var",
-        "/tmp",
-        "/opt",
-        "/nix",
-        "/snap",
-        "/boot",
-        "/srv",
-        "/media",
-        "/mnt",
-        "/home",
-        "/root",
+        "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/proc", "/sys", "/dev",
+        "/run", "/var", "/tmp", "/opt", "/nix", "/snap", "/boot", "/srv", "/media", "/mnt",
+        "/home", "/root",
     ];
 
     /// Add read+exec access to `parent` subtree while withholding `excluded`

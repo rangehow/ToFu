@@ -13,7 +13,8 @@
 //! and `serve` wires the resident `tofu-engine serve` execution host daemon.
 //!
 //! Policy modules (pure, each pinned by the Python owner it replaces):
-//! `abort` (ABORT_CAUSES), `settlement` (monotonic terminal, commit-then-
+//! `abort` (ABORT_CAUSES), `cancel_cause` (why project work was cancelled
+//! and who cancelled it), `settlement` (monotonic terminal, commit-then-
 //! publish, terminal replay), `tool_effect` (intent before entry, outcome
 //! classes, restart classification), `fallback` (content-filter fallback and
 //! return to the primary), `steer` (queue, receipt bound, requeue/bounce),
@@ -26,6 +27,7 @@
 
 pub mod abort;
 pub mod cancel;
+pub mod cancel_cause;
 pub mod checkpoint;
 mod client_tool_handoff;
 pub mod compaction;
@@ -49,6 +51,7 @@ pub mod recovery;
 pub mod redaction;
 pub mod replay;
 pub mod resident;
+pub mod restart_drain;
 pub mod scratch;
 pub mod seal_codec;
 pub mod serve;

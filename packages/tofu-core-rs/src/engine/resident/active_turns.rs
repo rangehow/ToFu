@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// A planned restart's drain closed attempt admission in this dying process.
+pub const REFUSED_BY_PLANNED_RESTART: &str =
+    "this host is quiescing for a planned restart; no new attempt is admitted";
+
 /// Registration descriptor for a live Turn executing in this resident process.
 #[derive(Clone)]
 pub struct ActiveTurnRegistration {
@@ -97,6 +101,11 @@ impl Drop for CommandRoundGuard {
 pub struct ActiveTurnRegistry {
     pub(crate) command_stdin: Arc<super::super::tools::command_stdin::CommandStdinRegistry>,
     turns: Mutex<HashMap<String, ActiveTurnEntry>>,
+    /// A planned restart is draining: new attempt admissions are refused so the
+    /// successor process owns them (`engine::restart_drain`).
+    quiescing: std::sync::atomic::AtomicBool,
+    /// The last planned-restart drain record (`engine::restart_drain`).
+    last_drain: Mutex<Option<Value>>,
     background_commands: Mutex<HashMap<String, Arc<BackgroundCommandHandle>>>,
     #[cfg(target_os = "linux")]
     pub(in crate::engine) background_poll_events:
@@ -170,7 +179,13 @@ impl ActiveTurnRegistry {
                 "active turn registration requires positive owner_user_id and non-empty task_id",
             );
         }
+        if self.is_quiescing() {
+            return Err(REFUSED_BY_PLANNED_RESTART);
+        }
         let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_quiescing() {
+            return Err(REFUSED_BY_PLANNED_RESTART);
+        }
         if guard.contains_key(&reg.task_id) {
             return Err("task_id is already registered as an active turn");
         }
@@ -204,6 +219,32 @@ impl ActiveTurnRegistry {
             registry: Arc::clone(self),
             task_id: Some(task_id),
         })
+    }
+
+    /// Close admission for a planned restart: every later `register` is
+    /// refused (the successor process accepts the work). Idempotent.
+    pub fn begin_quiesce(&self) {
+        self.quiescing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// True once a planned restart's drain closed admission.
+    pub fn is_quiescing(&self) -> bool {
+        self.quiescing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Record the planned-restart drain so the settlement of the restart is
+    /// visible to the next reader of this host (and to tests).
+    pub fn record_drain_report(&self, report: Value) {
+        *self.last_drain.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+    }
+
+    /// The last planned-restart drain record, if any.
+    pub fn last_drain_report(&self) -> Option<Value> {
+        self.last_drain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn unregister(&self, task_id: &str) -> bool {

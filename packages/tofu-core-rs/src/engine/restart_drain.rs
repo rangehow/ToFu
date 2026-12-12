@@ -1,0 +1,418 @@
+//! Bounded drain before a planned restart (drain-before-restart).
+//!
+//! A planned restart (a new source revision the manager must serve) stops the
+//! serving process. Before this module existed the shutdown path cancelled
+//! every in-flight Turn at once with an opaque `server_shutdown` stamp, so the
+//! attempt's settlement was indistinguishable from an arbitrary cancellation
+//! and nothing counted the work lost.
+//!
+//! Order of operations, all bounded by one budget:
+//! 1. **Quiesce** — the registry refuses new attempt admissions
+//!    (`ActiveTurnRegistry::begin_quiesce`), so the successor process, not this
+//!    dying one, accepts the work.
+//! 2. **Drain** — wait (bounded) for in-flight attempts to settle on their own.
+//! 3. **Force-settle** — every attempt still registered at the deadline is
+//!    cancelled with the explicit reason [`PLANNED_RESTART`], and the count is
+//!    recorded so the loss is countable rather than invisible.
+//!
+//! A restart can never hang: the budget is a hard deadline and the post-cancel
+//! observation window is bounded too. `max_wait` defaults to a few seconds
+//! (`TOFU_RESTART_DRAIN_MAX_WAIT_S`).
+//!
+//! Entry point: [`drain_for_planned_restart`], called by the graceful shutdown
+//! path in `engine::serve` and by tests.
+
+use crate::engine::abort::PLANNED_RESTART;
+use crate::engine::resident::ActiveTurnRegistry;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Seconds a planned restart may spend draining in-flight attempts.
+pub const DRAIN_MAX_WAIT_ENV: &str = "TOFU_RESTART_DRAIN_MAX_WAIT_S";
+/// Default drain budget (a restart must never block on long work).
+pub const DEFAULT_MAX_WAIT_S: f64 = 5.0;
+/// Hard ceiling: the drain never delays a restart longer than this.
+pub const MAX_WAIT_CEILING_S: f64 = 30.0;
+/// Poll interval while waiting for attempts to settle.
+pub const DEFAULT_POLL_S: f64 = 0.05;
+/// Bounded observation after the forced cancel, while cancelled loops unwind
+/// and drop their registration guards.
+pub const DEFAULT_SETTLE_GRACE_S: f64 = 1.0;
+
+/// How long one planned restart may spend draining. Copied, never global.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrainBudget {
+    /// Hard deadline for attempts to settle on their own.
+    pub max_wait: Duration,
+    /// Poll interval inside the wait and the post-cancel observation.
+    pub poll: Duration,
+    /// Bounded observation window after force-settling the remainder.
+    pub settle_grace: Duration,
+}
+
+fn env_seconds(name: &str, fallback: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(fallback)
+}
+
+impl DrainBudget {
+    /// The configured budget: `TOFU_RESTART_DRAIN_MAX_WAIT_S`, clamped to
+    /// `[0, MAX_WAIT_CEILING_S]` so a restart never stops serving indefinitely.
+    pub fn from_env() -> Self {
+        Self::with_max_wait_s(env_seconds(DRAIN_MAX_WAIT_ENV, DEFAULT_MAX_WAIT_S))
+    }
+
+    /// A budget with an explicit drain deadline.
+    pub fn with_max_wait_s(seconds: f64) -> Self {
+        let seconds = if seconds.is_finite() {
+            seconds.clamp(0.0, MAX_WAIT_CEILING_S)
+        } else {
+            DEFAULT_MAX_WAIT_S
+        };
+        Self {
+            max_wait: Duration::from_secs_f64(seconds),
+            poll: Duration::from_secs_f64(DEFAULT_POLL_S),
+            settle_grace: Duration::from_secs_f64(DEFAULT_SETTLE_GRACE_S),
+        }
+    }
+
+    /// Tighten the poll interval (tests keep wall clock small).
+    pub fn with_poll_s(mut self, seconds: f64) -> Self {
+        self.poll = Duration::from_secs_f64(seconds.clamp(0.001, 1.0));
+        self
+    }
+
+    /// Tighten the post-cancel observation window.
+    pub fn with_settle_grace_s(mut self, seconds: f64) -> Self {
+        self.settle_grace = Duration::from_secs_f64(seconds.clamp(0.001, MAX_WAIT_CEILING_S));
+        self
+    }
+
+    /// The wall clock a caller must allow this drain.
+    pub fn total(&self) -> Duration {
+        self.max_wait + self.settle_grace
+    }
+}
+
+impl Default for DrainBudget {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+/// What one planned restart's drain did. `reason` is stamped on every attempt
+/// the drain had to force-settle; `force_settled` is the countable loss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartDrainReport {
+    /// The abort reason force-settled attempts carry (`planned_restart`).
+    pub reason: String,
+    /// New attempt admissions are closed for the rest of this process.
+    pub quiesced: bool,
+    /// Attempts registered when the drain started.
+    pub running_at_start: usize,
+    /// Attempts that settled on their own inside the budget.
+    pub settled_quietly: usize,
+    /// Attempts still running at the deadline, force-settled with `reason`.
+    pub force_settled: usize,
+    /// Attempts still registered after the bounded observation window; must be
+    /// `0` for a clean drain (a non-zero value is reported, never silent).
+    pub still_running: usize,
+    /// The drain hit its deadline and force-settled the remainder.
+    pub timed_out: bool,
+    /// Wall clock the drain itself took.
+    pub waited_ms: u64,
+}
+
+impl RestartDrainReport {
+    /// The report as the durable restart record (`verdict` names the plan).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "verdict": "planned",
+            "cause": self.reason,
+            "quiesced": self.quiesced,
+            "runningAtStart": self.running_at_start,
+            "settledQuietly": self.settled_quietly,
+            "forceSettled": self.force_settled,
+            "stillRunning": self.still_running,
+            "timedOut": self.timed_out,
+            "waitedMs": self.waited_ms,
+        })
+    }
+
+    /// True when nothing is left running or unknown: every attempt the drain
+    /// found was settled, quietly or with the explicit planned-restart cause.
+    pub fn clean(&self) -> bool {
+        self.still_running == 0
+            && self.running_at_start == self.settled_quietly + self.force_settled
+    }
+}
+
+fn wait_until(count: impl Fn() -> usize, deadline: Instant, poll: Duration) -> usize {
+    loop {
+        let remaining = count();
+        let now = Instant::now();
+        if remaining == 0 || now >= deadline {
+            return remaining;
+        }
+        let slice = deadline.saturating_duration_since(now).min(poll);
+        std::thread::sleep(if slice.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            slice
+        });
+    }
+}
+
+/// Quiesce this process, drain its in-flight attempts, and force-settle the
+/// remainder with the explicit planned-restart cause.
+///
+/// The bound is hard: at most `budget.max_wait` for attempts to settle plus
+/// `budget.settle_grace` for the cancelled loops to unwind. The report is
+/// recorded on the registry (`ActiveTurnRegistry::last_drain_report`) so the
+/// settlement of the restart is coordinator-visible, and returned.
+pub fn drain_for_planned_restart(
+    registry: &Arc<ActiveTurnRegistry>,
+    budget: DrainBudget,
+) -> RestartDrainReport {
+    let started = Instant::now();
+    registry.begin_quiesce();
+    let quiesced = registry.is_quiescing();
+    let running_at_start = registry.active_count();
+
+    let deadline = started + budget.max_wait;
+    let mut remaining = wait_until(|| registry.active_count(), deadline, budget.poll);
+    let timed_out = remaining > 0;
+
+    let mut force_settled = 0;
+    if timed_out {
+        // Explicit cause naming the planned restart, never an opaque abort.
+        force_settled = registry.cancel_all(PLANNED_RESTART);
+        let grace_end = Instant::now() + budget.settle_grace;
+        remaining = wait_until(|| registry.active_count(), grace_end, budget.poll);
+    }
+
+    let report = RestartDrainReport {
+        reason: PLANNED_RESTART.to_owned(),
+        quiesced,
+        running_at_start,
+        settled_quietly: running_at_start.saturating_sub(force_settled + remaining),
+        force_settled,
+        still_running: remaining,
+        timed_out,
+        waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    };
+    registry.record_drain_report(report.to_json());
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::abort::{post_loop_stop, stop_verdict, TurnStatus};
+    use crate::engine::cancel::CancelToken;
+    use crate::engine::resident::ActiveTurnRegistration;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn registration(task: &str, cancel: &CancelToken) -> ActiveTurnRegistration {
+        ActiveTurnRegistration {
+            owner_user_id: 7,
+            task_id: task.to_owned(),
+            conversation_id: "conv-1".to_owned(),
+            turn_id: format!("turn-{task}"),
+            attempt_id: format!("attempt-{task}"),
+            status: "running".to_owned(),
+            cancel: cancel.clone(),
+            pid: None,
+        }
+    }
+
+    /// The settlement record a stopped Turn is published with, read through the
+    /// one abort table (the same call the finalizer makes).
+    fn settlement_record(reason: &str) -> Value {
+        let verdict = stop_verdict(reason);
+        let stop = post_loop_stop(reason, "tool_calls", "");
+        json!({
+            "status": verdict.status.as_str(),
+            "cause": verdict.cause,
+            "evidence": verdict.evidence,
+            "reason": reason,
+            "finishReason": stop.finish_reason,
+        })
+    }
+
+    /// A real in-flight attempt: an admitted Turn that honours its CancelToken
+    /// and unregisters (drops its guard) only after the token fires.
+    fn spawn_running_attempt(
+        registry: &Arc<ActiveTurnRegistry>,
+        task: &str,
+    ) -> (CancelToken, std::thread::JoinHandle<Option<String>>) {
+        let cancel = CancelToken::new();
+        let guard = registry.register(registration(task, &cancel)).unwrap();
+        let token = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            let mut honoured = false;
+            for _ in 0..400 {
+                if token.is_cancelled() {
+                    honoured = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let reason = token.reason();
+            std::thread::sleep(Duration::from_millis(20));
+            drop(guard);
+            honoured.then_some(reason).flatten()
+        });
+        (cancel, handle)
+    }
+
+    /// (a) the restart finishes inside the budget, (b) the attempt's settlement
+    /// reason names the planned restart, (c) nothing is left running.
+    #[test]
+    fn a_planned_restart_force_settles_running_attempts_with_an_explicit_cause() {
+        let registry = ActiveTurnRegistry::new();
+        let (cancel, attempt) = spawn_running_attempt(&registry, "task-live");
+        assert_eq!(registry.active_count(), 1);
+
+        let budget = DrainBudget::with_max_wait_s(0.15)
+            .with_poll_s(0.01)
+            .with_settle_grace_s(1.0);
+        let started = Instant::now();
+        let report = drain_for_planned_restart(&registry, budget);
+        let elapsed = started.elapsed();
+
+        // (a) bounded: never hangs past the budget.
+        assert!(
+            elapsed <= budget.total() + Duration::from_millis(500),
+            "drain took {elapsed:?}, budget {:?}",
+            budget.total()
+        );
+        // The drain had to force-settle the in-flight attempt, and counted it.
+        assert!(report.timed_out, "{report:?}");
+        assert_eq!(report.running_at_start, 1, "{report:?}");
+        assert_eq!(report.force_settled, 1, "{report:?}");
+        assert_eq!(report.settled_quietly, 0, "{report:?}");
+        assert!(report.quiesced, "{report:?}");
+        assert_eq!(report.reason, PLANNED_RESTART);
+
+        // (b) the settlement reason names the planned restart, end to end.
+        let recorded = attempt.join().unwrap();
+        assert_eq!(recorded.as_deref(), Some(PLANNED_RESTART));
+        assert_eq!(cancel.reason().as_deref(), Some(PLANNED_RESTART));
+        let settlement = settlement_record(PLANNED_RESTART);
+        assert_eq!(settlement["reason"], json!(PLANNED_RESTART));
+        assert_eq!(settlement["cause"], json!("server_restart"));
+        assert_eq!(settlement["evidence"], json!("system_recovery"));
+        assert_eq!(
+            settlement["status"],
+            json!(TurnStatus::Interrupted.as_str())
+        );
+        assert_eq!(settlement["finishReason"], json!("aborted"));
+        assert_ne!(settlement["cause"], json!("cancelled"));
+        assert_ne!(settlement["finishReason"], json!("error"));
+
+        // (c) no attempt is left running or unknown afterwards.
+        assert_eq!(report.still_running, 0, "{report:?}");
+        assert_eq!(registry.active_count(), 0);
+        assert!(report.clean(), "{report:?}");
+
+        // The restart settlement itself reads `planned`, not `crash`/`unclear`.
+        let durable = registry.last_drain_report().unwrap();
+        assert_eq!(durable["verdict"], json!("planned"));
+        assert_eq!(durable["cause"], json!(PLANNED_RESTART));
+        assert_eq!(durable["forceSettled"], json!(1));
+        assert_eq!(durable["stillRunning"], json!(0));
+    }
+
+    /// An attempt that settles inside the budget is drained, not killed.
+    #[test]
+    fn an_attempt_that_settles_inside_the_budget_is_not_force_settled() {
+        let registry = ActiveTurnRegistry::new();
+        let cancel = CancelToken::new();
+        let guard = registry
+            .register(registration("task-finishing", &cancel))
+            .unwrap();
+        // The Turn settles on its own (job done); nothing cancels it.
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(guard);
+        });
+        let budget = DrainBudget::with_max_wait_s(2.0)
+            .with_poll_s(0.01)
+            .with_settle_grace_s(0.2);
+        let report = drain_for_planned_restart(&registry, budget);
+        finisher.join().unwrap();
+
+        assert!(!report.timed_out, "{report:?}");
+        assert_eq!(report.force_settled, 0, "{report:?}");
+        assert_eq!(report.running_at_start, 1, "{report:?}");
+        assert_eq!(report.settled_quietly, 1, "{report:?}");
+        assert_eq!(report.still_running, 0, "{report:?}");
+        assert!(
+            !cancel.is_cancelled(),
+            "a drained attempt keeps its own outcome"
+        );
+        assert!(report.clean(), "{report:?}");
+    }
+
+    /// Quiesce closes admission: the dying process refuses new attempts so the
+    /// successor owns them, and the refusal is the admission step of the drain.
+    #[test]
+    fn quiesce_refuses_new_attempt_admissions() {
+        let registry = ActiveTurnRegistry::new();
+        assert!(!registry.is_quiescing());
+        let cancel = CancelToken::new();
+        let guard = registry
+            .register(registration("task-before", &cancel))
+            .unwrap();
+        let report = drain_for_planned_restart(
+            &registry,
+            DrainBudget::with_max_wait_s(1.0)
+                .with_poll_s(0.01)
+                .with_settle_grace_s(0.05),
+        );
+        assert!(report.quiesced, "{report:?}");
+        assert!(registry.is_quiescing());
+        // A registration this test still holds cannot honour its cancellation,
+        // so it is force-settled and reported, never silently dropped.
+        assert_eq!(report.force_settled, 1, "{report:?}");
+        drop(guard);
+        assert_eq!(registry.active_count(), 0);
+
+        let late = CancelToken::new();
+        let refused = registry.register(registration("task-after", &late));
+        assert!(refused.is_err());
+        assert_eq!(registry.active_count(), 0);
+    }
+
+    /// A restart with nothing in flight costs one quiesce and no wait.
+    #[test]
+    fn an_idle_restart_drains_without_force_settling() {
+        let registry = ActiveTurnRegistry::new();
+        let report = drain_for_planned_restart(&registry, DrainBudget::with_max_wait_s(5.0));
+        assert_eq!(report.running_at_start, 0, "{report:?}");
+        assert_eq!(report.force_settled, 0, "{report:?}");
+        assert_eq!(report.still_running, 0, "{report:?}");
+        assert!(!report.timed_out, "{report:?}");
+        assert!(report.quiesced, "{report:?}");
+    }
+
+    /// The budget is clamped so a restart can never block indefinitely.
+    #[test]
+    fn the_budget_is_clamped_to_the_ceiling() {
+        assert_eq!(
+            DrainBudget::with_max_wait_s(f64::INFINITY).max_wait,
+            Duration::from_secs_f64(DEFAULT_MAX_WAIT_S)
+        );
+        assert_eq!(
+            DrainBudget::with_max_wait_s(10_000.0).max_wait,
+            Duration::from_secs_f64(MAX_WAIT_CEILING_S)
+        );
+        assert_eq!(DrainBudget::with_max_wait_s(-3.0).max_wait, Duration::ZERO);
+    }
+}

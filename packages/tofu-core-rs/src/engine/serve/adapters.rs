@@ -1770,13 +1770,7 @@ impl HeartbeatGuard {
                             break;
                         }
                         if worker_cancellation_requested(&reply["job"]) {
-                            let reason = reply
-                                .get("job")
-                                .and_then(|j| j.get("cancelReason"))
-                                .and_then(Value::as_str)
-                                .filter(|r| !r.is_empty())
-                                .unwrap_or("attempt_stopped_by_user");
-                            cancel.cancel(reason);
+                            cancel.cancel(&attempt_abort_reason(&reply["job"]));
                         }
                     }
                     Err(err) if !err.transient => {
@@ -1794,6 +1788,21 @@ impl HeartbeatGuard {
     }
 }
 
+/// The abort reason of a cancellation a heartbeat reports (`cancelReason`).
+///
+/// A structured record (`engine::cancel_cause`) renders its machine-readable
+/// cause plus the actor that cancelled, e.g.
+/// `cancelled (coordinator_cancel) by conversation=conv-a turn=turn-1 tool=cancel_project_work`,
+/// so the Coordinator settlement never repeats an opaque sentence. A record
+/// written before that contract keeps its prose, and a job that stamped no
+/// reason at all still reads as `attempt_stopped_by_user` (a person's Stop).
+pub(super) fn attempt_abort_reason(job: &Value) -> String {
+    job.get("cancelReason")
+        .and_then(Value::as_str)
+        .and_then(crate::engine::cancel_cause::abort_reason)
+        .unwrap_or_else(|| "attempt_stopped_by_user".to_owned())
+}
+
 impl Drop for HeartbeatGuard {
     fn drop(&mut self) {
         {
@@ -1804,6 +1813,65 @@ impl Drop for HeartbeatGuard {
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod attempt_abort_reason_tests {
+    use super::*;
+
+    fn structured(cause: &str, note: &str) -> String {
+        crate::engine::cancel_cause::CancelRecord::new(
+            cause,
+            crate::engine::cancel_cause::CancelActor::new(
+                "conv-a",
+                "turn-1",
+                crate::engine::cancel_cause::CANCEL_TOOL,
+            ),
+            note,
+        )
+        .encode()
+    }
+
+    /// The heartbeat read-back prefers the structured cause and actor, and the
+    /// reason it stamps is a registered person-owned stop rather than an
+    /// opaque sentence or an unregistered reason.
+    #[test]
+    fn a_structured_cancel_reason_renders_the_cause_and_actor() {
+        let reason = structured(crate::engine::cancel_cause::COORDINATOR_CANCEL, "stop it");
+        let job = json!({"status": "running", "cancelReason": reason, "cancelSequence": 2});
+        let abort_reason = attempt_abort_reason(&job);
+        assert_eq!(abort_reason, reason);
+        assert!(
+            abort_reason.starts_with(
+                "cancelled (coordinator_cancel) by conversation=conv-a turn=turn-1 tool=cancel_project_work"
+            ),
+            "got {abort_reason}"
+        );
+        let lookup = crate::engine::abort::abort_cause(&abort_reason);
+        assert_eq!(
+            lookup.cause.initiator,
+            crate::engine::abort::AbortInitiator::Person
+        );
+        assert!(!lookup.unregistered, "got {abort_reason}");
+    }
+
+    /// A legacy row keeps its prose, and an unstamped cancellation keeps the
+    /// pre-existing `attempt_stopped_by_user` fallback.
+    #[test]
+    fn a_legacy_prose_reason_is_passed_through_and_an_unstamped_one_falls_back() {
+        let legacy = "cancelled — the stop that is in effect";
+        assert_eq!(
+            attempt_abort_reason(&json!({"cancelReason": legacy})),
+            legacy
+        );
+        for job in [
+            json!({}),
+            json!({"cancelReason": ""}),
+            json!({"cancelReason": null}),
+        ] {
+            assert_eq!(attempt_abort_reason(&job), "attempt_stopped_by_user");
         }
     }
 }

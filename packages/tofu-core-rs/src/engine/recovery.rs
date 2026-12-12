@@ -17,6 +17,19 @@
 //! (`retire_dead_source_attempt`, `open_accepted_successor`,
 //! `verify_and_adopt_checkpoint`) talks exclusively through
 //! `tofu_storage_client::StorageV2Client` via `engine::storage_v2`.
+//!
+//! # A mutating call a restart cut
+//!
+//! An Attempt killed inside a mutating handler leaves its `tool_effect` at
+//! `entered`: the handler's outcome is unknown, not failed. When the source's
+//! durable interruption record names a restart (`server_restart`,
+//! `planned_restart`) and the call carries its own durable identity (`tool_effect`
+//! call/operation id plus the `tool_start` arguments),
+//! [`attribute_interrupted_effects`] settles it `unknown` under that named cause
+//! and the committed prefix continues on the successor. A person's Stop, an
+//! unregistered reason, or a call with no durable identity still refuses
+//! adoption ([`RecoveryRefusalCode::UncertainToolEffect`]): there nothing names
+//! the interruption and the outcome really is traceless.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;

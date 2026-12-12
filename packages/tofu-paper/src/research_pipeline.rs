@@ -896,23 +896,27 @@ fn value_as_py_str(v: Option<&Value>) -> String {
 pub fn judge_system_prompt(lang: &str) -> String {
     let zh = lang.starts_with("zh");
     if zh {
-        let head = "你是一位严格的审稿人,正在判定一个研究 idea 是否真正新颖,还是「A+B 缝合」。\n\
-**新颖性只能相对下面【检索到的近邻集合】判定,不许用 idea 自报的 prior_art 糊弄。**\n\
-尤其要对比 idea 的 core_mechanism 与近邻里【最接近的那一篇】:差异是\n\
-**机理级(mechanism-level,新的原理/机制)还是参数级(parameter-level,换数据集/\n\
-换 backbone/两个已有模块拼接)**?parameter-level 增量的 novelty 轴最高只能给 2。\n";
-        let axes =
-            "四轴打分(1-5 整数):novelty(相对检索近邻的新颖度)、falsifiability(预测可否证伪)、\
-mechanism_depth(是否解释了为什么而非只描述做什么)、value(若成立是否真解决 linked gap)。";
+        let head = "你是一位 CCF-A 顶会（NeurIPS/ICML/ICLR/CVPR/ACL）资深领域主席兼先验查新检察官，正在严格判定一个研究 idea 是否具备主会 Oral/Spotlight 级机理创新，还是「A+B 缝合 / 换场景 / 阈值外挂 / 参数级增量」。\n\
+**铁律：新颖性只能相对下面【检索到的近邻集合（含对抗检索与方法摘录）】判定，绝不允许被 idea 自报的 prior_art 或华丽术语糊弄。**\n\
+请逐项核查：\n\
+1. 对比 idea 的 core_mechanism / new_invariant 与最接近近邻的方法摘录：差异是**机理级 (mechanism-level：打破了整个领域共享的隐含假设，或建立了新的形式化不变量/算法机理)**，还是**参数级 (parameter-level：换数据集、换 backbone、两个已有模块拼接、加启发式损失/门控/阈值检测)**？凡属 parameter-level、A+B 拼接、或与近邻高重合未给出机理隔离的候选，novelty 轴最高只能给 2。\n\
+2. 核查 formal_claim（理论/数学命题是否非平凡且可推导）与 distinguishing_ablation（是否设计了能正面推翻该机制的对照消融）。\n\
+3. 若下方给出了【确定性重合度预警】，必须逐条回应其与最接近论文的实质差异。\n";
+        let axes = "四轴打分(1-5 整数，严格拉开差距，5 分仅授予可冲顶会 Oral 的突破性机理)：\
+novelty(相对检索近邻的机理新颖度)、falsifiability(预测与对照消融是否锋利可证伪)、\
+mechanism_depth(是否给出严格因果/形式化机理而非步骤罗列)、value(若成立是否根本解决 linked gap 并产生高引用影响)。";
         let fmt = "只返回一个 JSON:{\"mechanism_delta\":\"mechanism-level|parameter-level\",\
 \"closest_neighbor\":\"arxiv_id\",\"scores\":{\"novelty\":n,\"falsifiability\":n,\
 \"mechanism_depth\":n,\"value\":n},\"justifications\":{轴:一句话},\"verdict\":\"一句话\"}";
         format!("{head}\n{axes}\n\n{fmt}")
     } else {
-        let head = "You are a strict reviewer judging whether a research idea is genuinely novel or an \"A+B stitch\".\n\
-**Judge novelty ONLY against the RETRIEVED NEIGHBORS below — do NOT let the idea's self-reported prior_art off the hook.**\n\
-Compare the idea's core_mechanism against the CLOSEST retrieved paper: is the delta **mechanism-level (a new principle/mechanism) or parameter-level (new dataset / new backbone / two existing modules glued together)**? A parameter-level delta caps the novelty axis at 2.\n";
-        let axes = "Score four axes (integers 1-5): novelty (vs retrieved neighbors), falsifiability, mechanism_depth (explains WHY not just WHAT), value (does it truly solve the linked gap).";
+        let head = "You are a CCF-A (NeurIPS/ICML/ICLR/CVPR/ACL) Senior Area Chair and adversarial prior-art prosecutor judging whether a research idea has genuine Oral/Spotlight-level mechanism novelty or is an \"A+B stitch\", domain swap, threshold wrapper, or incremental tweak.\n\
+**Iron rule: judge novelty ONLY against the RETRIEVED NEIGHBORS below (including adversarial hits and method excerpts) — do NOT let self-reported prior_art or buzzwords off the hook.**\n\
+Audit rigorously:\n\
+1. Compare the idea's core_mechanism and new_invariant against the CLOSEST neighbor's method excerpt: is the delta **mechanism-level (overturns a field-wide shared assumption or establishes a new formal invariant / algorithmic principle)** or **parameter-level (new dataset/backbone, two existing modules glued together, heuristic loss/gating/detector wrapper)**? Any parameter-level delta or A+B stitch CAPS the novelty axis at 2.\n\
+2. Audit formal_claim (non-trivial mathematical/algorithmic guarantee or insight) and distinguishing_ablation (whether the control directly falsifies the claimed mechanism).\n\
+3. If DETERMINISTIC OVERLAP WARNINGS appear below, explicitly verify whether the mechanism truly differs from those flagged papers.\n";
+        let axes = "Score four axes (integers 1-5; reserve 5 for Oral-grade breakthroughs): novelty (mechanism novelty vs retrieved neighbors), falsifiability (sharp testable prediction & distinguishing ablation), mechanism_depth (rigorous causal/formal WHY, not just WHAT), value (fundamentally resolves linked gap with broad CCF-A impact).";
         let fmt = "Return ONLY one JSON: {\"mechanism_delta\":\"mechanism-level|parameter-level\",\"closest_neighbor\":\"arxiv_id\",\"scores\":{\"novelty\":n,\"falsifiability\":n,\"mechanism_depth\":n,\"value\":n},\"justifications\":{axis:one-line},\"verdict\":\"one-line\"}";
         format!("{head}\n{axes}\n\n{fmt}")
     }
@@ -934,12 +938,51 @@ pub fn judge_evidence_prompt(idea: &Value, prior_set: &Value, gap: Option<&Value
                     .get("method_excerpt")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if method.trim().is_empty() {
-                    neigh_lines.push(format!("- arXiv:{aid}  {title}\n    {summary}"));
+                let limitations = m
+                    .get("limitations_excerpt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let venue = m.get("venue").and_then(Value::as_str).unwrap_or("");
+                let year = m
+                    .get("year")
+                    .and_then(Value::as_i64)
+                    .map(|y| y.to_string())
+                    .unwrap_or_default();
+                let cites = m.get("citation_count").and_then(Value::as_i64);
+                let mut meta_parts = Vec::new();
+                if !venue.trim().is_empty() {
+                    meta_parts.push(venue.trim().to_string());
+                }
+                if !year.is_empty() {
+                    meta_parts.push(year);
+                }
+                if let Some(c) = cites {
+                    if c > 0 {
+                        meta_parts.push(format!("{c} cites"));
+                    }
+                }
+                let meta_tag = if meta_parts.is_empty() {
+                    String::new()
                 } else {
-                    neigh_lines.push(format!(
-                        "- arXiv:{aid}  {title}\n    abstract: {summary}\n    method excerpt: {method}"
-                    ));
+                    format!(" [{}]", meta_parts.join(", "))
+                };
+                let id_prefix = if aid.is_empty() {
+                    "prior".to_string()
+                } else {
+                    format!("arXiv:{aid}")
+                };
+                if method.trim().is_empty() && limitations.trim().is_empty() {
+                    neigh_lines.push(format!("- {id_prefix}{meta_tag}  {title}\n    {summary}"));
+                } else {
+                    let mut entry =
+                        format!("- {id_prefix}{meta_tag}  {title}\n    abstract: {summary}");
+                    if !method.trim().is_empty() {
+                        entry.push_str(&format!("\n    method excerpt: {method}"));
+                    }
+                    if !limitations.trim().is_empty() {
+                        entry.push_str(&format!("\n    limitations excerpt: {limitations}"));
+                    }
+                    neigh_lines.push(entry);
                 }
             }
         }
@@ -949,6 +992,26 @@ pub fn judge_evidence_prompt(idea: &Value, prior_set: &Value, gap: Option<&Value
     } else {
         neigh_lines.join("\n")
     };
+    let overlap_block = prior_set
+        .get("overlap_warnings")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .map(|arr| {
+            let lines: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|w| format!("- {w}"))
+                .collect();
+            if lines.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\n## DETERMINISTIC OVERLAP WARNINGS (audit carefully!)\n{}",
+                    lines.join("\n")
+                )
+            }
+        })
+        .unwrap_or_default();
     let gap_txt = match gap {
         Some(g) if !g.is_null() && g.as_object().map(|m| !m.is_empty()).unwrap_or(false) => {
             compact_gaps(&json!({"open_gaps": [g]}))
@@ -956,7 +1019,7 @@ pub fn judge_evidence_prompt(idea: &Value, prior_set: &Value, gap: Option<&Value
         _ => "(no linked gap)".to_string(),
     };
     let get_field = |k: &str| value_as_py_str(idea.as_object().and_then(|o| o.get(k)));
-    let idea_txt = format!(
+    let mut idea_txt = format!(
         "title: {}\nkind: {}\ncorpus_anchor_id: {}\ncorpus_delta: {}\nfailure_cause: {}\nnew_invariant: {}\nintervention_level: {}\ncore_mechanism: {}\nnovelty_claim: {}\nfalsifiable_prediction: {}\nwhy_not_AB: {}",
         get_field("title"),
         get_field("kind"),
@@ -970,8 +1033,23 @@ pub fn judge_evidence_prompt(idea: &Value, prior_set: &Value, gap: Option<&Value
         get_field("falsifiable_prediction"),
         get_field("why_not_AB"),
     );
+    for extra in [
+        "discovery_operator",
+        "shared_assumption_broken",
+        "formal_claim",
+        "distinguishing_ablation",
+    ] {
+        if let Some(s) = idea
+            .as_object()
+            .and_then(|o| o.get(extra))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            idea_txt.push_str(&format!("\n{extra}: {s}"));
+        }
+    }
     format!(
-        "## LINKED GAP\n{gap_txt}\n\n## RETRIEVED NEIGHBORS (the ONLY novelty basis)\n{neighbors}\n\n## IDEA\n{idea_txt}"
+        "## LINKED GAP\n{gap_txt}\n\n## RETRIEVED NEIGHBORS (the ONLY novelty basis)\n{neighbors}{overlap_block}\n\n## IDEA\n{idea_txt}"
     )
 }
 
@@ -1256,60 +1334,49 @@ pub fn ideate_system_prompt(lang: &str, n_ideas: i64) -> String {
     let zh = lang.starts_with("zh");
     if zh {
         format!(
-            "你是一位有品位的资深研究员,正在为一个方向提出 {n_ideas} 个**真正新颖**的研究 idea。\n\
-铁律:每个 idea 必须 `linked_gap_id` 指向给定 open_gaps 里的一个真实 id —— \
-**不许凭空发明问题**。core_mechanism 要讲清「为什么 work」的机理,不是操作步骤;\
-why_not_AB 要正面回答「为什么这不是两个已有件的拼接」;novelty_claim 有证据时引用具体 arxiv_id。\
-先做一轮静默淘汰：凡是可概括成「已有指标/监测器/损失/模块 + 新场景」的候选都替换掉。\
-方法类 idea 必须从 gap 的 failure_cause 出发，提出一个能主动改变系统因果动力学的\
-new_invariant；优先改变 representation/objective/architecture/algorithm/protocol，\
-不能只在失败后检测、切换阈值或包一层防御。若含反应式组件，必须说明它如何改变状态转移，\
-而不是只报警。多个 idea 要来自不同的因果机制族，不是同一指标的改写。\
+            "你是一位屡获 CCF-A 顶会 Best Paper / Oral 的资深首席研究员，正在为一个方向提出 {n_ideas} 个**具备突破性机理创新**的研究 idea。\n\
+铁律：每个 idea 必须 `linked_gap_id` 指向给定 open_gaps 里的一个真实 id —— \
+**不许凭空发明问题**。`core_mechanism` 必须讲清「为什么 work」的因果与形式化机理（而非操作步骤）；\
+`why_not_AB` 必须正面驳倒「这只是两个已有组件的拼接或换数据集」；`novelty_claim` 有证据时必须点名具体 arxiv_id。\n\
+请显式从以下 5 种正交突破算子中分散选题（避免同质化，每个候选标明 `discovery_operator`）：\n\
+1. `assumption_inversion`：识别全领域共享的隐含假设（参见下方的 Assumption Landscape），正面推翻它并展示被解锁的解空间。\n\
+2. `exact_invariant`：用严格数学/算法不变量、守恒律或闭式等价替换领域里的启发式近似，消除根本误差源。\n\
+3. `diagnostic_to_mechanism`：将实证中观测到的失败机理转化为改变状态转移的主动机制（representation/objective/architecture/algorithm/protocol），而非事后报警/阈值过滤。\n\
+4. `falsifiable_separation`：针对两个看似等价的主流范式，设计一个能证明二者根本分离（含可推导定理或清晰反例）的新机理。\n\
+5. `unifying_abstraction`：发现两个表面无关子领域的共享数学结构，用单一简洁原语统一并严格超越特化方法。\n\
+先做一轮静默淘汰：凡是可概括成「已有指标/监测器/损失/模块 + 新场景」或「A+B 拼接」的候选立即替换掉。\n\
 每个 idea 还必须从 linked gap 的 evidence 中选一个 `corpus_anchor_id`，并用 \
-`corpus_delta` 说明对该论文真实机制改了哪一处；库外近邻只能辅助查新，不能替代语料锚点。\
-字段值不要带 \"N/A\"/\"不适用\" 之类的占位前缀；某字段对该 idea 确实不适用时，\
-直接给空字符串 \"\"。\
-只返回 JSON:{{\"ideas\":[{{...}} × {n_ideas}]}},每个 idea 含 title/kind/linked_gap_id/\
-corpus_anchor_id/corpus_delta/failure_cause/new_invariant/intervention_level/\
-core_mechanism/novelty_claim/\
-prior_art/falsifiable_prediction/why_not_AB。\
-**kind 只能是 methodology 或 analysis 两个值之一**\
-(提出新方法/新机制写 methodology；做度量/实证分析写 analysis)，\
-可参考对应 open_gap 的 kind_hint。\
-另必须给 `retrieval_query`：3-8 个用于检索相似论文的**术语**（空格分隔，\
-不要标点/星号/整句）—— 它会被直接送进论文搜索 API，整段描述会使检索失效。"
+`corpus_delta` 说明对该论文真实机制改了哪一处；库外近邻只能辅助查新，不能替代语料锚点。\n\
+字段值不要带 \"N/A\"/\"不适用\" 之类的占位前缀；某字段对该 idea 确实不适用时，直接给空字符串 \"\"。\n\
+只返回 JSON:{{\"ideas\":[{{...}} × {n_ideas}]}}，每个 idea 必须包含：\
+title / kind / linked_gap_id / corpus_anchor_id / corpus_delta / failure_cause / new_invariant / \
+intervention_level / core_mechanism / novelty_claim / prior_art / falsifiable_prediction / why_not_AB / retrieval_query，\
+并强烈建议补充：discovery_operator（五选一）/ shared_assumption_broken / formal_claim（可检验的数学或算法命题与条件）/ \
+distinguishing_ablation（将本机理与最接近基线清晰剥离的对照实验）/ adversarial_queries（2-3 条专门用来「试图证伪本 idea 新颖性」的英文检索词串）。\n\
+**kind 只能是 methodology 或 analysis 两个值之一**（提出新方法/新机制写 methodology；做度量/实证分析写 analysis），可参考对应 open_gap 的 kind_hint。\n\
+`retrieval_query` 必须是 3-8 个英文检索**术语**（空格分隔，不要标点/星号/整句）。"
         )
     } else {
         format!(
-            "You are a tasteful senior researcher proposing {n_ideas} GENUINELY NOVEL ideas for a direction.\n\
-Iron rule: every idea MUST set linked_gap_id to a real id from the given open_gaps \
-— do NOT invent your own problem. core_mechanism must explain WHY it works (a \
-mechanism, not steps); why_not_AB must directly answer why this is not two existing \
-pieces glued; novelty_claim should cite a concrete arxiv_id where evidence supports it. \
-First run a silent rejection pass: replace any candidate that can be summarized as \
-\"an existing metric, monitor, loss, or module applied to a new setting\". A methodology \
-idea must start from the gap's failure_cause and introduce a new_invariant that \
-proactively changes the system's causal dynamics. Prefer interventions at the \
-representation, objective, architecture, algorithm, or protocol level; a detector, \
-threshold switch, or defensive wrapper is insufficient unless you explain how it \
-changes the state transition rather than merely raising an alarm. Ideas must span \
-different causal mechanism families, not paraphrases of one diagnostic signal. \
-Every idea must also choose a `corpus_anchor_id` from its linked gap's evidence \
-and use `corpus_delta` to state exactly what changes in that paper's actual \
-mechanism. External neighbours help novelty checking but cannot replace this \
-in-corpus mechanism anchor. Never prefix a field value with \"N/A\" or a similar \
-placeholder; if a field genuinely does not apply to an idea, return an empty \
-string \"\". \
-Return ONLY JSON: {{\"ideas\":[{{...}} × {n_ideas}]}}, each idea with title/kind/\
-linked_gap_id/corpus_anchor_id/corpus_delta/failure_cause/new_invariant/\
-intervention_level/core_mechanism/\
-novelty_claim/prior_art/falsifiable_prediction/why_not_AB. \
-**kind MUST be exactly one of: methodology | analysis** \
-(a new method/mechanism is \"methodology\"; a measurement or empirical study is \
-\"analysis\") — follow the linked open_gap's kind_hint when unsure. \
-Also give `retrieval_query`: 3-8 space-separated TERMS for finding similar \
-papers (no punctuation, no asterisks, no full sentences) — it goes straight \
-into a paper-search API, and a prose paragraph makes the search useless."
+            "You are a CCF-A Best-Paper / Oral-winning principal investigator proposing {n_ideas} GENUINELY BREAKTHROUGH ideas for a direction.\n\
+Iron rule: every idea MUST set `linked_gap_id` to a real id from the given open_gaps — do NOT invent your own problem. `core_mechanism` must explain WHY it works causally/formally (not a recipe); `why_not_AB` must refute why this is not two existing pieces glued together or a domain swap; `novelty_claim` must cite concrete arxiv_id anchors where supported.\n\
+Spread candidates across these 5 orthogonal breakthrough operators (tag each with `discovery_operator`):\n\
+1. `assumption_inversion`: identify a field-wide tacit assumption (see the Assumption Landscape below), invert it, and expose the previously unreachable regime.\n\
+2. `exact_invariant`: replace a ubiquitous heuristic/approximation with a provable mathematical or algorithmic invariant that eliminates the root error mode.\n\
+3. `diagnostic_to_mechanism`: turn a documented empirical failure cause into a proactive state-transition intervention (representation/objective/architecture/algorithm/protocol), NOT a post-hoc detector or threshold wrapper.\n\
+4. `falsifiable_separation`: prove or demonstrate a sharp structural separation between two mechanisms previously treated as interchangeable.\n\
+5. `unifying_abstraction`: uncover a shared mathematical structure across two disconnected lines of work and unify them with a strictly stronger single primitive.\n\
+First run a silent rejection pass: immediately replace any candidate that can be summarized as \"an existing metric, monitor, loss, or module applied to a new setting\" or an \"A+B stitch\".\n\
+Every idea must choose a `corpus_anchor_id` from its linked gap's evidence and use `corpus_delta` to state exactly what changes in that paper's actual mechanism. Never prefix a field value with \"N/A\" or a placeholder; if a field genuinely does not apply, return \"\".\n\
+Return ONLY JSON: {{\"ideas\":[{{...}} × {n_ideas}]}}, each idea containing: \
+title / kind / linked_gap_id / corpus_anchor_id / corpus_delta / failure_cause / new_invariant / \
+intervention_level / core_mechanism / novelty_claim / prior_art / falsifiable_prediction / why_not_AB / retrieval_query, \
+plus strongly recommended breakthrough fields: discovery_operator (one of the 5 above) / shared_assumption_broken / \
+formal_claim (a crisp falsifiable mathematical or algorithmic proposition with assumptions) / \
+distinguishing_ablation (the exact control isolating this mechanism from its closest baseline) / \
+adversarial_queries (2-3 terse keyword strings designed specifically to TRY TO KILL this idea's novelty against prior art).\n\
+**kind MUST be exactly one of: methodology | analysis** (follow the linked open_gap's kind_hint when unsure).\n\
+`retrieval_query` MUST be 3-8 space-separated TERMS (no punctuation, no asterisks, no full sentences)."
         )
     }
 }
@@ -1892,18 +1959,9 @@ pub fn plan_novelty_retrieval_ladder(payload: &Value) -> PaperResult<Value> {
     }))
 }
 
-/// Extract a bounded method-section excerpt from parsed paper text so novelty
-/// judging compares mechanisms, not only abstracts. Prefers the first short
-/// heading line mentioning method/approach/algorithm/proposal; falls back to
-/// the head of the text (abstract + introduction region).
-pub fn method_excerpt(text: &str, max_chars: usize) -> String {
-    let markers = [
-        "method",
-        "approach",
-        "algorithm",
-        "proposed",
-        "architecture",
-    ];
+/// Extract a bounded section excerpt from parsed paper text by locating the first
+/// heading-like line matching any of `markers`. Returns `None` if no heading matches.
+fn heading_section_excerpt(text: &str, markers: &[&str], max_chars: usize) -> Option<String> {
     let mut offset = 0usize;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
@@ -1913,11 +1971,68 @@ pub fn method_excerpt(text: &str, max_chars: usize) -> String {
             && markers.iter().any(|marker| lowered.contains(marker))
             && trimmed.chars().filter(|c| c.is_alphabetic()).count() >= 3;
         if is_heading {
-            return slice_chars(&text[offset..], 0, max_chars);
+            return Some(slice_chars(&text[offset..], 0, max_chars));
         }
         offset += line.len();
     }
-    slice_chars(text, 0, max_chars)
+    None
+}
+
+/// Extract a bounded method-section excerpt from parsed paper text so novelty
+/// judging compares mechanisms, not only abstracts. Prefers the first short
+/// heading line mentioning method/approach/algorithm/proposal; falls back to
+/// the head of the text (abstract + introduction region).
+pub fn method_excerpt(text: &str, max_chars: usize) -> String {
+    const MARKERS: &[&str] = &[
+        "method",
+        "approach",
+        "algorithm",
+        "proposed",
+        "architecture",
+        "framework",
+        "formulation",
+    ];
+    heading_section_excerpt(text, MARKERS, max_chars)
+        .unwrap_or_else(|| slice_chars(text, 0, max_chars))
+}
+
+/// Extract a bounded experiments/evaluation section excerpt from parsed paper text
+/// so survey synthesis sees real benchmarks, baselines, and quantitative findings.
+pub fn experiments_excerpt(text: &str, max_chars: usize) -> String {
+    const MARKERS: &[&str] = &[
+        "experiment",
+        "evaluation",
+        "empirical",
+        "results",
+        "benchmark",
+        "ablation",
+    ];
+    heading_section_excerpt(text, MARKERS, max_chars).unwrap_or_default()
+}
+
+/// Extract a bounded limitations/discussion/conclusion excerpt from parsed paper
+/// text so survey gap mining captures author-admitted failure regimes.
+pub fn limitations_excerpt(text: &str, max_chars: usize) -> String {
+    const MARKERS: &[&str] = &[
+        "limitation",
+        "discussion",
+        "failure",
+        "broader impact",
+        "conclusion",
+    ];
+    heading_section_excerpt(text, MARKERS, max_chars).unwrap_or_default()
+}
+
+/// Extract a compact multi-section digest (abstract/intro, method, experiments,
+/// limitations) from the full parsed PDF so deep field understanding is never
+/// trapped inside only the first 6,000 characters.
+pub fn extract_structured_paper_digest(text: &str, section_chars: usize) -> Value {
+    json!({
+        "abstract_intro": slice_chars(text, 0, section_chars),
+        "method": method_excerpt(text, section_chars),
+        "experiments": experiments_excerpt(text, section_chars),
+        "limitations": limitations_excerpt(text, section_chars),
+    })
 }
 
 /// Op: `finalize_novelty_prior_set`

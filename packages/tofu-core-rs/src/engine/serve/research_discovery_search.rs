@@ -6,12 +6,11 @@
 
 use super::*;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::io::Read;
 use tofu_contracts::research_discovery::RUNS;
 use tofu_contracts::research_discovery_birth::{self as birth, BirthRequest, PLAN};
 use tofu_research::research::discovery_lit::{
-    max_citation_calls, query_families, DiscoveryCorpusState,
+    max_citation_calls, openalex_record, query_families, DiscoveryCorpusState,
 };
 
 use super::research_ideate::{arxiv_search, http_get_json, percent_encode};
@@ -139,6 +138,21 @@ fn run(
             }
         }
         statuses.push(json!({"family":family_name,"source":"semantic_scholar","ok":!s2_hits.is_empty(),"hits":s2_hits.len()}));
+        // OpenAlex rounds (reliable citation counts, CCF-A venues, landmark + frontier coverage).
+        let oa_hits = openalex_search(&query, SEARCH_LIMIT_PER_QUERY, family_name == "direct");
+        for paper in &oa_hits {
+            let (key, is_new) = state.accept(
+                paper,
+                &json!({"depth":0,"family":family_name,"source":"openalex"}),
+            );
+            if key.is_some() {
+                hits += 1;
+            }
+            if is_new {
+                added += 1;
+            }
+        }
+        statuses.push(json!({"family":family_name,"source":"openalex","ok":!oa_hits.is_empty(),"hits":oa_hits.len()}));
         rounds.push(json!({"family":family_name,"query":query,"hits":hits,"new_papers":added}));
     }
 
@@ -167,36 +181,48 @@ fn run(
         let graph = http_get_json(&format!(
             "https://api.semanticscholar.org/graph/v1/paper/{s2_ref}?fields=title,abstract,externalIds,citationCount,year,venue,references.title,references.abstract,references.externalIds,citations.title,citations.abstract,citations.externalIds"
         ));
-        let Some(graph) = graph else {
-            statuses.push(json!({"graph_from":core_pid,"ok":false}));
-            continue;
-        };
-        let depth = core["depth"].as_i64().unwrap_or(0) + 1;
-        for (relation, rows) in [
-            ("references", &graph["references"]),
-            ("citations", &graph["citations"]),
-        ] {
-            let Some(rows) = rows.as_array() else {
-                continue;
-            };
-            for row in rows {
-                let hit = json!({
-                    "arxiv_id":row["externalIds"]["ArXiv"],
-                    "semantic_scholar_id":row["paperId"],
-                    "doi":row["externalIds"]["DOI"],
-                    "title":row["title"],"abstract":row["abstract"],
-                    "citation_count":row["citationCount"],"year":row["year"],"venue":row["venue"]
-                });
+        if let Some(graph) = graph {
+            let depth = core["depth"].as_i64().unwrap_or(0) + 1;
+            for (relation, rows) in [
+                ("references", &graph["references"]),
+                ("citations", &graph["citations"]),
+            ] {
+                let Some(rows) = rows.as_array() else {
+                    continue;
+                };
+                for row in rows {
+                    let hit = json!({
+                        "arxiv_id":row["externalIds"]["ArXiv"],
+                        "semantic_scholar_id":row["paperId"],
+                        "doi":row["externalIds"]["DOI"],
+                        "title":row["title"],"abstract":row["abstract"],
+                        "citation_count":row["citationCount"],"year":row["year"],"venue":row["venue"]
+                    });
+                    let (key, _) = state.accept(
+                        &hit,
+                        &json!({"depth":depth,"parent_id":core_pid,"source":"citation_graph"}),
+                    );
+                    if let Some(key) = key {
+                        state.add_citation_edge(&core_pid, &key, relation);
+                    }
+                }
+            }
+            statuses.push(json!({"graph_from":core_pid,"source":"semantic_scholar","ok":true}));
+        } else if let Some(oa_neighbors) = openalex_citation_neighbors(&core) {
+            let depth = core["depth"].as_i64().unwrap_or(0) + 1;
+            for (relation, hit) in oa_neighbors {
                 let (key, _) = state.accept(
                     &hit,
-                    &json!({"depth":depth,"parent_id":core_pid,"source":"citation_graph"}),
+                    &json!({"depth":depth,"parent_id":core_pid,"source":"openalex_citation_graph"}),
                 );
                 if let Some(key) = key {
                     state.add_citation_edge(&core_pid, &key, relation);
                 }
             }
+            statuses.push(json!({"graph_from":core_pid,"source":"openalex","ok":true}));
+        } else {
+            statuses.push(json!({"graph_from":core_pid,"ok":false}));
         }
-        statuses.push(json!({"graph_from":core_pid,"ok":true}));
     }
 
     let stop_reason = if state.count() >= target {
@@ -205,33 +231,15 @@ fn run(
         "rounds_exhausted"
     };
     let finalized = state.finalize(rounds, statuses, graph_calls, true, stop_reason);
-    let papers = finalized["papers"]
+    let _papers = finalized["papers"]
         .as_array()
-        .cloned()
         .ok_or("research_search_unverified_discovery")?;
 
-    // Selection: explicit seeds first (union), then relevance-ranked
-    // discovered papers with arXiv identities (parseable corpus).
-    let mut selected: Vec<Value> = Vec::new();
-    let mut chosen: HashSet<String> = HashSet::new();
-    for seed in &request.seed_arxiv_ids {
-        if chosen.insert(seed.clone()) {
-            selected.push(json!({"arxiv_id":seed,"title":""}));
-        }
-    }
-    for paper in &papers {
-        if selected.len() >= target {
-            break;
-        }
-        let aid = paper["arxiv_id"].as_str().unwrap_or("").to_string();
-        if aid.is_empty() || !chosen.insert(aid.clone()) {
-            continue;
-        }
-        selected.push(json!({
-            "arxiv_id":aid,
-            "title":paper["title"].as_str().unwrap_or("")
-        }));
-    }
+    // Selection: explicit seeds first, then balanced field-mastery corpus combining
+    // seminal high-citation CCF-A landmarks, cutting-edge recent frontier SOTA,
+    // and top relevance matches (arXiv-ingestible papers).
+    let current_year = 2026_i64;
+    let selected = state.select_balanced_corpus(&request.seed_arxiv_ids, target, current_year);
 
     // Ingest: fetch + parse every selected paper into the library.
     let mut ingested: Vec<String> = Vec::new();
@@ -296,6 +304,84 @@ fn semantic_scholar_search(query: &str, limit: usize) -> Vec<Value> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub(super) fn openalex_search(query: &str, limit: usize, include_landmarks: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    let per_page = limit.min(25);
+    let encoded = percent_encode(query);
+    let mut urls = vec![format!(
+        "https://api.openalex.org/works?search={encoded}&per-page={per_page}"
+    )];
+    if include_landmarks {
+        urls.push(format!(
+            "https://api.openalex.org/works?search={encoded}&sort=cited_by_count:desc&per-page={per_page}"
+        ));
+        urls.push(format!(
+            "https://api.openalex.org/works?search={encoded}&filter=publication_year:2025-2026&sort=cited_by_count:desc&per-page={per_page}"
+        ));
+    }
+    for url in urls {
+        let Some(response) = http_get_json(&url) else {
+            continue;
+        };
+        if let Some(rows) = response["results"].as_array() {
+            for row in rows {
+                let rec = openalex_record(row);
+                let has_id = !rec["arxiv_id"].as_str().unwrap_or("").is_empty()
+                    || !rec["doi"].as_str().unwrap_or("").is_empty();
+                if has_id {
+                    out.push(rec);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn openalex_citation_neighbors(core: &Value) -> Option<Vec<(&'static str, Value)>> {
+    let aid = core["arxiv_id"].as_str().unwrap_or("");
+    let doi = core["doi"].as_str().unwrap_or("");
+    let lookup_url = if !aid.is_empty() {
+        format!("https://api.openalex.org/works/https://doi.org/10.48550/arXiv.{aid}")
+    } else if !doi.is_empty() {
+        format!("https://api.openalex.org/works/https://doi.org/{doi}")
+    } else {
+        return None;
+    };
+    let work = http_get_json(&lookup_url)?;
+    let oa_id = work["id"].as_str()?.rsplit('/').next()?;
+    let mut out = Vec::new();
+    if let Some(citing) = http_get_json(&format!(
+        "https://api.openalex.org/works?filter=cites:{oa_id}&sort=cited_by_count:desc&per-page=15"
+    )) {
+        if let Some(rows) = citing["results"].as_array() {
+            for row in rows {
+                out.push(("citations", openalex_record(row)));
+            }
+        }
+    }
+    if let Some(refs) = work["referenced_works"].as_array() {
+        let ref_ids: Vec<&str> = refs
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|u| u.rsplit('/').next())
+            .take(15)
+            .collect();
+        if !ref_ids.is_empty() {
+            let filter = ref_ids.join("|");
+            if let Some(ref_resp) = http_get_json(&format!(
+                "https://api.openalex.org/works?filter=openalex:{filter}&per-page=15"
+            )) {
+                if let Some(rows) = ref_resp["results"].as_array() {
+                    for row in rows {
+                        out.push(("references", openalex_record(row)));
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 fn ingest_paper(

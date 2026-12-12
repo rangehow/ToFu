@@ -13,12 +13,22 @@ research artifacts and the existing Research Foundry workspace, not a new store.
 The five stages run as resident jobs owned by `tofu-engine`
 (`packages/tofu-core-rs/src/engine/serve/`), dispatched from the front-host
 research resume endpoint: autonomous discovery search
-(`research-discovery-search`, keyword rounds + citation-graph expansion into
-the paper library, seeds committed through `research-discovery-seeds/v1`),
-zero-model harvest, survey map/reduce/synthesis, ideation
-(`research-ideate`, generation + per-candidate novelty judging continuing the
-survey budget journal; finalize materializes the survey stage, writes the
-ideate stage and freezes `evaluation_plan_v1`), evaluation, and publication.
+(`research-discovery-search`, combining arXiv + Semantic Scholar + OpenAlex
+relevance, high-citation CCF-A landmarks, and 2025–2026 frontier rounds plus
+citation-graph expansion with OpenAlex fallback and balanced field-mastery
+selection via `DiscoveryCorpusState::select_balanced_corpus`, seeds committed
+through `research-discovery-seeds/v1`), zero-model harvest, deep section-aware
+survey map/reduce/synthesis (`research_survey_map.rs`, attaching full-paper
+Method/Experiments/Limitations digests alongside verified span-anchored
+`evidence_cards` and field-wide shared-assumption extraction via
+`tofu-paper::novelty_engine::extract_assumption_landscape`), breakthrough
+ideation (`research-ideate`, 5 orthogonal discovery operators grounded in the
+assumption landscape + adversarial multi-source prior-art retrieval across
+arXiv/Semantic Scholar/OpenAlex + deterministic lexical overlap warnings via
+`novelty_engine::structural_novelty_gate` + mechanism-level prosecutor judging
+continuing the survey budget journal; finalize materializes the survey stage,
+writes the ideate stage and freezes `evaluation_plan_v1`), evaluation, and
+publication.
 Cross-run accepted-idea fingerprints (`research.ideas.v1`, pure logic in
 `tofu-research::research::portfolio`) deduplicate mechanisms before judging
 spends budget. Agents orchestrate Foundry drafts through the

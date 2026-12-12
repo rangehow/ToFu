@@ -11,7 +11,8 @@ use tofu_contracts::research_survey_map::{
     self as map, Command, Intent, Phase, Settlement, State, Transition,
 };
 use tofu_paper::research_pipeline::{
-    survey_working_set, PAPER_FANIN_MAX_TEXT_CHARS, PAPER_SURVEY_CONTEXT_CHARS,
+    experiments_excerpt, limitations_excerpt, method_excerpt, survey_working_set,
+    PAPER_FANIN_MAX_TEXT_CHARS, PAPER_SURVEY_CONTEXT_CHARS,
 };
 use tofu_research::json_util::{decode_strict_json, StrictJsonOptions};
 use tofu_research::research::survey;
@@ -389,9 +390,25 @@ fn prepare_map(
         .as_array()
         .ok_or("research_survey_unverified_harvest")?;
     let mut prepared = Vec::with_capacity(pins.len());
+    let mut section_digests = serde_json::Map::new();
     for pin in pins {
         current_claim()?;
         let source = frozen_survey_source(ctx, pin)?;
+        if let (Some(aid), Some(full_text)) =
+            (source["arxiv_id"].as_str(), source["content"].as_str())
+        {
+            if full_text.chars().count() > PAPER_FANIN_MAX_TEXT_CHARS {
+                let meth = method_excerpt(full_text, 450);
+                let exps = experiments_excerpt(full_text, 350);
+                let lims = limitations_excerpt(full_text, 300);
+                if !meth.is_empty() || !exps.is_empty() || !lims.is_empty() {
+                    section_digests.insert(
+                        aid.to_string(),
+                        json!({"method": meth, "experiments": exps, "limitations": lims}),
+                    );
+                }
+            }
+        }
         prepared.extend(survey_working_set(&[source], &request.direction));
     }
     if prepared.len() != request.seed_arxiv_ids.len() {
@@ -409,13 +426,25 @@ fn prepare_map(
         .map(|paper| paper["arxiv_id"].as_str().map(str::to_owned))
         .collect::<Option<Vec<_>>>()
         .ok_or("research_survey_unverified_map")?;
+    let batch_digests: serde_json::Map<String, Value> = paper_ids
+        .iter()
+        .filter_map(|id| {
+            section_digests
+                .get(id)
+                .map(|digest| (id.clone(), digest.clone()))
+        })
+        .collect();
+    let mut payload = json!({
+        "direction":request.direction,"cards":batch["cards"],
+        "instruction":"Return summary (<=1600 chars), support, counterevidence (each <=1600 chars), and method_matrix rows. Every method_matrix row MUST include paper, method, core_mechanism, assumptions (the exact hidden assumptions the method relies on), evaluation_tasks (benchmarks & baselines), budget, and limitation (specific failure regime). Explicitly retain competing solutions, negative results, and counterevidence."
+    });
+    if !batch_digests.is_empty() {
+        payload["deep_section_excerpts"] = Value::Object(batch_digests);
+    }
     Ok(SurveyInput {
         paper_ids,
         evidence_sha256: format!("{:x}", Sha256::digest(sorted_bytes(batch["cards"].clone()))),
-        payload: json!({
-            "direction":request.direction,"cards":batch["cards"],
-            "instruction":"Return summary (<=1600 chars), support, counterevidence (each <=1600 chars), and method_matrix rows. Explicitly retain competing solutions and limitations."
-        }),
+        payload,
         reply: SurveyReply::Map {
             papers: papers.clone(),
         },
@@ -520,9 +549,12 @@ fn synthesis_payload(
     summaries: &[Value],
     matrix: &[Value],
 ) -> Value {
+    let assumption_landscape =
+        tofu_paper::novelty_engine::extract_assumption_landscape(&[], matrix);
     json!({
         "direction":request.direction,"lang":request.lang,"summaries":summaries,"method_matrix":matrix,
-        "instruction":"Return survey_md and gap_map (including an open_gaps array) for the inspected papers. Keep original paper IDs and contrary evidence. Gaps are provisional pending evidence verification."
+        "assumption_landscape":assumption_landscape,
+        "instruction":"Return survey_md (thematic taxonomy grouped by shared assumptions/mechanisms, not serial paper summaries) and gap_map (including clusters, method_matrix, and an open_gaps array where each gap has id, gap, why_open, failure_cause, scoped_claim, closest_work, counterevidence, falsifier, unknowns, kind_hint, and evidence paper IDs). Keep original paper IDs and contrary evidence; ground every gap in structural failure causes exposed by assumption_landscape."
     })
 }
 

@@ -267,23 +267,50 @@ pub(super) fn evaluate_and_record_boot_history(
     let prev_classification = restart_forensics::classify(
         &restart_forensics::ExitObservation::from_record(&prev_last_run),
     );
-    let prev_verdict = match &prev_classification {
-        Some(classification) => classification.verdict,
-        None => prev_last_run
-            .get("verdict")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
+    // A previous run that left only its boot placeholder recorded no verdict, so
+    // it must never be *read* as one:
+    //  * its process is still alive (planned-restart overlap: the old engine is
+    //    draining while this one boots) → it stays in flight, not a crash;
+    //  * its process is gone → this successor is the only witness left, so it
+    //    closes the record with the specific finding that no exit evidence
+    //    survived, instead of inheriting an "unclear" crash guess forever.
+    let prev_placeholder =
+        prev_classification.is_none() && restart_forensics::is_boot_placeholder(&prev_last_run);
+    let prev_still_alive = prev_placeholder
+        && prev_last_run
+            .get("pid")
+            .and_then(Value::as_u64)
+            .is_some_and(|pid| pid_is_live(pid as u32));
+    let prev_last_run = if prev_placeholder && !prev_still_alive {
+        restart_forensics::settle_vanished_run(&prev_last_run, now_unix_ms())
+    } else {
+        prev_last_run
+    };
+    let prev_verdict = if prev_placeholder && prev_still_alive {
+        "in_flight"
+    } else {
+        match &prev_classification {
+            Some(classification) => classification.verdict,
+            None => prev_last_run
+                .get("verdict")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        }
     };
     let prev_reason_owned;
-    let prev_reason = match &prev_classification {
-        Some(classification) => classification.reason.as_str(),
-        None => {
-            prev_reason_owned = prev_last_run
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            prev_reason_owned.as_str()
+    let prev_reason = if prev_placeholder && prev_still_alive {
+        "in_flight"
+    } else {
+        match &prev_classification {
+            Some(classification) => classification.reason.as_str(),
+            None => {
+                prev_reason_owned = prev_last_run
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                prev_reason_owned.as_str()
+            }
         }
     };
 
@@ -294,7 +321,11 @@ pub(super) fn evaluate_and_record_boot_history(
     }
     recent_starts.push(started_at_ms);
 
-    let restart_storm = prev_verdict != "clean" && recent_starts.len() >= RESTART_STORM_THRESHOLD;
+    // A predecessor that is still running has not crashed, so it never counts
+    // toward the crash-loop guard.
+    let restart_storm = prev_verdict != "clean"
+        && prev_verdict != "in_flight"
+        && recent_starts.len() >= RESTART_STORM_THRESHOLD;
     let previous_shutdown = json!({
         "verdict": prev_verdict,
         "reason": prev_reason,
@@ -312,12 +343,17 @@ pub(super) fn evaluate_and_record_boot_history(
         "lastRun": {
             "pid": pid,
             "startedAtMs": started_at_ms,
-            "verdict": "crash",
-            // Placeholder for a run that is still in flight; replaced by
-            // `record_exit_evidence` / `record_clean_shutdown_history` as soon as
-            // any observable exit evidence exists.
-            "reason": "unclear",
+            // This run has not ended, so it carries NO verdict and NO reason:
+            // `inFlight` + `placeholder` say exactly that, and nothing else.
+            // `verdict` / `reason` first appear once there is evidence about how
+            // the run ended (`record_exit_evidence` from the supervisor or the
+            // panic hook, `record_shutdown_intent` on a signal, the clean-shutdown
+            // record on a graceful exit, or `settle_vanished_run` when a
+            // successor finds this pid gone with no evidence at all). Stamping
+            // `"crash"` / `"unclear"` here made every healthy, serving engine
+            // read as a crash for its whole lifetime.
             "inFlight": true,
+            "placeholder": true,
         }
     });
     let _ = write_control_file_atomic(&path, &next_state);
@@ -443,6 +479,24 @@ fn random_hex(byte_len: usize) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// True while `pid` is a live process, used to tell a planned-restart overlap
+/// (the predecessor is still draining) from a run that vanished.
+///
+/// Only Linux publishes `/proc/{pid}`; elsewhere we cannot prove a process is
+/// gone and answer `true`, because leaving a record in flight is honest while
+/// stamping a verdict on a possibly-live engine is not.
+fn pid_is_live(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 pub fn read_proc_start_ticks(pid: u32) -> Option<u64> {
@@ -1418,6 +1472,144 @@ pub fn load_turn_history_messages(
 mod restart_guard_tests {
     use super::*;
 
+    fn history_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-restart-placeholder-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_run(dir: &Path, key: &str) -> Value {
+        let raw = fs::read_to_string(dir.join(RESTART_HISTORY_FILE)).unwrap();
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        value.get(key).cloned().unwrap_or(Value::Null)
+    }
+
+    /// A pid that is certainly gone: a child we spawned and reaped.
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn throwaway child");
+        let pid = child.id();
+        child.wait().expect("reap throwaway child");
+        pid
+    }
+
+    #[test]
+    fn a_live_run_is_never_recorded_as_a_crash() {
+        let dir = history_dir("live");
+        // The engine's own boot marker, written while that engine is alive and
+        // serving: it must not carry a verdict for a run that has not ended.
+        evaluate_and_record_boot_history(&dir, std::process::id(), 1_700_000_000_000);
+        let last = read_run(&dir, "lastRun");
+        assert_eq!(last["inFlight"], json!(true), "{last}");
+        assert_eq!(last["placeholder"], json!(true), "{last}");
+        assert!(
+            last.get("verdict").is_none(),
+            "a run that has not ended must not carry a verdict (reads as a crash): {last}"
+        );
+        assert!(
+            last.get("reason").is_none(),
+            "a run that has not ended must not carry a crash reason: {last}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_successor_settles_a_vanished_placeholder_without_inventing_a_crash_guess() {
+        let base = 1_700_000_000_000u64;
+
+        // 1. The previous run's process is gone and left no exit evidence: the
+        //    successor closes the record with a specific reason.
+        let dead_dir = history_dir("vanished");
+        let vanished = dead_pid();
+        fs::write(
+            dead_dir.join(RESTART_HISTORY_FILE),
+            serde_json::to_string(&json!({
+                "version": 1,
+                "recentStartMs": [base],
+                "lastRun": {
+                    "pid": vanished,
+                    "startedAtMs": base,
+                    "inFlight": true,
+                    "placeholder": true,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        evaluate_and_record_boot_history(&dead_dir, std::process::id(), base + 1_000);
+        let closed = read_run(&dead_dir, "previousRun");
+        assert_eq!(closed["pid"], json!(vanished), "{closed}");
+        assert_eq!(closed["verdict"], json!("crash"), "{closed}");
+        assert_eq!(closed["reason"], json!("vanished_no_exit_evidence"));
+        assert_ne!(closed["reason"], json!("unclear"));
+        assert_eq!(closed["observedBy"], json!("successor"));
+        assert!(closed["finishedAtMs"].is_u64(), "{closed}");
+        assert!(
+            closed.get("inFlight").is_none(),
+            "a settled run is not still in flight: {closed}"
+        );
+        let _ = fs::remove_dir_all(&dead_dir);
+
+        // 2. A planned-restart overlap: the previous engine is still alive and
+        //    draining, so its record stays in flight and is never called a crash.
+        let live_dir = history_dir("alive");
+        let alive = std::process::id();
+        fs::write(
+            live_dir.join(RESTART_HISTORY_FILE),
+            serde_json::to_string(&json!({
+                "version": 1,
+                "recentStartMs": [base],
+                "lastRun": {
+                    "pid": alive,
+                    "startedAtMs": base,
+                    "inFlight": true,
+                    "placeholder": true,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        evaluate_and_record_boot_history(&live_dir, 4_000_001, base + 1_000);
+        let still_running = read_run(&live_dir, "previousRun");
+        assert_eq!(still_running["inFlight"], json!(true), "{still_running}");
+        assert!(
+            still_running.get("verdict").is_none(),
+            "a still-running predecessor must not be given a verdict: {still_running}"
+        );
+        let _ = fs::remove_dir_all(&live_dir);
+    }
+
+    #[test]
+    fn a_settled_vanished_run_still_counts_toward_the_restart_storm_guard() {
+        // Closing a vanished placeholder must not blind the crash-loop guard.
+        let dir = history_dir("storm-closed");
+        let base = 1_700_000_000_000u64;
+        let boots = [dead_pid(), dead_pid(), dead_pid()];
+        for (index, pid) in boots.iter().enumerate() {
+            assert!(
+                evaluate_and_record_boot_history(&dir, *pid, base + 5_000 * index as u64).is_none(),
+                "boot {index} stays below the storm threshold"
+            );
+        }
+        let storm = evaluate_and_record_boot_history(&dir, dead_pid(), base + 15_000)
+            .expect("4th rapid boot after vanished runs must trip restart_storm");
+        assert_eq!(storm["guard"], json!("restart_storm"));
+        assert_eq!(
+            read_run(&dir, "previousRun")["reason"],
+            json!("vanished_no_exit_evidence")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn restart_history_detects_storm_and_manual_shutdown() {
         let dir = std::env::temp_dir().join(format!(
@@ -1428,22 +1620,25 @@ mod restart_guard_tests {
         fs::create_dir_all(&dir).unwrap();
 
         let base = 1_700_000_000_000u64;
+        // Distinct pids that are certainly gone: the storm guard must count a
+        // predecessor settled as vanished as a crash (never "still running").
+        let (boot_1, boot_2, boot_3, boot_4) = (dead_pid(), dead_pid(), dead_pid(), dead_pid());
         // Boots 1..3 after crash stay below the 4-boot storm threshold.
-        assert!(evaluate_and_record_boot_history(&dir, 101, base).is_none());
-        assert!(evaluate_and_record_boot_history(&dir, 102, base + 5_000).is_none());
-        assert!(evaluate_and_record_boot_history(&dir, 103, base + 10_000).is_none());
+        assert!(evaluate_and_record_boot_history(&dir, boot_1, base).is_none());
+        assert!(evaluate_and_record_boot_history(&dir, boot_2, base + 5_000).is_none());
+        assert!(evaluate_and_record_boot_history(&dir, boot_3, base + 10_000).is_none());
         // Boot 4 within 120s trips the restart_storm guard.
-        let storm = evaluate_and_record_boot_history(&dir, 104, base + 15_000)
+        let storm = evaluate_and_record_boot_history(&dir, boot_4, base + 15_000)
             .expect("4th rapid crash must trip restart_storm guard");
         assert_eq!(storm["guard"], "restart_storm");
 
         // A clean manual shutdown trips manual_shutdown on the next boot and
         // resets the crash counter so a subsequent normal boot resumes cleanly.
-        record_clean_shutdown_history(&dir, 104, base + 15_000, "manual");
-        let manual = evaluate_and_record_boot_history(&dir, 105, base + 20_000)
+        record_clean_shutdown_history(&dir, boot_4, base + 15_000, "manual");
+        let manual = evaluate_and_record_boot_history(&dir, dead_pid(), base + 20_000)
             .expect("clean manual stop must pause auto-resume");
         assert_eq!(manual["guard"], "manual_shutdown");
-        assert!(evaluate_and_record_boot_history(&dir, 106, base + 25_000).is_none());
+        assert!(evaluate_and_record_boot_history(&dir, dead_pid(), base + 25_000).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

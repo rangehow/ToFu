@@ -82,6 +82,46 @@ impl MqBootstrapSource {
             Self::Canonical => "canonical checkout, no integration checkout configured",
         }
     }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Configured => "configured-integration-checkout",
+            Self::Canonical => "canonical-checkout",
+        }
+    }
+
+    /// Only a configured integration checkout is a checkout the integration
+    /// service drives. Binding the canonical checkout is an honest degradation:
+    /// the intent is durable, but nothing merges it until a driver runs on that
+    /// checkout, so the checkpoint has to say so instead of reporting success
+    /// for a path that may never drain.
+    fn degraded(self) -> bool {
+        matches!(self, Self::Canonical)
+    }
+}
+
+/// What a checkpoint that created the queue document did, reported to the
+/// caller: the document state, which checkout it binds, and whether that
+/// binding is degraded.
+fn mq_bootstrap_report(
+    path: &Path,
+    checkout: &Path,
+    source: MqBootstrapSource,
+    existed: bool,
+) -> Value {
+    json!({
+        "document": path,
+        "state": if existed { "repaired" } else { "created" },
+        "targetCheckout": checkout,
+        "source": source.id(),
+        "degraded": source.degraded(),
+        "detail": match source {
+            MqBootstrapSource::Configured =>
+                "the queue is bound to the configured integration checkout",
+            MqBootstrapSource::Canonical =>
+                "the queue is bound to this repository's canonical checkout because no integration checkout is configured (TOFU_INTEGRATION_CHECKOUT/TOFU_INTEGRATION_CHECKOUTS); only a driver run on that checkout merges this intent, and a worktree of a clone the integration service does not serve is never merged at all",
+        },
+    })
 }
 
 /// The checkout that owns a queue document bootstrapped from `common`, with the
@@ -297,11 +337,14 @@ impl LandingQueue {
         let path = Path::new(common.as_ref()).join("tofu-merge-queue.json");
         let configured = mq_read_doc(&path.to_string_lossy())?;
         let target = field(&configured, "targetCheckout").to_owned();
+        let mut document = None;
         let queue = if target.is_empty() {
             // `mq_read_doc` serves an empty document for a missing file, so a
             // repository that was never bound to a queue and a document without
             // target metadata are the same state. Bootstrap it exactly as
-            // `open` does instead of reporting configuration that never existed.
+            // `open` does instead of reporting configuration that never existed,
+            // and report which checkout it bound so a degraded binding is never
+            // mistaken for a healthy queue.
             let (checkout, source) = mq_bootstrap_checkout(Path::new(common.as_ref()), &env)
                 .map_err(|detail| mq_bootstrap_err(&path, detail))?;
             eprintln!(
@@ -310,6 +353,7 @@ impl LandingQueue {
                 checkout.display(),
                 source.as_str()
             );
+            document = Some(mq_bootstrap_report(&path, &checkout, source, path.exists()));
             Self::open(&checkout, env)
                 .map_err(|error| mq_bootstrap_err(&path, mq_error_detail(error)))?
         } else {
@@ -343,7 +387,12 @@ impl LandingQueue {
         let branch = branch_ref
             .strip_prefix("refs/heads/")
             .expect("checked-out branch");
-        queue.submit_revision(branch, owner, user_id, Some((&writer, &source)))
+        let mut receipt =
+            queue.submit_revision(branch, owner, user_id, Some((&writer, &source)))?;
+        if let Some(document) = document {
+            receipt["queueDocument"] = document;
+        }
+        Ok(receipt)
     }
 
     fn checkpoint_branch(
@@ -964,6 +1013,15 @@ printf '{"commandId":"%s","disposition":"replayed"}\n' "$id"
         assert_eq!(doc["targetRef"], json!("refs/heads/main"));
         assert_eq!(doc["targetCheckout"], json!(main.to_str().unwrap()));
         assert!(!field(&doc, "targetCheckout").is_empty());
+        // Honest degradation: with no integration checkout configured the intent
+        // is bound to the developer's canonical checkout, and the caller is told
+        // that instead of being told it landed on a healthy queue.
+        let document = &receipt["queueDocument"];
+        assert_eq!(document["state"], json!("created"));
+        assert_eq!(document["source"], json!("canonical-checkout"));
+        assert_eq!(document["degraded"], json!(true));
+        assert_eq!(document["targetCheckout"], json!(main.to_str().unwrap()));
+        assert!(field(document, "detail").contains("no integration checkout is configured"));
     }
 
     #[test]
@@ -988,13 +1046,21 @@ printf '{"commandId":"%s","disposition":"replayed"}\n' "$id"
             integration.to_str().unwrap().into(),
         );
 
-        LandingQueue::checkpoint(&writer, "conversation", 1, configured)
+        let receipt = LandingQueue::checkpoint(&writer, "conversation", 1, configured)
             .expect("a configured integration checkout owns the bootstrapped document");
 
         let doc: Value = serde_json::from_slice(&fs::read(queue_document(&main)).unwrap()).unwrap();
         assert_eq!(doc["targetCheckout"], json!(integration.to_str().unwrap()));
         assert_eq!(doc["targetRef"], json!("refs/heads/integration"));
         assert_ne!(doc["targetCheckout"], json!(main.to_str().unwrap()));
+        // The configured binding is the non-degraded path: the service drives it.
+        let document = &receipt["queueDocument"];
+        assert_eq!(document["source"], json!("configured-integration-checkout"));
+        assert_eq!(document["degraded"], json!(false));
+        assert_eq!(
+            document["targetCheckout"],
+            json!(integration.to_str().unwrap())
+        );
     }
 
     #[test]

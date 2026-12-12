@@ -241,10 +241,17 @@ A repository that was never bound to a queue has no document at all. The first
 startup does, binding `targetRef` to the target branch and `targetCheckout` to
 the configured integration checkout (`TOFU_INTEGRATION_CHECKOUTS` /
 `TOFU_INTEGRATION_CHECKOUT`) when one belongs to that repository, otherwise to
-the repository's canonical checkout. The bootstrap names the checkout it bound
-and says which of the two it used, so the fallback is never silent: a canonical
-binding is the developer's own checkout, which `open_service` will not drive, so
-that queued intent is only merged by a driver run on it directly. A document
+the repository's canonical checkout.
+
+The fallback is a declared degradation, not a success: the checkpoint receipt
+carries `queueDocument` with `source` (`configured-integration-checkout` or
+`canonical-checkout`), `degraded`, and a `detail` naming the consequence, and
+the same line goes to stderr. A canonical binding is the developer's own
+checkout, which `open_service` will not drive, so the intent is merged only by a
+driver run on that checkout directly. The document belongs to the repository of
+the writer worktree, and a worker worktree may be a worktree of another clone of
+the project: a document created there is never read by the integration service
+of the checkout it was cloned from, so such an intent waits forever. A document
 that is present and bound is never rewritten. Only a bootstrap that genuinely
 cannot run (no checkout to bind, or a Git directory that refuses the write) is
 refused, and that refusal names the cause instead of reporting a missing

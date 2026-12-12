@@ -86,6 +86,7 @@ pub(crate) mod coordinator_binding;
 mod execute_job;
 mod resource_context;
 mod restart_forensics;
+mod self_image;
 mod signals_and_leases;
 
 use adapters::{
@@ -893,6 +894,24 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 "readyAt": ready_at_ms,
             }),
         );
+        // The image THIS process executes, measured from the kernel's link to
+        // its own inode (`sha256(/proc/self/exe)`) — the same measurement the
+        // server publishes as `/api/health.codeFingerprint.digest`. Both keys
+        // are set (or removed) unconditionally, so a manager-prepublished
+        // record can never leave behind a digest this process did not measure.
+        match self_image::executable_sha256() {
+            Some(digest) => {
+                record.insert(self_image::EXECUTABLE_SHA256_FIELD.into(), json!(digest));
+                record.insert(
+                    self_image::EXECUTABLE_MEASURED_BY_FIELD.into(),
+                    json!(self_image::EXECUTABLE_MEASURED_BY_SELF),
+                );
+            }
+            None => {
+                record.remove(self_image::EXECUTABLE_SHA256_FIELD);
+                record.remove(self_image::EXECUTABLE_MEASURED_BY_FIELD);
+            }
+        }
         record.insert("commandControl".into(), endpoint.to_json());
         if let Some(owner) = current_worker_process() {
             record.insert("processOwner".into(), owner);

@@ -328,7 +328,7 @@ facts instead of re-reading the aborted run, re-running every gate itself:
 | `receipt-binding` | `sha256(tofu-server)` vs `receipt.serverSha256` and `manifest.sha256` |
 | `source-revision` | `manifest.sourceRevision` equals the receipt's — evidence is bound to a build |
 | `server-identity` | `/api/health` `codeFingerprint.digest` equals `sha256(tofu-server)` |
-| `engine-identity` | the manager's `execution-service.json` `plan.binarySha256` equals `sha256(tofu-engine)` |
+| `engine-identity` | `sha256(/proc/self/exe)` *as the engine measured it* (`executableSha256` in `execution-service.json`), bound to the live `pid`/`processStartTime` that wrote the record |
 | `manager-identity` | `manager_activation.sh measure`, refusing `active` when its `evidence` is only `argv-launch-path` |
 | `smoke` | `smoke_server.sh` re-run against the live server |
 
@@ -342,6 +342,41 @@ had left unproven). `show` reports the re-derivation in its summary and its
 `--json` verdict. Because the gates are measured rather than trusted, this is
 not a way to bless a release that failed a real check — only to record the
 evidence a bookkeeping abort never collected.
+
+### The engine proves itself from its own bytes, like the server
+
+The engine's identity used to be read from the manager's
+`plan.binarySha256` in `data/execution-service.json`. That digest is written
+before `exec` by `resident.rs::prepare_rust_execution_plan`, which hashes the
+published *path*: it names the file the manager intended to start, not the bytes
+running. Measured on this host, three failures were indistinguishable under it —
+a slot replaced after the engine started, a record left behind by an engine that
+has since died, and a pid another process now owns all keep `plan.binarySha256`
+at the published digest while different bytes execute — and `reverify` wrote
+`verified` for each.
+
+The engine now measures itself exactly as the server does
+(`routes/non_v4.rs` → `/api/health.codeFingerprint.digest`): it opens the
+kernel's own link to its inode, `sha256(/proc/self/exe)`, never the argv path,
+so a release slot replaced by `mv -f` cannot change what it reports
+(`engine/serve/self_image.rs`). It publishes that digest plus
+`executableMeasuredBy: proc-self-exe` in the `tofu.execution-service/v1` record
+it owns (`execution-service.json`), and the gate accepts nothing else: a record
+without `executableSha256` is a refusal, not a fallback to the plan; a record
+whose `pid`/`processStartTime` no longer name a live process is a refusal; and a
+measured digest that differs from `sha256(tofu-engine)` is a refusal that names
+both images and says the plan document claimed the published one. Nothing is
+written when a gate refuses.
+
+Why the engine and not the manager: the manager *can* hash
+`/proc/<engine_pid>/exe` today (it does, at spawn, in
+`resident.rs::verify_running_binary`), but only while it is the engine's parent
+and only at that instant — `/proc/<pid>/exe` is unreadable to an unrelated
+same-uid process on this host (any non-parent reader, not just a non-dumpable
+target), so a manager restarted onto an already-running engine could not
+re-measure it, and a stale record would be indistinguishable from a live one.
+The engine's own measurement works in every case the kernel can express, and it
+is the same measurement, from the same link, that the server already trusts.
 
 ### A published manager is not the executing manager
 
@@ -366,7 +401,7 @@ published one, and the receipt recorded `managerActive: true`.
 
 | source | how | use |
 | --- | --- | --- |
-| `health-self-report` | `/health` `binarySha256`: the manager hashes its own `/proc/self/exe` at startup (`fingerprint::binary_sha256`), reported with `managerPid` | authoritative, and the only evidence available when `/proc/<pid>/exe` is unreadable for a non-dumpable manager |
+| `health-self-report` | `/health` `binarySha256`: the manager hashes its own `/proc/self/exe` at startup (`fingerprint::binary_sha256`), reported with `managerPid` | authoritative, and the only evidence a prover can read for this target: `/proc/<pid>/exe` is refused to any process that is not its parent |
 | `proc-exe` | `sha256(/proc/<pid>/exe)`, hashed *through* the kernel link (so it yields the image even after the launch path was replaced), used only when `/health` answered without a digest for this pid | authoritative |
 | `argv-launch-path` | `/proc/<pid>/cmdline[0]` → `sha256` | **recorded only** (`checks.argv*`, `checks.argvStale`): never evidence on any rung |
 

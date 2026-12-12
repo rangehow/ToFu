@@ -41,7 +41,7 @@ use super::checkpoint::{
     is_protocol_valid_boundary, resume_execution_digest, CHECKPOINT_IMPLEMENTATION,
     MAX_CHECKPOINT_MESSAGES, MAX_CHECKPOINT_VIEW_BYTES,
 };
-use super::ports::StoreError;
+use super::ports::{DurableStore, StoreError};
 use super::storage_v2::{
     claim_next_worker_job, create_successor_attempt, dispatch_attempt_worker, read_all_task_events,
     read_attempt, read_checkpoint_archive, read_resume_source_plan, read_turn_record,
@@ -265,6 +265,25 @@ impl InterruptedEffect {
         .to_string()
     }
 
+    /// The transcript pair a successor replays for this effect: the assistant
+    /// `tool_call` the source announced and the settled `tool_effect_unknown`
+    /// receipt standing in for the response the restart destroyed. A lone tool
+    /// message would be an orphan result (not
+    /// [`super::checkpoint::is_protocol_valid_boundary`]), so the announcement
+    /// travels with its receipt.
+    pub fn receipt_transcript(&self) -> [Message; 2] {
+        let mut announcement = Message::text(Role::Assistant, "");
+        announcement.tool_calls.push(ToolCall {
+            id: self.call_id.clone(),
+            name: self.tool_name.clone(),
+            arguments: self.arguments.clone(),
+        });
+        [
+            announcement,
+            Message::tool_result(&self.call_id, self.receipt()),
+        ]
+    }
+
     /// The settled `tool_effect` event carrying this interruption.
     pub fn settlement_event(&self, round_num: i64) -> Value {
         serde_json::json!({
@@ -299,6 +318,53 @@ fn interruption_label(cause: &str) -> &'static str {
         crate::engine::abort::PLANNED_RESTART => "planned restart",
         _ => "server restart",
     }
+}
+
+/// The source round a restart cut: one past the checkpoint's committed
+/// tool-round boundary, which is where the source announced the call that the
+/// restart killed. Used as the `roundNum` of its `unknown` settlement.
+pub fn interrupted_round(checkpoint_receipt: &Value) -> i64 {
+    let committed = checkpoint_receipt["resumeWitness"]["toolRoundCount"]
+        .as_u64()
+        .unwrap_or(0);
+    i64::try_from(committed).unwrap_or(i64::MAX - 1) + 1
+}
+
+/// Settle every interrupted effect into the successor Attempt's durable record
+/// and transcript: the one place `InterruptedEffect::receipt()` and
+/// `settlement_event()` are consumed.
+///
+/// Attribution alone only proves the outcome unknown; this writes it down. For
+/// each effect the successor task log gains one `tool_effect` row at
+/// `state: unknown` (`recovery: reconcile`, `isError: true`) naming the restart
+/// that cut the call, and `transcript` gains the announcement plus the
+/// non-retryable `verify_effect_before_retry` receipt, so neither a later
+/// reader nor a later model round can mistake the killed call for one that
+/// landed. The row is committed before the successor's first model round: a
+/// crash after this point resumes with the unknown already recorded instead of
+/// silently forgetting it.
+///
+/// `round_num` is [`interrupted_round`] of the adopted checkpoint receipt.
+pub fn settle_interrupted_effects(
+    store: &dyn DurableStore,
+    effects: &[InterruptedEffect],
+    round_num: i64,
+    transcript: &mut Vec<Message>,
+) -> Result<(), RecoveryError> {
+    for effect in effects {
+        let settlement = effect.settlement_event(round_num);
+        store.commit_tool_settlement(&settlement).map_err(|error| {
+            RecoveryError::new(
+                RecoveryRefusalCode::UncertainToolEffect,
+                format!(
+                    "interrupted effect {} ({}) could not be recorded unknown: {}: {}",
+                    effect.call_id, effect.tool_name, error.code, error.message
+                ),
+            )
+        })?;
+        transcript.extend(effect.receipt_transcript());
+    }
+    Ok(())
 }
 
 /// Attribute every unsettled `entered` effect of the source Attempt to the
@@ -2386,6 +2452,85 @@ mod tests {
         assert_eq!(event["toolArgs"], json!("{\"path\":\"a.txt\"}"));
         // A traceless start time is simply absent, never invented.
         assert!(receipt["message"].as_str().unwrap().contains("write_file"));
+    }
+
+    /// Settlement writes the unknown down: one durable row, one transcript
+    /// pair that keeps the resumed view a protocol-valid boundary, and a
+    /// refusal when the row cannot be committed.
+    #[test]
+    fn settled_interrupted_effect_is_durable_and_keeps_the_transcript_boundary() {
+        use crate::engine::memory_store::{MemoryStore, OP_TOOL_SETTLEMENT};
+
+        let store = MemoryStore::new();
+        let effect = InterruptedEffect {
+            call_id: "call-7".into(),
+            tool_name: "write_file".into(),
+            operation_id: "op-7".into(),
+            cause: "server_restart".into(),
+            arguments: "{\"path\":\"a.txt\"}".into(),
+            started_at_ms: Some(1_700_000_000_000),
+        };
+        let round = interrupted_round(&json!({"resumeWitness": {"toolRoundCount": 1}}));
+        assert_eq!(round, 2);
+        let mut transcript = vec![Message::text(Role::User, "finish the migration")];
+        settle_interrupted_effects(
+            &store,
+            std::slice::from_ref(&effect),
+            round,
+            &mut transcript,
+        )
+        .unwrap();
+
+        let settlements = store.settlements();
+        assert_eq!(settlements.len(), 1, "{settlements:?}");
+        assert_eq!(settlements[0]["type"], json!("tool_effect"));
+        assert_eq!(settlements[0]["executionEffect"]["state"], json!("unknown"));
+        assert_eq!(
+            settlements[0]["executionEffect"]["recovery"],
+            json!("reconcile")
+        );
+        assert_eq!(settlements[0]["roundNum"], json!(2));
+        assert_eq!(settlements[0]["toolCallId"], json!("call-7"));
+        assert_eq!(settlements[0]["toolArgs"], json!("{\"path\":\"a.txt\"}"));
+        assert_eq!(settlements[0]["isError"], json!(true));
+
+        assert_eq!(transcript.len(), 3, "{transcript:?}");
+        assert_eq!(transcript[1].role, Role::Assistant);
+        assert_eq!(transcript[1].tool_calls[0].id, "call-7");
+        assert_eq!(transcript[2].role, Role::Tool);
+        assert_eq!(transcript[2].tool_call_id.as_deref(), Some("call-7"));
+        assert_eq!(transcript[2].content, settlements[0]["toolContent"]);
+        assert!(
+            is_protocol_valid_boundary(&transcript),
+            "the receipt pair must close its batch so a checkpoint can save: {transcript:?}"
+        );
+
+        // A refused settlement write must not append a receipt it did not durably record.
+        store.fail_next(
+            OP_TOOL_SETTLEMENT,
+            1,
+            crate::engine::ports::StoreError {
+                code: "storage_unavailable".into(),
+                message: "settlement write refused".into(),
+                transient: false,
+                not_dispatched: false,
+            },
+        );
+        let mut unrecorded = vec![Message::text(Role::User, "finish the migration")];
+        let refused = settle_interrupted_effects(
+            &store,
+            std::slice::from_ref(&effect),
+            round,
+            &mut unrecorded,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, RecoveryRefusalCode::UncertainToolEffect);
+        assert!(
+            refused.detail.contains("call-7"),
+            "the refusal names the effect: {}",
+            refused.detail
+        );
+        assert_eq!(unrecorded.len(), 1, "{unrecorded:?}");
     }
 
     #[test]

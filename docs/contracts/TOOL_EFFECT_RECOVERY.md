@@ -394,6 +394,21 @@ confined to the Worker's isolated worktree without network effect), and calls wi
 leave the Turn resumable by itself ([Run continuity](../RUN_CONTINUITY.md), "A restart-cut call is
 classified by its declared effect"; [Turn settlement](TURN_SETTLEMENT.md), worker recovery paragraph).
 
+Adoption settles the attributed effect instead of only reporting it. A successor Attempt resumed past the
+killed call no longer re-executes it, so without a settlement the successor's own task log would fold that
+call as traceless, and a later restart of the successor would read the killed effect as one that never
+existed. Decision: the resident engine (`execute_job`, the adoption branch both `tofu-engine` and
+`tofu-server` run) and the process-recovery harness call one owner,
+`recovery::settle_interrupted_effects`, before the successor's first model round. It commits one `tool_effect`
+row at `state: unknown` (`recovery: reconcile`, `isError: true`, `roundNum` = the source round the restart cut)
+carrying the named cause, the operation ID and the committed `tool_start` arguments, and appends the
+call's announcement plus the non-retryable `verify_effect_before_retry` receipt to the resumed transcript, so
+the next model round is told the outcome is unknown rather than losing the question. A refused write refuses
+the adoption (`uncertain_tool_effect`) rather than continuing with a receipt it did not durably record.
+`tofu-core-rs` real-TofuDB tests (`packages/tofu-core-rs/tests/support/engine_recovery.rs`) SIGKILL a child
+inside a mutating call, adopt in a fresh child, and read the durable row, the folded summary and the
+successor's provider request back.
+
 ## New-write admission after an unresolved file operation
 
 Problem: a model can ignore recovery advice or plan a repeated append in the same round as its inspection.

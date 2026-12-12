@@ -15,14 +15,15 @@ use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::checkpoint::{message_json, resume_execution_digest};
 use tofu_core_rs::engine::ports::{EventSink, ProviderPort, ProviderRequest, StreamItem, ToolPort};
 use tofu_core_rs::engine::recovery::{
-    open_accepted_successor, retire_dead_source_attempt, verify_and_adopt_checkpoint,
+    interrupted_round, open_accepted_successor, retire_dead_source_attempt,
+    settle_interrupted_effects, summarize_source_task_log, verify_and_adopt_checkpoint,
     AdoptRecoveryRequest, CheckpointPolicyExpectations, DeadProcessProof, OpenSuccessorRequest,
     RecoveryRefusalCode, RetireSourceRequest,
 };
 use tofu_core_rs::engine::redaction::ExactValueRedactor;
 use tofu_core_rs::engine::session::{run, run_with_content, Ports, SessionConfig};
 use tofu_core_rs::engine::storage_v2::{
-    complete_worker_job, read_attempt, read_turn_record, WorkerClaim,
+    complete_worker_job, read_all_task_events, read_attempt, read_turn_record, WorkerClaim,
 };
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
 
@@ -393,6 +394,22 @@ fn engine_child() {
         )
         .unwrap()
         .with_publication_fence(adopted.claim.to_json(), None);
+        // The same settlement the resident engine runs: the killed call becomes a
+        // durable `unknown` row plus its receipt in the resumed transcript.
+        let mut resumed_messages = adopted.messages.clone();
+        if let Err(error) = settle_interrupted_effects(
+            &succ_store,
+            &adopted.interrupted_effects,
+            interrupted_round(&adopted.checkpoint_receipt),
+            &mut resumed_messages,
+        ) {
+            frame(&json!({
+                "kind": "settlement_refused",
+                "code": error.code.as_str(),
+                "detail": error.detail,
+            }));
+            return;
+        }
         let offline = ContinueOfflinePorts(Path::new(request["root"].as_str().unwrap()));
         let config = SessionConfig {
             task_id: succ_id.task_id.clone(),
@@ -406,7 +423,7 @@ fn engine_child() {
         };
         let outcome = run_with_content(
             &config,
-            adopted.messages.clone(),
+            resumed_messages,
             adopted.committed_content.clone(),
             &Ports {
                 provider: &offline,
@@ -855,6 +872,71 @@ fn real_engine_sigkill_inside_mutating_tool_call_then_fresh_successor_carries_co
     assert!(reported.contains("scratch_marker"), "{reported}");
     assert!(reported.contains("unknown"), "{reported}");
 
+    // (c2) The unknown is DURABLE, not merely reported: the successor task log
+    // carries one `tool_effect` row for the killed call at `state: unknown`
+    // under the restart that cut it, and folding that log back proves a later
+    // restart reads a settled unknown instead of a traceless call.
+    let succ_task_id = adopted["successorTaskId"].as_str().unwrap();
+    let succ_rows = read_all_task_events(&client, succ_task_id).unwrap();
+    let succ_events: Vec<Value> = succ_rows.iter().map(|row| row["event"].clone()).collect();
+    let cut_rows: Vec<&Value> = succ_events
+        .iter()
+        .filter(|event| {
+            event["type"] == json!("tool_effect")
+                && event["toolCallId"] == json!("scratch-call-cut")
+        })
+        .collect();
+    assert_eq!(
+        cut_rows.len(),
+        1,
+        "the interrupted effect must be recorded durably exactly once: {succ_rows:?}"
+    );
+    let durable = cut_rows[0];
+    assert_eq!(durable["executionEffect"]["state"], json!("unknown"));
+    assert_eq!(durable["executionEffect"]["recovery"], json!("reconcile"));
+    assert_eq!(durable["executionEffect"]["operationId"], cut_operation);
+    assert_eq!(durable["toolName"], json!("scratch_marker"));
+    assert_eq!(durable["toolArgs"], json!("{\"second\":true}"));
+    assert_eq!(durable["isError"], json!(true));
+    assert_eq!(
+        durable["roundNum"],
+        json!(2),
+        "the settlement names the source round the restart cut"
+    );
+    let receipt_text = durable["toolContent"].as_str().unwrap();
+    let durable_receipt: Value = serde_json::from_str(receipt_text).unwrap();
+    assert_eq!(durable_receipt["code"], json!("tool_effect_unknown"));
+    assert_eq!(
+        durable_receipt["nextAction"],
+        json!("verify_effect_before_retry")
+    );
+    assert_eq!(durable_receipt["cause"], json!("server_restart"));
+    assert_eq!(durable_receipt["retryable"], json!(false));
+    assert_eq!(
+        durable_receipt["operationId"], cut_operation,
+        "the durable receipt keeps the killed effect's identity"
+    );
+    let folded = summarize_source_task_log(&succ_rows).unwrap();
+    assert!(
+        folded.unsettled_entered_effects.is_empty(),
+        "the successor log must not leave the cut effect unsettled: {:?}",
+        folded.unsettled_entered_effects
+    );
+    // The committed round's settlement lives in the source task log; the
+    // successor log owns the cut call, and it now settles `unknown` there
+    // instead of leaving the killed effect traceless.
+    assert_eq!(
+        folded.settled_tools.len(),
+        1,
+        "exactly the interrupted effect is settled in the successor log: {:?}",
+        folded.settled_tools
+    );
+    let folded_cut = &folded.settled_tools[0];
+    assert_eq!(folded_cut.call_id, "scratch-call-cut");
+    assert_eq!(folded_cut.effect_state, "unknown");
+    assert!(folded_cut.is_error);
+    assert!(folded_cut.result.contains("verify_effect_before_retry"));
+
     // (d) Committed work continues and the cut call is never re-entered.
     let succ_attempt_id = adopted["successorAttemptId"].as_str().unwrap();
     assert_ne!(succ_attempt_id, id.attempt_id);
@@ -880,6 +962,14 @@ fn real_engine_sigkill_inside_mutating_tool_call_then_fresh_successor_carries_co
     );
     let mut expected_assistant = Message::text(Role::Assistant, "");
     expected_assistant.tool_calls.push(tool_call());
+    // The resumed transcript carries the killed call's announcement and its
+    // non-retryable receipt, so the next model round sees the question.
+    let mut expected_cut_assistant = Message::text(Role::Assistant, "");
+    expected_cut_assistant.tool_calls.push(ToolCall {
+        id: "scratch-call-cut".into(),
+        name: "scratch_marker".into(),
+        arguments: "{\"second\":true}".into(),
+    });
     assert_eq!(
         read_records(&daemon.root.join("dispatch.jsonl")),
         vec![
@@ -898,6 +988,8 @@ fn real_engine_sigkill_inside_mutating_tool_call_then_fresh_successor_carries_co
                     message_json(&user_message()),
                     message_json(&expected_assistant),
                     message_json(&Message::tool_result("scratch-call", "marker written")),
+                    message_json(&expected_cut_assistant),
+                    message_json(&Message::tool_result("scratch-call-cut", receipt_text)),
                 ],
             }),
         ]

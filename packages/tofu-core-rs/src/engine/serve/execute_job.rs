@@ -2503,54 +2503,71 @@ fn execute_conversation_attempt(
                             Arc::clone(&ctx.registry),
                             task_id.to_owned(),
                         );
-                        let session_cfg = SessionConfig {
-                            task_id: task_id.to_owned(),
-                            attempt_id: attempt_id.to_owned(),
-                            turn_id: turn_id.to_owned(),
-                            owner_user_id: ctx.owner_user_id,
-                            primary_model: model.clone(),
-                            fallback_model,
-                            resumed_accepted_model: Some(model),
-                            auto_turn_retry_max,
-                        };
-                        let adopted_runtime_opts = RuntimeOptions {
-                            ledger: ledger_runtime_handles.as_ref().map(|(port, worker)| {
-                                LedgerBinding {
-                                    port,
-                                    worker: worker.as_deref().map(|w| {
-                                        w as &dyn super::super::ports::CompactionWorkerPort
-                                    }),
-                                    conversation_id: conversation_id.to_owned(),
-                                    frame_id,
-                                    append_initial: false,
-                                    cold_resume: true,
-                                }
-                            }),
-                            ..runtime_opts
-                        };
-                        let mut outcome = run_with_runtime(
-                            &session_cfg,
-                            adopted.messages,
-                            adopted.committed_content,
-                            &Ports {
-                                provider: provider_port,
-                                tools: tool_port,
-                                store: &store,
-                                sink: &wake_sink,
-                                redactor: ctx.redactor.as_ref(),
-                                pause: &pause,
-                            },
-                            &adopted_runtime_opts,
-                            &cancel,
+                        // Adoption proved each cut effect's outcome unknown; record
+                        // it durably (and put its non-retryable receipt in the
+                        // resumed transcript) before the successor's first model
+                        // round could silently forget the question.
+                        let mut resumed_messages = adopted.messages;
+                        let settled = super::super::recovery::settle_interrupted_effects(
+                            &store,
+                            &adopted.interrupted_effects,
+                            super::super::recovery::interrupted_round(&adopted.checkpoint_receipt),
+                            &mut resumed_messages,
                         );
-                        if !outcome.terminal_committed && outcome.pending_terminal.is_some() {
-                            let _ = super::super::session::retry_terminal(
-                                &mut outcome,
-                                &store,
-                                &wake_sink,
-                            );
+                        match settled {
+                            Err(err) => Err((err.code.as_str().to_owned(), err.detail)),
+                            Ok(()) => {
+                                let session_cfg = SessionConfig {
+                                    task_id: task_id.to_owned(),
+                                    attempt_id: attempt_id.to_owned(),
+                                    turn_id: turn_id.to_owned(),
+                                    owner_user_id: ctx.owner_user_id,
+                                    primary_model: model.clone(),
+                                    fallback_model,
+                                    resumed_accepted_model: Some(model),
+                                    auto_turn_retry_max,
+                                };
+                                let adopted_runtime_opts = RuntimeOptions {
+                                    ledger: ledger_runtime_handles.as_ref().map(
+                                        |(port, worker)| LedgerBinding {
+                                            port,
+                                            worker: worker.as_deref().map(|w| {
+                                                w as &dyn super::super::ports::CompactionWorkerPort
+                                            }),
+                                            conversation_id: conversation_id.to_owned(),
+                                            frame_id,
+                                            append_initial: false,
+                                            cold_resume: true,
+                                        },
+                                    ),
+                                    ..runtime_opts
+                                };
+                                let mut outcome = run_with_runtime(
+                                    &session_cfg,
+                                    resumed_messages,
+                                    adopted.committed_content,
+                                    &Ports {
+                                        provider: provider_port,
+                                        tools: tool_port,
+                                        store: &store,
+                                        sink: &wake_sink,
+                                        redactor: ctx.redactor.as_ref(),
+                                        pause: &pause,
+                                    },
+                                    &adopted_runtime_opts,
+                                    &cancel,
+                                );
+                                if !outcome.terminal_committed && outcome.pending_terminal.is_some()
+                                {
+                                    let _ = super::super::session::retry_terminal(
+                                        &mut outcome,
+                                        &store,
+                                        &wake_sink,
+                                    );
+                                }
+                                Ok(outcome)
+                            }
                         }
-                        Ok(outcome)
                     }
                 }
             }

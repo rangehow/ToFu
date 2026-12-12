@@ -258,14 +258,19 @@ evaluation="$(manager_verdict "$ACTIVATION_JSON")" || evaluation="unmeasured 0"
 [ -n "$evaluation" ] || evaluation="unmeasured 0"
 read -r ACTIVATION_STATE MANAGER_ACTIVE <<<"$evaluation"
 if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
+    RECORD_RC=0
     "$RECEIPT" manager --release-dir "$RELEASE_DIR" \
         --published-sha "$(json_field "$ACTIVATION_JSON" publishedSha256)" \
         --running-sha "$(json_field "$ACTIVATION_JSON" runningSha256)" \
         --running-pid "$(json_field "$ACTIVATION_JSON" runningPid)" \
         --running-exe "$(json_field "$ACTIVATION_JSON" runningExe)" \
         --evidence "$(json_field "$ACTIVATION_JSON" evidence)" \
-        --activation "$ACTIVATION_STATE" >/dev/null 2>&1 \
-        || say "warning: could not record the manager activation in the deploy receipt"
+        --activation "$ACTIVATION_STATE" >/dev/null 2>&1 || RECORD_RC=$?
+    # 3 is the receipt refusing to record this as active, which is the correct
+    # outcome for a stale/unmeasured verdict; anything else is a real failure.
+    if [ "$RECORD_RC" -ne 0 ] && [ "$RECORD_RC" -ne 3 ]; then
+        say "warning: could not record the manager activation in the deploy receipt (deploy_receipt.sh manager exited $RECORD_RC)"
+    fi
 fi
 if [ "$MANAGER_ACTIVE" -eq 1 ] && [ "$ACTIVATION_RC" -eq 0 ]; then
     say "Published manager confirmed executing (pid $(json_field "$ACTIVATION_JSON" runningPid), evidence $(json_field "$ACTIVATION_JSON" evidence))."
@@ -345,7 +350,7 @@ NODE
 fi
 
 if [ -n "$RELEASE_DIR" ] && [ -x "$RECEIPT" ]; then
-    [ "$MANAGER_ACTIVE" -eq 1 ] || die "the published manager $(json_field "$ACTIVATION_JSON" publishedSha256) is not the executing manager ($(json_field "$ACTIVATION_JSON" detail)); the release stays unverified"
+    [ "$MANAGER_ACTIVE" -eq 1 ] || die "the published manager $(json_field "$ACTIVATION_JSON" publishedSha256) is not the executing manager (activation '$ACTIVATION_STATE', evidence '$(json_field "$ACTIVATION_JSON" evidence)', running '$(json_field "$ACTIVATION_JSON" runningSha256)'): $(json_field "$ACTIVATION_JSON" detail); the release stays unverified"
     "$RECEIPT" confirm --release-dir "$RELEASE_DIR" --live-digest "$EXPECTED_SHA" \
         --detail "smoke_server.sh passed; /api/health digest matched $EXPECTED_SHA" >/dev/null \
         || die "could not confirm the deploy receipt for $RELEASE_DIR (the release stays unverified)"

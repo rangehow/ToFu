@@ -109,6 +109,14 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+# `activate` may bounce the supervisor daemon to make the published image
+# execute. Callers that must not touch a live supervisor (tests, CI) say so
+# with the flag or with this environment, so a failed activation can never
+# reach out and stop the developer's supervisor.
+if [ "${TOFU_MANAGER_ACTIVATION_NO_RESTART:-0}" = "1" ]; then
+    ALLOW_RESTART=0
+fi
+
 case "$COMMAND" in
     measure|activate) ;;
     -h|--help|help)
@@ -202,7 +210,8 @@ function imageOf(pid) {
     procExeSha256: "",
     procExeUnreadable: "",
   };
-  evidence.argvPath = realpath(evidence.argv[0] || "");
+  // An empty argv is not "the current directory": it is no launch path at all.
+  evidence.argvPath = evidence.argv[0] ? realpath(evidence.argv[0]) : "";
   if (evidence.argvPath) evidence.argvSha256 = sha256(evidence.argvPath);
   // Hash the RUNNING image through the kernel's own link: reading
   // /proc/<pid>/exe yields the mapped bytes even when the path it was launched

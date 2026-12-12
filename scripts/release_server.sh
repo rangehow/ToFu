@@ -326,22 +326,51 @@ const key = process.argv[2];
 process.stdout.write(String(value[key] === undefined || value[key] === null ? "" : value[key]));
 ' "$1" "$2"
 }
+# The receipt may only record what the prover MEASURED. `active` requires an
+# authoritative /proc/self/exe-derived digest (`health-self-report` or
+# `proc-exe`) that equals the published digest: a launch-path
+# (`argv-launch-path`) match, a missing field, or anything else is recorded as
+# `stale`/`unmeasured`, so `managerActive` stays false and `confirm` keeps
+# refusing `verified`.
+manager_verdict() {
+    node -e '
+const text = process.argv[1] || "{}";
+let verdict = {};
+try { verdict = JSON.parse(text); } catch { verdict = {}; }
+const trusted = new Set(["health-self-report", "proc-exe"]);
+const published = String(verdict.publishedSha256 || "");
+const running = String(verdict.runningSha256 || "");
+const executing = verdict.active === true
+  && trusted.has(String(verdict.evidence || ""))
+  && published !== ""
+  && running === published;
+if (executing) {
+  process.stdout.write("active 1");
+} else if (String(verdict.reason) === "stale" || String(verdict.activation) === "stale") {
+  process.stdout.write("stale 0");
+} else {
+  process.stdout.write("unmeasured 0");
+}
+' "$1"
+}
 record_manager_activation() {
-    local json="$1" published running pid exe evidence state
+    local json="$1" published running pid exe evidence state active
     published="$(json_field "$json" publishedSha256)"
     running="$(json_field "$json" runningSha256)"
     pid="$(json_field "$json" runningPid)"
     exe="$(json_field "$json" runningExe)"
     evidence="$(json_field "$json" evidence)"
-    case "$(json_field "$json" reason)" in
-        active) state="active" ;;
-        unmeasurable) state="unmeasured" ;;
-        *) state="stale" ;;
-    esac
-    if ! "$RECEIPT" manager --release-dir "$REL" --published-sha "$published" \
+    state="unmeasured"
+    active=0
+    read -r state active <<<"$(manager_verdict "$json")"
+    local rc=0
+    "$RECEIPT" manager --release-dir "$REL" --published-sha "$published" \
         --running-sha "$running" --running-pid "$pid" --running-exe "$exe" \
-        --evidence "$evidence" --activation "$state" >/dev/null; then
-        say "could not record the manager activation measurement for $MANAGER_SHA"
+        --evidence "$evidence" --activation "$state" >/dev/null || rc=$?
+    # 3 is the receipt refusing to record this as active, which is the correct
+    # outcome for a stale/unmeasured verdict; anything else is a real failure.
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+        say "could not record the manager activation measurement for $MANAGER_SHA (deploy_receipt.sh manager exited $rc)"
     fi
 }
 
@@ -355,7 +384,10 @@ if [ -n "$MANAGER_SHA" ]; then
         --json)" || ACTIVATION_RC=$?
     [ -n "$ACTIVATION_JSON" ] || ACTIVATION_JSON="{\"reason\":\"unmeasurable\"}"
     record_manager_activation "$ACTIVATION_JSON"
-    if [ "$ACTIVATION_RC" -eq 0 ]; then
+    # The exit code alone is not proof: the recorded verdict has to say the
+    # published digest is the executing one.
+    if [ "$ACTIVATION_RC" -eq 0 ] \
+        && [ "$(manager_verdict "$ACTIVATION_JSON" | cut -d' ' -f2)" = "1" ]; then
         say "published manager $MANAGER_SHA is the executing manager (pid $(json_field "$ACTIVATION_JSON" runningPid))"
     else
         MANAGER_ACTIVE=0

@@ -29,6 +29,14 @@ function currentSha() {
     return crypto.createHash('sha256').update(bytes).digest('hex');
   } catch { return ''; }
 }
+// The digest of the manager the "supervisor" executes: the published one, so
+// the activation prover can prove it (scripts/manager_activation.sh).
+function publishedManagerSha() {
+  try {
+    const bytes = fs.readFileSync(path.join(root, 'manager-current', 'tofu-manager'));
+    return crypto.createHash('sha256').update(bytes).digest('hex');
+  } catch { return ''; }
+}
 const routes = {
   '/api/ready': '{"ok":true,"ready":true,"checks":{"shell":{"ok":true}}}',
   '/api/v4/server-config': '{"data":{"presets":{}}}',
@@ -37,6 +45,24 @@ const routes = {
 };
 const server = http.createServer((request, response) => {
   const url = request.url.split('?')[0];
+  if (url === '/health') {
+    // The supervisor surface. The pid is a synthetic one with no /proc entry:
+    // a real manager is non-dumpable, so the prover has to decide on the
+    // self-reported digest and must never fall back to a launch path.
+    response.writeHead(200, {'content-type': 'application/json'});
+    response.end(JSON.stringify({
+      ok: true,
+      managerPid: 4026531,
+      binarySha256: process.env.STUB_MANAGER_SHA || publishedManagerSha(),
+    }));
+    return;
+  }
+  if (url === '/reload') {
+    // A manager built from other sources refuses the re-exec (ReloadRefused).
+    response.writeHead(409, {'content-type': 'application/json'});
+    response.end('{"ok":false,"error":"refusing reload: source fingerprint mismatch"}');
+    return;
+  }
   if (url === '/api/health') {
     response.writeHead(200, {'content-type': 'application/json'});
     response.end(JSON.stringify({ok: true, codeFingerprint: {digest: currentSha()}}));
@@ -73,10 +99,16 @@ function writeBinary(file, content) {
   fs.chmodSync(file, 0o755);
 }
 
-function startStub(root, newSha, broken) {
+function startStub(root, newSha, broken, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['-e', stub], {
-      env: { ...process.env, RELEASE_ROOT: root, NEW_SHA: newSha, BROKEN: broken ? '1' : '0' },
+      env: {
+        ...process.env,
+        RELEASE_ROOT: root,
+        NEW_SHA: newSha,
+        BROKEN: broken ? '1' : '0',
+        STUB_MANAGER_SHA: options.managerSha || '',
+      },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     let output = '';
@@ -120,7 +152,12 @@ function deploy(fixture, port) {
     '--server', `http://127.0.0.1:${port}`,
     '--source-revision', 'test-revision',
     '--manager', fixture.manager,
-  ], { encoding: 'utf8' });
+  ], {
+    encoding: 'utf8',
+    // Never let a failed activation bounce the supervisor of the machine
+    // running the tests: this fixture is not a deployment.
+    env: { ...process.env, TOFU_MANAGER_ACTIVATION_NO_RESTART: '1' },
+  });
 }
 
 test('publishes a working release and leaves current on it', async () => {
@@ -139,6 +176,47 @@ test('publishes a working release and leaves current on it', async () => {
     assert.equal(manifest.sourceRevision, 'test-revision');
     assert.equal(fs.realpathSync(path.join(fixture.root, 'manager-current')),
       fs.realpathSync(path.join(fixture.root, 'manager', fixture.managerSha)));
+    // The receipt may only reach `verified` on a MEASURED activation: the
+    // published manager digest, reported by the manager's own /proc/self/exe.
+    const receipt = JSON.parse(fs.readFileSync(
+      path.join(fixture.root, fixture.sha, 'deploy-receipt.json'), 'utf8'));
+    assert.equal(receipt.state, 'verified');
+    assert.equal(receipt.managerSha256, fixture.managerSha);
+    assert.equal(receipt.managerRunningSha256, fixture.managerSha);
+    assert.equal(receipt.managerActive, true);
+    assert.equal(receipt.managerActivation, 'active');
+    assert.equal(receipt.managerEvidence.evidence, 'health-self-report');
+  } finally {
+    child.kill();
+    fs.rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('records the release failed when the executing manager is not the published one', async () => {
+  const fixture = publishFixture('stale-manager');
+  // The supervisor serves the published release but executes another manager
+  // image: publication is not activation.
+  const otherManagerSha = crypto.createHash('sha256').update('not-the-published-manager').digest('hex');
+  const { child, port } = await startStub(fixture.root, fixture.sha, false, {
+    managerSha: otherManagerSha,
+  });
+  try {
+    const result = deploy(fixture, port);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /UNVERIFIED/);
+    assert.match(result.stdout, /NOT the executing manager/);
+    // The server slot is not the failure: it stays live and explicitly
+    // unverified instead of being rolled back.
+    assert.equal(fs.realpathSync(path.join(fixture.root, 'current')),
+      fs.realpathSync(path.join(fixture.root, fixture.sha)));
+    const receipt = JSON.parse(fs.readFileSync(
+      path.join(fixture.root, fixture.sha, 'deploy-receipt.json'), 'utf8'));
+    assert.notEqual(receipt.state, 'verified');
+    assert.equal(receipt.managerSha256, fixture.managerSha);
+    assert.equal(receipt.managerRunningSha256, otherManagerSha);
+    assert.equal(receipt.managerActive, false);
+    assert.equal(receipt.managerActivation, 'stale');
+    assert.equal(result.stdout.includes('deployed and smoke-verified'), false);
   } finally {
     child.kill();
     fs.rmSync(fixture.root, { recursive: true, force: true });

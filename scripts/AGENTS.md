@@ -20,7 +20,9 @@ add Python scripts.
   `check_runtime_reachability.mjs`, `check_conversation_renderer_boundaries.mjs`,
   `check_note_presentation_parity.mjs`, `frontend_bundle_canary.mjs`.
 - **Release, lifecycle & sandbox helpers**: `release_open_gates.sh`,
-  `release_server.sh`, `deploy_receipt.sh`, `deploy_local.sh` (publishes,
+  `release_server.sh`, `build_release_binaries.sh` (the audited build: artifacts
+  plus the receipt that names the source revision, the cargo argv, `--locked`
+  and every artifact sha256), `deploy_receipt.sh`, `deploy_local.sh` (publishes,
   restarts, smoke-gates and confirms; every step runs in a named phase, so an
   aborted deploy records `failed` with that phase instead of leaving the receipt
   reading as in flight, and its scratch root is proved and exported instead of
@@ -57,6 +59,24 @@ bash tests/deploy_local_abort_receipt.test.sh
 
 The same file runs red against the pre-change scripts; its header names the two
 `git show <rev>:scripts/...` overrides that do it.
+
+Audited-build publishing — `build_release_binaries.sh` builds the release
+artifacts and writes `data/releases/build-<rev>-<server-sha>.json` (source
+revision, the exact cargo argv, the `--locked` bit, every artifact sha256).
+`deploy_local.sh --reuse-build <receipt>` publishes those bytes and re-hashes
+them first; it refuses by name (`build-stale-source`, `build-artifact-mismatch`,
+`build-not-locked`, `build-provider-mismatch`, `build-receipt-incomplete`,
+`build-receipt-malformed`, `build-receipt-missing`, exits 20-27) instead of
+rebuilding, because a build that was verified and a binary that ships must be the
+same object. Both commands are the same one-liners:
+
+```sh
+./scripts/build_release_binaries.sh
+./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<sha>.json
+```
+
+`bash tests/deploy_local_reuse_build.test.sh` drives both in a throwaway git
+project, red against the pre-change deploy via `DEPLOY_LOCAL_OVERRIDE`.
 
 Restart status capture — same conditions (stubs on a scratch `PATH`, ports 1/2,
 nothing built, published or restarted). It drives the shipped `deploy_local.sh`

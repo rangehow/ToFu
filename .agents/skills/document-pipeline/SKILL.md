@@ -7,17 +7,21 @@ requires_tools: [produce_research, produce_slides, paper_import_arxiv, paper_cit
 # Research-to-Paper Workflow (current Rust stack)
 
 Authority: `docs/RESEARCH_CYCLE.md` (discovery chain, experiment validity),
-`docs/PAPER_QUALITY.md` (paper gates), `docs/PAPER_CITATIONS.md` (citation
-verification). Code: `packages/tofu-research/`, `packages/tofu-paper/`,
+`docs/DOCUMENT_PIPELINE.md` (end-to-end native paper pipeline),
+`docs/CCFA_CORPUS_ANALYSIS.md` (empirical standards from 127 high-citation
+CCF-A LaTeX sources), `docs/PAPER_QUALITY.md` (paper gates),
+`docs/PAPER_CITATIONS.md` (citation verification). Code:
+`packages/tofu-research/src/research/{discovery_lit,document,figures,venue,writing_craft}.rs`,
+`packages/tofu-paper/src/{novelty_engine,document_engine,bib_citations,research_pipeline}.rs`,
 `packages/tofu-core-rs/src/engine/serve/research_*.rs`.
 
-**Retired paths — do not use:** there is no `scripts/document_pipeline.py`,
-no `.venv/bin/python3` entry point, and no venue-template pin registry in the
-current Rust build (the Python pipeline was retired 2026-12-04 and its Rust
-longform successor was removed in the 2026-12-08 wave6 purge). Verify the
-target venue's current-year template, page limit and anonymity rules directly
-from the official CFP/kit before claiming submission readiness; never infer
-them from memory or a previous year.
+**Retired paths — do not use:** the historical Python document pipeline CLI and
+virtualenv entry points were retired on 2026-12-04.
+Official CCF-A venue pin verification and template framing live natively in
+`packages/tofu-research/src/research/venue.rs` (`resolve_edition`,
+`verify_pinned_archive`, `frame_main_tex`, `frame_fallback_ccfa_tex`); for any
+unreleased/unpinned future edition, verify the official CFP directly or pass
+`template_draft_on` for a clearly labelled non-submission draft.
 
 ## 1. Build the corpus (parsed papers are the entry ticket)
 
@@ -69,15 +73,21 @@ negative results are valid outcomes — do not cherry-pick favourable runs.
 
 Two paths:
 
-- **Fixed pipeline job** — `research_document {title, direction, idea,
+- **Fixed CCF-A pipeline job** — `research_document {title, direction, idea,
   survey_md, sources_text, references_bib, page_limit, venue_label,
-  judge_model}` runs intake → dossier → evidence → novelty → outline →
-  draft → critique → monotonic revise → render (shared paper build) →
-  blind A/B → deliver as one durable record. Any gate failure (unsourced
-  numbers, unresolved citations, page limit, blind loss) refuses delivery
-  with the stage artifact retained. The template is a draft `article`
-  class: venue conformance (official kit, page limits, anonymity) stays a
-  manual pre-submission check against the current CFP.
+  judge_model, venue?, venue_year?, figures_spec?, tables_spec?,
+  required_arms?, palette?, verify_citations_online?}` runs intake (official
+  pinned venue archive verification & extraction) → dossier → evidence →
+  novelty (arXiv 2025–2026 + OpenAlex) → outline (7 sections + unified notation
+  glossary + Figure 1 `paradigm_contrast` spec) → cross-section coherent draft
+  (CCF-A blueprints + calibrated anti-AI-slop lint + LaTeX/tabular syntax +
+  LaTeX-aware provenance + instant micro-repair) → critique ↔ monotonic revise →
+  render (pure-vector TikZ/pgfplots figures + `booktabs` tables + official
+  `frame_main_tex` or CCF-A fallback + `.log`/`.aux` body-page QA + `pdffonts` +
+  `pdftoppm` previews) → strictly style-blind A/B → 3-specialist CCF-A PC
+  review + Senior Area Chair closed-loop monotonic convergence → deliver
+  (provenance + ablation completeness + OpenAlex/Crossref/arXiv online citation
+  audit). Any gate failure refuses delivery with the stage artifact retained.
 - **Agent-driven drafting** — scaffold, write, and iterate with the paper
   tools below, using `research_workspace` (`get` / `save_draft`) to draft
   frozen Foundry protocols for accepted ideas.

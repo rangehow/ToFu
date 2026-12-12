@@ -1,0 +1,14 @@
+6e781090f4c0cbcb2fa318e93dcb28fca065664a
+packages/tofu-search/CHANGELOG.md
+packages/tofu-search/tests/test_rust_pipeline_parity.py
+packages/tofu-search/tofu_search/search/quality.py
+
+Auto-merging packages/tofu-search/CHANGELOG.md
+CONFLICT (content): Merge conflict in packages/tofu-search/CHANGELOG.md
+Auto-merging packages/tofu-search/docs/relevance-quality.md
+Auto-merging packages/tofu-search/rust/src/core.rs
+Auto-merging packages/tofu-search/rust/src/fusion.rs
+Auto-merging packages/tofu-search/rust/src/quality.rs
+Auto-merging packages/tofu-search/rust/src/query_plan.rs
+CONFLICT (modify/delete): packages/tofu-search/tests/test_rust_pipeline_parity.py deleted in main and modified in 216fb9549.  Version 216fb9549 of packages/tofu-search/tests/test_rust_pipeline_parity.py left in tree.
+CONFLICT (modify/delete): packages/tofu-search/tofu_search/search/quality.py deleted in main and modified in 216fb9549.  Version 216fb9549 of packages/tofu-search/tofu_search/search/quality.py left in tree.

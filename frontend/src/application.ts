@@ -12,7 +12,7 @@ import {
 import { _i18nLang, _onLanguageChange, t, UI_LANGUAGES, type UiLanguage } from './i18n';
 import { createLanguageMirror } from './i18n/language-mirror';
 import type { createUsersEndpoints } from './api/endpoint-registry/users';
-import { createButton, toast, type ToastHandle } from './ui';
+import { createButton, installPageVisibilityAnimationGuard, toast, type ToastHandle } from './ui';
 import { installActionRegistry, registerAction, resolveRegisteredAction } from './action-registry';
 import { type FeatureCallable } from './runtime-bridge';
 import { connectFeatureRuntime, getFeatureBinding } from './feature-registry';
@@ -626,6 +626,7 @@ const installIntentFeaturePreload = (): void => {
   }, { capture: true, passive: true });
 };
 export function startApplication(): Promise<void> {
+  installPageVisibilityAnimationGuard(document);
   // Wire desktop browser session-expiry UX (outer gateway 401/403 + push 1008)
   // and read-only live surface provenance inspector for LLM/CDP debugging.
   observeAuthExpired(({ status }) => {

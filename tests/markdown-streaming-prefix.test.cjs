@@ -187,3 +187,43 @@ test('streaming prefix reuse keeps parsed work proportional to the grown tail', 
   assert.ok(counter.characters < documentText.length * 12,
     `parsed ${counter.characters} characters; full re-render parses ${fullRenderCharacters}`);
 });
+
+test('inline code brackets, inline links, checklists, CJK headings, and math stay O(tail) and exact', t => {
+  const { renderer, counter } = countingFixture(t);
+  let documentText = '###架构说明\n\n「重点」**强调**内容与 `items[0]` 和 [文档](https://example.com/a(1))。\n\n';
+  for (let index = 0; index < 40; index++) {
+    documentText += `Step ${index}: check \`cfg[${index}]\` in [file_${index}.ts](file:///repo/file_${index}.ts) with $x_${index} + 1$.\n\n`;
+    if (index % 8 === 3) {
+      documentText += `- [x] Completed task \`t[${index}]\`\n- [ ] Pending [link](https://example.com/${index})\n\n`;
+    }
+    if (index % 10 === 7) {
+      documentText += '$$\n\\sum_{i=0}^{n} a_i\n$$\n\n';
+    }
+  }
+  const frames = chunkedFrames(documentText, 24);
+  for (const frame of frames) renderer.render(frame, { streaming: true });
+  assert.ok(counter.characters < documentText.length * 12,
+    `realistic coding/CJK/math stream should stay O(tail); parsed ${counter.characters} vs doc ${documentText.length}`);
+
+  // Exact byte-for-byte parity on tricky edge cases (loose lists, multiline display math, raw HTML).
+  const edgeDoc = [
+    '###标题',
+    '- [x] Task with `a[0]` and [link](https://example.com/p(1))',
+    '- [ ] Loose second item\n\n  continuation line',
+    '$$\nx = 1\n\ny = 2\n$$',
+    '<details>\n<summary>Raw HTML</summary>\n\nParagraph inside details.\n\n</details>',
+    '[![badge](https://example.com/b.svg)](https://example.com) and `b[1]`.',
+    'Back to plain text.',
+  ].join('\n\n');
+  const { renderer: edgeRenderer } = fixture(t);
+  for (const chunk of [1, 5, 17]) {
+    for (const frame of chunkedFrames(edgeDoc, chunk)) {
+      assert.equal(
+        withoutMathOwner(edgeRenderer.render(frame, { streaming: true })),
+        withoutMathOwner(freshStreamingRender(t, frame)),
+        `edgeDoc chunk ${chunk} diverged at:\n${frame}`,
+      );
+    }
+    edgeRenderer.clearCache();
+  }
+});

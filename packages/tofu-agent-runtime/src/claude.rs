@@ -1,0 +1,848 @@
+//! Claude Code CLI adapter (`claude -p --output-format stream-json`).
+//!
+//! The installed `claude` binary owns its login, native history, and native
+//! tool execution. ToFu never reads, copies, or refreshes `~/.claude`
+//! credentials and strips ambient API-key environment variables unless the
+//! runtime binding explicitly supplies them under `options.env`.
+
+use crate::contracts::{
+    ContextAuthority, EventKind, RuntimeBinding, RuntimeCapabilities, RuntimeError, RuntimeEvent,
+    RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
+    TurnStatus,
+};
+use crate::process::DEFAULT_MAX_LINE_BYTES;
+use crate::scope::{stop_unit, unit_was_oom_killed, wrap_scoped_command, ScopeEnvironment};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const DRIVER: &str = "claude_code";
+const PROTOCOL: &str = "claude-stream-json-v1";
+const TERMINATE_GRACE: Duration = Duration::from_millis(1000);
+const TERMINATE_POLL: Duration = Duration::from_millis(10);
+
+const CHILD_ENV: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "CLAUDE_CONFIG_DIR",
+];
+
+const SECRET_ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
+pub fn capabilities(mcp: bool) -> RuntimeCapabilities {
+    RuntimeCapabilities {
+        context_authority: ContextAuthority::External,
+        supports_model_round: false,
+        supports_system_prompt: true,
+        supports_context_injection: true,
+        supports_native_resume: true,
+        supports_native_fork: true,
+        supports_native_compaction: false,
+        supports_steering: false,
+        supports_mcp: mcp,
+        supports_approvals: false,
+        supports_usage: true,
+        supports_background_execution: false,
+        protocol_version: PROTOCOL.to_string(),
+        evidence: vec![
+            "claude -p --output-format stream-json --verbose".to_string(),
+            "claude --resume / --fork-session".to_string(),
+        ],
+    }
+}
+
+#[derive(Clone)]
+pub struct ClaudeCancelHandle {
+    cancelled: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl ClaudeCancelHandle {
+    pub fn request_cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        if let Some(pid) = *self.child_pid.lock().unwrap_or_else(|e| e.into_inner()) {
+            // SAFETY: caller stops its own spawned child's process group.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGTERM);
+            }
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+pub struct ClaudeRuntime {
+    binding: RuntimeBinding,
+    sequence: u64,
+    cancelled: Arc<AtomicBool>,
+    active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl ClaudeRuntime {
+    pub fn new(binding: RuntimeBinding) -> Result<Self, RuntimeError> {
+        if binding.driver != DRIVER {
+            return Err(RuntimeError::invalid("expected claude_code driver"));
+        }
+        binding.validate()?;
+        Ok(Self {
+            binding,
+            sequence: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            active_pid: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    pub fn binding(&self) -> &RuntimeBinding {
+        &self.binding
+    }
+
+    pub fn capabilities(&self) -> RuntimeCapabilities {
+        capabilities(self.binding.option_value("mcp_servers").is_some())
+    }
+
+    pub fn cancel_handle(&self) -> ClaudeCancelHandle {
+        ClaudeCancelHandle {
+            cancelled: Arc::clone(&self.cancelled),
+            child_pid: Arc::clone(&self.active_pid),
+        }
+    }
+
+    /// Passive probe: resolves the executable and runs `claude --version`
+    /// without opening a session, loading MCP servers, or triggering login.
+    pub fn probe(&self) -> RuntimeProbe {
+        let env = self.child_environment();
+        let Some(executable) = resolve_executable(&self.binding, &env) else {
+            return RuntimeProbe {
+                state: "missing_cli".to_string(),
+                driver: DRIVER.to_string(),
+                capabilities: None,
+                models: Vec::new(),
+                account: BTreeMap::new(),
+                issue: "claude_command_missing".to_string(),
+            };
+        };
+        let mut command = Command::new(&executable);
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env_clear()
+            .envs(&env);
+        let Ok(output) = command.output() else {
+            return RuntimeProbe {
+                state: "unavailable".to_string(),
+                driver: DRIVER.to_string(),
+                capabilities: Some(self.capabilities()),
+                models: Vec::new(),
+                account: BTreeMap::new(),
+                issue: "claude_version_failed".to_string(),
+            };
+        };
+        if !output.status.success() {
+            return RuntimeProbe {
+                state: "unavailable".to_string(),
+                driver: DRIVER.to_string(),
+                capabilities: Some(self.capabilities()),
+                models: Vec::new(),
+                account: BTreeMap::new(),
+                issue: "claude_version_nonzero".to_string(),
+            };
+        }
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let mut account = BTreeMap::new();
+        if !version.is_empty() {
+            account.insert("cli_version".to_string(), json!(version));
+        }
+        RuntimeProbe {
+            state: "ready".to_string(),
+            driver: DRIVER.to_string(),
+            capabilities: Some(self.capabilities()),
+            models: default_claude_models(),
+            account,
+            issue: String::new(),
+        }
+    }
+
+    fn child_environment(&self) -> BTreeMap<String, String> {
+        let mut environment = BTreeMap::new();
+        for (name, value) in std::env::vars() {
+            if SECRET_ENV.contains(&name.as_str()) {
+                continue;
+            }
+            if CHILD_ENV
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(&name))
+            {
+                environment.insert(name, value);
+            }
+        }
+        if let Some(home) = self.binding.option_string("home") {
+            environment.insert("HOME".to_string(), home);
+        }
+        if let Some(config_dir) = self.binding.option_string("claude_config_dir") {
+            environment.insert("CLAUDE_CONFIG_DIR".to_string(), config_dir);
+        }
+        if let Some(Value::Object(extra)) = self.binding.options.get("env") {
+            for (name, value) in extra {
+                if let Some(value) = value.as_str() {
+                    environment.insert(name.clone(), value.to_string());
+                }
+            }
+        }
+        environment
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    /// Execute one Claude Code agent turn, streaming portable `RuntimeEvent`s.
+    ///
+    /// - `resume_session`: when present, passes `--resume <external_session_id>`
+    ///   (and `--fork-session` when `fork` is true).
+    /// - `system_prompt`: passed via `--append-system-prompt` when non-empty.
+    pub fn run_turn(
+        &mut self,
+        conversation_id: &str,
+        resume_session: Option<&RuntimeSession>,
+        fork: bool,
+        system_prompt: &str,
+        request: &TurnRequest,
+        on_event: &mut dyn FnMut(RuntimeEvent),
+    ) -> Result<RuntimeTurnResult, RuntimeError> {
+        request.validate()?;
+        self.cancelled.store(false, Ordering::SeqCst);
+
+        let env = self.child_environment();
+        let executable = resolve_executable(&self.binding, &env)
+            .ok_or_else(|| RuntimeError::unavailable("claude_command_missing"))?;
+        let cwd = resolve_cwd(&self.binding, request)?;
+
+        let mut args = vec![
+            "-p".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--include-partial-messages".to_string(),
+        ];
+        if !request.model.trim().is_empty() {
+            args.push("--model".to_string());
+            args.push(request.model.trim().to_string());
+        }
+        if !system_prompt.trim().is_empty() {
+            args.push("--append-system-prompt".to_string());
+            args.push(system_prompt.trim().to_string());
+        }
+        if let Some(session) = resume_session {
+            session.validate()?;
+            args.push("--resume".to_string());
+            args.push(session.external_session_id.clone());
+            if fork {
+                args.push("--fork-session".to_string());
+            }
+        }
+        if let Some(mcp_servers) = self.binding.option_value("mcp_servers") {
+            let config = serde_json::to_string(&json!({ "mcpServers": mcp_servers }))
+                .map_err(|_| RuntimeError::invalid("invalid mcp_servers configuration"))?;
+            args.push("--mcp-config".to_string());
+            args.push(config);
+        }
+        // Prompt passed as final positional argument after `--` so prompts
+        // starting with `-` can never be parsed as flags.
+        args.push("--".to_string());
+        args.push(request.text.clone());
+
+        let scope_env = if self
+            .binding
+            .option_value("use_systemd_scope")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            ScopeEnvironment::detect(&env)
+        } else {
+            ScopeEnvironment {
+                systemd_run: None,
+                systemctl: None,
+                runtime_dir: None,
+            }
+        };
+        let scoped = wrap_scoped_command(
+            executable.to_str().unwrap_or_default(),
+            &args,
+            DRIVER,
+            false,
+            &scope_env,
+        );
+
+        let mut command = Command::new(&scoped.program);
+        command
+            .args(&scoped.args)
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env_clear()
+            .envs(&env);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+
+        let mut child = command
+            .spawn()
+            .map_err(|_| RuntimeError::unavailable("claude_spawn_failed"))?;
+        *self.active_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| RuntimeError::unavailable("claude_stdout_missing"))?;
+
+        let mut external_session_id = resume_session
+            .map(|s| s.external_session_id.clone())
+            .unwrap_or_default();
+        let turn_id = format!("claude-turn-{}", self.next_seq());
+        let start_seq = self.next_seq();
+        on_event(RuntimeEvent::new(
+            EventKind::TurnStarted,
+            &turn_id,
+            start_seq,
+        ));
+
+        let mut accumulated_text = String::new();
+        let mut final_text: Option<String> = None;
+        let mut usage: Option<RuntimeUsage> = None;
+        let mut status = TurnStatus::Completed;
+        let mut terminal_error: Option<RuntimeError> = None;
+        let mut saw_result = false;
+
+        let mut reader = BufReader::new(stdout);
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                status = TurnStatus::Cancelled;
+                break;
+            }
+            let line = match read_bounded_ndjson_line(&mut reader, DEFAULT_MAX_LINE_BYTES) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    terminal_error = Some(error);
+                    break;
+                }
+            };
+            if line.is_empty() {
+                continue;
+            }
+            let value: Value = match serde_json::from_slice(&line) {
+                Ok(value) => value,
+                Err(_) => {
+                    terminal_error = Some(RuntimeError::protocol("invalid Claude stream frame"));
+                    break;
+                }
+            };
+            if let Some(sid) = value.get("session_id").and_then(Value::as_str) {
+                if !sid.is_empty() {
+                    external_session_id = sid.to_string();
+                }
+            }
+
+            match value
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "stream_event" => {
+                    if let Some(delta_text) = extract_stream_text_delta(&value) {
+                        accumulated_text.push_str(delta_text);
+                        let seq = self.next_seq();
+                        on_event(
+                            RuntimeEvent::new(EventKind::AgentMessageDelta, &turn_id, seq)
+                                .with_payload(json!({ "delta": delta_text })),
+                        );
+                    } else if let Some(thinking) = extract_stream_thinking_delta(&value) {
+                        let seq = self.next_seq();
+                        on_event(
+                            RuntimeEvent::new(EventKind::Reasoning, &turn_id, seq)
+                                .with_payload(json!({ "delta": thinking })),
+                        );
+                    }
+                }
+                "assistant" => {
+                    if let Some(content) =
+                        value.pointer("/message/content").and_then(Value::as_array)
+                    {
+                        for block in content {
+                            match block
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                            {
+                                "text" => {
+                                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                        if accumulated_text.is_empty() && !text.is_empty() {
+                                            accumulated_text.push_str(text);
+                                        }
+                                        let seq = self.next_seq();
+                                        on_event(
+                                            RuntimeEvent::new(
+                                                EventKind::AgentMessage,
+                                                &turn_id,
+                                                seq,
+                                            )
+                                            .with_payload(json!({ "text": text })),
+                                        );
+                                    }
+                                }
+                                "thinking" => {
+                                    if let Some(text) =
+                                        block.get("thinking").and_then(Value::as_str)
+                                    {
+                                        let seq = self.next_seq();
+                                        on_event(
+                                            RuntimeEvent::new(EventKind::Reasoning, &turn_id, seq)
+                                                .with_payload(json!({ "text": text })),
+                                        );
+                                    }
+                                }
+                                "tool_use" => {
+                                    let name =
+                                        block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                    let id =
+                                        block.get("id").and_then(Value::as_str).unwrap_or_default();
+                                    let seq = self.next_seq();
+                                    on_event(
+                                        RuntimeEvent::new(EventKind::ToolCall, &turn_id, seq)
+                                            .with_payload(json!({
+                                                "tool_call_id": id,
+                                                "name": name,
+                                                "status": "started",
+                                            })),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                "result" => {
+                    saw_result = true;
+                    if let Some(parsed_usage) = parse_claude_usage(&value) {
+                        let seq = self.next_seq();
+                        on_event(
+                            RuntimeEvent::new(EventKind::Usage, &turn_id, seq).with_payload(
+                                serde_json::to_value(&parsed_usage).unwrap_or(Value::Null),
+                            ),
+                        );
+                        usage = Some(parsed_usage);
+                    }
+                    if let Some(result_text) = value.get("result").and_then(Value::as_str) {
+                        final_text = Some(result_text.to_string());
+                    }
+                    let is_error = value
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if is_error {
+                        status = TurnStatus::Failed;
+                        if let Some(classified) = classify_claude_result_error(&value) {
+                            terminal_error = Some(classified);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        cleanup_child(&mut child, scoped.unit.as_deref(), &scope_env);
+        *self.active_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Cancelled);
+        }
+        if let Some(unit) = scoped.unit.as_deref() {
+            if unit_was_oom_killed(unit, &scope_env) {
+                return Err(RuntimeError::unavailable("oom_killed"));
+            }
+        }
+        if let Some(error) = terminal_error {
+            return Err(error);
+        }
+        if !saw_result {
+            return Err(RuntimeError::unavailable("claude_stream_closed"));
+        }
+
+        let end_seq = self.next_seq();
+        on_event(
+            RuntimeEvent::new(EventKind::TurnCompleted, &turn_id, end_seq)
+                .with_payload(json!({ "status": status })),
+        );
+
+        let generation = match resume_session {
+            Some(prev) if fork => prev.generation + 1,
+            Some(prev) => prev.generation,
+            None => 1,
+        };
+        if external_session_id.is_empty() {
+            external_session_id = turn_id.clone();
+        }
+        let session = RuntimeSession {
+            runtime_instance_id: self.binding.runtime_instance_id.clone(),
+            external_session_id,
+            conversation_id: conversation_id.to_string(),
+            environment_id: self.binding.environment_id.clone(),
+            workspace_id: cwd.to_string_lossy().into_owned(),
+            generation,
+            metadata: BTreeMap::new(),
+        };
+
+        let text = final_text
+            .filter(|t| !t.is_empty())
+            .unwrap_or(accumulated_text);
+
+        Ok(RuntimeTurnResult {
+            session,
+            turn_id,
+            status,
+            text,
+            usage,
+            error: String::new(),
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+fn extract_stream_text_delta(value: &Value) -> Option<&str> {
+    let delta = value.pointer("/event/delta")?;
+    if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
+        delta.get("text").and_then(Value::as_str)
+    } else {
+        None
+    }
+}
+
+fn extract_stream_thinking_delta(value: &Value) -> Option<&str> {
+    let delta = value.pointer("/event/delta")?;
+    if delta.get("type").and_then(Value::as_str) == Some("thinking_delta") {
+        delta.get("thinking").and_then(Value::as_str)
+    } else {
+        None
+    }
+}
+
+fn parse_claude_usage(value: &Value) -> Option<RuntimeUsage> {
+    let usage = value.get("usage")?;
+    let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+    let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+    let cached_input_tokens = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+    let total_tokens = match (input_tokens, output_tokens) {
+        (Some(i), Some(o)) => Some(i.saturating_add(o)),
+        _ => None,
+    };
+    let cost_usd = value.get("total_cost_usd").and_then(Value::as_f64);
+    let parsed = RuntimeUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cached_input_tokens,
+        reasoning_output_tokens: None,
+        cost_usd,
+        source: DRIVER.to_string(),
+    };
+    parsed.is_known().then_some(parsed)
+}
+
+fn classify_claude_result_error(value: &Value) -> Option<RuntimeError> {
+    let subtype = value
+        .get("subtype")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let result_text = value
+        .get("result")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if result_text.contains("rate limit")
+        || result_text.contains("usage limit")
+        || subtype.contains("rate_limit")
+    {
+        return Some(RuntimeError::unavailable("usage_limit_exceeded"));
+    }
+    if result_text.contains("not logged in")
+        || result_text.contains("login required")
+        || result_text.contains("authentication")
+    {
+        return Some(RuntimeError::auth_required("claude_login_required"));
+    }
+    None
+}
+
+fn default_claude_models() -> Vec<RuntimeModel> {
+    vec![
+        RuntimeModel {
+            id: "claude-sonnet-4-6".to_string(),
+            name: "Claude Sonnet 4.6".to_string(),
+            is_default: true,
+            hidden: false,
+        },
+        RuntimeModel {
+            id: "claude-opus-4-6".to_string(),
+            name: "Claude Opus 4.6".to_string(),
+            is_default: false,
+            hidden: false,
+        },
+    ]
+}
+
+fn resolve_executable(binding: &RuntimeBinding, env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    if !binding.executable.trim().is_empty() {
+        let explicit = PathBuf::from(binding.executable.trim());
+        if explicit.is_file() {
+            return Some(explicit);
+        }
+    }
+    let path_env = env.get("PATH").map(String::as_str).unwrap_or_default();
+    for dir in std::env::split_paths(path_env) {
+        let candidate = dir.join("claude");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_cwd(binding: &RuntimeBinding, request: &TurnRequest) -> Result<PathBuf, RuntimeError> {
+    let candidate = if !request.workspace.trim().is_empty() {
+        PathBuf::from(request.workspace.trim())
+    } else if !binding.cwd.trim().is_empty() {
+        PathBuf::from(binding.cwd.trim())
+    } else {
+        std::env::current_dir().map_err(|_| RuntimeError::invalid("runtime cwd is unavailable"))?
+    };
+    if !candidate.is_absolute() || !candidate.is_dir() {
+        return Err(RuntimeError::invalid(
+            "runtime cwd must be an existing absolute path",
+        ));
+    }
+    Ok(candidate)
+}
+
+fn read_bounded_ndjson_line(
+    reader: &mut BufReader<std::process::ChildStdout>,
+    max: usize,
+) -> Result<Option<Vec<u8>>, RuntimeError> {
+    let mut line = Vec::new();
+    let read = reader
+        .by_ref()
+        .take(max as u64)
+        .read_until(b'\n', &mut line)
+        .map_err(|_| RuntimeError::unavailable("claude_read_failed"))?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        return Ok(Some(line));
+    }
+    if line.len() >= max {
+        return Err(RuntimeError::protocol("runtime frame exceeded its limit"));
+    }
+    Ok(Some(line))
+}
+
+fn cleanup_child(child: &mut Child, unit: Option<&str>, scope_env: &ScopeEnvironment) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+            for _ in 0..(TERMINATE_GRACE.as_millis() / TERMINATE_POLL.as_millis()) {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(TERMINATE_POLL);
+            }
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    if let Some(unit) = unit {
+        stop_unit(unit, scope_env);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn write_fixture_script(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("fake-claude.sh");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[test]
+    fn streams_deltas_tool_calls_usage_and_resume_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let args_log = dir.path().join("args.txt");
+        let script = write_fixture_script(
+            dir.path(),
+            &format!(
+                r#"if [ "$1" = "--version" ]; then echo "2.1.0 (Claude Code)"; exit 0; fi
+printf '%s\n' "$@" > "{}"
+echo '{{"type":"system","subtype":"init","session_id":"cl-sess-42"}}'
+echo '{{"type":"stream_event","session_id":"cl-sess-42","event":{{"type":"content_block_delta","delta":{{"type":"thinking_delta","thinking":"plan"}}}}}}'
+echo '{{"type":"stream_event","session_id":"cl-sess-42","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Hello "}}}}}}'
+echo '{{"type":"stream_event","session_id":"cl-sess-42","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"ToFu"}}}}}}'
+echo '{{"type":"assistant","session_id":"cl-sess-42","message":{{"content":[{{"type":"tool_use","id":"tu_1","name":"Bash"}}]}} }}'
+echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-sess-42","result":"Hello ToFu","total_cost_usd":0.0042,"usage":{{"input_tokens":120,"output_tokens":30,"cache_read_input_tokens":80}}}}'
+"#,
+                args_log.display()
+            ),
+        );
+
+        let binding = RuntimeBinding {
+            runtime_instance_id: "claude-main".to_string(),
+            driver: DRIVER.to_string(),
+            environment_id: "local".to_string(),
+            executable: script.to_string_lossy().into_owned(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            model_provider: "anthropic".to_string(),
+            options: BTreeMap::new(),
+        };
+        let mut runtime = ClaudeRuntime::new(binding).unwrap();
+
+        let probe = runtime.probe();
+        assert_eq!(probe.state, "ready");
+        assert_eq!(
+            probe.account.get("cli_version").and_then(Value::as_str),
+            Some("2.1.0 (Claude Code)")
+        );
+
+        let req = TurnRequest {
+            text: "Say hi".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            workspace: dir.path().to_string_lossy().into_owned(),
+            approval_policy: "never".to_string(),
+            metadata: BTreeMap::new(),
+        };
+        let mut events = Vec::new();
+        let result = runtime
+            .run_turn("conv-1", None, false, "Be concise.", &req, &mut |ev| {
+                events.push(ev)
+            })
+            .unwrap();
+
+        assert_eq!(result.status, TurnStatus::Completed);
+        assert_eq!(result.text, "Hello ToFu");
+        assert_eq!(result.session.external_session_id, "cl-sess-42");
+        assert_eq!(
+            result.usage.as_ref().and_then(|u| u.input_tokens),
+            Some(120)
+        );
+        assert_eq!(
+            result.usage.as_ref().and_then(|u| u.cached_input_tokens),
+            Some(80)
+        );
+        assert!(events
+            .iter()
+            .any(|e| e.kind == EventKind::AgentMessageDelta));
+        assert!(events.iter().any(|e| e.kind == EventKind::Reasoning));
+        assert!(events.iter().any(|e| e.kind == EventKind::ToolCall));
+        assert!(events.iter().any(|e| e.kind == EventKind::Usage));
+
+        // Second turn resumes & forks the native session cleanly.
+        let forked = runtime
+            .run_turn("conv-2", Some(&result.session), true, "", &req, &mut |_| {})
+            .unwrap();
+        assert_eq!(forked.session.generation, 2);
+        let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(recorded_args.contains("--resume"));
+        assert!(recorded_args.contains("cl-sess-42"));
+        assert!(recorded_args.contains("--fork-session"));
+    }
+
+    #[test]
+    fn classifies_usage_limit_and_auth_errors_without_leaking_raw_prose() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_fixture_script(
+            dir.path(),
+            r#"echo '{"type":"result","subtype":"error","is_error":true,"session_id":"cl-1","result":"Usage limit reached for account secret@example.com"}'"#,
+        );
+        let binding = RuntimeBinding {
+            runtime_instance_id: "claude-main".to_string(),
+            driver: DRIVER.to_string(),
+            environment_id: "local".to_string(),
+            executable: script.to_string_lossy().into_owned(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            model_provider: "anthropic".to_string(),
+            options: BTreeMap::new(),
+        };
+        let mut runtime = ClaudeRuntime::new(binding).unwrap();
+        let req = TurnRequest {
+            text: "hi".to_string(),
+            model: String::new(),
+            workspace: dir.path().to_string_lossy().into_owned(),
+            approval_policy: "never".to_string(),
+            metadata: BTreeMap::new(),
+        };
+        let err = runtime
+            .run_turn("conv-1", None, false, "", &req, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err, RuntimeError::unavailable("usage_limit_exceeded"));
+        assert!(!err.to_string().contains("secret@example.com"));
+    }
+}

@@ -93,6 +93,10 @@ impl CodexRuntime {
         &self.binding
     }
 
+    pub fn is_process_running(&self) -> bool {
+        self.process.as_ref().is_some_and(JsonLineProcess::running)
+    }
+
     pub fn capabilities(&self) -> RuntimeCapabilities {
         capabilities(self.binding.option_value("mcp_servers").is_some())
     }

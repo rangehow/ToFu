@@ -41,6 +41,14 @@ import {
 } from '../../presentation/live-phase';
 import { swarmAgentPhaseLabel } from '../../presentation/swarm-agent-presentation';
 import { createButton } from '../../../ui/button';
+import { observeVisibleAnimation } from '../../../ui/visible-animation';
+
+const liveStatusAnimCleanups = new WeakMap<HTMLElement, () => void>();
+
+function attachLiveAnimationGuard(host: HTMLElement, target: HTMLElement): void {
+  liveStatusAnimCleanups.get(host)?.();
+  liveStatusAnimCleanups.set(host, observeVisibleAnimation(target));
+}
 
 export function renderBackgroundCompletion(
   node: HTMLElement,
@@ -464,6 +472,7 @@ export function renderLiveStatusBlock(
     pulse.className = 'pulse';
     status.append(pulse, label);
     node.replaceChildren(status);
+    attachLiveAnimationGuard(node, status);
     return;
   }
 
@@ -564,6 +573,7 @@ export function renderLiveStatusBlock(
     }
   }
   node.replaceChildren(row);
+  attachLiveAnimationGuard(node, row);
 }
 
 /** Plain text only: recorded model IDs never cross the Markdown/HTML boundary. */

@@ -275,6 +275,9 @@ serve one, and `scripts/deploy_local.sh --status` prints the trust line, so an
 unverified release is visible instead of silently trusted. `scripts/deploy_receipt.sh show`
 prints the same verdict from the shell (exit 0 verified, 3 unverified/absent),
 and the Rust tests drive both readers over the same trees so they cannot drift.
+A receipt may also carry a `build` block (see below): `confirm` refuses when it
+names artifacts other than the published digest, and `show` prints where the
+bytes came from — an audited build receipt, or this deploy's own compile.
 
 `release_server.sh --no-restart` leaves the slot `published` on purpose; the
 caller that performs the restart and the smoke gate (`scripts/deploy_local.sh`)
@@ -293,7 +296,8 @@ could tell the two apart. The abort was a child dying under
 because `deploy_local.sh` had no trap at all.
 
 `scripts/deploy_local.sh` now runs every step inside a NAMED phase
-(`frontend-build`, `rust-build`, `publish`, `manager-activation`,
+(`build-reuse`, `frontend-build`, `rust-build`, `build-provenance`, `publish`,
+`receipt-build`, `manager-activation`,
 `receipt-manager`, `receipt-restarting`, `restart`, `live-digest`, `smoke`,
 `prune`, `receipt-confirm`, `status`) and installs an `EXIT` finalizer that
 writes `failed` whenever it stops without a `verified` receipt. The `failed`
@@ -318,6 +322,36 @@ server failed", so "could not run" is never reported as "the application is
 broken". `tests/deploy_local_abort_receipt.test.sh` drives the shipped scripts
 against stubbed publish/restart/smoke steps for both defects, and runs red
 against the pre-change scripts.
+
+### A deploy publishes the bytes it verified, or it refuses
+
+A verified build and the binary that ships must be the same object. On
+2026-12-12 a fix audit measured the literals of a 146 s release build, then the
+deploy compiled again and published a second, unverified binary: the audit was
+true, but not about the bytes serving traffic, and no receipt could tell. So
+`scripts/build_release_binaries.sh` builds with the plan `deploy_local.sh`
+itself uses (`--print-build-plan`: same cargo argv, same artifact set) and
+writes `data/releases/build-<rev>-<sha>.json` — source revision, that argv, the
+`--locked` bit, every artifact sha256 — and `deploy_local.sh --reuse-build
+<receipt>` re-hashes those artifacts, checks the revision and a clean tracked
+tree, then skips cargo and publishes exactly those digests. Any disagreement
+refuses by name (`build-stale-source` 23, `build-artifact-mismatch` 24,
+`build-not-locked` 25, `build-provider-mismatch` 26, `build-receipt-incomplete`
+22, `build-receipt-malformed` 21, `build-receipt-missing` 20) and publishes
+nothing; a refusal never falls back to compiling inside the same command, so
+the rebuild is a different command (`--rebuild`, or no flag) that records
+`provider: deploy-inline-cargo`. `--no-build` is the third, weakest mode —
+publish what `target/release/` already holds as `provider: prebuilt-on-disk` —
+so the three ways bytes reach a slot stay three distinguishable receipts. In
+order:
+
+```sh
+scripts/build_release_binaries.sh
+scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<sha>.json
+```
+
+`tests/deploy_local_reuse_build.test.sh` drives both against stubbed publish and
+smoke steps, red against the pre-change deploy via `DEPLOY_LOCAL_OVERRIDE`.
 
 ### The restart answer is the status, not the transport exit
 

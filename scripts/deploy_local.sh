@@ -9,6 +9,11 @@
 #    ./scripts/deploy_local.sh --status         # check running vs disk drift
 #    ./scripts/deploy_local.sh --skip-frontend  # Rust-only deploy
 #    ./scripts/deploy_local.sh --no-prune       # keep older data/releases/<sha> directories
+#    ./scripts/deploy_local.sh --reuse-build data/releases/build-<rev>-<artifact>.json
+#                                               # publish an audited build: no cargo compile
+#    ./scripts/deploy_local.sh --rebuild        # explicit: compile in this deploy (the default)
+#    ./scripts/deploy_local.sh --no-build       # publish target/release as-is (nothing proves it)
+#    ./scripts/deploy_local.sh --print-build-plan  # the cargo argv + artifact roles, as JSON
 #
 #  Two properties this script must not lose, both learned from the 2026-12-12
 #  deploy of `9ee38d009` — which published, restarted the worker onto the
@@ -32,6 +37,34 @@
 #      `mktemp -d`), falls back to a deploy-owned directory, and is exported to
 #      every child.
 #
+#  A third property, learned from the same session: THE BYTES WE VERIFIED AND THE
+#  BYTES WE PUBLISH ARE ONE OBJECT. `asgn-7f59b37e2dfc` spent 146 s building and
+#  proved every fix's literal was present in the new binaries (and that no literal
+#  count dropped); the deploy then had no way to publish that build, recompiled
+#  from source, and shipped a second binary nobody had audited. `--reuse-build
+#  <receipt>` publishes an existing audited build — `scripts/build_release_binaries.sh`
+#  writes the receipt — and refuses, by name, when the receipt does not describe
+#  these bytes. It never falls back to recompiling: `--rebuild` (or simply
+#  running this script with no reuse flag) is the explicit, differently-named
+#  command that does that, because a silent
+#  fallback would publish bytes the operator did not ask for under a command that
+#  claimed to publish audited ones. `--no-build` is the third and weakest mode:
+#  publish whatever `target/release/` already holds, with no receipt to prove
+#  those bytes — the receipt then records provider `prebuilt-on-disk`, so "the
+#  operator asked for the bytes on disk" stays distinguishable from both an
+#  audited build and a compile in the deploy.
+#
+#  The named refusals:
+#
+#    build-receipt-missing   20  no readable receipt at the path given
+#    build-receipt-malformed 21  not JSON, or not schema tofu.build-receipt/v1
+#    build-receipt-incomplete 22  a field the gate needs is absent or unusable
+#    build-stale-source      23  receipt revision != HEAD, or tracked edits
+#    build-artifact-mismatch 24  a published artifact is not the hashed byte
+#    build-not-locked        25  the build was not run with --locked
+#    build-provider-mismatch 26  a different provider/command/artifact set
+#    build-gate-unavailable  27  the gate could not decide (fail closed)
+#
 set -euo pipefail
 
 PROJECT="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -43,6 +76,15 @@ SUPERVISOR="http://127.0.0.1:${SUPERVISOR_PORT}"
 MODE="full"
 SKIP_FRONTEND=0
 PRUNE_RELEASES=1
+# Set by `--reuse-build <receipt>`: publish the artifacts that receipt proves
+# instead of compiling. Set by `--rebuild`: say so out loud, because the two
+# commands must not be mistakable in a run log.
+BUILD_REUSE_RECEIPT=""
+REBUILD_EXPLICIT=0
+# Set by `--no-build`: publish whatever `target/release/` already holds, without
+# compiling and without a receipt to prove those bytes. Honest on purpose — the
+# receipt then names provider `prebuilt-on-disk`, never an audited build.
+BUILD_NO_BUILD=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -50,6 +92,13 @@ while [ "$#" -gt 0 ]; do
         --frontend-only) MODE="frontend"; shift ;;
         --skip-frontend) SKIP_FRONTEND=1; shift ;;
         --no-prune) PRUNE_RELEASES=0; shift ;;
+        --reuse-build)
+            [ "$#" -ge 2 ] || { echo "--reuse-build needs a build receipt path" >&2; exit 2; }
+            BUILD_REUSE_RECEIPT="$2"; shift 2 ;;
+        --reuse-build=*) BUILD_REUSE_RECEIPT="${1#*=}"; shift ;;
+        --rebuild) REBUILD_EXPLICIT=1; shift ;;
+        --no-build) BUILD_NO_BUILD=1; shift ;;
+        --print-build-plan) MODE="buildplan"; shift ;;
         -h|--help)
             awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
             exit 0
@@ -58,7 +107,46 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+# A reuse request and a rebuild request answer the same question two ways. Taking
+# either silently would decide for the operator which bytes ship, so refuse the
+# combination instead of picking one.
+if [ -n "$BUILD_REUSE_RECEIPT" ] && [ "$REBUILD_EXPLICIT" -eq 1 ]; then
+    echo "--reuse-build and --rebuild contradict each other: --reuse-build publishes an existing audited build, --rebuild compiles from source now. Pick one." >&2
+    exit 2
+fi
+if [ -n "$BUILD_REUSE_RECEIPT" ] && [ "$MODE" != "full" ]; then
+    echo "--reuse-build publishes the release tuple, so it cannot be combined with --status or --frontend-only." >&2
+    exit 2
+fi
+if [ "$BUILD_NO_BUILD" -eq 1 ] && [ "$MODE" != "full" ]; then
+    echo "--no-build publishes the release tuple, so it cannot be combined with --status or --frontend-only." >&2
+    exit 2
+fi
+if [ "$BUILD_NO_BUILD" -eq 1 ] && [ -n "$BUILD_REUSE_RECEIPT" ]; then
+    echo "--no-build and --reuse-build contradict each other: --reuse-build publishes the bytes a receipt proves, --no-build publishes whatever is on disk with nothing to prove it. Pick one." >&2
+    exit 2
+fi
+if [ "$BUILD_NO_BUILD" -eq 1 ] && [ "$REBUILD_EXPLICIT" -eq 1 ]; then
+    echo "--no-build and --rebuild contradict each other: one skips the compile, the other insists on it. Pick one." >&2
+    exit 2
+fi
+if [ -n "$BUILD_REUSE_RECEIPT" ] && [ "${BUILD_REUSE_RECEIPT#-}" != "$BUILD_REUSE_RECEIPT" ]; then
+    echo "--reuse-build needs a path to a build receipt, not the option '$BUILD_REUSE_RECEIPT'." >&2
+    exit 2
+fi
+
 say() { printf '[deploy %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+# Read one string field out of a JSON object already in hand (a prover verdict, a
+# recorded build block). Missing, null and non-string values read as "", so a
+# caller can never print `undefined` as if it were a measurement.
+json_field() {
+    node -e '
+const value = JSON.parse(process.argv[1] || "{}");
+const key = process.argv[2];
+process.stdout.write(String(value[key] === undefined || value[key] === null ? "" : value[key]));
+' "$1" "$2"
+}
 
 # The publish step records a durable receipt inside the release slot
 # (`data/releases/<sha>/deploy-receipt.json`, scripts/deploy_receipt.sh). This
@@ -252,6 +340,475 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# ── The build plan: one definition, two consumers ────────────────────────────
+# This script owns the build. `scripts/build_release_binaries.sh` writes a build
+# receipt for exactly this argv and this artifact set, and asks for the plan with
+# `deploy_local.sh --print-build-plan`, so a receipt can never record a command
+# line or an artifact set this deploy would not use. The `--reuse-build` gate
+# re-reads the plan and compares it with the receipt, so drift between the two is
+# a named refusal (`build-provider-mismatch`), never a silent trust.
+BUILD_PROFILE="release"
+BUILD_TARGET_DIR="target/release"
+BUILD_CARGO_ARGS=(
+    build --release --locked --offline
+    -p tofu-server --bin tofu-server
+    -p tofu-core-rs --bin tofu-engine
+    -p tofu-sql-authority --bin tofu-sql-authority
+    -p tofu-manager --bin tofu-manager
+    -p tofu-mcp --bin tofu-mcp-host
+    -p tofu-cli --bin tofu
+)
+# The artifacts the release tuple publishes, and where the build puts them. The
+# three runtime binaries are what the slot serves; the manager is published too
+# (`--manager`), so a reused build must not pair audited bytes with an unaudited
+# manager: all four are re-hashed or the deploy refuses.
+BUILD_ARTIFACT_ROLES=(server engine sql-authority manager)
+BUILD_ARTIFACT_PATHS=(
+    target/release/tofu-server
+    target/release/tofu-engine
+    target/release/tofu-sql-authority
+    target/release/tofu-manager
+)
+# Tracked paths a build or a deploy legitimately rewrites. The source gate
+# refuses tracked modifications OUTSIDE these: a build from a modified tree is
+# not a build of the revision its receipt names. This list is code, and a receipt
+# that declares a different one is refused, so a hand-edited receipt cannot
+# declare the whole checkout "generated" and walk past the gate.
+BUILD_GENERATED_PATHS=(static/vite "static/.vite-build-*")
+
+BUILD_PLAN=""
+BUILD_REUSED=0
+BUILD_RECEIPT_PATH=""
+BUILD_RECEIPT_SHA256=""
+BUILD_SOURCE_REVISION=""
+# The `build` block this deploy records into data/releases/<sha>/deploy-receipt.json.
+# It names the receipt (and its sha256) the published bytes were taken from, or
+# says "built in this deploy, no independent audit" — the field that lets a
+# reader tell the two apart, which the 2026-12-12 receipt could not.
+BUILD_PROVENANCE_JSON=""
+
+print_build_plan() {
+    DEPLOY_PLAN_PROJECT="$PROJECT" \
+    DEPLOY_PLAN_PROFILE="$BUILD_PROFILE" \
+    DEPLOY_PLAN_TARGET_DIR="$BUILD_TARGET_DIR" \
+    DEPLOY_PLAN_ARGV="$(printf '%s\n' "${BUILD_CARGO_ARGS[@]}")" \
+    DEPLOY_PLAN_ROLES="$(printf '%s\n' "${BUILD_ARTIFACT_ROLES[@]}")" \
+    DEPLOY_PLAN_PATHS="$(printf '%s\n' "${BUILD_ARTIFACT_PATHS[@]}")" \
+    DEPLOY_PLAN_GENERATED="$(printf '%s\n' "${BUILD_GENERATED_PATHS[@]}")" \
+        node - <<'NODE'
+const env = process.env;
+const lines = (value) => String(value || "").split("\n").filter((line) => line !== "");
+const argv = ["cargo", ...lines(env.DEPLOY_PLAN_ARGV)];
+const roles = lines(env.DEPLOY_PLAN_ROLES);
+const paths = lines(env.DEPLOY_PLAN_PATHS);
+if (roles.length !== paths.length) {
+  process.stderr.write(`deploy_local: the build plan has ${roles.length} artifact roles but ${paths.length} paths\n`);
+  process.exit(2);
+}
+const plan = {
+  schema: "tofu.build-plan/v1",
+  project: env.DEPLOY_PLAN_PROJECT,
+  profile: env.DEPLOY_PLAN_PROFILE,
+  targetDir: env.DEPLOY_PLAN_TARGET_DIR,
+  commandArgv: argv,
+  command: argv.join(" "),
+  // Measured from the argv that actually runs, never asserted.
+  locked: argv.includes("--locked"),
+  offline: argv.includes("--offline"),
+  artifacts: roles.map((role, index) => ({ role, path: paths[index] })),
+  generatedPaths: lines(env.DEPLOY_PLAN_GENERATED),
+};
+process.stdout.write(`${JSON.stringify(plan)}\n`);
+NODE
+}
+
+build_plan() {
+    if [ -z "$BUILD_PLAN" ]; then
+        BUILD_PLAN="$(print_build_plan)"
+    fi
+    printf '%s\n' "$BUILD_PLAN"
+}
+
+# Shared program for both provenance readings: `gate` validates a build receipt
+# against this plan and this checkout, `inline` measures the artifacts this
+# deploy just built (`prebuilt` does the same for `--no-build`). All three print
+# a tab-delimited protocol on stdout:
+#   refused<TAB><gate><TAB><detail>            (exit code = the gate's code)
+#   ok | receipt-path | receipt-sha256 | source-revision
+#   artifact<TAB><role><TAB><absolute path><TAB><sha256>
+#   build-json<TAB><the `build` block for the deploy receipt>
+build_provenance() { # gate|inline|prebuilt [receipt-path]
+    DEPLOY_BUILD_MODE="$1" \
+    DEPLOY_BUILD_PLAN="$(build_plan)" \
+    DEPLOY_PROJECT="$PROJECT" \
+    DEPLOY_BUILD_RECEIPT="${2:-}" \
+        node - <<'NODE'
+const childProcess = require("node:child_process");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+// Every refusal is a named gate with its own exit status, so "nothing was
+// published" says WHY, and a caller can branch on it.
+const GATE_EXIT = {
+  "build-receipt-missing": 20,
+  "build-receipt-malformed": 21,
+  "build-receipt-incomplete": 22,
+  "build-stale-source": 23,
+  "build-artifact-mismatch": 24,
+  "build-not-locked": 25,
+  "build-provider-mismatch": 26,
+  "build-gate-unavailable": 27,
+};
+
+const plan = JSON.parse(process.env.DEPLOY_BUILD_PLAN || "{}");
+const project = String(process.env.DEPLOY_PROJECT || "");
+const mode = String(process.env.DEPLOY_BUILD_MODE || "gate");
+const receiptArg = String(process.env.DEPLOY_BUILD_RECEIPT || "");
+const short = (value) => String(value || "").slice(0, 12) || "unknown";
+const text = (value) => (typeof value === "string" ? value : "");
+const oneLine = (value) => String(value).replace(/[\t\r\n]+/g, " ");
+
+function refuse(gate, detail) {
+  process.stdout.write(`refused\t${gate}\t${oneLine(detail)}\n`);
+  process.exit(GATE_EXIT[gate] || GATE_EXIT["build-gate-unavailable"]);
+}
+
+function incomplete(detail) {
+  refuse("build-receipt-incomplete", detail);
+}
+
+function sha256File(file) {
+  try {
+    return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  } catch {
+    return "";
+  }
+}
+
+function sizeOf(file) {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
+
+function resolveArtifact(relative) {
+  return path.isAbsolute(relative) ? relative : path.join(project, relative);
+}
+
+function git(args) {
+  try {
+    return childProcess.execFileSync("git", ["-C", project, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch {
+    return null;
+  }
+}
+
+function head() {
+  const out = git(["rev-parse", "HEAD"]);
+  return out ? out.trim() : "";
+}
+
+function measure(role, relative) {
+  const file = resolveArtifact(relative);
+  const sha256 = sha256File(file);
+  return { role, path: relative, file, sha256, size: sizeOf(file) };
+}
+
+function emit(build, artifacts) {
+  process.stdout.write(`build-json\t${JSON.stringify(build)}\n`);
+  for (const artifact of artifacts) {
+    process.stdout.write(`artifact\t${artifact.role}\t${artifact.file}\t${artifact.sha256}\n`);
+  }
+}
+
+if (mode === "inline" || mode === "prebuilt") {
+  const provider = mode === "prebuilt" ? "prebuilt-on-disk" : "deploy-inline-cargo";
+  const artifacts = plan.artifacts.map(({ role, path: relative }) => {
+    const measured = measure(role, relative);
+    if (!measured.sha256) {
+      refuse(
+        "build-artifact-mismatch",
+        mode === "prebuilt"
+          ? `--no-build was given but this deploy has nothing to publish: '${relative}' is not on disk`
+          : `this deploy just built '${relative}' and it is not on disk`,
+      );
+    }
+    return measured;
+  });
+  emit({
+    provider,
+    command: plan.command,
+    locked: plan.locked === true,
+    offline: plan.offline === true,
+    profile: plan.profile,
+    sourceRevision: head(),
+    reused: false,
+    receipt: "",
+    receiptSha256: "",
+    artifacts: artifacts.map(({ role, path: relative, sha256, size }) => ({ role, path: relative, sha256, size })),
+  }, artifacts);
+  process.exit(0);
+}
+
+// ── gate: is this receipt a truthful description of THESE bytes? ─────────────
+const receiptPath = path.resolve(receiptArg);
+let raw;
+try {
+  raw = fs.readFileSync(receiptPath);
+} catch (error) {
+  refuse("build-receipt-missing", `cannot read the build receipt '${receiptArg}' (${error.code || error.message})`);
+}
+let document;
+try {
+  document = JSON.parse(raw.toString("utf8"));
+} catch (error) {
+  refuse("build-receipt-malformed", `'${receiptArg}' is not JSON: ${error.message}`);
+}
+if (!document || typeof document !== "object" || Array.isArray(document)) {
+  refuse("build-receipt-malformed", `'${receiptArg}' is not a JSON object`);
+}
+if (text(document.schema) !== "tofu.build-receipt/v1") {
+  refuse(
+    "build-receipt-malformed",
+    `'${receiptArg}' has schema '${text(document.schema) || "missing"}', not 'tofu.build-receipt/v1'`,
+  );
+}
+
+// 1. Completeness: every field the gate below reasons about must be present and
+//    usable, so a truncated or hand-trimmed receipt is refused by name instead
+//    of falling through a half-filled comparison.
+for (const field of ["provider", "command", "profile", "sourceRevision"]) {
+  if (!text(document[field]).trim()) incomplete(`the build receipt has no '${field}'`);
+}
+if (typeof document.locked !== "boolean") incomplete("the build receipt has no 'locked' boolean");
+if (typeof document.offline !== "boolean") incomplete("the build receipt has no 'offline' boolean");
+if (!Array.isArray(document.artifacts) || document.artifacts.length === 0) {
+  incomplete("the build receipt has no 'artifacts' list");
+}
+if (!Array.isArray(document.generatedPaths)) incomplete("the build receipt has no 'generatedPaths' list");
+for (const entry of document.artifacts) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    incomplete("the build receipt has an 'artifacts' entry that is not an object");
+  }
+  if (!text(entry.role).trim()) incomplete("an 'artifacts' entry in the build receipt has no 'role'");
+  if (!text(entry.path).trim()) incomplete(`the '${entry.role}' artifact in the build receipt has no 'path'`);
+  if (!/^[0-9a-f]{64}$/.test(text(entry.sha256).toLowerCase())) {
+    incomplete(`the '${entry.role}' artifact in the build receipt has no sha256`);
+  }
+}
+if (!/^[0-9a-f]{40}$/.test(text(document.sourceRevision).trim().toLowerCase())) {
+  incomplete(
+    "the build receipt does not record a full 40-hex source revision, so the source it was built from is unnameable",
+  );
+}
+
+// 2. Provider: the receipt must describe the build THIS deploy would run. A
+//    different provider, command line, profile or artifact set means the receipt
+//    is evidence about some other build, not about the one being published.
+if (text(document.provider) !== "cargo") {
+  refuse("build-provider-mismatch", `the receipt says provider '${document.provider}', this deploy builds with 'cargo'`);
+}
+if (text(document.command).trim() !== plan.command) {
+  refuse("build-provider-mismatch", `the receipt records the command '${document.command}' but this deploy builds with '${plan.command}'`);
+}
+if (text(document.profile).trim() !== plan.profile) {
+  refuse("build-provider-mismatch", `the receipt records profile '${document.profile}' but this deploy publishes '${plan.profile}'`);
+}
+const declaredRoles = document.artifacts.map((entry) => text(entry.role)).sort().join(",");
+const plannedRoles = plan.artifacts.map((entry) => entry.role).sort().join(",");
+if (declaredRoles !== plannedRoles) {
+  refuse("build-provider-mismatch", `the receipt describes artifacts [${declaredRoles}] but this deploy publishes [${plannedRoles}]`);
+}
+for (const planned of plan.artifacts) {
+  const entry = document.artifacts.find((candidate) => text(candidate.role) === planned.role);
+  if (text(entry.path).trim() !== planned.path) {
+    refuse(
+      "build-provider-mismatch",
+      `the receipt puts '${planned.role}' at '${entry.path}' but this deploy builds it at '${planned.path}'`,
+    );
+  }
+}
+const declaredGenerated = [...document.generatedPaths].map((value) => text(value)).sort().join(",");
+const plannedGenerated = [...plan.generatedPaths].sort().join(",");
+if (declaredGenerated !== plannedGenerated) {
+  refuse(
+    "build-provider-mismatch",
+    `the receipt declares generated paths [${declaredGenerated}] but the deploy allows [${plannedGenerated}], so the source gate cannot be reasoned about`,
+  );
+}
+
+// 3. The lock: bytes built without Cargo.lock are not the bytes this release
+//    claims. This is a provenance gate, not a style preference.
+if (document.locked !== true) {
+  refuse(
+    "build-not-locked",
+    `the audited build did not run with --locked (receipt says locked=${JSON.stringify(document.locked)}), so these bytes do not correspond to Cargo.lock`,
+  );
+}
+if (plan.locked !== true) {
+  refuse("build-provider-mismatch", "this deploy's own build plan does not pass --locked, so no receipt could match it");
+}
+
+// 4. The source: the receipt names a revision, and this checkout must still BE
+//    that revision, with no tracked edit a build could have picked up.
+const recordedRevision = text(document.sourceRevision).trim().toLowerCase();
+const liveRevision = head();
+if (!liveRevision) {
+  refuse("build-stale-source", `'git rev-parse HEAD' failed in ${project}, so the revision the receipt names cannot be compared`);
+}
+if (liveRevision !== recordedRevision) {
+  refuse(
+    "build-stale-source",
+    `the receipt's source revision is ${recordedRevision} but this checkout is at ${liveRevision}`,
+  );
+}
+const dirty = git([
+  "status",
+  "--porcelain",
+  "--untracked-files=no",
+  "--",
+  ".",
+  ...plan.generatedPaths.map((value) => `:(exclude)${value}`),
+]);
+if (dirty === null) {
+  refuse("build-stale-source", `'git status' failed in ${project}, so a modified checkout cannot be ruled out`);
+}
+const dirtyLines = dirty.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+if (dirtyLines.length > 0) {
+  refuse(
+    "build-stale-source",
+    `the checkout has tracked modifications outside the declared generated paths (${plan.generatedPaths.join(", ")}): ${dirtyLines.slice(0, 4).join(" | ")}`,
+  );
+}
+
+// 5. The artifacts: re-hash every one. The receipt is a claim; the disk is the
+//    fact, and only the fact gets published.
+const artifacts = plan.artifacts.map((planned) => {
+  const entry = document.artifacts.find((candidate) => text(candidate.role) === planned.role);
+  const recorded = text(entry.sha256).toLowerCase();
+  const measured = measure(planned.role, planned.path);
+  if (!measured.sha256) {
+    refuse("build-artifact-mismatch", `the receipt's '${planned.role}' artifact '${planned.path}' is not on disk`);
+  }
+  if (measured.sha256 !== recorded) {
+    refuse(
+      "build-artifact-mismatch",
+      `the receipt's '${planned.role}' artifact '${planned.path}' hashes to ${short(measured.sha256)} but the receipt says ${short(recorded)}; the audited bytes are not these bytes`,
+    );
+  }
+  return measured;
+});
+
+const receiptSha256 = crypto.createHash("sha256").update(raw).digest("hex");
+process.stdout.write("ok\n");
+process.stdout.write(`receipt-path\t${receiptPath}\n`);
+process.stdout.write(`receipt-sha256\t${receiptSha256}\n`);
+process.stdout.write(`source-revision\t${recordedRevision}\n`);
+emit({
+  provider: "cargo",
+  command: plan.command,
+  locked: true,
+  offline: document.offline === true,
+  profile: plan.profile,
+  sourceRevision: recordedRevision,
+  reused: true,
+  receipt: receiptPath,
+  receiptSha256,
+  artifacts: artifacts.map(({ role, path: relative, sha256, size }) => ({ role, path: relative, sha256, size })),
+}, artifacts);
+process.exit(0);
+NODE
+}
+
+# A refusal is the whole point, so it names the gate, the receipt, the reason and
+# the exit code, and it says which differently-named command does the rebuild.
+refuse_build() { # gate detail exit-code
+    local gate="$1" detail="$2" code="$3"
+    say "REFUSED (${gate}) — exit ${code}"
+    say "  build receipt: ${BUILD_REUSE_RECEIPT}"
+    say "  reason: ${detail}"
+    say "  nothing was compiled and nothing was published: the audited bytes are not these bytes."
+    say "  rebuild from this source with an explicit, differently-named command — this one never falls back on its own:"
+    say "      ./scripts/deploy_local.sh --rebuild    # cargo build runs inside the deploy (provider 'deploy-inline-cargo')"
+    say "      ./scripts/build_release_binaries.sh    # builds AND writes a receipt for --reuse-build"
+    exit "$code"
+}
+
+reuse_build_gate() {
+    local out="" rc=0 kind a b c4 gate="" detail=""
+    phase build-reuse
+    out="$(build_provenance gate "$BUILD_REUSE_RECEIPT")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        while IFS=$'\t' read -r kind a b; do
+            if [ "$kind" = "refused" ]; then
+                gate="$a"
+                detail="$b"
+            fi
+        done <<<"$out"
+        if [ -z "$gate" ]; then
+            refuse_build "build-gate-unavailable" \
+                "the provenance gate exited $rc without naming a gate (output: ${out:-none})" 27
+        fi
+        refuse_build "$gate" "$detail" "$rc"
+    fi
+    while IFS=$'\t' read -r kind a b c4; do
+        case "$kind" in
+            receipt-path) BUILD_RECEIPT_PATH="$a" ;;
+            receipt-sha256) BUILD_RECEIPT_SHA256="$a" ;;
+            source-revision) BUILD_SOURCE_REVISION="$a" ;;
+            build-json) BUILD_PROVENANCE_JSON="$a" ;;
+            artifact)
+                case "$a" in
+                    server) SERVER_BIN="$b"; EXPECTED_SHA="$c4" ;;
+                    engine) ENGINE_BIN="$b" ;;
+                    sql-authority) SQL_BIN="$b" ;;
+                    manager) MANAGER_BIN="$b" ;;
+                esac
+                ;;
+        esac
+    done <<<"$out"
+    if [ -z "$BUILD_RECEIPT_PATH" ] || [ -z "${EXPECTED_SHA:-}" ] || [ -z "$BUILD_PROVENANCE_JSON" ]; then
+        refuse_build "build-gate-unavailable" "the provenance gate verified the receipt but returned no usable artifact set" 27
+    fi
+    BUILD_REUSED=1
+    say "REUSED (published the audited bytes, build skipped) — build receipt $(basename "$BUILD_RECEIPT_PATH")"
+    say "  source revision ${BUILD_SOURCE_REVISION}, --locked, ${#BUILD_ARTIFACT_ROLES[@]} artifacts re-hashed; server sha256 ${EXPECTED_SHA}"
+}
+
+# The other half of the same honesty: a deploy that DID compile says so in the
+# receipt, and a deploy told to publish whatever is already on disk says that
+# too (`--no-build`), instead of borrowing the shape of an audited one.
+measure_local_artifacts() { # inline|prebuilt
+    local mode="${1:-inline}" out="" rc=0 kind a b c4 gate="" detail=""
+    out="$(build_provenance "$mode")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ "$mode" = "prebuilt" ]; then
+            while IFS=$'\t' read -r kind a b; do
+                if [ "$kind" = "refused" ]; then
+                    gate="$a"
+                    detail="$b"
+                fi
+            done <<<"$out"
+            refuse_build "${gate:-build-gate-unavailable}" \
+                "${detail:-the provenance measurement exited $rc without naming a gate}" "$rc"
+        fi
+        say "warning: could not measure the artifacts this deploy built (exit $rc); the receipt will not name build provenance"
+        BUILD_PROVENANCE_JSON=""
+        return 0
+    fi
+    while IFS=$'\t' read -r kind a b c4; do
+        case "$kind" in
+            build-json) BUILD_PROVENANCE_JSON="$a" ;;
+        esac
+    done <<<"$out"
+}
+
 # ── Scratch root: chosen by measurement, never inherited ────────────────────
 # A deploy inherits TMPDIR from whoever launched it. When that launcher is a
 # Worker's engine sandbox, TMPDIR is a per-task directory that the sandbox
@@ -422,19 +979,26 @@ build_frontend_bundle() {
 build_rust_runtime() {
     (
         cd "$PROJECT"
-        cargo build --release --locked --offline \
-            -p tofu-server --bin tofu-server \
-            -p tofu-core-rs --bin tofu-engine \
-            -p tofu-sql-authority --bin tofu-sql-authority \
-            -p tofu-manager --bin tofu-manager \
-            -p tofu-mcp --bin tofu-mcp-host \
-            -p tofu-cli --bin tofu
+        cargo "${BUILD_CARGO_ARGS[@]}"
     )
 }
+
+if [ "$MODE" = "buildplan" ]; then
+    print_build_plan
+    exit 0
+fi
 
 if [ "$MODE" = "status" ]; then
     guard status show_status
     exit 0
+fi
+
+# The audited-build gate runs before anything is compiled, published or even
+# staged: a refusal here must have no side effects to undo. Passing it fixes the
+# artifact PATHS (published from the receipt, not from a conventional target/
+# directory) and the server digest, so the bytes hashed are the bytes published.
+if [ -n "$BUILD_REUSE_RECEIPT" ]; then
+    reuse_build_gate
 fi
 
 # Prove a usable scratch root before the first child that needs scratch, and
@@ -451,14 +1015,37 @@ if [ "$SKIP_FRONTEND" -eq 0 ]; then
     build_frontend
 fi
 
-say "Building Rust runtime binaries incrementally into target/release/..."
-guard rust-build build_rust_runtime
+if [ "$BUILD_REUSED" -eq 1 ]; then
+    # The audited artifacts are already on disk and re-hashed by the gate; the
+    # paths came from the receipt, so this is the same object the audit measured.
+    say "Skipping the cargo build: publishing the audited artifacts named by $(basename "$BUILD_RECEIPT_PATH")."
+else
+    say "Building Rust runtime binaries incrementally into target/release/..."
+    if [ "$REBUILD_EXPLICIT" -eq 1 ]; then
+        say "REBUILT FROM SOURCE (--rebuild): this deploy compiles, so the receipt records provider 'deploy-inline-cargo', not an audited build"
+    fi
+    if [ "$BUILD_NO_BUILD" -eq 1 ]; then
+        # `--no-build`: publish what is already in target/release/ and say in the
+        # receipt that nothing proves those bytes — a weaker, but named, mode.
+        say "PREBUILT (--no-build): publishing target/release/ as it is; no build receipt proves these bytes match this source."
+        SERVER_BIN="$PROJECT/target/release/tofu-server"
+        ENGINE_BIN="$PROJECT/target/release/tofu-engine"
+        SQL_BIN="$PROJECT/target/release/tofu-sql-authority"
+        MANAGER_BIN="$PROJECT/target/release/tofu-manager"
+        measure_local_artifacts prebuilt
+    else
+        guard rust-build build_rust_runtime
 
-SERVER_BIN="$PROJECT/target/release/tofu-server"
-ENGINE_BIN="$PROJECT/target/release/tofu-engine"
-SQL_BIN="$PROJECT/target/release/tofu-sql-authority"
-MANAGER_BIN="$PROJECT/target/release/tofu-manager"
-EXPECTED_SHA="$(sha256sum "$SERVER_BIN" | awk '{print $1}')"
+        SERVER_BIN="$PROJECT/target/release/tofu-server"
+        ENGINE_BIN="$PROJECT/target/release/tofu-engine"
+        SQL_BIN="$PROJECT/target/release/tofu-sql-authority"
+        MANAGER_BIN="$PROJECT/target/release/tofu-manager"
+        # Record what this deploy compiled, so a receipt can never be mistaken for
+        # an audit of these bytes.
+        measure_local_artifacts inline
+    fi
+    EXPECTED_SHA="$(sha256sum "$SERVER_BIN" | awk '{print $1}')"
+fi
 
 say "Publishing unified release tuple (server=$EXPECTED_SHA)..."
 guard publish "$PROJECT/scripts/release_server.sh" "$SERVER_BIN" \
@@ -469,6 +1056,29 @@ guard publish "$PROJECT/scripts/release_server.sh" "$SERVER_BIN" \
 RELEASE_DIR="$(readlink -f "$PROJECT/data/releases/current" 2>/dev/null || true)"
 say "Release $EXPECTED_SHA is published but NOT yet verified (receipt: ${RELEASE_DIR:-none})."
 
+# Carry the provenance INTO the receipt, next to the publish digest it belongs
+# to: a reader of data/releases/<sha>/deploy-receipt.json can then tell an
+# audited build from a compile-in-the-deploy one, which is exactly what the
+# 2026-12-12 receipt could not do. This runs after `published` and before the
+# restart, so even an abort from here on records which bytes were published and
+# where they came from.
+if [ -n "$RELEASE_DIR" ] && [ -n "$BUILD_PROVENANCE_JSON" ] && [ -x "$RECEIPT" ]; then
+    phase receipt-build
+    provenance_rc=0
+    DEPLOY_RECEIPT_BUILD="$BUILD_PROVENANCE_JSON" "$RECEIPT" provenance --release-dir "$RELEASE_DIR" \
+        >/dev/null 2>&1 || provenance_rc=$?
+    if [ "$provenance_rc" -ne 0 ]; then
+        if [ "$BUILD_REUSED" -eq 1 ]; then
+            die "could not record the audited build provenance in the receipt for $RELEASE_DIR (deploy_receipt.sh provenance exited $provenance_rc); the publication stays unverified"
+        fi
+        say "warning: could not record the build provenance in the receipt for $RELEASE_DIR (exit $provenance_rc)"
+    elif [ "$BUILD_REUSED" -eq 1 ]; then
+        say "Receipt for $RELEASE_DIR now names the audited build $(basename "$BUILD_RECEIPT_PATH") (receipt sha256 ${BUILD_RECEIPT_SHA256:0:12})."
+    else
+        say "Receipt for $RELEASE_DIR now records provider '$(json_field "$BUILD_PROVENANCE_JSON" provider)' (no audited build receipt)."
+    fi
+fi
+
 # Publication is not activation. `manager-current` is a symlink; the process
 # that reads receipts, projects `releaseVerification`/`workerRuntime` and warns
 # is whatever image the supervisor execs. `scripts/manager_activation.sh`
@@ -477,13 +1087,6 @@ say "Release $EXPECTED_SHA is published but NOT yet verified (receipt: ${RELEASE
 # never by argv[0], which `/reload` freezes on the slot the process was
 # originally launched from (packages/tofu-manager/src/main.rs passes
 # `arg0(&server.executable)` to the re-exec).
-json_field() {
-    node -e '
-const value = JSON.parse(process.argv[1] || "{}");
-const key = process.argv[2];
-process.stdout.write(String(value[key] === undefined || value[key] === null ? "" : value[key]));
-' "$1" "$2"
-}
 # The receipt may only record what the prover MEASURED. `active` requires an
 # authoritative /proc/self/exe-derived digest (`health-self-report` or
 # `proc-exe`) that equals the published digest: a launch-path (`argv-launch-

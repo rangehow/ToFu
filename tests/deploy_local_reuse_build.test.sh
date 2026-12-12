@@ -1,0 +1,655 @@
+#!/usr/bin/env bash
+# A deploy must be able to publish the build it AUDITED, and must refuse by name
+# when it cannot prove that the bytes it is about to publish are those bytes.
+#
+# The defect: `asgn-7f59b37e2dfc` spent 146 s building the release and proved
+# every fix's literal was present in the new binaries (and that no literal count
+# dropped). `scripts/deploy_local.sh` had no `--no-build`/`--reuse-build`, so the
+# deploy threw that build away, compiled again and shipped a second, UNVERIFIED
+# binary — the audit was true, but it was not about the bytes serving traffic, and
+# nothing in the receipt could tell the two apart.
+#
+# This file drives the shipped scripts against stubbed publish/restart/smoke
+# steps in a throwaway git project (nothing is built for real, nothing restarts,
+# no network) and asserts:
+#
+#   * the happy path publishes the audited artifacts with cargo never invoked,
+#     and the deploy receipt now names that build receipt and its sha256;
+#   * every way the receipt can fail to describe the bytes — stale source, dirty
+#     worktree, flipped bytes, dropped field, `--locked` false, edited command,
+#     missing or unparsable receipt — refuses with its OWN named gate and exit
+#     code, publishes nothing and rebuilds nothing;
+#   * a refusal never falls back to recompiling (cargo exits 99 if touched);
+#   * a run that passes the gate but aborts later still ends `failed` naming its
+#     phase, while keeping the provenance it recorded.
+#
+# Run it with one command:
+#
+#   bash tests/deploy_local_reuse_build.test.sh
+#
+# To prove the gate cases are red against the pre-change deploy (it has no
+# `--reuse-build` at all, so it answers `Unknown option: --reuse-build` — exit 2
+# — and never looks at the receipt):
+#
+#   git show 9e04998c6:scripts/deploy_local.sh > /tmp/deploy_local.base.sh
+#   DEPLOY_LOCAL_OVERRIDE=/tmp/deploy_local.base.sh \
+#       bash tests/deploy_local_reuse_build.test.sh
+set -uo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
+REPO_SCRIPTS="$REPO/scripts"
+DEPLOY_LOCAL_SRC="${DEPLOY_LOCAL_OVERRIDE:-$REPO_SCRIPTS/deploy_local.sh}"
+
+PASSED=0
+FAILED=0
+ROOT="$(mktemp -d "${TMPDIR:-/tmp}/tofu-deploy-reuse.XXXXXX")"
+RECEIPTS="$ROOT/receipts"
+mkdir -p "$RECEIPTS"
+KEEP="${KEEP:-0}"
+
+cleanup() {
+    if [ "$FAILED" -eq 0 ] && [ "$KEEP" != "1" ]; then
+        rm -rf -- "$ROOT"
+    else
+        printf 'fixtures kept: %s\n' "$ROOT"
+    fi
+}
+trap cleanup EXIT
+
+ok() {
+    PASSED=$((PASSED + 1))
+    printf '[PASS] %s\n' "$*"
+}
+
+bad() {
+    FAILED=$((FAILED + 1))
+    printf '[FAIL] %s\n' "$*"
+}
+
+assert_contains() { # haystack needle label
+    case "$1" in
+        *"$2"*) ok "$3" ;;
+        *) bad "$3 — '$(printf '%s' "$1" | tr '\n' ' ' | cut -c1-600)' does not contain '$2'" ;;
+    esac
+}
+
+assert_absent() { # haystack needle label
+    case "$1" in
+        *"$2"*) bad "$3 — '$(printf '%s' "$1" | tr '\n' ' ')' unexpectedly contains '$2'" ;;
+        *) ok "$3" ;;
+    esac
+}
+
+assert_equals() { # actual expected label
+    if [ "$1" = "$2" ]; then
+        ok "$3"
+    else
+        bad "$3 — expected '$2', got '$1'"
+    fi
+}
+
+assert_file_absent() { # path label
+    if [ -e "$1" ]; then
+        bad "$2 — '$1' exists but should not"
+    else
+        ok "$2"
+    fi
+}
+
+# ── reading the receipt the deploy wrote ────────────────────────────────────
+receipt_field() { # slot dotted.path
+    node -e '
+const fs = require("node:fs");
+let doc = {};
+try { doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
+let value = doc;
+for (const key of process.argv[2].split(".")) {
+  if (value === null || value === undefined) break;
+  value = /^[0-9]+$/.test(key) ? value[Number(key)] : value[key];
+}
+process.stdout.write(value === undefined || value === null ? "" : String(value));
+' "$1/deploy-receipt.json" "$2" 2>/dev/null
+}
+
+last_history_field() { # slot field
+    node -e '
+const fs = require("node:fs");
+let doc = {};
+try { doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
+const history = Array.isArray(doc.history) ? doc.history : [];
+const entry = history.length ? history[history.length - 1] : {};
+const value = entry[process.argv[2]];
+process.stdout.write(value === undefined || value === null ? "" : String(value));
+' "$1/deploy-receipt.json" "$2" 2>/dev/null
+}
+
+json_status() { # stdin json -> .status
+    node -e 'let s = ""; process.stdin.on("data", (d) => { s += d; })
+        .on("end", () => { try { process.stdout.write(String(JSON.parse(s).status)); } catch { process.stdout.write("unreadable"); } });'
+}
+
+# ── the fixture: a throwaway git project whose deploy steps are stubs ───────
+# PROJECT is derived by the scripts from their own path (`$dir/project`), the
+# ports are 1/2, and cargo/curl resolve to stubs on PATH, so nothing here can
+# reach the real project, a real server or the real toolchain.
+new_fixture() { # name -> prints the fixture directory
+    local name="$1" dir
+    dir="$ROOT/$name"
+    mkdir -p "$dir/bin" "$dir/tmp" "$dir/project/scripts" "$dir/project/data/releases" \
+        "$dir/project/target/release"
+    cp "$DEPLOY_LOCAL_SRC" "$dir/project/scripts/deploy_local.sh"
+    cp "$REPO_SCRIPTS/deploy_receipt.sh" "$dir/project/scripts/deploy_receipt.sh"
+    cp "$REPO_SCRIPTS/build_release_binaries.sh" "$dir/project/scripts/build_release_binaries.sh"
+
+    # cargo: the build only has to produce the artifacts the receipt describes.
+    # `STUB_CARGO_LOG` records an invocation, so a reuse run can prove it never
+    # compiled anything (a compile is therefore a test failure, not a slow test).
+    cat > "$dir/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${STUB_CARGO_LOG:-}" ]; then
+    printf 'cargo %s\n' "$*" >> "$STUB_CARGO_LOG"
+fi
+mkdir -p target/release
+for name in tofu-server tofu-engine tofu-sql-authority tofu-manager; do
+    if [ ! -x "target/release/$name" ]; then
+        printf '#!/bin/sh\n# %s built by the reuse-build test stub\n' "$name" > "target/release/$name"
+        chmod +x "target/release/$name"
+    fi
+done
+STUB
+
+    # curl: `/api/health` reports the digest of the published server, so the
+    # live-digest gate matches without a live server.
+    cat > "$dir/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+url="${!#}"
+case "$url" in
+    */api/health)
+        published="$STUB_PROJECT/data/releases/current/tofu-server"
+        [ -f "$published" ] || published="$STUB_PROJECT/target/release/tofu-server"
+        digest="$(sha256sum "$published" | awk '{print $1}')"
+        printf '{"ok":true,"pid":4242,"codeFingerprint":{"digest":"%s"}}\n' "$digest"
+        exit 0
+        ;;
+esac
+exit 22
+STUB
+
+    # release_server.sh: publish the slot, flip `current`, write the receipt with
+    # the REAL deploy_receipt.sh, so the shape under test is the shipped one.
+    cat > "$dir/project/scripts/release_server.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+PROJECT="$(cd "$(dirname "$0")/.." && pwd -P)"
+SERVER_BIN="$1"; shift
+MANAGER_BIN=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --engine|--sql-authority|--no-restart) shift ;;
+        --manager) MANAGER_BIN="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+SHA="$(sha256sum "$SERVER_BIN" | awk '{print $1}')"
+SLOT="$PROJECT/data/releases/$SHA"
+mkdir -p "$SLOT"
+cp "$SERVER_BIN" "$SLOT/tofu-server"
+printf '{"sha256":"%s","sourceRevision":"%s"}\n' "$SHA" "${STUB_REVISION:?}" > "$SLOT/manifest.json"
+ln -sfn "$SLOT" "$PROJECT/data/releases/current"
+if [ -n "$MANAGER_BIN" ]; then
+    mkdir -p "$PROJECT/data/releases/manager-current"
+    cp "$MANAGER_BIN" "$PROJECT/data/releases/manager-current/tofu-manager"
+    "$PROJECT/scripts/deploy_receipt.sh" begin --release-dir "$SLOT" \
+        --revision "$STUB_REVISION" --server-sha "$SHA" \
+        --manager-sha "$(sha256sum "$MANAGER_BIN" | awk '{print $1}')" >/dev/null
+else
+    "$PROJECT/scripts/deploy_receipt.sh" begin --release-dir "$SLOT" \
+        --revision "$STUB_REVISION" --server-sha "$SHA" >/dev/null
+fi
+STUB
+
+    # manager_activation.sh: a prover verdict with a trusted evidence name, so
+    # `confirm` has something it may accept.
+    cat > "$dir/project/scripts/manager_activation.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+PROJECT="$(cd "$(dirname "$0")/.." && pwd -P)"
+published="$PROJECT/data/releases/manager-current/tofu-manager"
+sha="$(sha256sum "$published" | awk '{print $1}')"
+printf '{"active":true,"evidence":"proc-exe","publishedSha256":"%s","runningSha256":"%s","runningPid":4242,"runningExe":"%s","detail":"stub prover measured /proc/self/exe"}\n' \
+    "$sha" "$sha" "$published"
+STUB
+
+    # supervisor_restart.sh: the stub /api/health already reports the published
+    # digest, so this is never reached; it must still exist.
+    cat > "$dir/project/scripts/supervisor_restart.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "stub restart gate: no restart needed" >&2
+exit 0
+STUB
+
+    # smoke_server.sh: a non-zero `STUB_SMOKE_RC` fails the gate after the
+    # publish, which is how the late-abort case is driven.
+    cat > "$dir/project/scripts/smoke_server.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/tofu-smoke.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+rc="${STUB_SMOKE_RC:-0}"
+if [ "$rc" -ne 0 ]; then
+    echo "smoke gate: stub failing with $rc" >&2
+    exit "$rc"
+fi
+echo "smoke gate passed (stub)"
+STUB
+
+    chmod +x "$dir/bin/cargo" "$dir/bin/curl" \
+        "$dir/project/scripts/release_server.sh" \
+        "$dir/project/scripts/manager_activation.sh" \
+        "$dir/project/scripts/supervisor_restart.sh" \
+        "$dir/project/scripts/smoke_server.sh"
+
+    # A real git repository, because "the receipt names the source revision" is
+    # only checkable against one.
+    printf 'source revision one\n' > "$dir/project/labeled.txt"
+    git -C "$dir/project" init -q
+    git -C "$dir/project" add -A
+    git -C "$dir/project" -c user.email=test@example.invalid -c user.name=TofuTest \
+        -c commit.gpgsign=false commit -q -m "fixture base"
+
+    printf '%s\n' "$dir"
+}
+
+# Build the artifacts and the receipt with the SHIPPED builder, then swap cargo
+# for a stub that records (and refuses) any invocation: from here on, a compile
+# is a test failure.
+build_receipt() { # fixture-dir name -> receipt path (copied into $RECEIPTS)
+    local dir="$1" name="$2" built receipt
+    # The build plan is a property of the CURRENT deploy script, so the receipt is
+    # always produced with the shipped one; only the deploy under test is swapped
+    # by DEPLOY_LOCAL_OVERRIDE. That is what makes the pre-change run red for the
+    # right reason: same receipt, old deploy.
+    cp "$dir/project/scripts/deploy_local.sh" "$dir/deploy_local.under-test.sh"
+    cp "$REPO_SCRIPTS/deploy_local.sh" "$dir/project/scripts/deploy_local.sh"
+    built="$(
+        cd "$dir" || exit 1
+        PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" STUB_CARGO_LOG="$dir/build-cargo.log" \
+            bash "$dir/project/scripts/build_release_binaries.sh" --project "$dir/project" 2>"$dir/build.log" \
+            | tail -1
+    )" || { bad "could not build a build receipt for $dir (see $dir/build.log)"; return 1; }
+    cp "$dir/deploy_local.under-test.sh" "$dir/project/scripts/deploy_local.sh"
+    if [ ! -f "$built" ]; then
+        bad "the builder did not name a receipt file (got '$built'; see $dir/build.log)"
+        return 1
+    fi
+    receipt="$RECEIPTS/$name.json"
+    cp "$built" "$receipt"
+    cat > "$dir/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+printf 'cargo %s\n' "$*" >> "${STUB_CARGO_LOG:-/dev/null}"
+echo "stub cargo: this deploy must not compile" >&2
+exit 99
+STUB
+    chmod +x "$dir/bin/cargo"
+    printf '%s\n' "$receipt"
+}
+
+clone_fixture() { # source-fixture name -> new fixture directory, published slots dropped
+    local source="$1" name="$2" dir="$ROOT/$2"
+    cp -a "$source" "$dir"
+    # A published slot belongs to the fixture it was published from; each case
+    # must start unpublished so "published nothing" is a real assertion.
+    rm -rf "$dir/project/data/releases"
+    mkdir -p "$dir/project/data/releases"
+    rm -f "$dir/cargo.log"
+    printf '%s\n' "$dir"
+}
+
+run_deploy() { # fixture-dir [deploy args...]
+    local dir="$1"; shift
+    DEPLOY_RC=0
+    DEPLOY_OUT="$(
+        cd "$dir" || exit 1
+        PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" PORT=1 TOFU_SUPERVISOR_PORT=2 \
+            STUB_PROJECT="$dir/project" STUB_REVISION="$(git -C "$dir/project" rev-parse HEAD)" \
+            STUB_SMOKE_RC="${STUB_SMOKE_RC:-0}" STUB_CARGO_LOG="$dir/cargo.log" \
+            bash "$dir/project/scripts/deploy_local.sh" "$@" 2>&1
+    )" || DEPLOY_RC=$?
+}
+
+current_slot() { # fixture-dir
+    readlink -f "$1/project/data/releases/current" 2>/dev/null || true
+}
+
+assert_refused() { # fixture-dir expected-exit expected-gate label
+    local dir="$1" code="$2" gate="$3" label="$4"
+    assert_equals "$DEPLOY_RC" "$code" "$label: exits $code"
+    assert_contains "$DEPLOY_OUT" "REFUSED ($gate)" "$label: names gate $gate"
+    assert_absent "$DEPLOY_OUT" "Deploy complete and verified" "$label: does not claim success"
+    assert_file_absent "$dir/project/data/releases/current" "$label: published nothing"
+    assert_file_absent "$dir/cargo.log" "$label: did not recompile"
+}
+
+mutate_receipt() { # receipt path value (parsed as JSON when it parses; "<DELETE>" removes the key)
+    node -e '
+const fs = require("node:fs");
+const [file, dotted, value] = process.argv.slice(1);
+const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+const keys = dotted.split(".");
+let target = doc;
+for (const key of keys.slice(0, -1)) target = target[key];
+const last = keys[keys.length - 1];
+if (value === "<DELETE>") {
+  delete target[last];
+} else {
+  let parsed = value;
+  try { parsed = JSON.parse(value); } catch {}
+  target[last] = parsed;
+}
+fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+' "$1" "$2" "$3"
+}
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 1: the happy path publishes the audited bytes and never recompiles
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 1: reuse publishes the audited bytes ==\n'
+CASE1="$(new_fixture case1)"
+RECEIPT1="$(build_receipt "$CASE1" case1)" || true
+assert_contains "$RECEIPT1" "/receipts/case1.json" "case 1: the builder wrote a build receipt"
+assert_contains "$(cat "$CASE1/build.log" 2>/dev/null)" "artifact server " \
+    "case 1: the build receipt lists the artifact digests it measured"
+RECEIPT1_SHA="$(sha256sum "$RECEIPT1" | awk '{print $1}')"
+AUDITED_SERVER_SHA="$(sha256sum "$CASE1/project/target/release/tofu-server" | awk '{print $1}')"
+AUDITED_ENGINE_SHA="$(sha256sum "$CASE1/project/target/release/tofu-engine" | awk '{print $1}')"
+
+run_deploy "$CASE1" --reuse-build "$RECEIPT1" --skip-frontend
+assert_equals "$DEPLOY_RC" "0" "case 1: the deploy succeeds"
+assert_contains "$DEPLOY_OUT" "REUSED (published the audited bytes, build skipped)" \
+    "case 1: it says it published the audited bytes"
+assert_file_absent "$CASE1/cargo.log" "case 1: cargo was never invoked"
+SLOT1="$(current_slot "$CASE1")"
+assert_equals "$(sha256sum "$SLOT1/tofu-server" | awk '{print $1}')" "$AUDITED_SERVER_SHA" \
+    "case 1: data/releases/current serves the audited server bytes"
+assert_equals "$(sha256sum "$CASE1/project/data/releases/manager-current/tofu-manager" | awk '{print $1}')" \
+    "$(sha256sum "$CASE1/project/target/release/tofu-manager" | awk '{print $1}')" \
+    "case 1: the published manager is the audited manager"
+assert_equals "$(receipt_field "$SLOT1" build.reused)" "true" "case 1: the receipt records that the build was reused"
+assert_equals "$(receipt_field "$SLOT1" build.receiptSha256)" "$RECEIPT1_SHA" \
+    "case 1: the receipt names the sha256 of the build receipt it published"
+assert_equals "$(receipt_field "$SLOT1" build.sourceRevision)" "$(git -C "$CASE1/project" rev-parse HEAD)" \
+    "case 1: the receipt names the source revision it was built from"
+assert_equals "$(receipt_field "$SLOT1" build.locked)" "true" "case 1: the receipt records --locked"
+assert_equals "$(receipt_field "$SLOT1" build.artifacts.0.role)" "server" \
+    "case 1: the receipt lists the artifacts it published"
+assert_equals "$(receipt_field "$SLOT1" build.artifacts.1.sha256)" "$AUDITED_ENGINE_SHA" \
+    "case 1: the receipt records the audited engine digest"
+assert_equals "$(receipt_field "$SLOT1" build.artifacts.1.sha256)" \
+    "$(node -e 'const d=require(process.argv[1]);process.stdout.write(d.artifacts.find((a)=>a.role==="engine").sha256)' "$RECEIPT1")" \
+    "case 1: the deploy receipt and the build receipt name the same engine digest"
+SHOW1_RC=0
+SHOW1="$(bash "$CASE1/project/scripts/deploy_receipt.sh" show --release-dir "$SLOT1" 2>&1)" || SHOW1_RC=$?
+assert_equals "$SHOW1_RC" "0" "case 1: 'show' reports the release verified"
+assert_contains "$SHOW1" "bytes from the audited build $(basename "$RECEIPT1")" \
+    "case 1: 'show' says which audited build the bytes came from"
+assert_equals "$(bash "$CASE1/project/scripts/deploy_receipt.sh" verify-chain --release-dir "$SLOT1" --json \
+    | json_status)" "ok" "case 1: the receipt history chain still verifies"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 2: the checkout is no longer the revision the receipt names
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 2: source drift ==\n'
+CASE2="$(clone_fixture "$CASE1" case2)"
+printf 'source revision two\n' >> "$CASE2/project/labeled.txt"
+git -C "$CASE2/project" -c user.email=test@example.invalid -c user.name=TofuTest \
+    -c commit.gpgsign=false commit -q -am "move HEAD past the audited build"
+run_deploy "$CASE2" --reuse-build "$RECEIPT1" --skip-frontend
+assert_refused "$CASE2" "23" "build-stale-source" "case 2"
+assert_contains "$DEPLOY_OUT" "the receipt's source revision is" "case 2: it names the revision mismatch"
+assert_contains "$DEPLOY_OUT" "--rebuild" "case 2: it points at the explicit rebuild command"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 3: same revision, but the tracked tree carries an edit
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 3: tracked modification outside the generated paths ==\n'
+CASE3="$(clone_fixture "$CASE1" case3)"
+printf 'an edit the audit never saw\n' >> "$CASE3/project/labeled.txt"
+run_deploy "$CASE3" --reuse-build "$RECEIPT1" --skip-frontend
+assert_refused "$CASE3" "23" "build-stale-source" "case 3"
+assert_contains "$DEPLOY_OUT" "labeled.txt" "case 3: it names the modified path"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 4: a published artifact is not the byte sequence the receipt measured
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 4: an artifact was swapped ==\n'
+CASE4="$(clone_fixture "$CASE1" case4)"
+printf 'not the audited engine\n' >> "$CASE4/project/target/release/tofu-engine"
+run_deploy "$CASE4" --reuse-build "$RECEIPT1" --skip-frontend
+assert_refused "$CASE4" "24" "build-artifact-mismatch" "case 4"
+assert_contains "$DEPLOY_OUT" "'engine' artifact" "case 4: it names the artifact that changed"
+
+printf '\n== case 4b: the release identity itself was swapped ==\n'
+CASE4B="$(clone_fixture "$CASE1" case4b)"
+printf 'not the audited server\n' >> "$CASE4B/project/target/release/tofu-server"
+run_deploy "$CASE4B" --reuse-build "$RECEIPT1" --skip-frontend
+assert_refused "$CASE4B" "24" "build-artifact-mismatch" "case 4b"
+assert_contains "$DEPLOY_OUT" "'server' artifact" "case 4b: it names the server artifact"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 5: the receipt claims a build that was not locked
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 4c: the published manager was swapped ==\n'
+CASE4C="$(clone_fixture "$CASE1" case4c)"
+printf 'not the audited manager\n' >> "$CASE4C/project/target/release/tofu-manager"
+run_deploy "$CASE4C" --reuse-build "$RECEIPT1" --skip-frontend
+assert_refused "$CASE4C" "24" "build-artifact-mismatch" "case 4c"
+assert_contains "$DEPLOY_OUT" "'manager' artifact" "case 4c: it names the manager artifact"
+
+printf '\n== case 5: --locked provenance is false ==\n'
+CASE5="$(clone_fixture "$CASE1" case5)"
+RECEIPT5="$RECEIPTS/case5.json"
+cp "$RECEIPT1" "$RECEIPT5"
+mutate_receipt "$RECEIPT5" locked false
+run_deploy "$CASE5" --reuse-build "$RECEIPT5" --skip-frontend
+assert_refused "$CASE5" "25" "build-not-locked" "case 5"
+assert_contains "$DEPLOY_OUT" "correspond to Cargo.lock" "case 5: it explains why the lock matters"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 6: the receipt lost a field
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 6: the receipt is incomplete ==\n'
+CASE6="$(clone_fixture "$CASE1" case6)"
+RECEIPT6="$RECEIPTS/case6.json"
+cp "$RECEIPT1" "$RECEIPT6"
+mutate_receipt "$RECEIPT6" sourceRevision "<DELETE>"
+run_deploy "$CASE6" --reuse-build "$RECEIPT6" --skip-frontend
+assert_refused "$CASE6" "22" "build-receipt-incomplete" "case 6"
+assert_contains "$DEPLOY_OUT" "no 'sourceRevision'" "case 6: it names the missing field"
+
+printf '\n== case 6b: the receipt lost an artifact digest ==\n'
+CASE6B="$(clone_fixture "$CASE1" case6b)"
+RECEIPT6B="$RECEIPTS/case6b.json"
+cp "$RECEIPT1" "$RECEIPT6B"
+node -e '
+const fs = require("node:fs");
+const file = process.argv[1];
+const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+delete doc.artifacts.find((entry) => entry.role === "manager").sha256;
+fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+' "$RECEIPT6B"
+run_deploy "$CASE6B" --reuse-build "$RECEIPT6B" --skip-frontend
+assert_refused "$CASE6B" "22" "build-receipt-incomplete" "case 6b"
+assert_contains "$DEPLOY_OUT" "'manager' artifact" "case 6b: it names the artifact without a digest"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 7: the receipt describes a build this deploy would not run
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 7: a different build provider/command ==\n'
+CASE7="$(clone_fixture "$CASE1" case7)"
+RECEIPT7="$RECEIPTS/case7.json"
+cp "$RECEIPT1" "$RECEIPT7"
+node -e '
+const fs = require("node:fs");
+const file = process.argv[1];
+const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+doc.command = doc.command.replace("--release", "--profile dev");
+fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+' "$RECEIPT7"
+run_deploy "$CASE7" --reuse-build "$RECEIPT7" --skip-frontend
+assert_refused "$CASE7" "26" "build-provider-mismatch" "case 7"
+assert_contains "$DEPLOY_OUT" "this deploy builds with" "case 7: it prints the command this deploy would run"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 8: there is no receipt / it is not JSON
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 8: no receipt, and a receipt that is not JSON ==\n'
+CASE8="$(clone_fixture "$CASE1" case8)"
+run_deploy "$CASE8" --reuse-build "$CASE8/missing-receipt.json" --skip-frontend
+assert_refused "$CASE8" "20" "build-receipt-missing" "case 8"
+assert_contains "$DEPLOY_OUT" "cannot read the build receipt" "case 8: it says the receipt cannot be read"
+
+CASE8B="$(clone_fixture "$CASE1" case8b)"
+printf 'this is not json\n' > "$CASE8B/broken-receipt.json"
+run_deploy "$CASE8B" --reuse-build "$CASE8B/broken-receipt.json" --skip-frontend
+assert_refused "$CASE8B" "21" "build-receipt-malformed" "case 8b"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 9: the gate passes, then the smoke gate fails — the abort is what the
+#         receipt must record, and the provenance must survive it
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 9: a late abort says which phase, not success ==\n'
+CASE9="$(clone_fixture "$CASE1" case9)"
+STUB_SMOKE_RC=1 run_deploy "$CASE9" --reuse-build "$RECEIPT1" --skip-frontend
+assert_equals "$DEPLOY_RC" "1" "case 9: the deploy fails at the smoke gate"
+assert_contains "$DEPLOY_OUT" "REUSED (published the audited bytes, build skipped)" \
+    "case 9: it did publish the audited bytes before dying"
+assert_absent "$DEPLOY_OUT" "Deploy complete and verified" "case 9: it does not claim success"
+SLOT9="$(current_slot "$CASE9")"
+assert_equals "$(receipt_field "$SLOT9" state)" "failed" "case 9: the receipt records the abort"
+assert_contains "$(last_history_field "$SLOT9" detail)" "smoke" "case 9: it names the phase the deploy died in"
+assert_equals "$(receipt_field "$SLOT9" build.reused)" "true" \
+    "case 9: the aborted receipt still says an audited build was published"
+assert_equals "$(receipt_field "$SLOT9" build.receiptSha256)" "$RECEIPT1_SHA" \
+    "case 9: the aborted receipt still names the build receipt"
+SHOW9_RC=0
+SHOW9="$(bash "$CASE9/project/scripts/deploy_receipt.sh" show --release-dir "$SLOT9" 2>&1)" || SHOW9_RC=$?
+assert_equals "$SHOW9_RC" "3" "case 9: 'show' reports it unverified"
+assert_contains "$SHOW9" "bytes from the audited build" "case 9: 'show' still names the audited build"
+assert_absent "$SHOW9" "is VERIFIED" "case 9: 'show' does not read as verified"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 10: contradictory flags, and the explicit rebuild path
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 10: --reuse-build and --rebuild contradict each other ==\n'
+CASE10="$(clone_fixture "$CASE1" case10)"
+run_deploy "$CASE10" --reuse-build "$RECEIPT1" --rebuild --skip-frontend
+assert_equals "$DEPLOY_RC" "2" "case 10: the contradiction is a usage error"
+assert_contains "$DEPLOY_OUT" "contradict each other" "case 10: it explains the contradiction"
+assert_file_absent "$CASE10/cargo.log" "case 10: nothing was built"
+
+printf '\n== case 11: --rebuild still builds, and says so in the receipt ==\n'
+CASE11="$(clone_fixture "$CASE1" case11)"
+# A stub cargo that really compiles (the explicit rebuild is the one path that may).
+cat > "$CASE11/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+printf 'cargo %s\n' "$*" >> "${STUB_CARGO_LOG:-/dev/null}"
+mkdir -p target/release
+for name in tofu-server tofu-engine tofu-sql-authority tofu-manager; do
+    printf '#!/bin/sh\n# %s rebuilt in the deploy\n' "$name" > "target/release/$name"
+    chmod +x "target/release/$name"
+done
+STUB
+chmod +x "$CASE11/bin/cargo"
+run_deploy "$CASE11" --rebuild --skip-frontend
+assert_equals "$DEPLOY_RC" "0" "case 11: the rebuild deploy succeeds"
+assert_contains "$DEPLOY_OUT" "REBUILT FROM SOURCE (--rebuild)" "case 11: it says out loud that it compiled"
+SLOT11="$(current_slot "$CASE11")"
+assert_equals "$(receipt_field "$SLOT11" build.provider)" "deploy-inline-cargo" \
+    "case 11: the receipt records an in-deploy build, not an audited one"
+assert_equals "$(receipt_field "$SLOT11" build.reused)" "false" "case 11: the receipt does not claim a reuse"
+SHOW11="$(bash "$CASE11/project/scripts/deploy_receipt.sh" show --release-dir "$SLOT11" 2>&1)"
+assert_contains "$SHOW11" "bytes built in this deploy by deploy-inline-cargo" \
+    "case 11: 'show' cannot be mistaken for an audited build"
+
+printf '\n== case 11b: --no-build publishes the disk bytes and says so ==\n'
+CASE11B="$(clone_fixture "$CASE1" case11b)"
+run_deploy "$CASE11B" --no-build --skip-frontend
+assert_equals "$DEPLOY_RC" "0" "case 11b: --no-build succeeds"
+assert_contains "$DEPLOY_OUT" "PREBUILT (--no-build)" "case 11b: it says it published what was on disk"
+assert_file_absent "$CASE11B/cargo.log" "case 11b: it did not compile"
+SLOT11B="$(current_slot "$CASE11B")"
+assert_equals "$(receipt_field "$SLOT11B" build.provider)" "prebuilt-on-disk" \
+    "case 11b: the receipt records the on-disk provider"
+assert_equals "$(receipt_field "$SLOT11B" build.reused)" "false" \
+    "case 11b: an on-disk publish is not an audited reuse"
+assert_equals "$(receipt_field "$SLOT11B" build.artifacts.1.sha256)" "$AUDITED_ENGINE_SHA" \
+    "case 11b: it published the engine that was on disk"
+SHOW11B="$(bash "$CASE11B/project/scripts/deploy_receipt.sh" show --release-dir "$SLOT11B" 2>&1)"
+assert_contains "$SHOW11B" "bytes taken from target/release with no build receipt" \
+    "case 11b: 'show' cannot present an on-disk publish as an audited build"
+
+printf '\n== case 11c: --no-build with nothing on disk refuses ==\n'
+CASE11C="$(clone_fixture "$CASE1" case11c)"
+rm -f "$CASE11C/project/target/release/tofu-manager"
+run_deploy "$CASE11C" --no-build --skip-frontend
+assert_refused "$CASE11C" "24" "build-artifact-mismatch" "case 11c"
+assert_contains "$DEPLOY_OUT" "--no-build was given but this deploy has nothing to publish" \
+    "case 11c: it says the mode has nothing to publish"
+
+printf '\n== case 10b: --no-build contradicts --reuse-build and --rebuild ==\n'
+run_deploy "$CASE1" --no-build --reuse-build "$RECEIPT1" --skip-frontend
+assert_equals "$DEPLOY_RC" "2" "case 10b: --no-build + --reuse-build is a usage error"
+assert_contains "$DEPLOY_OUT" "contradict each other" "case 10b: it says why"
+run_deploy "$CASE1" --no-build --rebuild --skip-frontend
+assert_equals "$DEPLOY_RC" "2" "case 10b: --no-build + --rebuild is a usage error"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 12: editing the receipt cannot make other bytes look audited
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 12: a receipt edited to describe other bytes still refuses ==\n'
+CASE12="$(clone_fixture "$CASE1" case12)"
+RECEIPT12="$RECEIPTS/case12.json"
+cp "$RECEIPT1" "$RECEIPT12"
+printf 'a different engine entirely\n' >> "$CASE12/project/target/release/tofu-engine"
+node -e '
+const fs = require("node:fs");
+const file = process.argv[1];
+const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+doc.artifacts.find((entry) => entry.role === "engine").sha256 = "0".repeat(64);
+fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+' "$RECEIPT12"
+run_deploy "$CASE12" --reuse-build "$RECEIPT12" --skip-frontend
+assert_refused "$CASE12" "24" "build-artifact-mismatch" "case 12"
+assert_contains "$DEPLOY_OUT" "the audited bytes are not these bytes" "case 12: it says why the claim fails"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 13: a deploy receipt cannot be confirmed while its own provenance names
+#          other bytes (the deploy records the block before it restarts, so a
+#          mismatch here is a contradiction, not a missing measurement)
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 13: confirm refuses provenance for other bytes ==\n'
+CASE13="$(clone_fixture "$CASE1" case13)"
+run_deploy "$CASE13" --reuse-build "$RECEIPT1" --skip-frontend
+assert_equals "$DEPLOY_RC" "0" "case 13: the fixture deploy verifies first"
+SLOT13="$(current_slot "$CASE13")"
+PUBLISHED13="$(receipt_field "$SLOT13" serverSha256)"
+node -e '
+const fs = require("node:fs");
+const file = process.argv[1];
+const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+doc.build.artifacts.find((entry) => entry.role === "server").sha256 = "1".repeat(64);
+fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+' "$SLOT13/deploy-receipt.json"
+CONFIRM13_RC=0
+CONFIRM13="$(bash "$CASE13/project/scripts/deploy_receipt.sh" confirm --release-dir "$SLOT13" \
+    --live-digest "$PUBLISHED13" --detail "hand confirm" 2>&1)" || CONFIRM13_RC=$?
+assert_equals "$CONFIRM13_RC" "7" "case 13: confirm refuses with exit 7"
+assert_contains "$CONFIRM13" "build-artifact-mismatch" "case 13: it names the contradiction"
+assert_equals "$(receipt_field "$SLOT13" state)" "verified" \
+    "case 13: the refusal did not rewrite the receipt"
+
+printf '\n== summary ==\n'
+printf '%s passed, %s failed\n' "$PASSED" "$FAILED"
+[ "$FAILED" -eq 0 ] || exit 1

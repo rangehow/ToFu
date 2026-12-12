@@ -101,6 +101,14 @@
 #    deploy_receipt.sh confirm --release-dir DIR [--live-digest SHA]
 #                              [--detail TEXT]      exit 5 if the manager is
 #                              published but not proven to be executing
+#    deploy_receipt.sh provenance --release-dir DIR --build JSON
+#                              record WHERE the published bytes came from: the
+#                              build receipt an audited build wrote, or the fact
+#                              that this deploy compiled them. Changes no state
+#                              and appends no history entry (the phases are the
+#                              history; this is a measurement of the artifacts).
+#                              exit 2 an unusable --build, 7 provenance for
+#                              bytes other than the ones this release published
 #    deploy_receipt.sh fail    --release-dir DIR [--state failed|rolled-back]
 #                              [--detail TEXT]
 #    deploy_receipt.sh reverify --release-dir DIR [--server URL]
@@ -154,6 +162,7 @@ ACTIVATION=""
 PREVIOUS_SHA=""
 DEPLOY_ID=""
 PROJECT_ARG=""
+BUILD_JSON=""
 SERVER_URL=""
 SUPERVISOR_URL=""
 SMOKE_SCRIPT=""
@@ -180,6 +189,7 @@ while [ "$#" -gt 0 ]; do
         --activation|--manager-activation) ACTIVATION="${2:-}"; shift 2 ;;
         --previous-sha) PREVIOUS_SHA="${2:-}"; shift 2 ;;
         --deploy-id) DEPLOY_ID="${2:?--deploy-id needs a value}"; shift 2 ;;
+        --build) BUILD_JSON="${2:-}"; shift 2 ;;
         --project) PROJECT_ARG="${2:?--project needs a directory}"; shift 2 ;;
         --server) SERVER_URL="${2:?--server needs a URL}"; shift 2 ;;
         --supervisor) SUPERVISOR_URL="${2:?--supervisor needs a URL}"; shift 2 ;;
@@ -196,7 +206,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$COMMAND" in
-    begin|stage|manager|confirm|fail|reverify|show|verify-chain) ;;
+    begin|stage|manager|confirm|fail|reverify|provenance|show|verify-chain) ;;
     "")
         usage >&2
         exit 2
@@ -227,8 +237,13 @@ DEPLOY_RECEIPT_SUPERVISOR="$SUPERVISOR_URL"
 DEPLOY_RECEIPT_SMOKE="$SMOKE_SCRIPT"
 DEPLOY_RECEIPT_PROVER="$PROVER"
 DEPLOY_RECEIPT_EXECUTION_SERVICE="$EXECUTION_SERVICE"
+# The caller may hand the `build` block over on the command line (`--build`) or
+# in the environment; the deploy uses the environment so the block never has to
+# survive shell quoting.
+DEPLOY_RECEIPT_BUILD="${BUILD_JSON:-${DEPLOY_RECEIPT_BUILD:-}}"
 export DEPLOY_RECEIPT_PROJECT DEPLOY_RECEIPT_SERVER DEPLOY_RECEIPT_SUPERVISOR \
-    DEPLOY_RECEIPT_SMOKE DEPLOY_RECEIPT_PROVER DEPLOY_RECEIPT_EXECUTION_SERVICE
+    DEPLOY_RECEIPT_SMOKE DEPLOY_RECEIPT_PROVER DEPLOY_RECEIPT_EXECUTION_SERVICE \
+    DEPLOY_RECEIPT_BUILD
 
 exec node - "$COMMAND" "$JSON" "$RELEASE_DIR" "$RELEASE_ROOT" "$STATE" "$DETAIL" \
     "$HTTP_STATUS" "$LIVE_DIGEST" "$REVISION" "$SERVER_SHA" "$MANAGER_SHA" \
@@ -446,6 +461,30 @@ function managerLine(document) {
     + `${running ? ` (running ${shortSlot(running)}${pid ? ` pid ${pid}` : ""})` : ""}`;
 }
 
+// Which build produced the bytes this slot serves: an audited build whose receipt
+// the deploy re-hashed (`--reuse-build`), or a compile that happened inside the
+// deploy. The 2026-12-12 receipt could not answer that question at all, so a
+// verified second build read exactly like the audited first one.
+function buildLine(document) {
+  const build = document.build && typeof document.build === "object" ? document.build : null;
+  if (!build) return "";
+  const provider = str(build.provider) || "unknown";
+  const artifacts = Array.isArray(build.artifacts) ? build.artifacts.length : 0;
+  const locked = trusty(build.locked) ? "--locked" : "NOT --locked";
+  if (trusty(build.reused)) {
+    const receipt = str(build.receipt) ? path.basename(str(build.receipt)) : "an unnamed receipt";
+    const revision = shortSlot(str(build.sourceRevision));
+    const receiptSha = shortSlot(str(build.receiptSha256));
+    return `, bytes from the audited build ${receipt} (${revision}, ${locked}, ${artifacts} artifacts re-hashed, receipt sha256 ${receiptSha})`;
+  }
+  if (provider === "prebuilt-on-disk") {
+    // `--no-build`: the operator asked for the bytes already on disk. Say that,
+    // instead of "built in this deploy", which would be a false measurement.
+    return `, bytes taken from target/release with no build receipt (--no-build, ${locked}, ${artifacts} artifacts re-hashed)`;
+  }
+  return `, bytes built in this deploy by ${provider} (${locked}; no audited build receipt)`;
+}
+
 function describe(verdict) {
   if (verdict.trust === "verified") {
     const finished = str(verdict.receipt.finishedAt);
@@ -456,7 +495,7 @@ function describe(verdict) {
           ? ` (the original receipt had ended '${str(verdict.receipt.previousFailure.state)}')`
           : ""}`
       : "";
-    return `release ${shortSlot(verdict.slot)} is VERIFIED (deploy ${str(verdict.receipt.deployId)} finished ${finished}, smoke ok: ${smoke || "ok"}${managerLine(verdict.receipt)}${reverified})`;
+    return `release ${shortSlot(verdict.slot)} is VERIFIED (deploy ${str(verdict.receipt.deployId)} finished ${finished}, smoke ok: ${smoke || "ok"}${managerLine(verdict.receipt)}${buildLine(verdict.receipt)}${reverified})`;
   }
   if (verdict.trust === "absent") {
     return "no published release: data/releases/current does not resolve";
@@ -467,7 +506,7 @@ function describe(verdict) {
     : "not-recorded";
   return `release ${shortSlot(verdict.slot)} is LIVE BUT UNVERIFIED (${verdict.reason}): deploy ${str(document.deployId) || "?"} `
     + `last recorded state '${str(document.state) || "none"}' at ${str(document.updatedAt) || "unknown"}, `
-    + `finishedAt=${str(document.finishedAt) || "none"}, smoke=${smoke}${managerLine(document)} — treat it as an unconfirmed publish, not a verified deploy`;
+    + `finishedAt=${str(document.finishedAt) || "none"}, smoke=${smoke}${managerLine(document)}${buildLine(document)} — treat it as an unconfirmed publish, not a verified deploy`;
 }
 
 function historyOf(document) {
@@ -661,6 +700,8 @@ if (command === "show") {
         reverifiedAt: str(verdict.receipt.reverifiedAt),
         // Whether the trail is provably the trail: ok | unanchored-prefix | broken.
         historyChain: verifyChain(verdict.receipt),
+        // Which build produced these bytes, and whether that build was audited.
+        build: verdict.receipt.build && typeof verdict.receipt.build === "object" ? verdict.receipt.build : null,
         summary: human,
       })}\n`,
     );
@@ -785,11 +826,139 @@ if (command === "manager") {
   process.exit(active ? 0 : 3);
 }
 
+if (command === "provenance") {
+  // Provenance is a measurement of the published bytes, not a deploy phase, so it
+  // neither changes `state` nor appends a history entry: the history stays the
+  // list of phases, and this block is the answer to "which build produced what
+  // this slot serves?". It is written durably (temp + fsync + rename) and it can
+  // never describe bytes other than the ones this release published.
+  const existing = readReceipt(dir).document || {};
+  if (!Object.keys(existing).length) {
+    fail(`no receipt to record build provenance in: ${path.join(dir, RECEIPT_FILE)}`, 1);
+  }
+  let supplied;
+  try {
+    supplied = JSON.parse(process.env.DEPLOY_RECEIPT_BUILD || "");
+  } catch (error) {
+    fail(`--build is not JSON: ${error.message}`, 2);
+  }
+  if (!supplied || typeof supplied !== "object" || Array.isArray(supplied)) {
+    fail("--build must be a JSON object describing the build", 2);
+  }
+  const provider = str(supplied.provider).trim();
+  const recordedCommand = str(supplied.command).trim();
+  if (!provider) fail("--build needs a 'provider'", 2);
+  if (!recordedCommand) fail("--build needs the 'command' that produced the bytes", 2);
+  const reused = supplied.reused === true;
+  const receiptPath = str(supplied.receipt).trim();
+  const receiptSha256 = str(supplied.receiptSha256).trim().toLowerCase();
+  if (reused && (!receiptPath || !/^[0-9a-f]{64}$/.test(receiptSha256))) {
+    fail(
+      "a reused build must name the build receipt it came from AND that receipt's sha256: "
+      + "without them the block proves nothing about which build shipped",
+      2,
+    );
+  }
+  const suppliedArtifacts = Array.isArray(supplied.artifacts) ? supplied.artifacts : [];
+  if (suppliedArtifacts.length === 0) fail("--build needs a non-empty 'artifacts' list", 2);
+  const artifacts = suppliedArtifacts.map((entry) => {
+    const role = str(entry && entry.role).trim();
+    const artifactPath = str(entry && entry.path).trim();
+    const digest = str(entry && entry.sha256).trim().toLowerCase();
+    if (!role || !artifactPath || !/^[0-9a-f]{64}$/.test(digest)) {
+      fail(`--build has an unusable artifact entry (${JSON.stringify(entry)})`, 2);
+    }
+    return { role, path: artifactPath, sha256: digest, size: Number(entry && entry.size) || 0 };
+  });
+  const server = artifacts.find((artifact) => artifact.role === "server");
+  if (!server) fail("--build must describe the 'server' artifact: it is the release identity", 2);
+  // Immutable per slot: the slot is keyed by the server digest, and a receipt
+  // that names provenance for other bytes would be exactly the confusion this
+  // field exists to remove.
+  const publishedServer = str(existing.serverSha256) || str(existing.releaseSha256);
+  if (publishedServer && server.sha256 !== publishedServer) {
+    fail(
+      `build-artifact-mismatch: refusing to record build provenance for ${server.sha256.slice(0, 12)} `
+      + `in the receipt of published bytes ${publishedServer.slice(0, 12)}`,
+      7,
+    );
+  }
+  const priorServer = existing.build && typeof existing.build === "object" && Array.isArray(existing.build.artifacts)
+    ? existing.build.artifacts.find((artifact) => str(artifact && artifact.role) === "server")
+    : null;
+  if (priorServer && str(priorServer.sha256).trim().toLowerCase() !== server.sha256) {
+    fail(
+      `build-artifact-mismatch: this receipt already records provenance for ${str(priorServer.sha256).slice(0, 12)}; `
+      + `refusing to replace it with ${server.sha256.slice(0, 12)}`,
+      7,
+    );
+  }
+  const recordedAt = formatLocalIso();
+  const build = {
+    provider,
+    command: recordedCommand,
+    locked: supplied.locked === true,
+    offline: supplied.offline === true,
+    profile: str(supplied.profile).trim(),
+    sourceRevision: str(supplied.sourceRevision).trim().toLowerCase(),
+    reused,
+    receipt: reused ? path.resolve(process.env.DEPLOY_RECEIPT_PROJECT || ".", receiptPath) : "",
+    receiptSha256: reused ? receiptSha256 : "",
+    artifacts,
+    recordedAt,
+  };
+  const written = writeReceipt(dir, { ...existing, build, updatedAt: recordedAt });
+  process.stdout.write(
+    `${reused
+      ? `recorded audited build ${path.basename(build.receipt)} (sha256 ${receiptSha256.slice(0, 12)})`
+      : `recorded an in-deploy build by ${provider} (no audited build receipt)`} in ${written}\n`,
+  );
+  process.exit(0);
+}
+
 if (command === "confirm") {
   const at = formatLocalIso();
   const existing = readReceipt(dir).document || {};
   if (str(existing.state) === "rolled-back" || str(existing.state) === "failed") {
     fail(`refusing to confirm a receipt that already ended as '${str(existing.state)}'`, 4);
+  }
+  // A receipt must not end `verified` while its own provenance describes other
+  // bytes. The deploy records the block before it restarts, so a mismatch here
+  // is a real contradiction, not a missing measurement.
+  const recordedBuild = existing.build && typeof existing.build === "object" ? existing.build : null;
+  if (recordedBuild) {
+    const recordedArtifacts = Array.isArray(recordedBuild.artifacts) ? recordedBuild.artifacts : [];
+    const recordedServer = recordedArtifacts.find((artifact) => str(artifact && artifact.role) === "server");
+    const recordedSha = recordedServer ? str(recordedServer.sha256).trim().toLowerCase() : "";
+    const publishedSha = str(existing.serverSha256) || str(existing.releaseSha256);
+    if (!recordedSha) {
+      fail(
+        "build-artifact-mismatch: refusing to confirm: the receipt carries build provenance that "
+        + "does not name the 'server' artifact, so the bytes it describes cannot be compared with the published ones",
+        7,
+      );
+    }
+    if (publishedSha && recordedSha !== publishedSha) {
+      fail(
+        `build-artifact-mismatch: refusing to confirm: the receipt's build provenance describes ${recordedSha.slice(0, 12)} `
+        + `but this release published ${publishedSha.slice(0, 12)}`,
+        7,
+      );
+    }
+    if (liveDigest && recordedSha !== str(liveDigest).trim().toLowerCase()) {
+      fail(
+        `build-artifact-mismatch: refusing to confirm: the live digest ${str(liveDigest).trim().slice(0, 12)} is not the `
+        + `digest of the build this receipt describes (${recordedSha.slice(0, 12)})`,
+        7,
+      );
+    }
+    if (recordedBuild.reused === true && !str(recordedBuild.receiptSha256).trim()) {
+      fail(
+        "build-artifact-mismatch: refusing to confirm: the receipt claims an audited (reused) build but does not "
+        + "name the build receipt it came from",
+        7,
+      );
+    }
   }
   if (!managerExecuting(existing)) {
     const published = str(existing.managerSha256);
